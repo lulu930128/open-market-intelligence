@@ -1552,6 +1552,7 @@ def _brief_technical_indicator_point(value: Any) -> dict[str, Any] | None:
             "price_based_observation_usable",
             "volume_based_observation_usable",
             "volume_based_decision_usable",
+            "corporate_action",
             "indicator_applicability",
             "indicator_semantics",
             "observation_revision",
@@ -4315,7 +4316,7 @@ def build(
             summary_limit=3, response_preferences=preferences,
         )
     if (
-        scope_type == "us_stock"
+        scope_type in {"us_stock", "tw_index"}
         or (scope_type == "stock" and _dict(canonical.get("answer")).get("style") == "context_status_summary")
     ) and selection.get("output") != "evidence_only":
         factual_answer = answer_composer.build_selected_technical_consumer_answer(
@@ -4345,16 +4346,19 @@ def build(
         and intraday_quality.get("decision_usable") is not True
         and selection.get("output") != "evidence_only"
     ):
-        technical_quality = _dict(_dict(quality.get("capabilities")).get("technical.structure"))
+        technical_quality = (
+            _dict(_dict(quality.get("capabilities")).get("technical.structure"))
+            or _dict(_dict(quality.get("capabilities")).get("technical.indicators"))
+        )
         gap_answer = answer_composer.build_intraday_evidence_gap_answer(
             target=_dict(canonical.get("target")),
             intraday_quality=intraday_quality,
             intraday_evidence=_dict(projected_data.get("intraday.bars")),
-            background_date=_dict(technical_quality.get("temporal")).get("latest_date"),
+            background_date=technical_quality.get("as_of") or _dict(technical_quality.get("temporal")).get("latest_date"),
             response_preferences=preferences,
         )
         factual_answer = _dict(canonical.get("answer"))
-        if factual_answer.get("style") == "selected_market_facts":
+        if factual_answer.get("style") in {"selected_market_facts", "selected_technical_facts"}:
             gap_answer["summary"].extend(_list(factual_answer.get("summary")))
             gap_answer["data_limits"].extend(_list(factual_answer.get("data_limits")))
             gap_answer["detail"] = "\n".join(gap_answer["summary"])

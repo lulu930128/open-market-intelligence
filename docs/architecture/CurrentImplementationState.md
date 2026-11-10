@@ -1,5 +1,24 @@
 # Current Implementation State
 
+<!-- phase4-post-adoption -->
+## 最新狀態：WP6–WP9 Runtime adopted／Product PARTIAL（20:18:50唯讀收斂）
+
+- Root原UUID91a0bac3-5f38-4462-a76e-b8ad5f7a65d1已succeeded；PID79832／APPLICATION_SOURCE_SNAPSHOT／release416d02710bd05c465b1f801e90ab43e25cc4886b9e8a3df17b987fd2fe5e338c採用，owned_start／readyz已交叉核對。下方source交付時的operation in progress是歷史，不再代表目前已驗證狀態。
+- 20:10／20:15兩個新runtime完成自然tick已觀察，皆due_recheck、cursor1997、summary相符；distinct attempted10→11、valid／NO_SETUP6→7，新增1802於20:15:20.758972完成1股／2方向NO_SETUP，created0。1802 daily／weekly currentbasis11/10、input_revision12828／canonical generation12828、3.1.0 usable；weekly20:15:11先發布，daily既有成功reuse。
+- 4154／4155已pending restored但仍attempt0，尚未證實進入prepare，legacy reason／next_action保留不擴修。兩tickhandoff皆空；1213／250769、1341／250770仍paused／domain198及192缺日；1413／250785與1569／251303自然續送後仍capacity paused。4441／251179於20:16:59真正開始，完成一個instrument refresh後domain partial/unresolved、canonical未增長。task_failures／unresolved_enqueues皆0。
+- Product維持PARTIAL：ready研究局部接線已驗，尚無同cold股repair補完→handoff→snapshot→valid完整E4，亦無全天吞吐因果證明。舊V2已完成primary／原6股有效量不算新版收益。app／tests／observer保持凍結，沒有手動正式工作、restart或設定變更。
+- 正式讀取20:18:50已停止（4.364分鐘，兩次projection間隔147.357秒，另一次必要1802 exact record與20:15同hash），未等20:20／20:22。完整新證據見Review-phase4/post-adoption-report.md及post-adoption-receipt.json；原Source accepted packet與20:07 pre-baseline保留。
+
+<!-- phase4-current-start -->
+## 2026-11-10 WP6–WP9 source交付時checkpoint（換版前歷史）
+
+Source accepted（Root核對完整app diff與最後service出口／finalpins）；定點E2依依賴通過：原完整組177pass／1fixture fail／1既有baseline排除，fixture定點修正1pass，最後受影響service54pass；組別有重疊不相加。三支app在最後54組前固定，之後未改。
+Runtime `in_progress`：Root20:08:38唯一Launcher request91a0bac3-5f38-4462-a76e-b8ad5f7a65d1 accepted，target416d02710bd05c465b1f801e90ab43e25cc4886b9e8a3df17b987fd2fe5e338c；本turn未查succeeded／新loaded identity，不宣稱採用。
+最後實際採用前唯讀20:07仍PID68724／05ba851…readyz200；20:05自然due_recheck、primary已完、cursor1997、attempted/evaluated10、distinct valid6、created0，4154／4155仍舊admission錯誤。這些是舊版結果，不能歸因新source。原20:02樣本及V1／V2歷史保持。
+Product `partial`；同冷股自然完整E4與全天量 `pending`。新source修lifecycle恢復、原history容量reservation／FIFO／有界resume、cross-scope Job identity與repaired本機handoff；T03真paused→restore、多步Raw／canonical／snapshot至detail dispatch已離線驗證，geometry／research sink仍fixture，不當作數值研究E2E。
+完整命令、source pins、red/green、baseline-relative diff與採用前唯讀證據見docs/exec-plans/active/tw-mid-swing-fill-and-throughput-20261110/Review-phase4/。本agent沒有restart／正式writer；Root續接唯一UUID驗收。
+<!-- phase4-current-end -->
+
 本頁是最後已記錄且可追溯的 checkpoint index，不是即時 runtime、provider 或正式市場 session 的替代品。沒有本輪 evidence 時必須使用 `not_reverified`，不得沿用歷史 PASS。
 
 ## Fixed status vocabulary
@@ -23,6 +42,107 @@
 - Product：API、AI、MCP、Frontend、Kuro 的最終可見語意。
 
 ## State matrix
+
+### WP5：V2正式採用與自然樣本（本輪最新）
+
+- Source／Runtime adoption accepted；Product **PARTIAL**。Root唯一request3221f69a-b409-476b-9cae-15e674a0e930於18:08:32.587+08 succeeded，PID105012→68724、created18:08:19.219、APPLICATION_SOURCE_SNAPSHOT／release05ba851bf4f091d1094d27b0d2f06cdd03945d5c85f3c2efa382b6cf8feddb1b；ExactExit、非Forced、successor VERIFIED。本agent僅GET原receipt／runtime／readyz200交叉核對。
+- 獨立V2取樣截至2026-11-10T18:16:34.969718+08:00，從18:08:33 adoption read起8.031分鐘；自然ticks為18:10、18:15。18:17硬截止，沒有延長或覆寫V1 observer／收據。最後last_batch=partial、summary_matches_last_result=true，讀前後metadata一致。
+- V2自然18:10：1423／Job250786的observed_at18:10:00.372866，job_status paused、domain observed、receipt_source paused.previous_result、pause_reason default_capacity、remaining205／blocked4、after_revision12522；5340／251257於18:10:34.834942為domain unknown、remaining／blocked／after／attempt資訊null，未偽裝0。前者原JobRun previous receipt及後者空domain均以唯讀DB核對；該DB讀取不是loaded adapter入口。新runtime自然checkpoint才是本次摘要E3行為證據，GET Jobs本身不外送resume descriptor。
+- 最後累計unique_detail_attempted=4、valid_completed=2檔／valid_no_setup=2檔、created=0／dedup=0。V2新evaluated為5469；4958在18:00:28已完成，早於V2。5469於18:10:30.625934為1股／2方向皆valid NO_SETUP、unknown／blocked0，不能把2方向當2股。
+- 最後considered=1249／1997、cursor=1240、detail_cursor=1222；repair_pending=135、repair_failed=0、repair_observation_missing=69。repaired等aggregate含歷史receipts，不當作短窗新增補值或inserted rows。最近20筆repair中19筆default capacity等待；未改lane或排程。5筆JOB_ADMISSION_CLOSED仍屬17:35 drain baseline。
+- 1213／1341尚未再自然觀測，checkpoint各帶17:40／17:55的舊V1 summary，不能判V2修復失敗；獨立readonly durable JobRun仍211／205日期、revision12496／11621。1309／2330維持待輪轉、attempt0，不以GET ready冒認自然完成。同冷股repair→新canonical→必要snapshot→valid的完整E4及全天吞吐仍PENDING；有自然ready股有效研究，不代表補值worker已解除容量等待。
+- 證據：Review-phase3/Paused-summary-fix/WP5-V2/live-receipt-v2.json、observation-tick1810.json及至多tick1815.json、fresh-paused-job-readbacks.json。4 app source pins保持；20-pass與V1 117-pass按依賴繼承、重疊不相加，既有baseline fail保留。無新增測試／source修改／手動producer／repair／discovery／restart。
+
+以下為V1及V2換版前的歷史checkpoint，後續採用以上方V2最新紀錄為準。
+
+2026-11-10 第三階段WP5：V1 Runtime adopted `accepted`（PID105012、release74ceebd9…、原Launcher receipt與readyz），研究／吞吐 `partial`。
+17:40／45／50自然tick considered969→1009→1049，新runtime新增detail／valid／NO_SETUP／提案皆0；累計兩次detail是16:45／16:50舊runtime，不能混算。
+1213同Job250769取得續送後default capacity paused，durable previous domain211日期／revision12496不變；1341／250770仍205日期／revision11621未前進。
+最近20個repair樣本18→19 capacity-paused，非owner補值失敗率；控制1309／2330待自然輪轉、weekly持久basis仍11/09，沒有同股完整自然E4。10.413分鐘樣本結束，不以service／source短測推全天量。
+Live發現V1 paused摘要錯把outer envelope缺domain當remaining0；V2 Source READY_FOR_ACCEPTANCE、Runtime pending：JobService純讀已持有JobRun的validated previous_result，
+保留paused／pause_reason／receipt來源，缺／非法domain改null／unknown；既有progress計數也納入有timestamp但domain unknown。只動此接點，無restore／submit／容量／排程變更。
+V2 focused20 passed（與V1 117有重疊、不相加），architecture PASS／15既有debt；root已讀完整mini app patch及四支source pins，V2 Source accepted，Runtime pending。新收據與V1 live分開保存，root唯一刷新，E4與全日量仍pending。
+
+以下為V1 source交付時checkpoint（換版前）：第三階段Mid-Swing準備順序／repair續作Source E1/E2 `accepted`（root已讀完整app-source.patch及117-pass pins）；當時Runtime／自然tick Live `pending`。
+原scheduler分開write-side準備與cheap最終eligible，stale無gap可到原producer；必要daily／weekly及新cutoff重讀先於detail，optional monthly只用其後剩餘budget、沿原checkpoint defer，不新增queue／worker／額度。
+原JobRun有界50筆due頁輪轉，整頁cooldown仍前進；原tick先給一筆due既有工作機會，ready／新股保留其餘預算。Raw error、operation error、unresolved、歷史與repaired分開，摘要附觀測時間。
+117 passed／1既有baseline case隔離、architecture PASS（15既有debt）；source在該組前固定。Baseline case於修改前owner同樣assert repair_submitted 0!=1，clock對齊亦不解，未改其他owner求全綠。
+同股Source replay經同Job兩步、原parser／Canonical writer、weekly64／60 ready、必要snapshot與原discovery接回valid NO_SETUP；transport與最終數值／研究輸入有fixture注入，不能替代自然cron E4。
+1213 7/16／17 Raw992894原OHLC `--`且reparse一致，維持真實blocked；沒有聲稱取得替代價。正式只做必要唯讀diagnostics，沒有第三階段writer／restart／loaded adoption。
+詳見同一Plan／Progress第三階段及`docs/exec-plans/active/tw-mid-swing-fill-and-throughput-20261110/Review-phase3/`新review packet；前兩階段下列紀錄保持其原證據層級。
+
+2026-11-10 TW 分析價格基準第二階段：Source／Runtime adopted／兩股必要研究路徑 `accepted`，整體 `partial`；optional monthly及完整cron／全天有效量pending。
+Bar owner 明示 analysis view，官方cache／receipt terms→日K backward ratio→週／月聚合；raw store／default chart不變，
+report、evidence、next-session geometry、F01／ATR及bounded momentum共用reference尺度，proposal執行尺度仍raw。
+Snapshot methodology3.1.0＋原external algorithm dependency使舊raw／partial快照失效，正式bounded producer已在1309／2330各發布daily／weekly／monthly三筆新版快照。
+177 passed／14 subtests、owner regression 197 passed（兩個release映射fail已修），修正後受影響組44 passed；這些組有重疊，不能相加。
+Architecture checker PASS、15既有debt；未新增JobService/provider/cache/permission owner。
+新source＋正式DB只讀預檢（不是PID64464 loaded evidence）：1309 preclose14.8、cash0.15、reference14.65，analysis factor
+0.9898648648648648648648648649，weekly61／60；當前Price Map reference仍11.5／11/09、decision_usable=true／missing=[]。
+2330同一basis有5個相關現金事件compound，週線64／60、Price Map亦usable。兩股raw、Job、snapshot header不變，
+130 SELECT、0外部IO／writer／enqueue，正式DB target metadata與serving Backend一致；以上為換版前source-only預檢歷史證據。
+Source接受後主線唯一Launcher restart `2a72d32a-2733-4edb-9f5f-1c414e3468c9`成功，PID34696／8400、loaded/target release
+`6d1feedb4f2c608c9f318e35a9996abb203cce2da178fffeb5f5efd7c5b4de34`；正式HTTP前後核對runtime／readyz與DB target一致。
+原producer單股／三timeframes／60秒／repair=false，1309耗19.0243秒、2330耗32.7314秒，各3 published／0 fail；六個舊3.0.1 headers判stale並持久化3.1.0。
+Loaded typed daily／weekly均ready、decision usable／applied／anchor11/09、reference11.5／2235；各一次POST皆HTTP201 ready，cheap eligible1／detail_considered1、
+2個direction scenarios皆valid_no_setup、distinct valid_completed1、unknown／blocked／created／dedup0；耗時1.5373／2.9669秒。
+Legacy candidate DATA_BLOCKED標籤不覆蓋research_outcome有效NO_SETUP及coverage blocked0；未產生提案，不宣稱proposal落庫／frozen basis的live驗證。
+1309 monthly因完整月線MA60／INSUFFICIENT_BARS partial；2330 monthly因COMPONENT_COVERAGE_UNKNOWN及CORPORATE_ACTION_COVERAGE_INCOMPLETE維持unresolved raw視圖，不能通稱根數不足。
+唯一1309 reuse0.27855秒，current_published3／attempted0／published0／repair0／writes0／external IO0；兩股raw hashes、input revisions、Job249951、Raw1113309、checkpoint與15個source pins前後相同。
+完整scheduler／全日吞吐待真實盤後時窗，兩股service／HTTP短測不外推全日量；本輪無第三股／backfill／fake now／source或tests變更。
+詳見同一[Plan](../exec-plans/active/tw-mid-swing-fill-and-throughput-20261110/Plan.md)／[Progress](../exec-plans/active/tw-mid-swing-fill-and-throughput-20261110/Progress.md)
+及 `.tmp/tw-analysis-price-basis-20261110/` 本輪baseline／incremental patch／source-only預檢與`loaded-live-20261110/live-receipt.json`正式bounded證據。下列為上一階段checkpoint，保留其歷史驗收。
+
+2026-11-10 台股 Mid-Swing leading-history／detail throughput 修補：Source `accepted`（隔離／定點驗證）；
+本次 Runtime `accepted`、Live `partial`、Product `partial`。原單股 JobRun 依現有方法 catalog 的 daily／完整 weekly
+需求補 leading／internal gaps；逐日期 attempts 沿原 ledger 保存，成功資料 reuse，跨日新缺日不繼承舊日 exhausted 狀態。
+原 scheduler 分開 cheap／detail 進度，以 tick deadline 持續分析，pending yield，跨日待分析輪轉以新 basis 重建。
+方向 scenario 與股票完成量分開；真正 NO_SETUP 才算有效完成。Source／隔離驗證的最終結果與 reviewer handoff 見
+[本次 canonical Plan](../exec-plans/active/tw-mid-swing-fill-and-throughput-20261110/Plan.md) 與
+[Progress](../exec-plans/active/tw-mid-swing-fill-and-throughput-20261110/Progress.md)。
+Source／tests／diff 已由 Reviewer 審查；後續正式 Launcher／真實 repair／discovery 證據如下，完整盤後吞吐仍需獨立驗收。
+沒有 scheduler HTTP 入口可於盤中假借昨日時間完成整輪；不改日期防護或全域時鐘。
+相關 regression／architecture 共 269 passed，新增範圍／跨日 contract 3 passed；checker、8 個修改 Python 檔的 compile 與 scoped diff check PASS。
+同月 exhausted 舊日封鎖新日的測試，在隔離重現 Reviewer 指出的交集繼承版本時如預期 FAIL；修正版通過。
+
+2026-11-10 11:30 台北 live 續接：主線已透過原 Launcher RestartBackend request
+`37c6d4ab-012e-4d7a-935d-44bcf41b3c71` 換至 PID64464／8400，release
+`3eeec13bcbd88e67e17acb846a2a1f320d6fd51f9a5a4cbe5495500bbe514a63`；本 agent 未再次 restart。
+獨立程序沿原 prepare／admit／JobService 執行 1309：新 leading-gap Job249951，18／24 個月度 operation、約360.5秒，
+canonical daily110→287、最早2026-05-12→2025-09-01，loaded weekly24→61／required60、technical decision_usable=true。
+原 Job247096／June Raw1113309 保留；9 個成功月份各取得一次，完整 weekly 足夠即停止，更早15個 August 日期未續抓且保留限制。
+單股 snapshot 與 loaded HTTP discovery 已接回：1309 cheap eligible 並進 detail，但週線 raw-unadjusted 視窗內
+2026-07-23 除息使 Price Map payload decision_usable=false，兩方向 DATA_BLOCKED、零提案；header ready 不代表策略可用。
+唯一控制股2330同受真實公司行動限制，detail scenarios=0，不當成有效NO_SETUP。沒有來源接線新修正、換版或 broker effects。
+四個 source pin 與272 tests前版本一致；11/09全市場 checkpoint hash未變。正式 cron／完整盤後有效量仍 `pending`，
+此次獨立 service integration 不代表 PID64464 內自動 scheduler 驗收。完整 Job／Raw IDs、revision 與 HTTP receipts 見上述 Progress。
+最後一次真實 ready admission：ready／submitted=false／pending=false，Job249951與原 records不變、21SELECT、0socket／DNS，
+無新 executor／外部IO／enqueue，證明成功 reuse。Runtime adopted／repair Live `accepted`；完整研究仍 `partial`。
+主線獨立 source review 確認 raw-unadjusted corporate-action gate 為既有邊界；TW調整價 read 能力屬另案，本輪不放寬或重構。
+
+2026-11-09 台股 Mid-Swing 歷史修補接線 checkpoint：Source `accepted`、Runtime `accepted`；
+Live `partial`、Product `pending`。中線沿既有 JobRun 修補 F01 的 300 根日線窗口內已知缺口，
+保留 UNKNOWN、366 天範圍、單股／單月操作預算、冷卻與原研究次數；一般 producer 不繞過中線預算續作同一缺口。
+相關 regression 255 PASS，architecture tests 60 PASS、checker／compileall PASS；另有既存美股
+`run_scan` replay-policy inventory 測試 FAIL，已在修改前 source 副本重現。
+正式 RestartBackend request `9c0f8a0f-8bba-4c25-bfe4-1b6a4d3d34fb` 19:05:48 成功，
+正常 exact exit、無 force、無 migration；新 PID 47496／port 8400，loaded release
+`7fc3da76806896b9d8785031564221591c48c93a690e33c37f3eeb314bd5cb76`，readyz HTTP200。
+1309／1310 唯讀週線均為 completed 22／required 60，補齊 26 個缺日不等於週線可用，禁止降級 Daily。
+19:10 原 cron 已採用新 readiness policy，主 cursor 298→345，1309／1310 以 JobRun
+247096／247097 接納 26 個已知缺日；研究次數均維持 1。19:15 下一輪保留相同 Job ID、submitted=false，主 cursor 前進到 390；兩筆仍為 `paused / default_capacity`，
+既有 Job owner 的歷史修補容量已被較早工作占用；尚無這兩筆的 provider／補值完成證據，不宣稱資料已修復。
+詳見 [本輪紀錄](../exec-plans/completed/tw-mid-swing-history-repair/Progress.md)。
+
+2026-11-09 台股盤後 Mid-Swing only 自動研究 checkpoint：Source `accepted`；Runtime
+`not_reverified`、Live／Product `pending`（皆 UNVERIFIED）。正式 source 註冊只保留中線自動提名，
+Daily 手動函數／API 保留；20／40 日 typed research config、單股日／週／月 snapshot 準備、
+profile／basis／設定隔離 checkpoint 與 source recheck 已有隔離測試。
+沒有重新啟動正式 Backend、刷新市場、修改私人 DB／`.env` 或執行交易。
+Architecture guard、architecture tests 與 compileall PASS；擴充 regression 有一項既有
+0098 migration-head 測試在目前 0101 graph 失敗，已於修改前 source 暫存副本重現。
+完整範圍、命令、PASS／FAIL 與回滾見 [完成紀錄](../exec-plans/completed/tw-mid-swing-only-scheduler/Progress.md)
+與 [中線研究契約](MidSwingResearch.md)。
 
 2026-10-28 台股免費盤中量值 checkpoint：Source `accepted`；Runtime `not_reverified`；Live `partial`（2330／0050／6488 的低量串行 Fugle HTTP 與 source public-ask continuation 已驗證，使用隔離 DB）；Product `pending`（正式 backend 尚未採用）。保留 quote／amount 獨立時間、估值與 official 邊界、既有 Job owner。完整差異、測試與受限實測見 [本輪證據](../exec-plans/active/tw-free-intraday-20261028/Progress.md)。不據此宣稱正式盤中穩定或全市場成交值已驗收。
 

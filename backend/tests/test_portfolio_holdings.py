@@ -184,6 +184,7 @@ class PortfolioHoldingServiceTests(unittest.TestCase):
             fetcher=lambda _market: {
                 "market": "tw",
                 "source": "kgi_superpy",
+                "report_complete": True,
                 "status": "available",
                 "holding_count": 1,
                 "records": [
@@ -219,6 +220,7 @@ class PortfolioHoldingServiceTests(unittest.TestCase):
             fetcher=lambda _market: {
                 "market": "us",
                 "source": "kgi_superpy",
+                "report_complete": True,
                 "status": "available",
                 "holding_count": 1,
                 "records": [
@@ -269,6 +271,20 @@ class PortfolioHoldingServiceTests(unittest.TestCase):
         self.assertEqual(remaining[0]["id"], original["id"])
         self.assertEqual(remaining[0]["quantity"], 10)
 
+    def test_partial_or_unverified_inventory_never_replaces_holdings(self) -> None:
+        original = service.create_holding(self.db, PortfolioHoldingCreate(
+            market="tw", symbol="2330", quantity=10, cost_amount=1000))
+        for status, complete in (("partial", False), ("empty", False),
+                                 ("available", None), ("empty", "true")):
+            with self.subTest(status=status, complete=complete):
+                payload = {"market": "tw", "source": "kgi_superpy", "status": status,
+                    "report_complete": complete, "holding_count": 0, "records": [],
+                    "warnings": [], "observed_at": "2026-11-10T02:00:00Z"}
+                with self.assertRaises(kgi_sync.KgiPortfolioUnavailableError):
+                    kgi_sync.sync_kgi_holdings(self.db, market="tw", fetcher=lambda _: payload)
+                remaining = service.list_holdings(self.db, market="tw")
+                self.assertEqual([(row["id"], row["quantity"]) for row in remaining], [(original["id"], 10)])
+
     def test_malformed_kgi_payload_does_not_clear_existing_holdings(self) -> None:
         service.create_holding(
             self.db,
@@ -287,6 +303,7 @@ class PortfolioHoldingServiceTests(unittest.TestCase):
                 fetcher=lambda _market: {
                     "market": "tw",
                     "source": "kgi_superpy",
+                    "report_complete": True,
                     "status": "available",
                     "holding_count": 1,
                     "records": [{"symbol": "2330", "quantity": "bad"}],
@@ -323,6 +340,7 @@ class PortfolioHoldingServiceTests(unittest.TestCase):
             fetcher=lambda _market: {
                 "market": "tw",
                 "source": "kgi_superpy",
+                "report_complete": True,
                 "status": "empty",
                 "holding_count": 0,
                 "records": [],

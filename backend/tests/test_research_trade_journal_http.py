@@ -331,13 +331,13 @@ def test_swing_cron_starts_1545_and_keeps_evening_weekday_window(monkeypatch, in
     from app.jobs import scheduler
     from app.market.trading_calendar import TAIWAN_TZ
 
-    monkeypatch.setattr(scheduler.settings, "enable_taiwan_swing_research_scheduler", True)
+    monkeypatch.setattr(scheduler.settings, "enable_taiwan_mid_swing_research_scheduler", True)
     monkeypatch.setattr(scheduler.settings, "taiwan_swing_research_interval_minutes", interval)
     jobs = BackgroundScheduler(timezone="UTC")
-    assert scheduler._add_taiwan_swing_research_job(jobs)
+    assert scheduler._add_taiwan_mid_swing_research_job(jobs)
     assert len(jobs.get_jobs()) == 1 and not jobs.running
-    job = jobs.get_job("taiwan_swing_research")
-    assert job.func is scheduler.run_taiwan_swing_research
+    job = jobs.get_job("taiwan_mid_swing_research")
+    assert job.func is scheduler.run_taiwan_mid_swing_research
     assert job.coalesce and job.max_instances == 1
     trigger = job.trigger
     first = trigger.get_next_fire_time(None, datetime(2026, 11, 2, 7, 14, tzinfo=UTC))
@@ -558,11 +558,11 @@ def test_rolling_released_batches_cursor_retry_rollover_and_cron(tmp_path, monke
     run(15, 15)
     hundred = json.loads((tmp_path / "hundred/data/tw_swing_discovery_checkpoint/2026-10-30.json").read_text())
     assert hundred["cursor"] == 100 and len(hundred["last_batch"]["stock_ids"]) == 100
-    monkeypatch.setattr(scheduler.settings, "enable_taiwan_swing_research_scheduler", True)
+    monkeypatch.setattr(scheduler.settings, "enable_taiwan_mid_swing_research_scheduler", True)
     jobs = BackgroundScheduler(timezone="Asia/Taipei")
-    assert scheduler._add_taiwan_swing_research_job(jobs)
+    assert scheduler._add_taiwan_mid_swing_research_job(jobs)
     assert len(jobs.get_jobs()) == 1 and jobs.running is False
-    trigger = jobs.get_job("taiwan_swing_research").trigger
+    trigger = jobs.get_job("taiwan_mid_swing_research").trigger
     first = trigger.get_next_fire_time(None, datetime(2026, 11, 2, 15, 14, tzinfo=TAIWAN_TZ))
     assert (first.hour, first.minute) == (15, 45)
     assert trigger.get_next_fire_time(first, first + timedelta(seconds=1)) == first + timedelta(minutes=10)

@@ -101,7 +101,7 @@ def optional_receipt(path):
 
 
 def wait_startup(process, state, startup_id, *, timeout=30):
-    """This launch's receipt only; stale RUNNING snapshots never imply readiness."""
+    """This launch only; waiting is service startup success, not broker readiness."""
     deadline = time.monotonic() + timeout
     path = state / ("startup-" + startup_id + ".json")
     latest = None
@@ -109,9 +109,9 @@ def wait_startup(process, state, startup_id, *, timeout=30):
         value = optional_receipt(path)
         if value is not None:
             if value.get("startup_id") != startup_id or value.get("status") not in {
-                    "READY", "BLOCKED", "STARTING", "CONNECTING", "RECOVERING", "BACKOFF", "STOPPING", "STOPPED"}:
+                    "READY", "WAITING_WINDOW", "BLOCKED", "STARTING", "CONNECTING", "RECOVERING", "BACKOFF", "STOPPING", "STOPPED"}:
                 return {"status": "BLOCKED", "code": "STARTUP_RECEIPT_INVALID", "startup_id": startup_id}
-            if value["status"] in {"READY", "BLOCKED", "STOPPED"}:
+            if value["status"] in {"READY", "WAITING_WINDOW", "BLOCKED", "STOPPED"}:
                 return value
             latest = value
         if process.poll() is not None:
@@ -300,6 +300,7 @@ def main(argv=None):
     parser.add_argument("--connect", action="store_true", help="Explicit native login; never sends an entry without confirm")
     parser.add_argument("--stop", action="store_true", help="Request OFFLINE from the exact launch supervisor, including recovery backoff")
     parser.add_argument("--enable-strategy-effects", action="store_true")
+    parser.add_argument("--enable-exit-plan-effects", action="store_true")
     parser.add_argument("--supervise", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--startup-id", help=argparse.SUPPRESS)
     parser.add_argument("--owner-pid", type=int, help=argparse.SUPPRESS)
@@ -309,7 +310,7 @@ def main(argv=None):
     mode.add_argument("--background", action="store_true")
     args = parser.parse_args(argv)
     if args.stop:
-        if args.connect or args.background or args.probe or args.supervise or args.enable_strategy_effects:
+        if args.connect or args.background or args.probe or args.supervise or args.enable_strategy_effects or args.enable_exit_plan_effects:
             parser.error("--stop cannot start or connect")
         try:
             value = request_supervisor_stop(ROOT / "data" / "execution-runtime")
@@ -320,7 +321,7 @@ def main(argv=None):
             return 2
     if not args.connect:
         parser.error("--connect is required; no configuration or credentials loaded")
-    if args.probe and args.enable_strategy_effects:
+    if args.probe and (args.enable_strategy_effects or args.enable_exit_plan_effects):
         parser.error("probe forbids strategy effects")
     if args.supervise and (args.probe or args.background or not args.startup_id or
             len(args.startup_id) != 32 or any(c not in "0123456789abcdef" for c in args.startup_id)):
@@ -336,6 +337,8 @@ def main(argv=None):
         command = [str(interpreter), "-B", "-m", "execution_runtime", "native", "--connect"]
         if args.enable_strategy_effects:
             command.append("--enable-strategy-effects")
+        if args.enable_exit_plan_effects:
+            command.append("--enable-exit-plan-effects")
         if args.probe:
             command.append("--probe")
         if args.supervise:
@@ -351,6 +354,8 @@ def main(argv=None):
                        "--connect", "--supervise", "--startup-id", startup_id]
             if args.enable_strategy_effects:
                 command.append("--enable-strategy-effects")
+            if args.enable_exit_plan_effects:
+                command.append("--enable-exit-plan-effects")
             startup = subprocess.STARTUPINFO()
             startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
             startup.wShowWindow = 0
@@ -359,7 +364,7 @@ def main(argv=None):
                 creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP)
             receipt = wait_startup(process, ROOT / "data" / "execution-runtime", startup_id)
             print(json.dumps(receipt, ensure_ascii=True))
-            return 0 if receipt["status"] == "READY" else 2
+            return 0 if receipt["status"] in {"READY", "WAITING_WINDOW"} else 2
         # Inherit one stdin/stdout pair; no server, polling, retries or daemon.
         process = subprocess.Popen(command, cwd=ROOT, env=environment)
         while True:

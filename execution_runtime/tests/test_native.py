@@ -13,6 +13,7 @@ from unittest.mock import Mock, patch
 
 from execution_runtime import __main__ as entry
 from execution_runtime.application import ExecutionApplication
+from execution_runtime.contracts import SessionTransportError
 from execution_runtime.kgi import KgiSessionOwner
 from execution_runtime.launch import child_environment, main as launch_main
 from execution_runtime.native import NativeSessionFactory, NativeSettings, select_account
@@ -20,6 +21,7 @@ from execution_runtime.runtime import ExecutionRuntime
 from execution_runtime.storage import OwnerLease
 from .fake_sdk import ACCOUNT, DAY, NOW, SDK, FakeSession, command
 from .test_strategy import activate, source
+from .test_connection_lifecycle import eventually
 from execution_runtime.strategy import StrategyRules
 
 
@@ -171,6 +173,187 @@ class NativeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "KGI_ORDER_INTERFACE_UNAVAILABLE"):
             self.factory().prepare()
         self.api.logout.assert_called_once()
+
+    def test_prelogin_transport_flags_retry_only_after_partial_facade_cleanup(self):
+        for connected, code in ((False, "KGI_CONNECT_FAILED"), (None, "KGI_CONNECT_TIMEOUT")):
+            with self.subTest(connected=connected):
+                closed = Mock()
+                partial = NS(_ObjOrder=NS(FIsConnected=connected, FIsLogon=None, Logout=closed))
+                responses = iter((partial, self.api))
+                def login(*args):
+                    result = next(responses)
+                    if result is self.api:
+                        closed.assert_called_once_with()
+                    return result
+                self.sdk.login.reset_mock()
+                self.sdk.login.side_effect = login
+                factory = self.factory()
+                with self.assertRaises(SessionTransportError) as failed:
+                    factory.prepare()
+                self.assertEqual(failed.exception.code, code)
+                closed.assert_called_once_with()
+                self.assertEqual(factory.prepare().account_id, ACCOUNT)
+                self.assertEqual(self.sdk.login.call_count, 2)
+                factory.close_unclaimed()
+
+    def test_auth_unknown_and_malformed_login_states_never_retry(self):
+        cases = (
+            ({"FIsConnected": True, "FIsLogon": False}, "KGI_LOGIN_REJECTED"),
+            ({"FIsConnected": False, "FIsLogon": False}, "KGI_LOGIN_REJECTED"),
+            ({"FIsConnected": True, "FIsLogon": None}, "KGI_SESSION_CLOSE_UNVERIFIED"),
+            ({}, "KGI_LOGIN_INCOMPLETE"),
+            ({"FIsConnected": False}, "KGI_LOGIN_INCOMPLETE"),
+            ({"FIsLogon": None}, "KGI_LOGIN_INCOMPLETE"),
+            ({"FIsConnected": 0, "FIsLogon": None}, "KGI_LOGIN_INCOMPLETE"),
+            ({"FIsConnected": False, "FIsLogon": 0}, "KGI_LOGIN_INCOMPLETE"),
+            ({"FIsConnected": "False", "FIsLogon": None}, "KGI_LOGIN_INCOMPLETE"),
+            ({"FIsConnected": False, "FIsLogon": True}, "KGI_LOGIN_INCOMPLETE"),
+        )
+        for flags, code in cases:
+            with self.subTest(flags=flags):
+                closed = Mock()
+                self.sdk.login.reset_mock()
+                self.sdk.login.return_value = NS(_ObjOrder=NS(**flags, Logout=closed))
+                factory = self.factory()
+                with self.assertRaisesRegex(ValueError, code):
+                    factory.prepare()
+                closed.assert_called_once_with()
+                with self.assertRaisesRegex(ValueError, "KGI_FACTORY_FAILED_NO_RETRY"):
+                    factory()
+                self.assertEqual(self.sdk.login.call_count, 1)
+
+    def test_known_partial_login_reassessment_requires_original_owner_and_completed_cleanup(self):
+        partial = NS(_ObjOrder=NS(FIsConnected=True, FIsLogon=True), _logout=Mock())
+        self.sdk.login.return_value = partial
+        factory = self.factory()
+        with self.assertRaisesRegex(ValueError, "KGI_LOGIN_INCOMPLETE"):
+            factory.prepare()
+        partial._logout.assert_called_once_with()
+        self.assertFalse(factory.reassess_blocked("KGI_LOGIN_RESPONSE_UNKNOWN"))
+        self.lease.release()
+        with self.assertRaisesRegex(ValueError, "KGI_OWNER_LEASE_REQUIRED"):
+            factory.reassess_blocked("KGI_LOGIN_INCOMPLETE")
+        self.assertEqual(self.sdk.login.call_count, 1)
+        self.lease.acquire()
+        self.assertTrue(factory.reassess_blocked("KGI_LOGIN_INCOMPLETE"))
+        self.assertFalse(factory.reassess_blocked("KGI_LOGIN_INCOMPLETE"))
+        self.sdk.login.return_value = self.api
+        factory.prepare()
+        factory.close_unclaimed()
+        self.assertEqual(self.sdk.login.call_count, 2)
+
+    def test_known_partial_login_with_failed_cleanup_never_gets_window_permission(self):
+        partial = NS(_ObjOrder=NS(FIsConnected=True, FIsLogon=True),
+                     _logout=Mock(side_effect=RuntimeError("synthetic cleanup")))
+        self.sdk.login.return_value = partial
+        factory = self.factory()
+        with self.assertRaisesRegex(ValueError, "KGI_SESSION_CLOSE_UNVERIFIED"):
+            factory.prepare()
+        self.assertFalse(factory.reassess_blocked("KGI_LOGIN_INCOMPLETE"))
+        self.assertFalse(factory.reassess_blocked("KGI_SESSION_CLOSE_UNVERIFIED"))
+        with self.assertRaisesRegex(ValueError, "KGI_FACTORY_FAILED_NO_RETRY"):
+            factory()
+        self.assertEqual(self.sdk.login.call_count, 1)
+
+    def test_adopted_session_reassessment_checks_owner_before_closing(self):
+        factory = self.factory()
+        owner = KgiSessionOwner(factory, ACCOUNT, DAY, lambda *args: None)
+        owner.start()
+        self.stack.callback(owner.close)
+        self.lease.release()
+        with self.assertRaisesRegex(ValueError, "KGI_OWNER_LEASE_REQUIRED"):
+            owner.reassess_blocked("SESSION_DISCONNECTED")
+        self.api.logout.assert_not_called()
+        self.assertTrue(owner.bound)
+        self.assertEqual(self.sdk.login.call_count, 1)
+        self.lease.acquire()
+        self.assertTrue(owner.reassess_blocked("SESSION_DISCONNECTED"))
+        self.api.logout.assert_called_once_with()
+        self.assertFalse(owner.bound)
+        self.assertEqual(self.sdk.login.call_count, 1)  # reassessment itself never logs in
+
+    def test_partial_login_uses_full_sdk_cleanup_before_retry(self):
+        quote_stop, trading_logout = Mock(), Mock()
+        def cleanup():
+            quote_stop()
+            trading_logout()
+        partial = NS(_Q=NS(stop=quote_stop), _logout=Mock(side_effect=cleanup),
+            _ObjOrder=NS(FIsConnected=False, FIsLogon=None, Logout=trading_logout))
+        self.sdk.login.side_effect = [partial, self.api]
+        factory = self.factory()
+        with self.assertRaises(SessionTransportError):
+            factory.prepare()
+        partial._logout.assert_called_once_with()
+        quote_stop.assert_called_once_with()
+        trading_logout.assert_called_once_with()
+        self.assertEqual(factory.prepare().account_id, ACCOUNT)
+        factory.close_unclaimed()
+
+    def test_quote_worker_without_successful_full_cleanup_never_retries(self):
+        for full_logout in (None, Mock(side_effect=RuntimeError("synthetic cleanup failed"))):
+            with self.subTest(full_logout=full_logout):
+                trading_logout = Mock()
+                self.sdk.login.reset_mock()
+                self.sdk.login.return_value = NS(_Q=NS(stop=Mock()), _logout=full_logout,
+                    _ObjOrder=NS(FIsConnected=False, FIsLogon=None, Logout=trading_logout))
+                factory = self.factory()
+                with self.assertRaisesRegex(ValueError, "KGI_SESSION_CLOSE_UNVERIFIED"):
+                    factory.prepare()
+                trading_logout.assert_not_called()
+                with self.assertRaisesRegex(ValueError, "KGI_FACTORY_FAILED_NO_RETRY"):
+                    factory()
+                self.assertEqual(self.sdk.login.call_count, 1)
+
+    def test_prelogin_cleanup_failure_or_missing_close_blocks_another_login(self):
+        for logout in (None, Mock(side_effect=RuntimeError("private synthetic detail"))):
+            with self.subTest(logout=logout):
+                self.sdk.login.reset_mock()
+                self.sdk.login.return_value = NS(_ObjOrder=NS(FIsConnected=False, FIsLogon=None, Logout=logout))
+                factory = self.factory()
+                with self.assertRaisesRegex(ValueError, "KGI_SESSION_CLOSE_UNVERIFIED"):
+                    factory.prepare()
+                with self.assertRaisesRegex(ValueError, "KGI_FACTORY_FAILED_NO_RETRY"):
+                    factory()
+                self.assertEqual(self.sdk.login.call_count, 1)
+
+    def test_native_disconnect_prelogin_failures_recover_without_resending_unknown(self):
+        from execution_runtime.review import Draft
+        next_session = FakeSession(self.session.broker)
+        _, next_api = sdk_fixture(next_session)
+        closed = Mock()
+        partial = NS(_ObjOrder=NS(FIsConnected=False, FIsLogon=None, Logout=closed))
+        self.sdk.login.side_effect = [self.api, partial, partial, next_api]
+        runtime = ExecutionRuntime(self.root / "managed.sqlite", account_id=None, trade_date=DAY,
+            session_factory=self.factory(), clock=lambda: NOW, strategy_effects=False)
+        self.addCleanup(runtime.close)
+        runtime.start_managed(retry_base=0.15, retry_cap=0.3, heartbeat=60)
+        eventually(lambda: runtime.connection_status()["ready"])
+        self.session.submit_mode = "error_after"
+        app = ExecutionApplication(runtime)
+        draft = app.draft(Draft(command(), "synthetic-owner", "MANUAL"))
+        preview = app.preview(draft["review_id"], expected_revision=1)
+        sent = app.confirm(draft["review_id"], expected_revision=1, expected_digest=preview["snapshot"]["digest"])
+        self.assertEqual(sent["execution"]["state"], "UNKNOWN")
+        self.session.disconnect_callback()
+        eventually(lambda: runtime.connection_status()["actual"] == "BACKOFF")
+        view = runtime.connection_status()
+        self.assertEqual(view["last_error"], "KGI_CONNECT_FAILED")
+        self.assertFalse(view["ready"])
+        self.assertIsNotNone(view["retry_at"])
+        self.assertGreaterEqual(view["retry_attempt"], 1)
+        self.api.logout.assert_called_once_with()
+        eventually(lambda: runtime.connection_status()["ready"])
+        self.assertEqual(self.sdk.login.call_count, 4)
+        self.assertEqual(closed.call_count, 2)
+        self.assertIsNone(runtime.connection_status()["last_error"])
+        self.assertIsNone(runtime.connection_status()["retry_at"])
+        recovered = app.status(draft["review_id"])
+        self.assertEqual(recovered["draft"], sent["draft"])
+        self.assertEqual(recovered["execution"]["submit_claims"], 1)
+        self.assertEqual(recovered["execution"]["state"], "UNKNOWN")
+        self.assertEqual(len(self.session.broker.attempts), 1)
+        self.assertEqual(self.session.broker.cancels, [])
+        self.assertTrue(runtime.verify())
 
     def test_date_rollover_blocks_submit_query_and_cancel(self):
         factory = self.factory()

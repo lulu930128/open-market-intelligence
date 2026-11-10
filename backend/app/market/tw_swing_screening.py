@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections import Counter
 from datetime import date, datetime, time, timezone
+from decimal import Decimal
 from enum import Enum
 from hashlib import sha256
 import json
@@ -26,6 +27,7 @@ from app.market_data.contracts import BarFinalization, CanonicalModel, SourceLin
 
 FEATURE_VERSION = "tw.swing.screen.v1"
 RANKING_POLICY = "tw.swing.completed_daily.v2"
+DAILY_RESEARCH_INPUT_BARS = 300
 
 
 class SwingReason(str, Enum):
@@ -52,6 +54,14 @@ class SwingReason(str, Enum):
     INSTITUTIONAL_UNKNOWN = "INSTITUTIONAL_UNKNOWN"
     INSTITUTIONAL_COUNTER_EVIDENCE = "INSTITUTIONAL_COUNTER_EVIDENCE"
     NO_SETUP = "NO_SETUP"
+
+
+class SwingRiskBudget(CanonicalModel):
+    """Shared research selection input; sizing belongs to the strategy owner."""
+    risk_budget_twd: Decimal = Field(gt=0, allow_inf_nan=False)
+    atr_multiple: Decimal = Field(default=Decimal("1"), ge=Decimal("0.5"), le=3, allow_inf_nan=False)
+    lot_size: Literal[1, 1000] = 1000
+    max_notional_twd: Decimal | None = Field(default=None, gt=0, allow_inf_nan=False)
 
 
 class SwingScreenRequest(CanonicalModel):
@@ -93,6 +103,7 @@ class SwingPriceMapEvidence(CanonicalModel):
     published_at: AwareDatetime | None = None
     payload: dict[str, Any] = Field(default_factory=dict)
     reason_codes: tuple[SwingReason, ...] = ()
+    snapshot_header: dict[str, Any] | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class SwingInstitutionalEvidence(CanonicalModel):
@@ -644,7 +655,8 @@ def read_tw_swing_evidence(db: Session, *, request: SwingScreenRequest) -> tuple
     inputs = []
     for stock in stocks:
         bars = bar_service.read_bars(instrument_id=stock.stock_id, interval="1d",
-            to_time=end, requested_at=request.requested_at, include_partial=False, limit=300)
+            to_time=end, requested_at=request.requested_at, include_partial=False, limit=DAILY_RESEARCH_INPUT_BARS,
+            price_view="analysis", analysis_anchor=request.as_of_trade_date)
         technical = technical_service.calculate(bars, parameters=parameters)
         row = snapshots.get(stock.stock_id)
         pm = None

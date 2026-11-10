@@ -125,3 +125,28 @@ def test_direct_collector_serializes_venues_then_persists(monkeypatch):
         monkeypatch.setattr(owner, name, lambda *a, **k: {})
     owner.collect_taiwan_market_breadth_summary()
     assert phases == ["TWSE_start", "TWSE_finish", "summary_lock_enter", "callback", "summary_lock_exit", "TPEX_start", "TPEX_finish", "summary_lock_enter", "callback", "summary_lock_exit", "derived_commit", "close"]
+
+
+def test_collector_qualifies_derived_views_at_acquisition_completion(monkeypatch):
+    clock = [T0]
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock[0].astimezone(tz)
+    monkeypatch.setattr(owner, "datetime", Clock)
+    monkeypatch.setattr(owner, "is_taiwan_index_live_refresh_window", lambda now: True)
+    db = SimpleNamespace(info={}, commit=lambda: None, rollback=lambda: pytest.fail("rollback"), close=lambda: None)
+    monkeypatch.setattr(owner, "SessionLocal", lambda: db)
+    def acquire(**kwargs):
+        clock[0] += timedelta(seconds=80)
+        return {}
+    monkeypatch.setattr(owner, "refresh_current_market_breadth_snapshots", acquire)
+    monkeypatch.setattr(owner, "attach_current_market_lineage_to_stock_rows", lambda **kwargs: [])
+    observed = []
+    def persist(*args, now, **kwargs):
+        observed.append(now)
+        return {}
+    monkeypatch.setattr(owner, "persist_taiwan_market_minute_state", persist)
+    monkeypatch.setattr(owner, "persist_taiwan_intraday_stock_states", persist)
+    owner.collect_taiwan_market_breadth_summary()
+    assert observed == [T0 + timedelta(seconds=80)] * 2

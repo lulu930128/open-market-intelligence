@@ -1120,6 +1120,7 @@ class KgiSuperPyQuoteTests(unittest.TestCase):
         logout_calls: list[bool] = []
         order = SimpleNamespace(
             FIsLogon=False,
+            FIsConnected=False,
             _URL=SimpleNamespace(token=None),
             Logout=lambda: logout_calls.append(True),
         )

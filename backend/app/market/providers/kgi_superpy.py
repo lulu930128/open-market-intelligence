@@ -8,7 +8,7 @@ import json
 import logging
 import os
 from pathlib import Path
-from queue import Empty, Queue
+from queue import Empty, Full, Queue
 import subprocess
 from threading import Event, RLock, Thread, Timer
 import time
@@ -107,6 +107,11 @@ class KgiSuperPyQuoteManager:
         self._leases: dict[str, _Lease] = {}
         self._symbol_leases: dict[str, set[str]] = {}
         self._subscription_workers: set[str] = set()
+        self._sdk_recovery_started: dict[str, float] = {}
+        self._blocked_symbols: dict[str, str] = {}
+        self._quote_connection_error: str | None = None
+        self._subscription_retry_at: dict[str, float] = {}
+        self._subscription_failures: dict[str, int] = {}
         self._idle_timer: Timer | None = None
         self._stopped = Event()
         Thread(target=self._reap_expired_leases, daemon=True).start()
@@ -359,7 +364,8 @@ class KgiSuperPyQuoteManager:
             lease.expires_at = time.monotonic() + self._lease_ttl_seconds()
             symbol = lease.symbol
         snapshot = self.snapshot(symbol)
-        if snapshot.status == "unavailable" and self._configuration_error() is None:
+        if (snapshot.status == "unavailable" and self._configuration_error() is None
+                and self._subscription_retry_allowed(symbol)):
             self._ensure_subscription_async(symbol)
         return self._lease_response(
             symbol=symbol,
@@ -430,7 +436,7 @@ class KgiSuperPyQuoteManager:
                 if not self.enabled
                 else "unavailable"
                 if configuration_error is not None
-                else "connected"
+                else "running"
                 if process_running
                 else "ready_to_connect"
             ),
@@ -450,6 +456,15 @@ class KgiSuperPyQuoteManager:
             )
             error = config_error or self._symbol_errors.get(normalized)
             event = dict(self._last_event) if self._last_event else None
+            recovery_started = self._sdk_recovery_started.get(normalized)
+            blocked = self._quote_connection_error or self._blocked_symbols.get(normalized)
+            if blocked:
+                status, error = "unavailable", blocked
+            elif recovery_started is not None and time.monotonic() - recovery_started >= 180:
+                # SDK 2.1.x may log exhaustion without emitting a terminal event.
+                # This proves only a missing recovery outcome, not that IO ended.
+                code = "KGI_QUOTE_RECOVERY_UNVERIFIED" if status == "subscribing" else "KGI_SDK_RECOVERY_UNVERIFIED"
+                status, error = "unavailable", f"{code}: recovery has not produced an accepted quote callback."
 
         if config_error:
             return KgiSuperPyQuoteSnapshot(
@@ -629,6 +644,7 @@ class KgiSuperPyQuoteManager:
             self._quotes[symbol] = normalized_quote
             self._symbol_status[symbol] = "live"
             self._symbol_errors.pop(symbol, None)
+            self._sdk_recovery_started.pop(symbol, None)
             sequence = self._next_sequence_locked(symbol)
             self._stream_received_at[symbol] = received_at
             self._stream_session_phases[symbol] = session_phase
@@ -1346,9 +1362,15 @@ class KgiSuperPyQuoteManager:
         except ValueError:
             return None
 
+    def _subscription_retry_allowed(self, symbol: str) -> bool:
+        with self._lock:
+            return (not self._stopped.is_set() and not self._quote_connection_error and symbol not in self._blocked_symbols
+                    and symbol not in self._sdk_recovery_started
+                    and time.monotonic() >= self._subscription_retry_at.get(symbol, 0))
+
     def _ensure_subscription_async(self, symbol: str) -> None:
         with self._lock:
-            if symbol in self._subscription_workers:
+            if symbol in self._subscription_workers or not self._subscription_retry_allowed(symbol):
                 return
             self._subscription_workers.add(symbol)
         Thread(target=self._subscribe_worker, args=(symbol,), daemon=True).start()
@@ -1356,14 +1378,14 @@ class KgiSuperPyQuoteManager:
     def _subscribe_worker(self, symbol: str) -> None:
         try:
             with self._lock:
-                if not self._symbol_leases.get(symbol):
+                if not self._symbol_leases.get(symbol) or not self._subscription_retry_allowed(symbol):
                     return
                 self._symbol_status[symbol] = "subscribing"
                 self._symbol_errors.pop(symbol, None)
             last_error: BaseException | None = None
             for attempt in range(1, 4):
                 with self._lock:
-                    if not self._symbol_leases.get(symbol):
+                    if not self._symbol_leases.get(symbol) or not self._subscription_retry_allowed(symbol):
                         return
                 try:
                     response = self._request("subscribe", symbol=symbol)
@@ -1391,6 +1413,8 @@ class KgiSuperPyQuoteManager:
             if last_error is not None:
                 raise last_error
             with self._lock:
+                self._subscription_retry_at.pop(symbol, None)
+                self._subscription_failures.pop(symbol, None)
                 if self._symbol_leases.get(symbol) and symbol not in self._quotes:
                     self._symbol_status[symbol] = "subscribing"
         except Exception as exc:
@@ -1398,6 +1422,9 @@ class KgiSuperPyQuoteManager:
             with self._lock:
                 self._symbol_status[symbol] = "unavailable"
                 self._symbol_errors[symbol] = message[:1000]
+                failures = self._subscription_failures.get(symbol, 0) + 1
+                self._subscription_failures[symbol] = failures
+                self._subscription_retry_at[symbol] = time.monotonic() + min(300, 5 * 2 ** min(failures - 1, 6))
             LOGGER.warning("KGI SuperPy quote subscription failed for %s: %s", symbol, message)
         finally:
             with self._lock:
@@ -1439,6 +1466,10 @@ class KgiSuperPyQuoteManager:
                     self._capability_warnings.pop(symbol, None)
                     self._symbol_status.pop(symbol, None)
                     self._symbol_errors.pop(symbol, None)
+                    self._sdk_recovery_started.pop(symbol, None)
+                    self._blocked_symbols.pop(symbol, None)
+                    self._subscription_retry_at.pop(symbol, None)
+                    self._subscription_failures.pop(symbol, None)
 
     def _schedule_idle_shutdown_locked(self) -> None:
         if self._idle_timer is not None:
@@ -1595,10 +1626,12 @@ class KgiSuperPyQuoteManager:
             holding_count = int(result.get("holding_count") or 0)
             if holding_count != len(records):
                 raise RuntimeError("KGI portfolio bridge returned an inconsistent holding count.")
+            complete = result.get("report_complete") is True
             return {
                 **result,
-                "status": "available" if records else "empty",
-                "error": None,
+                "report_complete": complete,
+                "status": ("available" if records else "empty") if complete else "partial",
+                "error": None if complete else "KGI_INVENTORY_COMPLETENESS_UNVERIFIED: existing holdings retained.",
             }
         except Exception as exc:
             return {
@@ -1618,7 +1651,8 @@ class KgiSuperPyQuoteManager:
         symbol: str | None = None,
         payload: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        self._ensure_process()
+        if action != "shutdown":
+            self._ensure_process()
         request_id = uuid4().hex
         response_queue: Queue[dict[str, Any]] = Queue(maxsize=1)
         with self._lock:
@@ -1655,8 +1689,12 @@ class KgiSuperPyQuoteManager:
 
     def _ensure_process(self) -> None:
         with self._start_lock:
+            if self._stopped.is_set():
+                raise RuntimeError("KGI SuperPy quote manager is closed.")
             with self._lock:
                 if self._process is not None and self._process.poll() is None:
+                    if self._ready_error:
+                        raise RuntimeError(self._ready_error)
                     return
                 self._ready.clear()
                 self._ready_error = None
@@ -1708,6 +1746,9 @@ class KgiSuperPyQuoteManager:
             )
             with self._lock:
                 self._process = process
+                self._quote_connection_error = None
+                self._blocked_symbols.clear()
+                self._sdk_recovery_started.clear()
             Thread(target=self._reader_loop, args=(process,), daemon=True).start()
 
             timeout = max(
@@ -1721,10 +1762,148 @@ class KgiSuperPyQuoteManager:
                 self._stop_process(process)
                 raise RuntimeError(self._ready_error)
 
+    def _handle_bridge_message(self, process, message: dict[str, Any]) -> None:
+        # A replaced process cannot publish quotes, readiness or responses.
+        with self._lock:
+            if self._process is not process:
+                return
+            message_type = message.get("type")
+            if message_type == "ready":
+                if message.get("protocol") != KGI_SUPERPY_PROTOCOL:
+                    self._ready_error = "KGI SuperPy bridge protocol mismatch."
+                self._ready.set()
+            elif message_type == "fatal":
+                self._ready_error = str(message.get("error") or "KGI bridge failed.")
+                self._ready.set()
+            elif message_type == "response":
+                request_id = str(message.get("id") or "")
+                with self._lock:
+                    pending = self._pending.get(request_id)
+                if pending is not None:
+                    try:
+                        pending.put_nowait(message)
+                    except Full:
+                        LOGGER.warning("KGI SuperPy emitted a duplicate command response.")
+            elif message_type == "quote":
+                quote = message.get("data")
+                symbol = str(quote.get("symbol") or "").strip() if isinstance(quote, dict) else ""
+                if symbol and self._symbol_leases.get(symbol):
+                    try:
+                        self._accept_quote(dict(quote))
+                    except ValueError:
+                        LOGGER.warning("KGI SuperPy emitted an invalid quote symbol.")
+            elif message_type == "kbar":
+                kbar = message.get("data")
+                if isinstance(kbar, dict):
+                    try:
+                        self._accept_kbar(dict(kbar))
+                    except ValueError:
+                        LOGGER.warning("KGI SuperPy emitted an invalid KBar symbol.")
+            elif message_type == "event":
+                event = message.get("data")
+                if isinstance(event, dict):
+                    with self._lock:
+                        self._last_event = dict(event)
+                        event_code = str(event.get("event_code") or "")
+                        event_message = str(event.get("event_msg") or "")[:1000]
+                        info = event.get("info")
+                        sub_id = (
+                            str(info.get("sub_id") or info.get("subscription_id") or info.get("symbol") or "")
+                            if isinstance(info, dict)
+                            else ""
+                        )
+                        affected_symbols = [
+                            symbol
+                            for symbol in self._symbol_leases
+                            if not sub_id or symbol in sub_id.split(".")
+                        ]
+                        respond_code = str(event.get("respond_code") or "")
+                        if respond_code in {"S001", "S002", "S003"}:
+                            self._quote_connection_error = f"{respond_code}: {event_message or 'KGI server rejected quote connection.'}"
+                            affected_symbols = list(self._symbol_leases)
+                        if event_code == "EVENT_SUBSCRIBE_FAIL":
+                            for symbol in affected_symbols:
+                                if respond_code in {"S006", "Q013"}:
+                                    # A duplicate subscription does not invalidate
+                                    # an already-received quote or prove recovery.
+                                    continue
+                                self._symbol_status[symbol] = "unavailable"
+                                self._symbol_errors[symbol] = (
+                                    event_message or "KGI subscription failed."
+                                )
+                                if respond_code in {"S001", "S002", "S003", "S004", "S005", "Q009", "Q011"}:
+                                    self._blocked_symbols[symbol] = f"{respond_code}: {self._symbol_errors[symbol]}"
+                                else:
+                                    # Transient/unknown subscription failures may
+                                    # retry, but not in parallel with SDK recovery.
+                                    self._subscription_retry_at[symbol] = time.monotonic() + 5
+                        elif event_code in {
+                            "EVENT_DISCONNECTED",
+                            "EVENT_RECONNECTING",
+                        }:
+                            for symbol in affected_symbols:
+                                if not self._quote_connection_error and symbol not in self._blocked_symbols:
+                                    self._symbol_status[symbol] = "reconnecting"
+                                    self._sdk_recovery_started.setdefault(symbol, time.monotonic())
+                                self._quotes.pop(symbol, None)
+                        elif event_code == "EVENT_RECONNECTED":
+                            for symbol in affected_symbols:
+                                if not self._quote_connection_error and symbol not in self._blocked_symbols:
+                                    # A transport receipt is not a restored quote.
+                                    # Keep the original deadline until an accepted
+                                    # callback clears it; duplicates cannot extend it.
+                                    self._sdk_recovery_started.setdefault(symbol, time.monotonic())
+                                    self._symbol_status[symbol] = "subscribing"
+                                    self._symbol_errors.pop(symbol, None)
+                                    self._quotes.pop(symbol, None)
+                        elif event_code in {
+                            "EVENT_RECONNECT_FAILED",
+                            "EVENT_RECONNECT_MAX_REACHED",
+                        }:
+                            for symbol in affected_symbols:
+                                self._symbol_status[symbol] = "unavailable"
+                                self._symbol_errors[symbol] = (
+                                    event_message or "KGI reconnect failed."
+                                )
+                                self._blocked_symbols[symbol] = self._symbol_errors[symbol]
+            elif message_type == "status":
+                symbols = message.get("symbols")
+                status = str(message.get("status") or "")
+                kbar_warnings = message.get("kbar_warnings")
+                # Accept receipts from an already-running pre-upgrade bridge.
+                if status == "reconnect_failed" and not isinstance(symbols, list):
+                    symbols = list(self._symbol_leases)
+                if isinstance(symbols, list):
+                    with self._lock:
+                        for symbol in symbols:
+                            normalized_symbol = str(symbol)
+                            if normalized_symbol not in self._symbol_leases:
+                                continue
+                            self._symbol_status[normalized_symbol] = "unavailable" if status == "reconnect_failed" else status
+                            if status == "reconnect_failed":
+                                error = str(message.get("error") or "KGI resubscription failed.")[:1000]
+                                self._symbol_errors[normalized_symbol] = error
+                                self._blocked_symbols[normalized_symbol] = error
+                            if isinstance(kbar_warnings, dict):
+                                warning = str(
+                                    kbar_warnings.get(normalized_symbol) or ""
+                                ).strip()
+                                warnings = self._capability_warnings.setdefault(
+                                    normalized_symbol,
+                                    {},
+                                )
+                                if warning:
+                                    warnings["minute_kbars"] = (
+                                        "KGI 1-minute KBar resubscription is unavailable: "
+                                        f"{warning}"
+                                    )[:1000]
+
     def _reader_loop(self, process: subprocess.Popen[str]) -> None:
         if process.stdout is None:
-            self._ready_error = "KGI SuperPy quote bridge stdout is unavailable."
-            self._ready.set()
+            with self._lock:
+                if self._process is process:
+                    self._ready_error = "KGI SuperPy quote bridge stdout is unavailable."
+                    self._ready.set()
             return
         try:
             for line in process.stdout:
@@ -1734,103 +1913,23 @@ class KgiSuperPyQuoteManager:
                     continue
                 if not isinstance(message, dict):
                     continue
-                message_type = message.get("type")
-                if message_type == "ready":
-                    if message.get("protocol") != KGI_SUPERPY_PROTOCOL:
-                        self._ready_error = "KGI SuperPy bridge protocol mismatch."
-                    self._ready.set()
-                elif message_type == "fatal":
-                    self._ready_error = str(message.get("error") or "KGI bridge failed.")
-                    self._ready.set()
-                elif message_type == "response":
-                    request_id = str(message.get("id") or "")
-                    with self._lock:
-                        pending = self._pending.get(request_id)
-                    if pending is not None:
-                        pending.put(message)
-                elif message_type == "quote":
-                    quote = message.get("data")
-                    symbol = str(quote.get("symbol") or "").strip() if isinstance(quote, dict) else ""
-                    if symbol:
-                        try:
-                            self._accept_quote(dict(quote))
-                        except ValueError:
-                            LOGGER.warning("KGI SuperPy emitted an invalid quote symbol.")
-                elif message_type == "kbar":
-                    kbar = message.get("data")
-                    if isinstance(kbar, dict):
-                        try:
-                            self._accept_kbar(dict(kbar))
-                        except ValueError:
-                            LOGGER.warning("KGI SuperPy emitted an invalid KBar symbol.")
-                elif message_type == "event":
-                    event = message.get("data")
-                    if isinstance(event, dict):
-                        with self._lock:
-                            self._last_event = dict(event)
-                            event_code = str(event.get("event_code") or "")
-                            event_message = str(event.get("event_msg") or "")[:1000]
-                            info = event.get("info")
-                            sub_id = (
-                                str(info.get("sub_id") or "")
-                                if isinstance(info, dict)
-                                else ""
-                            )
-                            affected_symbols = [
-                                symbol
-                                for symbol in self._symbol_leases
-                                if not sub_id or symbol in sub_id.split(".")
-                            ]
-                            if event_code == "EVENT_SUBSCRIBE_FAIL":
-                                for symbol in affected_symbols:
-                                    self._symbol_status[symbol] = "unavailable"
-                                    self._symbol_errors[symbol] = (
-                                        event_message or "KGI subscription failed."
-                                    )
-                            elif event_code in {
-                                "EVENT_DISCONNECTED",
-                                "EVENT_RECONNECTING",
-                            }:
-                                for symbol in affected_symbols:
-                                    self._symbol_status[symbol] = "reconnecting"
-                            elif event_code in {
-                                "EVENT_RECONNECT_FAILED",
-                                "EVENT_RECONNECT_MAX_REACHED",
-                            }:
-                                for symbol in affected_symbols:
-                                    self._symbol_status[symbol] = "unavailable"
-                                    self._symbol_errors[symbol] = (
-                                        event_message or "KGI reconnect failed."
-                                    )
-                elif message_type == "status":
-                    symbols = message.get("symbols")
-                    status = str(message.get("status") or "")
-                    kbar_warnings = message.get("kbar_warnings")
-                    if isinstance(symbols, list):
-                        with self._lock:
-                            for symbol in symbols:
-                                normalized_symbol = str(symbol)
-                                self._symbol_status[normalized_symbol] = status
-                                if isinstance(kbar_warnings, dict):
-                                    warning = str(
-                                        kbar_warnings.get(normalized_symbol) or ""
-                                    ).strip()
-                                    warnings = self._capability_warnings.setdefault(
-                                        normalized_symbol,
-                                        {},
-                                    )
-                                    if warning:
-                                        warnings["minute_kbars"] = (
-                                            "KGI 1-minute KBar resubscription is unavailable: "
-                                            f"{warning}"
-                                        )[:1000]
+                self._handle_bridge_message(process, message)
         finally:
+            # EOF is a closed channel, not proof that the login owner exited.
+            # Briefly reap a normal exit; retain an unverified live process.
+            if process.poll() is None:
+                try:
+                    process.wait(timeout=1)
+                except Exception:
+                    pass
             error_response = {
                 "type": "response",
                 "ok": False,
                 "error": "KGI SuperPy quote bridge exited.",
             }
             with self._lock:
+                if self._process is not process:
+                    return
                 for symbol in set(
                     self._diagnostic_events
                     | self._recent_trades
@@ -1838,18 +1937,24 @@ class KgiSuperPyQuoteManager:
                     | self._minute_kbars
                 ):
                     self._archive_symbol_diagnostics_locked(symbol)
-                if self._process is process:
+                exited = process.poll() is not None
+                if exited:
                     self._process = None
+                self._quote_connection_error = None if exited else "KGI_BRIDGE_EXIT_UNVERIFIED: channel closed while process is alive."
+                if not exited:
+                    self._ready_error = self._quote_connection_error
+                self._blocked_symbols.clear()
+                self._sdk_recovery_started.clear()
                 pending = list(self._pending.values())
                 for symbol in self._symbol_leases:
                     self._symbol_status[symbol] = "unavailable"
                     self._symbol_errors[symbol] = error_response["error"]
+                self._ready.set()
             for response_queue in pending:
                 try:
                     response_queue.put_nowait(error_response)
                 except Exception:
                     pass
-            self._ready.set()
 
     @staticmethod
     def _stop_process(process: subprocess.Popen[str]) -> None:
@@ -1860,8 +1965,13 @@ class KgiSuperPyQuoteManager:
             process.wait(timeout=5)
         except Exception:
             process.kill()
+            process.wait(timeout=5)
 
     def shutdown(self) -> None:
+        with self._start_lock:
+            self._shutdown_owned_process()
+
+    def _shutdown_owned_process(self) -> None:
         with self._lock:
             if self._idle_timer is not None:
                 self._idle_timer.cancel()
@@ -1876,8 +1986,19 @@ class KgiSuperPyQuoteManager:
             self._stop_process(process)
         finally:
             with self._lock:
+                if self._process is not process and self._process is not None:
+                    return  # An old shutdown must not clear a replacement's data.
+                if process.poll() is None:
+                    self._ready_error = self._quote_connection_error = "KGI_BRIDGE_EXIT_UNVERIFIED"
+                    # Keep owner identity; another login remains blocked.
+                    raise RuntimeError("KGI_BRIDGE_EXIT_UNVERIFIED")
                 if self._process is process:
                     self._process = None
+                self._quote_connection_error = None
+                self._blocked_symbols.clear()
+                self._sdk_recovery_started.clear()
+                self._subscription_retry_at.clear()
+                self._subscription_failures.clear()
                 self._quotes.clear()
                 self._quote_events.clear()
                 self._diagnostic_events.clear()

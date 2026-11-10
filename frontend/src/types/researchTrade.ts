@@ -20,6 +20,8 @@ export type ResearchProposal = {
   symbol: string; strategy: ResearchStrategy; costs: { version: string; [key: string]: unknown };
   recorded_at: string; effective_at: string; change_reason: string; evidence_hash: string;
   initial_risk_amount: number; calendar_verified: boolean; planned_trade_dates: string[];
+  mid_swing?: { profile: "mid_swing"; holding_sessions: 20 | 40; entry_validity_sessions: number;
+    holding_clock: "simulated_fill_inclusive"; stop_policy: string };
   evidence: { as_of_trade_date: string; cutoff: string; price_basis: string;
     items: { source_ref: string; source_available_at: string; received_at: string;
       data_revision: string; snapshot_json: string }[] };
@@ -68,7 +70,9 @@ export type ResearchMonitor = {
 export type NominationSnapshot = {
   identity?: { market: ResearchMarket; symbol: string; venue: string };
   price_map?: { payload?: { stock_id?: string; stock_name?: string | null } };
-  request?: { nomination_origin?: string; horizon_sessions?: number };
+  request?: { nomination_origin?: string; horizon_sessions?: number; strategy_profile?: "daily" | "mid_swing" };
+  mid_swing?: { limitations: string[]; target_timeframes: string[]; risk: { risk_budget_twd: string;
+    gross_stop_risk_twd: string; exit_shares: number[]; exit_lots: string[]; limitations: string[] } };
   assessment?: { status?: string; reason_codes?: string[] };
   selected_zones?: { lower_bound: number; upper_bound: number; zone_id: string }[];
   discovery?: { scope?: string; membership_count?: number; sample_only?: boolean; research_sample_only?: boolean;

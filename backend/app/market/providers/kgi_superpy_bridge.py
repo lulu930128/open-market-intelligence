@@ -16,8 +16,7 @@ import math
 import os
 import re
 import sys
-from threading import RLock, Thread
-import time
+from threading import RLock
 from typing import Any
 
 
@@ -28,9 +27,9 @@ _WRITE_LOCK = RLock()
 _STATE_LOCK = RLock()
 _API: Any = None
 _QUOTE_READY = False
+_LOGIN_FAILURE: str | None = None
 _ACCOUNT_SECRETS: set[str] = set()
 _ACTIVE_SYMBOLS: set[str] = set()
-_RECONNECTING = False
 
 _DATA_RESOURCE_TABLES = {
     "market_snapshot": "批次取得個股盤中行情-含興櫃(tick含試搓)",
@@ -173,7 +172,7 @@ def _event_payload(event: Any) -> dict[str, Any]:
         {
             str(key): _as_json_value(value)
             for key, value in raw_info.items()
-            if str(key) in {"market", "sub_id", "symbol", "quote_type"}
+            if str(key) in {"market", "sub_id", "subscription_id", "symbol", "quote_type", "transport", "attempt", "code"}
         }
         if isinstance(raw_info, dict)
         else {}
@@ -205,77 +204,41 @@ def _subscribe_symbol(api: Any, symbol: str) -> str | None:
     return None
 
 
-def _resubscribe_after_disconnect() -> None:
-    global _RECONNECTING
-    try:
-        for attempt in range(1, 4):
-            time.sleep(min(attempt * 2, 5))
-            with _STATE_LOCK:
-                api = _API
-                symbols = sorted(_ACTIVE_SYMBOLS)
-            if api is None or not symbols:
-                return
-            try:
-                kbar_warnings: dict[str, str] = {}
-                for symbol in symbols:
-                    warning = _subscribe_symbol(api, symbol)
-                    if warning:
-                        kbar_warnings[symbol] = warning
-                _emit(
-                    {
-                        "type": "status",
-                        "protocol": PROTOCOL_VERSION,
-                        "status": "resubscribe_requested",
-                        "symbols": symbols,
-                        "attempt": attempt,
-                        "kbar_warnings": kbar_warnings,
-                    }
-                )
-                return
-            except Exception as exc:
-                _emit(
-                    {
-                        "type": "status",
-                        "protocol": PROTOCOL_VERSION,
-                        "status": "reconnect_failed",
-                        "attempt": attempt,
-                        "error": _safe_error(exc),
-                    }
-                )
-    finally:
-        with _STATE_LOCK:
-            _RECONNECTING = False
-
-
 def _on_event(event):
-    global _RECONNECTING
+    # Qualified SDK 2.1.x already owns transport retry AND subscription restore.
+    # Callback threads only publish evidence; never start a competing IO worker.
     payload = _event_payload(event)
     _emit({"type": "event", "protocol": PROTOCOL_VERSION, "data": payload})
-    if payload.get("event_code") != "EVENT_DISCONNECTED":
-        return
-    with _STATE_LOCK:
-        if _RECONNECTING or not _ACTIVE_SYMBOLS:
-            return
-        _RECONNECTING = True
-    Thread(target=_resubscribe_after_disconnect, daemon=True).start()
 
 
 def _close_login(api: Any) -> None:
+    global _API, _LOGIN_FAILURE
     if api is None:
         return
-    logout = getattr(api, "logout", None)
-    if callable(logout):
-        logout()
-        return
     order = getattr(api, "_ObjOrder", None)
-    raw_logout = getattr(order, "Logout", None)
-    if callable(raw_logout):
-        raw_logout()
+    logout = getattr(api, "logout", None)
+    if not callable(logout):
+        logout = getattr(api, "_logout", None)
+    if not callable(logout) and not hasattr(api, "_Q"):
+        logout = getattr(order, "Logout", None)
+    try:
+        if not callable(logout):
+            raise RuntimeError("KGI_SESSION_CLOSE_UNVERIFIED")
+        logout()
+        if hasattr(api, "_Q") or (order is not None and getattr(order, "FIsConnected", None) is not False):
+            raise RuntimeError("KGI_SESSION_CLOSE_UNVERIFIED")
+    except Exception:
+        # Do not discard a possibly-live facade and immediately log in again.
+        _API = api
+        _LOGIN_FAILURE = "KGI_SESSION_CLOSE_UNVERIFIED"
+        raise
 
 
 def _ensure_api_login() -> Any:
-    global _API
+    global _API, _LOGIN_FAILURE
     with _STATE_LOCK:
+        if _LOGIN_FAILURE is not None:
+            raise RuntimeError(_LOGIN_FAILURE)
         if _API is not None:
             return _API
 
@@ -292,7 +255,14 @@ def _ensure_api_login() -> Any:
         }
         import kgisuperpy as kgi
 
-        api = kgi.login(person_id, password, simulation)
+        try:
+            api = kgi.login(person_id, password, simulation)
+        except Exception:
+            _LOGIN_FAILURE = "KGI_LOGIN_OUTCOME_UNKNOWN"
+            raise RuntimeError(_LOGIN_FAILURE) from None
+        if api is None:
+            _LOGIN_FAILURE = "KGI_LOGIN_OUTCOME_UNKNOWN"
+            raise RuntimeError(_LOGIN_FAILURE)
         _API = api
         return api
 
@@ -664,6 +634,10 @@ def _portfolio_get(message: dict[str, Any]) -> dict[str, Any]:
         "source": "kgi_superpy",
         "source_api": source_api,
         "holding_count": len(records),
+        # InventorySum / StockPositionReport stop on a quiet-period timeout.
+        # Neither qualified SDK version supplies a complete-report watermark.
+        "report_complete": False,
+        "completeness_reason": "SDK_REPORT_COMPLETENESS_UNVERIFIED",
         "records": records,
         "warnings": warnings,
         "diagnostics": diagnostics,

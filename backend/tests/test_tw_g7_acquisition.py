@@ -12,7 +12,8 @@ from test_tw_breadth_acquisition_evidence import clock, offline, message, provid
 
 @pytest.mark.parametrize("market", ["TWSE", "TPEX"])
 @pytest.mark.parametrize("exception,stage", [(requests.ConnectTimeout, "connect"), (requests.ReadTimeout, "read")])
-def test_wrapped_provider_timeout_remains_timeout_with_completed_transport_timing(clock, monkeypatch, market, exception, stage):
+@pytest.mark.parametrize("scan_budget,socket_budget", [(20, 8), (2, 2)])
+def test_wrapped_provider_timeout_remains_timeout_with_completed_transport_timing(clock, monkeypatch, market, exception, stage, scan_budget, socket_budget):
     calls = []
     monkeypatch.setattr(provider.twse_mis, "monotonic", lambda: clock.seconds)
 
@@ -23,8 +24,9 @@ def test_wrapped_provider_timeout_remains_timeout_with_completed_transport_timin
 
     monkeypatch.setattr(provider_http.http_client, "request", transport)
     diagnostics = {}
-    assert provider._fetch_messages(["2330"], market, 20, diagnostics=diagnostics) == ([], 1, 1)
-    assert calls == [20]
+    assert provider._fetch_messages(["2330"], market, scan_budget, diagnostics=diagnostics) == ([], 1, 1)
+    # Per-batch socket timeout is capped independently of the whole scan.
+    assert calls == [socket_budget]
     batch = AcquisitionBatchEvidence.model_validate(diagnostics["batches"][0]).model_dump()
     assert batch["error"] == "timeout"  # Before G7: transport_error
     assert batch["timeout"] is True

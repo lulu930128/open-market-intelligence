@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import date, datetime, time
+from dataclasses import asdict
 import math
 from typing import Any, Iterable
 
@@ -8,9 +9,7 @@ from sqlalchemy.orm import Session
 
 from app.db.models import StockMaster
 from app.market.daily_ohlcv_platform import (
-    TaiwanCanonicalDailyRow,
-    project_taiwan_daily_rows,
-    read_taiwan_official_daily,
+    project_taiwan_daily_bars,
 )
 from app.market.taiwan_rules import (
     TAIWAN_DAILY_PRICE_RELEASE_TIME,
@@ -48,19 +47,23 @@ def _list_daily_history(
     limit: int,
     as_of_date: date | None = None,
     requested_at: datetime | None = None,
-) -> list[TaiwanCanonicalDailyRow]:
+) -> list[dict[str, Any]]:
+    from app.market.tw_bar_service import TaiwanBarService
+    from app.market.trading_calendar import TAIWAN_TZ
+    from app.market.tw_instrument import TaiwanInstrumentResolutionError
     try:
-        result = read_taiwan_official_daily(
-            db,
-            stock_id=stock_id,
-            limit=limit,
-            to_date=as_of_date,
-            requested_at=requested_at,
-            allow_early_regular=True,
-        )
-    except ValueError:
+        series = TaiwanBarService(db).read_bars(instrument_id=stock_id, interval="1d", limit=limit,
+            to_time=datetime.combine(as_of_date, time.max, TAIWAN_TZ) if as_of_date else None,
+            requested_at=requested_at, include_partial=False, allow_early_regular=True,
+            price_view="analysis", analysis_anchor=as_of_date)
+    except TaiwanInstrumentResolutionError:
         return []
-    return project_taiwan_daily_rows(db, result)
+    rows = project_taiwan_daily_bars(db, tuple(series.bars))
+    states = {bar.start_at.date(): state for bar, state in zip(series.bars, series.bar_states)}
+    return [{**asdict(row),
+        "official_final": row.official_final and state.official,
+        "analysis_basis": series.analysis_basis}
+        for row in rows for state in (states[row.trade_date],)]
 
 
 def _number(value: Any) -> float | None:
@@ -664,6 +667,18 @@ def build_tw_stock_next_session_plan(
         transition_periods=transition_periods,
         candidate_close=candidate_close,
     )
+    if raw_rows and isinstance(raw_rows[0], dict):
+        contract["analysis_basis"] = raw_rows[0].get("analysis_basis")
+    basis = contract.get("analysis_basis")
+    if basis is not None:
+        contract["methodology"]["price_series"] = basis["price_basis"]
+        contract["corporate_action_adjustment"] = {"status": basis["adjustment_status"],
+            "event_check": basis["status"], "price_series": basis["price_basis"], "analysis_basis": basis}
+        contract["limitation_codes"].remove("corporate_action_adjustment_not_applied")
+        contract["limitations"] = [text for text in contract["limitations"] if not text.startswith("The v1 price series")]
+        if basis["status"] != "ready":
+            contract["limitation_codes"].append("analysis_price_basis_unresolved")
+            contract["limitations"].append("Analysis price basis is unresolved; displayed geometry is not usable.")
     target_trade_date = contract["target_trade_date"]
     contract["release_status"] = history[-1]["release_status"] if history else "unavailable"
     contract["official_final"] = bool(history and history[-1]["official_final"])
@@ -814,6 +829,11 @@ def build_tw_stock_next_session_plan(
         contract["warnings"].append(
             "Stock master metadata is missing or incomplete; the calculated levels are not decision-usable."
         )
+    if basis is not None and basis["status"] != "ready":
+        if contract["status"] == "ready":
+            contract["status"] = "partial"
+        contract["readiness"].update(status="partial", research_usable=False, decision_usable=False)
+        contract["readiness"]["reason_codes"].append("analysis_price_basis_unresolved")
     return contract
 
 

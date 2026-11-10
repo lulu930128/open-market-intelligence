@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session
 
 from app.research.market_policy import ResearchMarket, frozen_sessions
 from app.research.trade_proposal import (
-    PaperCosts, PaperStrategy, ProposalEvidence, ProposalVersion, content_hash, utc_text,
+    MidSwingWindow, PaperCosts, PaperStrategy, ProposalEvidence, ProposalVersion, content_hash, utc_text,
 )
 
 
@@ -63,6 +63,7 @@ def create_proposal(
     costs: PaperCosts, effective_at: datetime, change_reason: str,
     now: datetime | None = None, creation_id: str | None = None, horizon_sessions: int | None = None,
     market: ResearchMarket = "TW", workflow_origin: str | None = None,
+    mid_swing: MidSwingWindow | None = None,
 ) -> ProposalVersion:
     """Explicit write entry; ``now`` is injectable only for historical fixtures."""
     recorded = now or datetime.now(timezone.utc)
@@ -70,10 +71,12 @@ def create_proposal(
     utc_text(effective_at)
     if effective_at < recorded or evidence.cutoff > recorded:
         raise ValueError("Creation cannot backdate effectiveness or use future evidence.")
-    if horizon_sessions is not None and (type(horizon_sessions) is not int or not 7 <= horizon_sessions <= 20):
+    if horizon_sessions is not None and (type(horizon_sessions) is not int or not (
+        7 <= horizon_sessions <= 20 or (mid_swing is not None and horizon_sessions == 40))):
         raise ValueError("Outcome horizon must be 7 to 20 trading sessions.")
     distance = abs(strategy.entry_price - strategy.stop_price)
-    dates, verified = frozen_sessions(market, effective_at, max(15, horizon_sessions or 15))
+    count = mid_swing.entry_validity_sessions + mid_swing.holding_sessions - 1 if mid_swing else max(15, horizon_sessions or 15)
+    dates, verified = frozen_sessions(market, effective_at, count)
     return _insert(db, ProposalVersion(
         creation_id=creation_id or str(uuid4()), revision_id=str(uuid4()), revision=1, supersedes=None,
         symbol=symbol, market=market, evidence=evidence, evidence_hash=content_hash(evidence.model_dump(mode="json")),
@@ -82,6 +85,7 @@ def create_proposal(
         initial_risk_amount=distance * strategy.shares,
         planned_trade_dates=dates,
         outcome_horizon_sessions=horizon_sessions,
+        mid_swing=mid_swing,
         calendar_verified=verified,
         workflow_origin=workflow_origin,
     ))
@@ -164,6 +168,8 @@ def revise_proposal(
     previous = versions[-1]
     if previous.deleted_at is not None:
         raise ProposalDeletedError("The research proposal was deleted.")
+    if previous.mid_swing is not None:
+        raise ValueError("MID_SWING_RENOMINATION_REQUIRED: frozen cross-timeframe setup cannot be manually revised.")
     utc_text(effective_at)
     if previous.revision_id != expected_revision_id:
         raise ValueError("Revision conflict: expected_revision_id is no longer the journal head.")

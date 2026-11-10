@@ -160,3 +160,54 @@ def test_writer_failure_year_only_blocks_the_requested_scope(cache):
     entry['last_failure_details'][0]['window']='all'
     write(cache,providers)
     assert action_history(cache)['cache_status']=='degraded'
+
+
+@pytest.mark.parametrize('invalid', [None, 'stale', 'future', 'failed_year', 'partial', 'unproven_year', 'short_range'])
+def test_retained_checked_archive_survives_new_attempt_failure_only_with_proof(cache, invalid):
+    prior = NOW - timedelta(days=3)
+    entry = provider(coverage_start='2022-01-01', coverage_years=list(range(2022, 2027)),
+        coverage_fetched_at=prior.isoformat(), last_error='ProviderHttpError',
+        last_attempt_at=NOW.isoformat(), failed_years=[], partial_success=False)
+    if invalid == 'stale':
+        entry['coverage_fetched_at'] = (NOW - timedelta(days=30)).isoformat()
+    elif invalid == 'future':
+        entry['coverage_fetched_at'] = (NOW + timedelta(seconds=1)).isoformat()
+    elif invalid == 'failed_year':
+        entry['failed_years'] = [2026]
+    elif invalid == 'partial':
+        entry['partial_success'] = True
+    elif invalid == 'unproven_year':
+        entry['coverage_years'].remove(2026)
+    elif invalid == 'short_range':
+        entry['coverage_end'] = str(DAY - timedelta(days=1))
+    write(cache, {'twse_ex_dividend_history': entry})
+    history = action_history(cache)
+    assert history['cache_status'] == 'degraded'
+    assert history['sources']['twse_ex_dividend_history']['last_error'] == 'ProviderHttpError'
+    contract = build_corporate_action_contract(history, analysis_start=date(2026, 8, 1), analysis_end=DAY)
+    assert contract['coverage_status'] == ('complete' if invalid is None else 'partial')
+    assert contract['warnings']  # Acquisition failure is still visible.
+    assert not contract['adjustment_applied']
+
+
+def test_qualified_archive_failure_does_not_invalidate_structure_but_expiry_does(cache):
+    entry = provider(coverage_start='2022-01-01', coverage_years=list(range(2022, 2027)),
+        coverage_fetched_at=(NOW - timedelta(days=3)).isoformat(), failed_years=[])
+    write(cache, {'twse_ex_dividend_history': entry})
+    before = owner.taiwan_corporate_event_semantic_revision(cache_path=cache, available_at=NOW)
+    entry.update(last_error='ProviderHttpError', last_attempt_at=NOW.isoformat())
+    write(cache, {'twse_ex_dividend_history': entry})
+    assert owner.taiwan_corporate_event_semantic_revision(cache_path=cache, available_at=NOW) == before
+    assert owner.taiwan_corporate_event_semantic_revision(cache_path=cache, available_at=NOW + timedelta(days=30)) != before
+
+
+def test_retained_coverage_does_not_remove_known_unadjusted_action(cache):
+    entry = provider(coverage_start='2022-01-01', coverage_years=list(range(2022, 2027)),
+        coverage_fetched_at=(NOW - timedelta(days=3)).isoformat(), last_error='ProviderHttpError',
+        entries=[{'event_id':'exdiv', 'stock_id':'1102', 'market':'TWSE', 'event_type':'ex_dividend',
+                  'start_date':'2026-09-16', 'end_date':'2026-09-16'}])
+    write(cache, {'twse_ex_dividend_history': entry})
+    contract = build_corporate_action_contract(action_history(cache), analysis_start=date(2026, 8, 1), analysis_end=DAY)
+    assert contract['coverage_status'] == 'complete'
+    assert contract['affected_dates'] == ['2026-09-16']
+    assert not contract['adjustment_applied']

@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import date, datetime, timedelta, timezone
 from dataclasses import replace
 import unittest
+from unittest.mock import patch
 
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
@@ -225,6 +226,11 @@ class NextSessionPlanPureTests(unittest.TestCase):
 class NextSessionPlanServiceTests(unittest.TestCase):
     def setUp(self) -> None:
         self.db = make_session()
+        owner = patch("app.market.tw_corporate_events.taiwan_analysis_event_history", return_value={
+            "cache_status": "current", "coverage_start": "2000-01-01", "coverage_end": "2030-12-31",
+            "results": [], "result_complete": True})
+        owner.start()
+        self.addCleanup(owner.stop)
 
     def tearDown(self) -> None:
         engine = self.db.get_bind()

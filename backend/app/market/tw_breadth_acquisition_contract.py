@@ -30,6 +30,12 @@ class AcquisitionBatchEvidence(CanonicalModel):
     fetch_decode_seconds: float = Field(default=0, ge=0)
     transport_seconds: float | None = Field(default=None, ge=0)
     decode_seconds: float | None = Field(default=None, ge=0)
+    # Bounded transport/decode facts; no response body, cookies or headers dump.
+    response_status_code: int | None = Field(default=None, ge=100, le=599)
+    response_content_type: str | None = Field(default=None, max_length=120)
+    response_size_bytes: int | None = Field(default=None, ge=0)
+    response_digest_sha256: str | None = Field(default=None, max_length=64)
+    parse_detail_code: Literal["TWSE_MIS_INVALID_JSON", "TWSE_MIS_PAYLOAD_UNAVAILABLE", "TWSE_MIS_INVALID_MESSAGE_ARRAY"] | None = None
     classification_seconds: float = Field(default=0, ge=0)
     digest_seconds: float = Field(default=0, ge=0)
     fetch_completed_in_budget: bool = False

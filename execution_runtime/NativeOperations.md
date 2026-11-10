@@ -2,6 +2,41 @@
 
 2026-11-06 MCP 接線：使用者可在 AI 提名建立待送單，再從 MCP 前端送出；盤後自動須先轉 AI 提名。`desk-submit` 沿原 Native session 一次派送，`desk-cancel` 精確撤單，`desk-protection` 修改該單出場規則。每單停損、多段停利與比例可調；出場依實際成交量、本機行情與限價 ROD 執行，並非券商原生託管。正式啟動預設綁定 TW／US 同一登入以恢復規則，明確 US=false override 與 simulation 保留。完整採用證據見 [MCP 接線進度](../docs/exec-plans/active/mcp-research-execution-20261106/Progress.md)。
 
+## 自動恢復與錯誤判讀
+
+原 Launcher 啟用交易服務後，Native 在連線維持視窗內，於斷線 callback 或 health read 確認 transport failure 時，由同一 Runtime worker 恢復。SDK 登入前連線失敗／逾時且舊物件已清理時，status 顯示 `BACKOFF`、`KGI_CONNECT_FAILED`／`KGI_CONNECT_TIMEOUT` 與 `retry_at`；沿用既有 5 秒基準、jitter 及 300 秒上限，Stop 會停止後續嘗試。狀態 GET 不觸發登入。
+
+`KGI_LOGIN_REJECTED`、未能分類的 `KGI_LOGIN_INCOMPLETE`、constructor outcome unknown 或 cleanup unverified 仍需人工介入。`KGI_LOGIN_RESPONSE_UNKNOWN` 依本次明確授權新增下述一次有界恢復，不當成一般 transport failure。SDK 欄位不符合已驗證型別時保守停止。重連成功不代表未知訂單失敗；仍需沿原 request／intent 查單，禁止重送。
+
+### Unknown 登入的一次有界恢復
+
+僅 partial facade 的精確 `FIsConnected is True / FIsLogon is None` 可進入此流程。原 factory 先呼叫 `close_api`／SDK 完整 `_logout`，確認無例外、facade 已移除 `_ObjOrder`／`_Q`，且保留的原 TradeCom `FIsConnected is False`，再核對原 native lease 有效。任一項未確認即 `KGI_SESSION_CLOSE_UNVERIFIED`／BLOCKED，不登入第二次。
+
+驗證成功後以獨立 typed `SessionRecoveryRequired` 交原 worker，`actual=BACKOFF / last_error=KGI_LOGIN_RESPONSE_UNKNOWN`，預設 5 秒後在交易視窗內再呼叫一次 factory。使用相同 operation／SDK lane，不新增 Owner、factory、程序或排程。每個 Native Owner lifetime 最多一個 Unknown 恢復額度；視窗切換及成功連線都不重置額度，不能以自動重開程序重新取得額度。前景單次 prepare 沒有 managed worker 時會保留明確錯誤，不自行建立重試迴圈。
+
+第二次仍 unknown、auth rejected、constructor outcome unknown、cleanup 不明或其他登入失敗都立即 BLOCKED，清除 retry_at。登入返回後必須完成原 reconcile/readback；UNAVAILABLE 回 `KGI_RECOVERY_READBACK_UNVERIFIED`／BLOCKED，不再登入。完成的 PARTIAL readback 保留 PARTIAL 與原 diagnostics／history 限制；只稱連線恢復，不表示 UNKNOWN 訂單已結案。
+
+唯讀 `connection.login_recovery` 顯示 `retry_limit=1`、`retry_attempts=0/1`、`state=RETRY_PENDING/RETRYING/RECOVERED/BLOCKED`、`budget_scope=NATIVE_OWNER_LIFETIME` 與 `initial_cleanup_verified`。retry_attempts 計算 Runtime 恢復啟動嘗試，owner 檢查失敗可能在實際 SDK login 前停止；SDK 次數由 Fake fixture 另行核對。initial_cleanup_verified 只證明第一次清理，後續 cleanup 失敗仍以 last_error／error_code 明示。Stop 或視窗外不發動待重試的登入；status GET 不登入。
+
+## 交易視窗連線維持（Source／Fake，尚未部署）
+
+常駐 `start_managed()` 使用以下半開視窗，含起點、不含終點；TW 或 US 任一視窗需要連線時，共用原 Native Session。前景明確 `--connect` 與人工操作仍保留原語意，排程不作送單 admission 或交易日判斷。
+
+| 市場 | 連線維持視窗 | 台北時間 |
+|---|---|---|
+| TW | `Asia/Taipei` 08:25 ≤ 時間 < 13:35 | 同左 |
+| US | `America/New_York` 09:20 ≤ 時間 < 16:05 | 夏令 21:20～翌日 04:05；冬令 22:20～翌日 05:05 |
+
+**行事曆限制：目前只有各市場當地週一至週五的 best-effort 排程。假日、臨時休市與提前收盤未支援，不能保證只在正式交易日連線。** 不從 Backend 讀取或複製市場行事曆；status 的 `schedule.markets.<market>.calendar_status=WEEKDAYS_ONLY_HOLIDAYS_EARLY_CLOSE_UNSUPPORTED`、`trading_day_confirmed=null` 明示尚未獲交易日確認，週末也只表示排程不啟用，不作休市證明。US 視窗 identity 使用紐約日期，台北換日不另啟 Session。兩個 Python 環境均須能解析 ZoneInfo／tzdata；缺少時直接失敗，不猜固定 US offset。
+
+視窗外不自動登入、重試或做 lifecycle broker health read；已 ONLINE 的 Session 可保持，斷線顯示 `WAITING_WINDOW`，不強制登出。`desired=ONLINE` 仍表示操作者已啟用維持連線，實際需求看 `schedule.required_online`。盤外／週末冷啟的 startup receipt 回 `WAITING_WINDOW / service_ready=true / broker_ready=false / code=WAITING_FOR_TRADING_WINDOW`，表示「服務已啟動、等待交易視窗」；background Launcher 立即回 exit 0，不等待 30 秒，也不宣稱券商 ONLINE。進窗後由同一 worker 連線，receipt 隨狀態變化更新 READY、RECOVERING／BACKOFF 或 BLOCKED；不因 health age 每次輪詢重寫。明確 Stop 的 durable OFFLINE 收據優先，後續監控不得覆蓋它，之後的視窗不自行啟動。
+
+BLOCKED 在新的市場視窗至多重評估一次，沿用原 operation／SDK lane 與 process lease。只有確切 `FIsConnected is True` **且** `FIsLogon is True`、介面不完整且 facade cleanup 成功返回的 `KGI_LOGIN_INCOMPLETE`，才取得下一視窗重新嘗試的權限；已採用 Session 的明確 session-state 中斷也須先驗 owner 再成功關閉。`True/None` 的額度只由上節受限恢復授予，不因隔日解除；恢復失敗後的新視窗只顯示 STILL_BLOCKED，不再次登入。credential rejection、constructor unknown、malformed flags、Journal/schema failure、owner invalid 或 cleanup unverified 均維持 BLOCKED。`blocked_reassessment` 記錄視窗、`RETRY_ALLOWED/STILL_BLOCKED` 與原因；它不是 ready 證明。
+
+夜間監控不呼叫 `ensure_us_execution`、不改 US enable 設定或 strategy effects。US 帳戶未綁定時，仍為 `live_execution=NOT_BOUND / account_bound=false / ready=false`；TW 或 shared Session ONLINE 不能當 US ready。本次不修改訂單、Journal schema、持倉或策略語意；重連保留既有 reconcile 與 UNKNOWN 不重送規則，既有已明確啟用的策略仍由原 owner 管理。
+
+本版只做 Source／Fake SDK 驗證，未呼叫正式券商、未重啟或登入。精準差異、驗證與後續採用 gate 見 [交接紀錄](../docs/exec-plans/completed/kgi-connection-windows-20261110/Progress.md)。
+
 ## 美股手動正式送單（2026-11-06）
 
 `us-order` 會透過現有 production session 直接送單，自動選取複委託帳戶；不必先跑 `us-probe` 或修改 `.env`。使用者的明確命令沿原 Runtime review／claim 寫入後只送一次，沒有額外審批步驟。以下命令僅由使用者自行執行；更換 request ID 代表新的一筆委託。
@@ -116,6 +151,8 @@ $env:KGI_SUPERPY_SIMULATION = 'false'
 .\.venv-kgi\Scripts\python.exe -B -m execution_runtime.control stop
 ```
 
+2026-11-10 Source 更新：managed owner 的 `reconnect` 是非同步恢復需求，回 `RECOVERY_REQUESTED / resend=false`，可處理盤外冷啟；再用同一 `control status` 核對 broker/account/readback，不能以接受請求當作 READY。手動需求固定 15 分鐘，`connection.manual_demand` 提供 active/requested_at/expires_at；期間重複請求不延長期限或加開登入。需求到期保留健康連線，無排程需求時停止背景 login/probe。BLOCKED、Unknown 預算與 cleanup 未確認不由此操作解除；Stop 優先。這段 Source 行為尚待正式採用；舊已載入程序仍依其版本執行。
+
 背景程序使用 Windows detached process／hidden startup，不依賴研究 Backend／Frontend 或控制程序存活。`STARTING` 的 PID 是 venv redirector，不等於 native PID；以新 control status 的 `pid/interpreter/project_root/loaded_source` 和 Windows process identity 一起驗證。`STOPPING` 不是停止完成，必須再確認該 native PID 退出。沒有 Windows service 安裝、排程、登入自動啟動或跨 reboot 保證。11/05 Source 的背景入口新增單一 supervisor 與 managed reconnect；其正式採用仍待本輪交接驗收。
 
 控制通道是固定 OMI-local Windows named pipe，使用有界 bytes JSON，不用 pickle、TCP、MCP 或另一個 manager/store。雙向以 Windows process token 驗證同使用者；server 只接受 `ERROR_PIPE_LOCAL=229` 證明的本機 caller，未知 identity 拒絕。依據為 Microsoft [pipe client PID](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getnamedpipeclientprocessid)、[token query](https://learn.microsoft.com/en-us/windows/win32/api/securitybaseapi/nf-securitybaseapi-gettokeninformation) 與 [ERROR_PIPE_LOCAL](https://github.com/MicrosoftDocs/win32/blob/docs/desktop-src/Debug/system-error-codes--0-499-.md) 文件。這是本機同一 OS principal 的操作入口，不授權遠端／不同使用者。
@@ -127,6 +164,10 @@ $env:KGI_SUPERPY_SIMULATION = 'false'
 帳戶選擇沿用 quote bridge 語意：篩選「證券」、去重；設定 `KGI_SUPERPY_TW_ACCOUNT` 時必須精確匹配，未設定且僅一個候選時自動選取，多個候選則拒絕。reconnect 必須先成功 logout，且不能換帳戶。本入口不修改、重用或終止 quote／holdings bridge session。
 
 ## stdin 協定與雙 Space
+
+前景 query/readback/us-probe 與 command 會在原 SDK lane 等待，最多 15 秒、四個等待者，依進入次序執行；下一輪 heartbeat 讓出優先權。status／stop 不等待這條 lane。`connection.foreground_admission` 顯示 READY／WAITABLE／BLOCKED、pending 與最後 admission 的等待時間；WAITABLE 表示健康連線正在 heartbeat，可接受有界等待，並非已送出交易。
+
+若等待逾期，回 `EXECUTOR_BUSY` 並移除尚未 dispatch 的請求，不在背景稍後執行；Stop 會使等待者回 `EXECUTOR_OFFLINE`。已 dispatch 的 SDK 操作不可中止，pipe timeout 仍保留 UNKNOWN／查原 request 的規則，不因新增 admission 上限自動重送。
 
 每行一個 JSON object，格式 `{"id":"client-request-id","argv":["command","argument",...]}`。每行回一個 `id/ok/result` 或 `id/ok/error`。`id` 只負責傳輸關聯，durable idempotency 仍由 Draft 的 `request_id/intent_id` 與 review selector 擁有。格式錯誤不重播；超過 128 KiB 的行直接終止讀取，避免將後半段誤當下一個命令。
 

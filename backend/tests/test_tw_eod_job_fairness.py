@@ -138,6 +138,77 @@ def test_deferred_history_continuation_retains_original_result_and_retry_budget(
     assert not service._paused_tasks
 
 
+def test_one_history_step_progresses_without_waiting_for_normal_queue_to_empty(database, monkeypatch):
+    first, second, release_first, release_second = Event(), Event(), Event(), Event()
+    visited = []
+
+    def normal(job_id, ordinal):
+        visited.append(f"normal:{ordinal}")
+        (first if ordinal == 1 else second).set()
+        assert (release_first if ordinal == 1 else release_second).wait(15)
+
+    def step(db, job_id):
+        visited.append(job_id)
+        return {"status": "partial"}
+
+    monkeypatch.setattr(historical, "repair_taiwan_historical_input_job_step", step)
+    try:
+        service.submit_job_task(normal, 900001, 1)
+        assert first.wait(5)
+        with Session(database) as db:
+            one, _ = service.enqueue_job(db, job_type=historical.JOB_TYPE, target="one",
+                task=historical.run_taiwan_historical_input_repair_job)
+            assert one.status == "queued"  # One bounded slot, despite normal work.
+            service.submit_job_task(normal, 900002, 2)
+            two, _ = service.enqueue_job(db, job_type=historical.JOB_TYPE, target="two",
+                task=historical.run_taiwan_historical_input_repair_job)
+            db.refresh(two)
+            assert two.status == "paused"  # Never fill FIFO with history Futures.
+            assert len(service._pending_tasks) == 3
+            one_id, two_id = one.id, two.id
+        release_first.set()
+        assert second.wait(5)
+        assert visited == ["normal:1", one_id, "normal:2"]
+    finally:
+        release_first.set()
+        release_second.set()
+        wait_idle(timeout=20)
+    assert visited == ["normal:1", one_id, "normal:2", two_id]
+    assert not service._paused_tasks
+    assert service._enqueue_failures == 0
+
+
+def test_queued_history_yields_to_later_tw_eod_without_losing_its_job(database, monkeypatch):
+    started, release = Event(), Event()
+    visited = []
+
+    def normal(job_id):
+        started.set()
+        assert release.wait(15)
+
+    monkeypatch.setattr(historical, "repair_taiwan_historical_input_job_step",
+        lambda db, job_id: visited.append(job_id) or {"status": "partial"})
+    monkeypatch.setattr(eod_coverage, "reconcile_eod_coverage",
+        lambda db, **kw: visited.append("EOD") or
+        {"status": "success", "market": "TW", "postcondition_met": True})
+    try:
+        service.submit_job_task(normal, 900001)
+        assert started.wait(5)
+        with Session(database) as db:
+            history, _ = service.enqueue_job(db, job_type=historical.JOB_TYPE, target="waiting",
+                task=historical.run_taiwan_historical_input_repair_job)
+            history_id = history.id
+            assert history.status == "queued"
+            eod_coverage.enqueue_eod_coverage_reconcile(db, market="TW",
+                expected_trade_date=DAY, max_symbols=2, max_runtime_seconds=60, sleep_seconds=0)
+    finally:
+        release.set()
+        wait_idle(timeout=20)
+    assert visited == ["EOD", history_id]
+    assert not service._paused_tasks
+    assert service._enqueue_failures == 0
+
+
 def test_completion_before_deferred_pause_commit_keeps_rearm_wakeup(database, monkeypatch):
     first, release = Event(), Event()
     visited = []

@@ -1822,14 +1822,14 @@ def build_selected_technical_consumer_answer(
             continue
         sources.append(capability)
         temporal = resolved.get("temporal") or {}
-        date_label = temporal.get("latest_date") or evidence.get("as_of") or "?"
+        daily_snapshot = (evidence.get("timeframes") or {}).get("daily") or {}
+        current = evidence.get("current") or daily_snapshot.get("completed") or {}
+        date_label = current.get("time") or evidence.get("as_of") or temporal.get("latest_date") or "?"
         summary.append(
             f"{label('資料日期', 'Data date', 'データ日付')}: {date_label}; "
             f"{label('價格基準', 'Price basis', '価格基準')}: {evidence.get('price_basis') or '?'}"
         )
         if capability == "technical.indicators":
-            daily_snapshot = (evidence.get("timeframes") or {}).get("daily") or {}
-            current = evidence.get("current") or daily_snapshot.get("completed") or {}
             close = number(current.get("close"))
             if close is not None:
                 summary.append(f"{label('日線收盤', 'Daily close', '日足終値')}: {close}; "
@@ -1856,6 +1856,22 @@ def build_selected_technical_consumer_answer(
                 limits.append(label("計算區間含公司行動，價格尚未還原權息。",
                                     "The input window includes corporate actions and prices remain unadjusted.",
                                     "計算期間内に企業行動があり、価格は未調整です。"))
+            forming = daily_snapshot.get("current_partial") or {}
+            if forming:
+                limits.append(label("另有未收盤投影；上述日線指標使用已收盤資料，不能把投影當成正式收盤。",
+                                    "A forming projection is available; the daily indicators above use completed bars, not a confirmed close for today.",
+                                    "未確定の推計は別に存在します。上記の日足指標は確定足を使用し、当日の確定終値ではありません。"))
+                if (forming.get("corporate_action") or {}).get("coverage_status") in {"partial", "unknown", "missing"}:
+                    limits.append(label("未收盤投影：", "Forming projection: ", "未確定の推計：")
+                                  + reason_labels["CORPORATE_ACTION_COVERAGE_INCOMPLETE"])
+            for timeframe, period_label in (
+                ("weekly", label("週線", "Weekly", "週足")),
+                ("monthly", label("月線", "Monthly", "月足")),
+            ):
+                period = (evidence.get("timeframes") or {}).get(timeframe) or {}
+                if period.get("decision_usable") is False:
+                    limits.append(period_label + label("資料仍受暖機或使用資格限制。",
+                        " evidence remains subject to warmup or usability limits.", "には計算期間または利用条件の制限があります。"))
         else:
             summary.append(label("結構觀測", "Observed structure", "構造の観測")
                            + ": " + " / ".join(state_labels.get(evidence.get(key), "?")
@@ -1880,6 +1896,16 @@ def build_selected_technical_consumer_answer(
                           + f": {resolved.get('selected_source') or '?'}")
     if not sources:
         return {}
+    quote = projected_data.get("quote.snapshot") or {}
+    quote_quality = capability_quality.get("quote.snapshot") or {}
+    if isinstance(quote, dict) and quote_quality.get("facts_usable") is True:
+        price = number(quote.get("price", quote.get("last_price")))
+        if price is not None:
+            quote_time = quote.get("event_time") or quote.get("quote_time") or quote.get("last_trade_time") or "?"
+            quote_state = quote_quality.get("freshness_status") or quote.get("status") or "unknown"
+            summary.insert(0, label("報價觀測", "Quote observation", "価格観測")
+                + f": {price}; {quote_time}; {quote_state}")
+            sources.append("quote.snapshot")
     summary = list(dict.fromkeys(summary))
     answer = {
         "kind": "consumer_market_answer", "style": "selected_technical_facts",

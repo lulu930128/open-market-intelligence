@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from datetime import timedelta
 from unittest.mock import Mock, patch
 
 import pytest
@@ -14,7 +15,7 @@ from app.market import technical_evidence
 from app.market.technical_parameters import get_technical_analysis_parameters
 from app.market.tw_technical_service import TaiwanTechnicalService
 from test_tw_capability_read_execution import db, dependencies  # noqa: F401
-from test_tw_technical_service import _series
+from test_tw_technical_service import _series, _series_with_current_partial
 
 
 SELECTIONS = [
@@ -146,3 +147,37 @@ def test_daily_qualification_is_not_replaced_by_complete_intraday(empty):
         assert indicators["decision_usable"] is False
         assert indicators["input_quality"]["reason_codes"]
         assert indicators["timeframes"]["daily"]["current_partial"] is None
+
+
+@pytest.mark.parametrize("completed_covered", [True, False])
+def test_forming_day_does_not_extend_completed_corporate_coverage(completed_covered):
+    completed = _series()
+    completed = completed.model_copy(update={"bars": tuple(
+        bar.model_copy(update={"end_at": bar.start_at + timedelta(hours=13, minutes=30)})
+        for bar in completed.bars)})
+    current = _series_with_current_partial()
+    current = current.model_copy(update={"bars": (*completed.bars, current.bars[-1])})
+    end = completed.bars[-1].end_at.date()
+    history = {"cache_status": "current", "coverage_start": "2026-01-01",
+        "coverage_end": (end if completed_covered else end - timedelta(days=1)).isoformat(),
+        "events": []}
+    calls = []
+    def read(**kwargs):
+        calls.append(kwargs)
+        return current if kwargs.get("include_partial") else completed
+    with (
+        patch.object(technical_evidence, "TaiwanBarService", return_value=SimpleNamespace(read_bars=read)),
+        patch.object(technical_evidence, "get_technical_analysis_parameters", return_value=get_technical_analysis_parameters(persisted_settings={})),
+    ):
+        result = technical_evidence.build_tw_stock_technical_evidence(db=object(), stock_id="2330",
+            requested_capabilities={"technical.indicators"}, corporate_event_history=history)
+    indicators = result["indicators"]
+    daily = indicators["timeframes"]["daily"]
+    assert any(call.get("include_partial") for call in calls)
+    assert indicators["as_of"] == end.isoformat()
+    assert indicators["decision_usable"] is completed_covered
+    assert indicators["corporate_action"]["relevant_analysis_end"] == end.isoformat()
+    assert daily["current_partial"]["corporate_action"]["coverage_status"] == "partial"
+    assert daily["current_partial"]["corporate_action"]["relevant_analysis_end"] == (end + timedelta(days=1)).isoformat()
+    assert not daily["current_partial"]["decision_usable"]
+    assert not daily["current_partial"]["volume_based_decision_usable"]

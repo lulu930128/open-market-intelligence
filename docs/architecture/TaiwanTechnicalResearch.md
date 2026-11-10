@@ -1,5 +1,12 @@
 # 台股技術研究與 Price Map
 
+<!-- phase4-current-start -->
+## 原JobService的history容量與公平性
+
+Fresh admission與paused continuation共用既有JobService的單一history Future容量；選定的continuation在lock外validate／submit期間亦保留容量。既有paused容器保留等待operation FIFO，持久恢復按paused更新時間／ID穩定排序；較舊Job的新一輪不能超越已等待operation。不新增queue、ledger、executor或worker。
+同pass已知history名額滿時不逐筆validate→submit→capacity exception回放，其他種類沿原規則。TW EOD開始前優先、一般queue不必清空；reservation finally保留completion早到、EOD容量拒絕及可恢復pause先abort/resume的喚醒。仍paused／terminal closed不迴圈忙重試，invalid descriptor整批驗證／provenance契約保持。這是Source invariant；正式等待時間與吞吐需另量測。
+<!-- phase4-current-end -->
+
 ## 責任與參數
 
 技術序列由 TaiwanTechnicalService 計算。設定以 TechnicalAnalysisParameters 的內容雜湊 revision 識別；一次 Price Map 計算把同一參數物件傳給 Report 與 Evidence。Frontend 設定儲存事件只使畫面重新讀取；參數與計算語意仍由 Backend 擁有。舊設定的指標、報告或 Price Map 不會在新設定下繼續顯示。
@@ -9,6 +16,16 @@ TW 指標選單取 Backend capability、interval applicability 與實際 rendere
 技術證據的 current daily 讀取由既有 presentation session 判斷：completed daily 已涵蓋該 session 時不重讀 forming series；缺當日證據時仍讀取，不能把無資料當完成。有限長度序列以最新 bar 時點識別新增觀測，不以總筆數增加判斷。盤中指標只能使用 TaiwanTechnicalService 的 typed current_partial，保留 observation revision、volume applicability 與 decision_usable=false，不能拿前一根 completed 指標冒充盤中值。
 
 ## Price Map v4
+
+2026-11-10 分析價格基準 source 擴充已完成定點驗證（runtime adoption／live另行驗收）：原 `TaiwanBarService.read_bars`
+以明示 `price_view="analysis"` 建立 current completed reference 尺度，日K先調整後才聚合週／月；raw/default/chart
+介面仍回原觀測。分析bar為derived／non-persisted，保留原receipt／observation identity與raw input hashes；latest reference
+不折算。Volume為原shares、turnover為原traded value，不乘現金股利價格因子。
+`tw_corporate_events` 消費原官方cache與receipt資格，用明確純除息cash／前一交易日raw close或可核對的完整官方條款建立因子。
+同id不代表條款相同，positive event與空archive coverage均須通過cutoff；無法解析／衝突／減資保留unresolved，raw回退不得標已adjusted。
+這是「固定basis＋現在可見證據」分析，不新增歷史PIT版本庫。成功event audit與unresolved suppression分開；
+report、next-session geometry、evidence、F01／ATR及bounded momentum沿同owner尺度，proposal凍結分析lineage但保留當前raw執行尺度。
+Snapshot methodology3.1.0及分析algorithm dependency使既有partial／ready快照自然失效；不增加cache、不隱性enqueue或全市場refresh。
 
 Daily continuity 使用 `market.tw_daily_day_state` 的 instrument × trade_date canonical
 day-state 與 expected sessions。Calendar、historical instrument status、official daily
@@ -22,6 +39,19 @@ historical JSON truth 或人工日期／price-basis import。官方公告 parser
 列表只提供 positive evidence，不能作為完整 negative coverage。來源不可達或回應未涵蓋目標
 時 refresh 保留精確 blocker。Price basis resolver 回傳 unchanged/changed/unknown 與 coverage；
 所有 price-changing event families 的 coverage 完整才可推導 unchanged。
+
+歷史公司行動 archive 的最新取得狀態與已保留的 coverage evidence 分開判定。
+最新 attempt 失敗仍顯示 degraded 與 warning；既有 archive 只有在 coverage receipt
+可見、未過期、年度範圍有完整查核證據且沒有 failed year／partial success 時，才可
+繼續提供其原始區間內的 coverage。新 attempt 不延長 coverage freshness；已知事件、
+未調整價格及不足分析區間的限制仍保留。Semantic revision 依有效 evidence 資格
+變化失效，不因單純錯誤訊息使已查核的全市場結構失效。
+單股 Price Map 的研究結構可保留；若分析視窗內仍存在已知未調整／unresolved事件，整體、marker
+與條件觸發的 `decision_usable` 仍必須為 false，和全市場 Scanner 的資格一致。
+已由原 owner 真實數值調整的事件保留 affected_events／factor receipts，但不再列為未解 suppression_dates；
+identity／factor1 使用 not_required，不偽稱數值曾被更動。Coverage 與 factor usability 仍是不同 axes。
+完成日線指標的公司行動 coverage 只檢查其 completed window；當日 `current_partial`
+另保留包含當日的 coverage 與警告，不延長完成日線的檢查範圍或改寫其資格。
 
 `TaiwanOfficialDailyBarRepository.complete_no_trade_bars` 在 canonical resolution 後
 消費 day-state，只對 verified no-trade 產生 read-only derived bar。必須是明確零量、零金額、
@@ -49,11 +79,31 @@ resolution，最後 canonical/technical reread。尚無 qualified alternate offi
 時保留 unavailable；不能重新抓相同 null row 卻宣稱已解析。Technical 不解析 raw/provider/event
 頁面，只消費 canonical bars、bar-state、expected sessions 與 day-state。
 
+Mid-Swing研究tick可從原JobRun有界due頁優先續作，不依賴再次成為cheap最終eligible；仍共用原IO／deadline、單股單月step與attempt ledger。
+Snapshot缺失／過期只影響研究資格，不能反向阻止原write-side producer準備；daily／weekly先行，monthly只用必要研究之後的剩餘時間，且不觸發optional歷史修補。
+本輪1213兩個有活動無價日期的原官方Raw為OHLC `--`，pure reparse與Canonical一致；沒有合格替代價時保持ALTERNATE_OFFICIAL_PRICE_REQUIRED，
+admission明列blocked counts／REVIEW_CANONICAL_BLOCKERS，待來源改變再重查，不重抓同一null row冒稱修復，也不合成價格。
+Worker success只表示該步正常結束；domain partial、可續作／冷卻／blocked、operation error、歷史unresolved與repaired由原repair owner分開投影。
+
 原 Price Map Producer 在同一趟 header 走訪與 partial publish commit 後，以每輪最多兩次、
 三秒 admission 預算接納單股歷史修補；不另設全市場缺值掃描。Older blocker 日期未出現在
 近期 day-state projection 時，共用 readiness 以明確日期範圍向原 Bar owner 重讀 eligibility；
 blocker 本身不能證明 market open 或 tradable。歷史 UNKNOWN 先詢問原 instrument-event owner，
 再允許真實官方成交資料交由 Canonical 判定，不能以空回應推導無停牌或製造價格。
+
+全市場排程每分鐘使用最多 50 次本機 snapshot build、45 秒時間預算；單一 scheduler instance、
+durable claim 與舊工作優先的順序不變。此上限只提高 revision／日期切換後的本機重建吞吐，
+不增加每輪歷史修補 admission 或 provider quota，也不承諾全市場在固定時間內完成。
+既有待續接的歷史 JobRun 在輕量 header 走訪時就接回原 owner，不必等該股票 stale snapshot
+排到重建；新修補仍只從目前 partial evidence 接納，避免重建耗盡三秒預算而餓死既有修補。
+JobService 最多容許一個 queued／running 歷史修補 Future，其他仍保存於原 paused JobRun；
+不再要求所有一般工作清空才接納。EOD 待執行時，原 pre-start defer 仍先讓 EOD 執行，
+不增加 worker、每次官方請求數或重試額度。
+
+公司主檔沿既有 fundamental scheduler／JobRun 在交易日 08:05 更新，啟動後補查當日。
+操作最多取得既有三個官方公司來源，沿原 parser 更新 StockMaster／StockProfile；當日已解析
+並具有 Raw lineage 的來源不重抓。取得日期僅用於排程去重，不改寫公司資料的 report date，
+也不從缺列推定下市、停牌或刪除既有持股／研究資料。
 
 單股 JobRun 固定缺口身份與 basis，沿原 JobService 每次執行一個單月官方操作（HTTP timeout
 八秒），只由下一次原 Producer 走訪續接；完成 callback 不連鎖補月。MA60 最近窗口優先，
@@ -68,6 +118,11 @@ Owner PermissionError 停止後續操作。JobRun 只存精簡品質、缺日、
 不能替換候選；`--prepare-only` 只執行 preparation、不發送 Discord。
 
 Technical input quality 分開輸出 `decision_window` 與 `history_coverage`。近期所需完成 Bars 由可用指標的最大 warmup 決定；週／月由 Bar owner 附上每期缺少的交易日 component 數，未知 coverage、近期缺口、不合法順序與不足 warmup 都阻擋 decision。更早的缺口及 requested history 未達目標保留 warning，不單獨封鎖已足夠的近期視窗。計算仍保留既有歷史輸入與遞迴指標演算法；不適格歷史輸入仍保守阻擋，不以截斷或補值改寫來源。
+
+F01 詳查另要求完整的 bounded daily history；Mid-Swing 歷史修補保留相同的 Canonical 輸入，並依現有方法 catalog 的
+daily／完整 weekly 暖機需求讀取必要 leading history 與區間缺口。First-known row 不是上市日；中線 planner／executor
+共用需求下界，Daily 原 366 天範圍不變。沿既有單股 JobRun 與官方 owner，不補造價格、不改週線暖機門檻；
+未知日曆、真無資料、停牌／無交易與 corporate-action 限制保持可追蹤，預算與續作規則見 [中線研究](MidSwingResearch.md)。
 
 尚未完成的週／月不計入 decision warmup、structures、signals 或 completed technical revision；觀測點可另列。Report 對四個 timeframe 提供 backend-owned structured state；Today 只投影 session 觀測，日線背景分開。Frontend 不重新計算狀態、指標或市場完成性。
 
@@ -104,7 +159,9 @@ revision，只有沒有可見保留版本的 legacy row 才能推定相同 recei
 
 Producer 使用 durable header 作 checkpoint：每輪有 symbol/timeframe 數量及時間預算，跳過已發布與未到 retry 時間的工作。Claim、publish、retry 時間一律 UTC。Lease 到期可接手，舊 token 不可覆蓋新 token；發布為單列原子更新，資料在計算中改動即拒絕發布。外部 metadata 與設定在發布前再讀一次，查詢時再比對。
 
-Producer／專用 scheduler 預設只輪轉 daily；週／月仍可明示配置。先批次讀取不含 payload 的
+Producer／專用 scheduler 預設只輪轉 daily；週／月仍可明示配置。盤後 Mid-Swing 提名另以原 producer
+準備單股 daily／weekly／monthly，詳見 [Mid-Swing 排程與配置](MidSwingResearch.md#盤後自動排程與配置)；
+獨立 producer 排程開關與行情更新不因提名切換而改名或停用。先批次讀取不含 payload 的
 durable headers，跳過有效／lease／retry-not-due 項目後，再對 due 項目執行原子 claim。
 每輪 report/log 保留 coverage_before 的 status counts、跳過原因、published 品質與 failed／superseded；
 一次 completed_batch 只代表有界批次。已 claim 項目計算失敗沿原 failure/retry owner 保存，不阻斷鄰股。
@@ -161,6 +218,11 @@ incomplete。成功取得但完成日 canonical revision／coverage 無進展時
 provider failure 仍由原 retry owner 處理。這不證明正式股票缺口已修復或 live session 已驗收。
 
 ## 採用與驗收
+
+Price Map producer 與 Scanner 的 `expected_basis_date` 共用 Taiwan daily research 日期規則。
+13:30 收盤不直接切換日線研究日期；14:30 研究發布門檻前保留上一交易日快照，門檻後要求
+當日合格 receipt。14:30 的 regular research 與 15:15 的正式日線發布資格仍由原 Daily owner
+獨立判定，缺少當日資料時保持 partial，不以先前收盤價冒充當日資料。
 
 單獨選取 `technical.price_map` 時，AI technical reader 直接委派既有 Price Map owner，沿用其 Bars、Technical 與 Corporate Action 依賴；不額外計算未要求的全週期報告、advanced evidence 或產業比較。混合能力請求維持完整 reader 與各自 projection。
 

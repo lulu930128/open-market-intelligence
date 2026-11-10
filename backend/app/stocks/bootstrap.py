@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from datetime import date, datetime, time, timezone
 import logging
 from typing import Any
 
@@ -8,7 +9,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.db.models import SourceRegistry, StockMaster
+from app.db.models import RawFetchResult, SourceRegistry, StockMaster, StockProfile
 from app.db.session import SessionLocal
 from app.jobs import service as job_service
 from app.pipelines.fetch_pipeline import refresh_source
@@ -21,6 +22,7 @@ from app.sources.defaults import (
     TWSE_DAILY_TRADING_SOURCE_NAME,
 )
 from app.stocks.service import sync_stocks_from_market_daily
+from app.market.trading_calendar import TAIWAN_TZ
 
 
 logger = logging.getLogger(__name__)
@@ -82,11 +84,12 @@ def _refresh_named_source(db: Session, source_name: str) -> dict[str, Any]:
                 "success"
                 if result.get("fetch_status") == "success"
                 and result.get("parse_status") == "success"
-                else result.get("fetch_status") or result.get("parse_status") or "error"
+                else "error"
             ),
             "fetch_status": result.get("fetch_status"),
             "parse_status": result.get("parse_status"),
             "parsed_count": result.get("parsed_count"),
+            "raw_result_id": result.get("raw_result_id"),
             "error_message": result.get("error_message"),
         }
     except Exception as exc:
@@ -191,6 +194,52 @@ def bootstrap_stock_master(
             else "First-run stock symbols are partially available; source failures remain visible."
         ),
     }
+
+
+def refresh_stock_master_profiles(db: Session, *, expected_date: date) -> dict[str, Any]:
+    """Refresh at most the three existing official profile sources, once per day.
+
+    Receipt acquisition freshness is separate from the profile's report date.
+    Only successfully parsed, persisted profile lineage can satisfy the readback.
+    Existing parsers own master/profile upserts; absence never deactivates a stock.
+    """
+    start = datetime.combine(expected_date, time.min, tzinfo=TAIWAN_TZ).astimezone(timezone.utc)
+    end = datetime.now(timezone.utc)
+    if start > end:
+        raise ValueError("Company profile refresh cannot target a future date")
+    names = (TWSE_COMPANY_PROFILE_SOURCE_NAME, TPEX_DOMESTIC_COMPANY_PROFILE_SOURCE_NAME,
+             TPEX_FOREIGN_COMPANY_PROFILE_SOURCE_NAME)
+    results = []
+    coverage = []
+    for name in names:
+        source = db.query(SourceRegistry).filter(SourceRegistry.source_name == name).one_or_none()
+        def observed_receipt():
+            if source is None:
+                return None
+            return (db.query(RawFetchResult.id).join(StockProfile,
+                    StockProfile.raw_result_id == RawFetchResult.id)
+                .filter(StockProfile.source_id == source.id, RawFetchResult.source_id == source.id,
+                        RawFetchResult.fetched_at >= start, RawFetchResult.fetched_at <= datetime.now(timezone.utc),
+                        RawFetchResult.content_hash.is_not(None), RawFetchResult.parser_version.is_not(None))
+                .order_by(RawFetchResult.fetched_at.desc()).first())
+        receipt = observed_receipt()
+        if source is None or not source.enabled:
+            result = {"source_name": name, "status": "error", "error_message": "PROFILE_SOURCE_UNAVAILABLE"}
+        elif receipt is not None:
+            result = {"source_name": name, "status": "skipped_current", "raw_result_id": receipt[0]}
+        else:
+            result = _refresh_named_source(db, name)
+            receipt = observed_receipt()
+        current = receipt is not None and result["status"] in {"success", "skipped_current"}
+        results.append(result)
+        coverage.append({"source_name": name, "source_id": source.id if source else None,
+                         "current": current, "raw_result_id": receipt[0] if receipt else None})
+    current_count = sum(row["current"] for row in coverage)
+    return {"status": "success" if current_count == len(names) else "partial_success" if current_count else "error",
+            "results": results,
+            "coverage": {"expected_key": expected_date.isoformat(),
+                "basis": "successful_parsed_receipt_acquisition_date", "source_count": len(names),
+                "current_source_count": current_count, "complete": current_count == len(names), "sources": coverage}}
 
 
 def run_stock_master_bootstrap_job(

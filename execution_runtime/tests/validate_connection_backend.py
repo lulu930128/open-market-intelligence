@@ -26,7 +26,7 @@ def isolated(event, args):
 
 def main():
     sys.addaudithook(isolated)
-    sys.path[:0] = [str(ROOT / "backend"), str(ROOT / "backend/tests")]
+    sys.path[:0] = [str(ROOT), str(ROOT / "backend"), str(ROOT / "backend/tests")]
     from pydantic_settings.sources import DotEnvSettingsSource, EnvSettingsSource
     with patch.object(DotEnvSettingsSource, "_read_env_files", return_value={}), \
          patch.object(EnvSettingsSource, "_load_env_vars", return_value={"database_url": "sqlite:///:memory:"}):

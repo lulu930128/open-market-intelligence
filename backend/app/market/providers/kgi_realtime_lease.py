@@ -43,6 +43,11 @@ class KgiRealtimeQuoteLeasePort:
         enabled = bool(status.get("enabled"))
         configured = bool(status.get("configured"))
         running = bool(status.get("process_running"))
+        # Process identity is not a broker connection or live market evidence.
+        # This reads the existing per-instrument buffer; never acquires a lease.
+        snapshot = get_kgi_superpy_quote_snapshot(requirement.target.instrument.symbol)
+        quote_status = snapshot.status
+        live = running and quote_status == "live" and snapshot.quote is not None
         return ProviderResourceHealth(
             provider=KGI_PROVIDER,
             market=requirement.target.instrument.market,
@@ -52,6 +57,10 @@ class KgiRealtimeQuoteLeasePort:
             ),
             connection=(
                 ConnectionStatus.CONNECTED
+                if live
+                else ConnectionStatus.DEGRADED
+                if running and quote_status in {"unavailable", "reconnecting", "reconnect_failed"}
+                else ConnectionStatus.UNKNOWN
                 if running
                 else ConnectionStatus.DISCONNECTED
                 if enabled
@@ -62,14 +71,19 @@ class KgiRealtimeQuoteLeasePort:
             ),
             operational=(
                 OperationalStatus.HEALTHY
-                if configured
+                if live
                 else OperationalStatus.UNAVAILABLE
+                if not configured or quote_status == "unavailable"
+                else OperationalStatus.DEGRADED
+                if quote_status in {"stale", "reconnecting", "reconnect_failed"}
+                else OperationalStatus.UNKNOWN
             ),
             freshness=(
-                EvidenceFreshness.LIVE if running else EvidenceFreshness.MISSING
+                EvidenceFreshness.LIVE if live else EvidenceFreshness.STALE
+                if quote_status == "stale" else EvidenceFreshness.MISSING
             ),
             checked_at=requirement.requested_at,
-            detail_code=str(status.get("status") or "UNKNOWN").upper(),
+            detail_code=str(quote_status or status.get("status") or "UNKNOWN").upper(),
         )
 
     def acquire(

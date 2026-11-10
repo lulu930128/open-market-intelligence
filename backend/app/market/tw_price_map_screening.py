@@ -15,11 +15,11 @@ from app.market.price_map_snapshot_repository import (
 )
 from app.market.price_map_reaction import price_map_reaction
 from app.market.technical_parameters import get_technical_analysis_parameters
-from app.market.trading_calendar import TAIWAN_TZ, latest_completed_taiwan_session_date
+from app.market.trading_calendar import TAIWAN_TZ
 from app.market.tw_intraday_state import read_tw_price_map_observations
 from app.market.daily_price_repository import TaiwanOfficialDailyBarRepository
 from app.market_data.contracts import AuthorityClass, BarFinalization
-from app.market.taiwan_rules import TAIWAN_DAILY_REGULAR_SCOPE
+from app.market.taiwan_rules import TAIWAN_DAILY_REGULAR_SCOPE, expected_daily_research_date
 
 POSITION_RELATIONS = ("near_zone", "touching", "above_zone", "below_zone")
 REACTION_RELATIONS = ("support_reaction", "resistance_reaction", "breakout_retest", "breakdown_retest")
@@ -123,7 +123,7 @@ def build_tw_price_map_screening_snapshot(db: Session, *, parameters: dict | Non
     ready_storage = snapshot_storage_available(db)
     snapshots = read_price_map_snapshots(db, stock_ids, request["timeframe"]) if ready_storage else {}
     revisions = read_input_revisions(db, stock_ids) if ready_storage else {}
-    expected_basis = latest_completed_taiwan_session_date(now)
+    expected_basis = expected_daily_research_date(now=now)
     completed_daily = request["lane"] == "completed_daily"
     observations = (_read_completed_daily_observations(db, stock_ids=stock_ids, basis_date=expected_basis, now=now)
         if completed_daily else read_tw_price_map_observations(db, stock_ids=stock_ids, now=now, lane=request["lane"]))

@@ -118,11 +118,13 @@ class TaiwanFundamentalSchedulerTests(unittest.TestCase):
             )
 
         self.assertTrue(added)
-        self.assertEqual(fake_scheduler.add_job.call_count, 8)
         calls = {
             call.kwargs["id"]: call
             for call in fake_scheduler.add_job.call_args_list
         }
+        self.assertEqual(len(calls), fake_scheduler.add_job.call_count)
+        self.assertEqual((calls["tw_company_profile_refresh"].kwargs["hour"],
+                          calls["tw_company_profile_refresh"].kwargs["minute"]), (8, 5))
         self.assertEqual(calls["tw_shareholding_snapshot_refresh"].kwargs["hour"], "12-18")
         self.assertEqual(calls["tw_revenue_regular_deadline_refresh"].kwargs["day"], 11)
         self.assertEqual(calls["tw_revenue_market_deadline_refresh"].kwargs["day"], 16)

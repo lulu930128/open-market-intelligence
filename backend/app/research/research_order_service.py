@@ -18,6 +18,8 @@ def stage(db, identity, request, *, ai_scope=False):
             raise JournalHttpError(410, "PROPOSAL_DELETED", "The proposal was deleted.")
         if version.revision_id != request.expected_revision_id:
             raise JournalHttpError(409, "REVISION_CONFLICT", "Reload the latest research version.")
+        if version.mid_swing is not None:
+            raise JournalHttpError(422, "MID_SWING_RESEARCH_ONLY", "Holding TTL and structural stop monitoring cannot be represented by a Desk order.")
         if trade_journal.workflow_origin(version) != "AI_NOMINATION":
             raise JournalHttpError(409, "AI_NOMINATION_REQUIRED", "Move this proposal to AI nomination before staging an order.")
     strategy = version.strategy

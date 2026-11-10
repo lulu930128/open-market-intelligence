@@ -741,6 +741,12 @@ class TaiwanCurrentMarketRepository:
             .join(RawFetchResult, RawFetchResult.id == TaiwanCurrentBreadthSnapshot.raw_result_id)
             .join(SourceRegistry, SourceRegistry.id == TaiwanCurrentBreadthSnapshot.source_id)
             .filter(TaiwanCurrentBreadthSnapshot.venue == target.scope_key)
+            # Apply PIT visibility before LIMIT/deduplication. A later receipt
+            # must not replace the observation that was visible to this request.
+            .filter(TaiwanCurrentBreadthSnapshot.event_at <= requirement.requested_at.astimezone(TAIPEI_TZ).replace(tzinfo=None))
+            .filter(TaiwanCurrentBreadthSnapshot.received_at <= requirement.requested_at.astimezone(timezone.utc))
+            .filter(TaiwanCurrentBreadthSnapshot.fetched_at <= requirement.requested_at.astimezone(timezone.utc))
+            .filter(RawFetchResult.fetched_at <= requirement.requested_at.astimezone(timezone.utc))
         )
         rows = (
             row_query.filter(

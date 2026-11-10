@@ -449,6 +449,12 @@ KGI Account Port
 
 它們可共用登入/runtime，不共用單一 capability health。
 
+KGI bridge 的行情 transport retry／subscription restore 由已檢查的 SDK 2.1.0／2.1.2 實作負責；adapter callback 只發布 event，manager 不另啟重訂閱競爭流程。恢復超過 180 秒仍沒有結果時投影 `KGI_SDK_RECOVERY_UNVERIFIED`，不推定 SDK 已退出而再登入。EVENT_RECONNECTED 只表示 transport 回報；原期限保留至可接受的行情 callback，重複事件不能延長期限。已回報重連但仍無 callback 的逾期為 `KGI_QUOTE_RECOVERY_UNVERIFIED`；可接受的新 callback 能解除此降級，freshness／actual-trade qualification 仍由既有 contract 判斷。server quota/token、個別 symbol 權限、transport、freshness 分開；舊 process 的事件／EOF 不得修改新 process 狀態。輸出通道 EOF 但程序仍存活時保留 owner 身分並拒絕另開登入。partial facade cleanup 須關閉 quote worker 且確認 trading transport 已斷，constructor unknown／cleanup unverified 在原 bridge lifetime 封鎖重登入。這是 Source contract；正式採用另依 runtime evidence。
+
+KGI resource health 讀取需求指定標的的既有 snapshot，不以 bridge process_running 宣稱 CONNECTED 或 LIVE；runtime_status 的 running 僅表示程序存活。此 read path 不觸發登入、訂閱或 repair。
+
+Portfolio 批次取代須取得 `report_complete is True`；成功返回資料列或空 DataFrame 不足以證明完整庫存。現行已檢查的 TW `InventorySum`／US `StockPositionReport` 以等待期限收集回覆，沒有 qualified completeness watermark，因此 bridge 明示 `report_complete=false`，manager 回 partial，同步保留既有持倉。此限制與 Native 唯讀庫存／可賣量的證據品質分開，不能為了恢復同步而自行填 complete=true。
+
 能力狀態可以彼此不同，例如：
 
 ```text

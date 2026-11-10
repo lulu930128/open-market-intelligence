@@ -518,7 +518,7 @@ def aggregate_daily_1d(
                 close_price=components[-1].close_price,
                 volume=volume,
                 volume_status=volume_status,
-                price_basis="raw",
+                price_basis="adjusted" if any(item.price_basis == "adjusted" for item in components) else "raw",
                 turnover_value=turnover,
                 turnover_currency=(
                     components[0].turnover_currency

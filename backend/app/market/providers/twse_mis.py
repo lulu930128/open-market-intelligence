@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 from time import monotonic
+from hashlib import sha256
 
 from ._http import DEFAULT_HEADERS, ResponseGetter, get, json_from_response
 
@@ -48,7 +49,23 @@ def _fetch_payload(
         if phase_timing is not None:
             phase_timing["transport_seconds"] = transport_finished - transport_started
     try:
-        return json_from_response(response)
+        if phase_timing is not None:
+            body = getattr(response, "content", None)
+            status = getattr(response, "status_code", None)
+            content_type = getattr(response, "headers", {}).get("Content-Type")
+            metadata = {
+                "response_status_code": status if isinstance(status, int) else None,
+                "response_content_type": content_type[:120] if isinstance(content_type, str) else None,
+                "response_size_bytes": len(body) if isinstance(body, bytes) else None,
+                "response_digest_sha256": sha256(body).hexdigest() if isinstance(body, bytes) else None,
+            }
+            phase_timing.update({key: value for key, value in metadata.items() if value is not None})
+        try:
+            return json_from_response(response)
+        except ValueError:
+            if phase_timing is not None:
+                phase_timing["parse_detail_code"] = "TWSE_MIS_INVALID_JSON"
+            raise
     finally:
         if phase_timing is not None:
             phase_timing["decode_seconds"] = monotonic() - transport_finished
@@ -76,8 +93,14 @@ def fetch_stock_messages(
         phase_timing=phase_timing,
     )
     if not isinstance(payload, dict) or str(payload.get("rtcode") or "") not in {"", "0000"}:
+        if phase_timing is not None:
+            phase_timing["parse_detail_code"] = "TWSE_MIS_PAYLOAD_UNAVAILABLE"
         raise ValueError("TWSE MIS live stock quote payload is unavailable.")
-    messages = payload.get("msgArray") or []
+    messages = payload.get("msgArray")
+    if not isinstance(messages, list):
+        if phase_timing is not None:
+            phase_timing["parse_detail_code"] = "TWSE_MIS_INVALID_MESSAGE_ARRAY"
+        raise ValueError("TWSE MIS live stock quote message array is invalid.")
     return [message for message in messages if isinstance(message, dict)]
 
 

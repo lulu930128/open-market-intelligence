@@ -58,6 +58,22 @@ Launcher 正常重開的真 Windows 子程序測試重現 Native 在發布 READY
 
 正式舊 Launcher 不會熱載入新 component。首次採用須由 Reviewer 核對後經本機原桌面 Exit／重開載入，不能從 NORMAL 短命令建立 successor。本輪未操作正式 Launcher/Backend/Native、未登入或送撤單；隔離真程序與剩餘限制見 [部署驗收](../exec-plans/active/execution-always-online-20261105/DeploymentAcceptance.md)。OS 開機／正式長時連線仍待 Reviewer 驗收。Supervisor 自身 crash／SDK hang 不自動建立替代 owner，維持 UNKNOWN／人工核對。
 
+## 登入前連線失敗與恢復分類
+
+前景控制請求由原 Native operation lane 做有界 FIFO admission：最多四個等待者、最長 15 秒；已排隊請求優先於下一輪 heartbeat／recover／reassess。唯讀 query/readback/us-probe 與 command 使用同一規則，不另建 SDK worker，不重送請求。逾期在 dispatch 前回 `EXECUTOR_BUSY` 並移除等待者；Stop 立即改變 intent，等待者回 `EXECUTOR_OFFLINE`，status／stop 保留獨立處理名額。已進入 SDK 的操作仍不可用 timeout 推定沒有副作用。
+
+`connection.ready` 保留無 busy 的既有語意。新增 `connection.foreground_admission`（`omi.execution.admission.v1`），只在已 ONLINE／connected／日期正確且原 lane 正執行 heartbeat 時回 `WAITABLE`；同時揭露等待上限、pending 數及最後 admission 等待時間。Backend staged readiness 可接受 Native 明確提供的 WAITABLE，不自行從 busy 字串推導。其他 BLOCKED／recovering、舊版本缺少合格欄位時仍保留既有 readiness gate。此欄位只證明 admission，不能證明下單、成交或完整 readback。
+
+2026-11-10 連線穩定化 Source/Fake 增補：managed Native 的明確 `control reconnect` 先交原 Runtime 登記 15 分鐘手動需求，回 `RECOVERY_REQUESTED` 及 connection 投影；這是非同步接受，不代表已登入。冷啟未開 Journal 亦可提出，不受交易／查詢的 `_started` admission 阻擋；實際 login/reconcile 仍只有原 lifecycle worker 執行。重複請求在有效期間合併，不延長期限、不清退避、不重置 Unknown 額度；健康 session 不強制重建。BLOCKED 拒絕此動作，Stop 立即取消需求並優先。排程外沒有手動需求仍不登入／probe，status／一般庫存 read 不隱性啟用需求。Source 與正式採用分開，見 [穩定化進度](../exec-plans/active/kgi-connection-stability-20261110/Progress.md)。
+
+Native factory 在 SDK 回傳不完整登入介面時，只讀 SDK 2.1.0 `CA.TradeCom` 的明確三態欄位：`FIsLogon=None` 且 `FIsConnected=False/None` 分別為 `KGI_CONNECT_FAILED`／`KGI_CONNECT_TIMEOUT`。只有持有已回傳物件、且既有 cleanup 成功，才以 typed transport error 交原 Runtime 退避重連。欄位缺失、非預期型別、constructor 未返回物件或 cleanup 不明均不推測為可重試。
+
+SDK 可在交易登入完成前初始化 quote worker；partial facade 尚無 public logout alias 時，factory 使用 SDK 同一 `_logout` 實作清理 quote 與交易連線。若已存在 quote worker 卻無完整 cleanup，或 cleanup 拋錯，回 `KGI_SESSION_CLOSE_UNVERIFIED`，不能只關 trading socket 就建立下一 session。
+
+`FIsLogon=False` 為 `KGI_LOGIN_REJECTED`；已連線而登入結果未知為 `KGI_LOGIN_RESPONSE_UNKNOWN`。其餘不完整介面保留 `KGI_LOGIN_INCOMPLETE`。Unknown 的有界恢復以本頁較新的 owner-lifetime 規格為準；不以原始 SDK 訊息、帳號或錯誤文字猜測原因。Native 登入分類由既有 factory 擁有；Backend bridge 的 cleanup 驗證留在自己的 provider adapter，不將 SDK 私有欄位擴散至 consumer。
+
+恢復仍使用唯一 Runtime worker、5 秒基準／300 秒上限與 jitter；status 純讀 `last_error`、`retry_attempt`、`retry_at`，fatal 時清除已失效的 retry_at。重連先關閉舊 session，再登入、reconcile；不 replay 已 claim 的訂單。Source／隔離測試與正式採用分開驗收，固定時段的券商端斷線原因仍需外部證據。
+
 ## 常駐恢復 Source checkpoint（2026-11-05）
 
 本節是新增 Source/Fake 能力；正式 Native／Backend／MCP 未部署，不能用歷史登入驗收替本版背書。完整分層證據與 task-only patch 見 [本輪驗收](../exec-plans/active/execution-always-online-20261105/Acceptance.md)。

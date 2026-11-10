@@ -241,6 +241,8 @@ def sync_kgi_holdings(
     if provider_status not in {"available", "empty"}:
         detail = str(provider_payload.get("error") or "KGI portfolio is unavailable.")[:1000]
         raise KgiPortfolioUnavailableError(detail)
+    if provider_payload.get("report_complete") is not True:
+        raise KgiPortfolioUnavailableError("KGI inventory completeness is unverified; existing holdings retained.")
 
     records, source_updated_at, warnings = normalize_kgi_holdings(
         db,

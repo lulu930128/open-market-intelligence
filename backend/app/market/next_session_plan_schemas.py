@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -88,9 +88,10 @@ class TaiwanNextSessionScenarioZoneRead(BaseModel):
 
 
 class TaiwanNextSessionCorporateActionAdjustmentRead(BaseModel):
-    status: Literal["not_applied"]
-    event_check: Literal["not_performed"]
+    status: Literal["not_applied", "applied", "not_required", "unresolved"]
+    event_check: Literal["not_performed", "ready", "partial"]
     price_series: str
+    analysis_basis: dict[str, Any] | None = None
 
 
 class TaiwanNextSessionPlanReadinessRead(BaseModel):
@@ -103,6 +104,7 @@ class TaiwanNextSessionPlanReadinessRead(BaseModel):
         "not_applicable",
     ]
     decision_usable: bool
+    research_usable: bool = False
     reason_codes: list[str] = Field(default_factory=list)
     available_level_keys: list[str] = Field(default_factory=list)
     missing_level_keys: list[str] = Field(default_factory=list)

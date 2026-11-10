@@ -385,6 +385,26 @@ class KgiSessionOwner:
         return not self.connected or (not self.date_matches() and
             (self._binding is None or self._binding.us is None))
 
+    def reassess_blocked(self, code):
+        """No login here. Retain the SDK lane and every cleanup/factory latch."""
+        with self._lock:
+            if self.close_unverified:
+                return False
+            reassess = getattr(self._factory, "reassess_blocked", None)
+            if not callable(reassess):
+                return False
+            if self._binding is not None:
+                # Only a known session-state interruption permits closing an
+                # adopted session here. Journal/schema/auth errors stay blocked.
+                if code not in {"SESSION_DISCONNECTED", "SESSION_NOT_STARTED"}:
+                    return False
+            # The native factory verifies its lifetime owner before any cleanup.
+            if reassess(code) is not True:
+                return False
+            if self._binding is not None:
+                self.close()
+            return True
+
     def us_status(self):
         b = self._binding
         context = b.us if b else None

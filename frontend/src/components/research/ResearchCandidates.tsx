@@ -86,7 +86,10 @@ export default function ResearchCandidates({ initialMarket, initialSelected, ini
   const [direction, setDirection] = useState<Direction>("both");
   const [basis, setBasis] = useState("");
   const [cutoff, setCutoff] = useState(initialCutoff);
-  const [horizon, setHorizon] = useState<10 | 15>(10);
+  const [profile, setProfile] = useState<"daily" | "mid_swing">("daily");
+  const [horizon, setHorizon] = useState<10 | 15 | 20 | 40>(10);
+  const [riskBudget, setRiskBudget] = useState("10000");
+  const [lotSize, setLotSize] = useState<1 | 1000>(1000);
   const [list, setList] = useState<ProposalSummaryList | null>(null);
   const [listError, setListError] = useState("");
   const [result, setResult] = useState<NominationResult | null>(null);
@@ -120,6 +123,8 @@ export default function ResearchCandidates({ initialMarket, initialSelected, ini
       const response = await requestJson<NominationResult>(`${API}/nominations`, { method: "POST", body: JSON.stringify({
         market, stock_ids: ids, direction, as_of_trade_date: basis, requested_at: new Date(`${cutoff}:00+08:00`).toISOString(),
         horizon_sessions: horizon, nomination_origin: "USER_NOMINATION",
+        ...(profile === "mid_swing" && market === "TW" ? { strategy_profile: profile,
+          risk: { risk_budget_twd: riskBudget, lot_size: lotSize } } : {}),
       }) });
       setResult(response);
       const saved = response.scenarios.find(row => row.proposal)?.proposal;
@@ -139,7 +144,17 @@ export default function ResearchCandidates({ initialMarket, initialSelected, ini
           <option value="both">多空都評估</option><option value="long">做多</option><option value="short">做空</option></select></label>
         <label>已完成日 K 截止日期<input required type="date" value={basis} onChange={e => setBasis(e.target.value)} /></label>
         <label>知識截止時間（台北）<input required type="datetime-local" value={cutoff} onChange={e => setCutoff(e.target.value)} /></label>
-        <label>持有交易日<select value={horizon} onChange={e => setHorizon(Number(e.target.value) as 10 | 15)}><option value={10}>10 個交易日</option><option value={15}>15 個交易日</option></select></label>
+        {market === "TW" && <label>研究策略<select value={profile} onChange={e => {
+          const value = e.target.value as "daily" | "mid_swing"; setProfile(value); setHorizon(value === "mid_swing" ? 20 : 10);
+        }}><option value="daily">日線策略</option><option value="mid_swing">中線策略 · 日／週線</option></select></label>}
+        <label>持有交易日<select value={horizon} onChange={e => setHorizon(Number(e.target.value) as 10 | 15 | 20 | 40)}>
+          {(profile === "mid_swing" && market === "TW" ? [20, 40] : [10, 15]).map(value => <option key={value} value={value}>{value} 個交易日</option>)}</select></label>
+        {profile === "mid_swing" && market === "TW" && <>
+          <label>毛停損風險預算（TWD）<input required type="number" min="0.01" step="0.01" value={riskBudget} onChange={e => setRiskBudget(e.target.value)} /></label>
+          <label>進場股數單位<select value={lotSize} onChange={e => setLotSize(Number(e.target.value) as 1 | 1000)}>
+            <option value={1000}>整張 · 1000 股</option><option value={1}>零股 · 1 股</option></select></label>
+          <p className={styles.muted}>進場有效期 5 個交易日；成交當日起持有 20／40 日。每段停利按整數股分配，可含零股。毛風險預算未含成本及跳空損失；中線僅供研究。</p>
+        </>}
         <button disabled={busy} className={styles.primary}>{busy ? "研究與保存中…" : "研究並保存"}</button>
       </form>
       {submitError && <p role="alert" className={styles.error}>{submitError}</p>}
@@ -152,7 +167,7 @@ export default function ResearchCandidates({ initialMarket, initialSelected, ini
     </section>
     <div className={styles.workspace}>
       <section className={styles.panel} aria-labelledby="list-title"><h2 id="list-title">已保存候選</h2>
-        <div className={styles.toolbar}><label>市場<select disabled={busy} value={market} onChange={e => { setMarket(e.target.value as ResearchMarket); setList(null); setSelected(null); setPage(0); setResult(null); setSubmitError(""); }}>
+        <div className={styles.toolbar}><label>市場<select disabled={busy} value={market} onChange={e => { setMarket(e.target.value as ResearchMarket); setProfile("daily"); setHorizon(10); setList(null); setSelected(null); setPage(0); setResult(null); setSubmitError(""); }}>
           <option value="TW">台股</option><option value="US">美股</option></select></label>
           <label>來源<select disabled={busy} value={origin} onChange={e => { setOrigin(e.target.value); setList(null); setSelected(null); setPage(0); }}>
           <option value="">全部來源</option>{Object.entries(origins).map(([key, label]) => <option key={key} value={key}>{market === "US" && key === "OMI_SCREEN" ? "觀察名單掃描" : label}</option>)}</select></label>
@@ -297,7 +312,7 @@ function ProposalDetail({ id, market, onSaved, onDeleted, onBusyChange }: {
       <div className={styles.identityMeta}><span className={styles.direction} data-direction={p.strategy.direction}>{p.strategy.direction === 1 ? "做多" : "做空"}</span>
         <Status value={read.status} /><span>第 {p.revision} 版 · {originLabel(read.workflow_origin ?? source.request?.nomination_origin, p.market)}</span></div></div>
       <div className={styles.actions}>
-      <button disabled={deleting} onClick={reloadDetail}>重新讀取提案</button><button disabled={deleting || confirmDelete} onClick={() => setEditing(value => !value)}>{editing ? "關閉修改" : "修改提案"}</button>
+      <button disabled={deleting} onClick={reloadDetail}>重新讀取提案</button><button disabled={deleting || confirmDelete || !!p.mid_swing} onClick={() => setEditing(value => !value)}>{editing ? "關閉修改" : "修改提案"}</button>
       <button disabled={deleting || editing || confirmDelete} onClick={() => void move()}>{read.workflow_origin === "AI_NOMINATION" ? "移回盤後自動" : "移至 AI 提名"}</button>
       <button disabled={deleting || editing || promoting || Boolean(deleteError)} className={styles.deleteButton} onClick={() => setConfirmDelete(true)}>刪除提案</button></div>
     </div>
@@ -308,6 +323,11 @@ function ProposalDetail({ id, market, onSaved, onDeleted, onBusyChange }: {
     </div>}
     {deleteError && <p role="alert" className={styles.error}>{deleteError}</p>}
     <p className={styles.thesis}>{p.strategy.thesis}</p>
+    {p.mid_swing && <div className={styles.caveat}><strong>中線研究 · 僅供研究</strong>
+      <p>進場有效 {p.mid_swing.entry_validity_sessions} 個交易日；模擬成交當日起持有 {p.mid_swing.holding_sessions} 個交易日。變更結構請重新提名。</p>
+      <p>長週期目標：{source.mid_swing?.target_timeframes.join(" / ") ?? "未提供"}。各段股數：{source.mid_swing?.risk.exit_shares.join(" / ") ?? "未提供"}。</p>
+      <p>毛風險預算 {source.mid_swing?.risk.risk_budget_twd ?? "未提供"} TWD；配置毛風險 {source.mid_swing?.risk.gross_stop_risk_twd ?? "未提供"} TWD。成本與跳空損失另計。</p>
+      <p>{source.mid_swing?.limitations.join("、")}</p></div>}
     {source.assessment?.status && source.assessment.status !== "qualified" && <p className={styles.caveat}>篩選評估：{states[source.assessment.status] ?? source.assessment.status}</p>}
     <p className={styles.muted}>以下是已保存的研究價位，不代表已觸發或成交。價格與風險金額：{p.market === "US" ? "USD 美元" : "TWD 新臺幣"}。</p>
     <dl className={styles.prices} aria-label="已保存研究價位">
@@ -337,9 +357,9 @@ function ProposalDetail({ id, market, onSaved, onDeleted, onBusyChange }: {
     </details>
     {editing && <EditProposal key={p.revision_id} read={read} onSaved={() => { setEditing(false); reloadDetail(); onSaved(); }} />}
     <section className={styles.adoption} aria-label="採用研究方案">
-    <div className={styles.toolbar}><button disabled={p.market === "US" || promoting || confirmDelete || deleting || read.status === "scheduled"} onClick={promote}>
-      {promoting ? "保存候選中…" : "採用為條件候選"}</button><span>{p.market === "US" ? "美股僅供研究，尚未支援採用為條件候選。" : `採用目前 v${p.revision} 至 AGENT_SPACE；不代表可下單。`}</span></div>
-    {p.market !== "US" && <p className={styles.muted}>候選僅以 TP1 作整筆停利；TP2 與原分段比例保留在來源備註，不啟用原生分段停利。未能映射的條件由 Backend 回報阻擋。</p>}
+    <div className={styles.toolbar}><button disabled={read.promotion_supported === false || p.market === "US" || promoting || confirmDelete || deleting || read.status === "scheduled"} onClick={promote}>
+      {promoting ? "保存候選中…" : "採用為條件候選"}</button><span>{p.mid_swing ? "中線持有期限與結構監控尚不能映射為實際候選，禁止採用或轉入交易台。" : p.market === "US" ? "美股僅供研究，尚未支援採用為條件候選。" : `採用目前 v${p.revision} 至 AGENT_SPACE；不代表可下單。`}</span></div>
+    {p.market !== "US" && !p.mid_swing && <p className={styles.muted}>候選僅以 TP1 作整筆停利；TP2 與原分段比例保留在來源備註，不啟用原生分段停利。未能映射的條件由 Backend 回報阻擋。</p>}
     {p.strategy.mode === "confirmed" && <p className={styles.muted}>Confirmed 研究監控沿用完成日線 F01 確認；現有條件候選尚不能映射此確認語意，採用時會保留 Backend 回報的限制。</p>}
     {promotionError && <p role="alert" className={styles.error}>{promotionError}</p>}
     {promotion?.revision_id === p.revision_id && <div role="status">

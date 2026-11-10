@@ -3,18 +3,25 @@
 import io
 import json
 import os
+from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from threading import Thread
+from threading import Event, Thread
+import time
+from types import SimpleNamespace as NS
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from execution_runtime.application import ExecutionApplication
 from execution_runtime import service, control
 from execution_runtime.runtime import ExecutionRuntime
+from execution_runtime.launch import read_receipt, wait_startup
+from execution.contracts import ExecutionRejected
+from .test_connection_lifecycle import Factory, eventually
 from .fake_sdk import ACCOUNT, DAY, NOW, FakeSession
 from .test_strategy import activate, source, idle
 
@@ -23,6 +30,190 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class ServiceTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "Windows pipe acceptance")
+    def test_busy_pipe_reads_wait_and_stop_remains_responsive(self):
+        with self.managed_pipe([NOW]) as fixture:
+            eventually(lambda: fixture.runtime.connection_status()["ready"])
+            entered, release = Event(), Event()
+            results = []
+            def heartbeat():
+                with fixture.runtime.operation("heartbeat"):
+                    entered.set()
+                    release.wait(5)
+            busy = Thread(target=heartbeat)
+            busy.start()
+            self.assertTrue(entered.wait(1))
+            readers = [Thread(target=lambda: results.append(control.request_control({"operation": "query"})))
+                       for _ in range(2)]
+            try:
+                for reader in readers:
+                    reader.start()
+                eventually(lambda: fixture.runtime.connection_status()["foreground_admission"]["pending"] == 2)
+                started = time.monotonic()
+                view = control.request_control({"operation": "status"})
+                self.assertTrue(view["ok"])
+                self.assertEqual(view["result"]["connection"]["foreground_admission"]["pending"], 2)
+                self.assertTrue(control.request_control({"operation": "stop"})["ok"])
+                self.assertLess(time.monotonic() - started, 1)
+                for reader in readers:
+                    reader.join(1)
+                    self.assertFalse(reader.is_alive())
+                self.assertEqual([r.get("code") for r in results], ["EXECUTOR_OFFLINE"] * 2)
+            finally:
+                release.set()
+                busy.join(2)
+                for reader in readers:
+                    reader.join(2)
+                fixture.thread.join(3)
+            self.assertEqual(fixture.factory.broker.attempts, [])
+
+    @unittest.skipUnless(os.name == "nt", "Windows pipe acceptance")
+    def test_explicit_cold_recovery_through_same_pipe_owner(self):
+        now = [datetime.fromisoformat("2026-11-14T12:00:00+08:00")]
+        with self.managed_pipe(now) as fixture:
+            eventually(lambda: bool(fixture.records))
+            result = control.request_control({"operation": "reconnect"})
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(result["result"]["status"], "RECOVERY_REQUESTED")
+            eventually(lambda: fixture.runtime.connection_status()["ready"])
+            self.assertTrue(control.request_control({"operation": "query"})["ok"])
+            self.assertEqual(fixture.factory.attempts, 1)
+            self.assertEqual(fixture.factory.broker.attempts, [])
+            self.assertEqual(fixture.factory.broker.cancels, [])
+
+    @contextmanager
+    def managed_pipe(self, now, startup_hook=None):
+        with TemporaryDirectory(dir=Path(__file__).parent) as directory:
+            path = Path(directory)
+            factory = Factory()
+            runtime = ExecutionRuntime(path / "journal.sqlite", account_id=None, trade_date=DAY,
+                session_factory=factory, clock=lambda: now[0], strategy_effects=False)
+            address = r"\\.\pipe\omi-waiting-fixture-" + uuid4().hex
+            identity, records, errors = uuid4().hex, [], []
+            def startup(value):
+                service.record_startup(path, identity, value)
+                records.append(value)
+                if startup_hook is not None:
+                    startup_hook(value)
+            def serve():
+                try:
+                    service.serve_runtime(runtime, ExecutionApplication(runtime), True, path, startup=startup)
+                except BaseException as exc:
+                    errors.append(exc)
+            with patch.object(service, "ADDRESS", address), patch.object(control, "ADDRESS", address):
+                runtime.start_managed(retry_base=0.03, retry_cap=0.1)
+                thread = Thread(target=serve, daemon=True)
+                thread.start()
+                try:
+                    yield NS(runtime=runtime, factory=factory, path=path, identity=identity,
+                             records=records, errors=errors, thread=thread)
+                finally:
+                    if thread.is_alive():
+                        control.request_control({"operation": "stop"})
+                        thread.join(5)
+                    runtime.close()
+                    self.assertFalse(thread.is_alive())
+                    self.assertEqual(errors, [])
+
+    @unittest.skipUnless(os.name == "nt", "Windows pipe acceptance")
+    def test_weekend_cold_start_receipt_waits_then_tracks_online_and_blocked(self):
+        now = [datetime.fromisoformat("2026-11-14T12:00:00+08:00")]
+        with self.managed_pipe(now) as fixture:
+            target = fixture.path / ("startup-" + fixture.identity + ".json")
+            eventually(lambda: any(r["status"] == "WAITING_WINDOW" for r in fixture.records))
+            process = NS(poll=Mock(side_effect=AssertionError("must return without waiting")))
+            started = time.monotonic()
+            value = wait_startup(process, fixture.path, fixture.identity, timeout=30)
+            self.assertLess(time.monotonic() - started, 2)
+            self.assertEqual(value["status"], "WAITING_WINDOW")
+            self.assertEqual(value["code"], "WAITING_FOR_TRADING_WINDOW")
+            self.assertTrue(value["service_ready"])
+            self.assertFalse(value["broker_ready"])
+            self.assertFalse(value["connection"]["ready"])
+            count = len(fixture.records)
+            time.sleep(0.25)
+            self.assertEqual(len(fixture.records), count)  # no per-poll receipt writes
+            self.assertEqual(fixture.factory.attempts, 0)
+            self.assertFalse(fixture.runtime.path.exists())
+            status = control.request_control({"operation": "status"})["result"]
+            self.assertEqual(status["broker_session"], "DISCONNECTED")
+            competitor = ExecutionRuntime(fixture.runtime.path, account_id=ACCOUNT, trade_date=DAY,
+                session_factory=fixture.factory, strategy_effects=False)
+            with self.assertRaisesRegex(RuntimeError, "EXECUTION_OWNER_ALREADY_ACTIVE"):
+                competitor.start_managed()
+            now[0] = datetime.fromisoformat("2026-11-16T08:25:00+08:00")
+            eventually(lambda: any(r["status"] == "READY" for r in fixture.records))
+            value = read_receipt(target)
+            self.assertTrue(value["broker_ready"])
+            self.assertTrue(value["connection"]["ready"])
+            self.assertEqual(fixture.factory.attempts, 1)
+            self.assertEqual(value["connection"]["us"]["live_execution"], "NOT_BOUND")
+            fixture.factory.errors = [ExecutionRejected("KGI_LOGIN_RESPONSE_UNKNOWN")]
+            fixture.factory.sessions[-1].disconnect_callback()
+            eventually(lambda: any(r["status"] == "BLOCKED" for r in fixture.records))
+            value = read_receipt(target)
+            self.assertEqual(value["status"], "BLOCKED")
+            self.assertEqual(value["code"], "KGI_LOGIN_RESPONSE_UNKNOWN")
+            self.assertTrue(value["service_ready"])
+            self.assertFalse(value["broker_ready"])
+            self.assertEqual(fixture.factory.attempts, 2)
+            self.assertTrue(control.request_control({"operation": "stop"})["ok"])
+            fixture.thread.join(5)
+            self.assertEqual(read_receipt(target)["status"], "STOPPING")
+            self.assertEqual(fixture.factory.broker.attempts, [])
+            self.assertEqual(fixture.factory.broker.cancels, [])
+
+    @unittest.skipUnless(os.name == "nt", "Windows pipe acceptance")
+    def test_waiting_startup_unknown_login_stays_blocked_in_later_window(self):
+        now = [datetime.fromisoformat("2026-11-14T12:00:00+08:00")]
+        with self.managed_pipe(now) as fixture:
+            eventually(lambda: any(r["status"] == "WAITING_WINDOW" for r in fixture.records))
+            fixture.factory.errors = [ExecutionRejected("KGI_LOGIN_RESPONSE_UNKNOWN")]
+            now[0] = datetime.fromisoformat("2026-11-16T08:25:00+08:00")
+            eventually(lambda: any(r["status"] == "BLOCKED" for r in fixture.records))
+            now[0] = datetime.fromisoformat("2026-11-16T22:20:00+08:00")
+            eventually(lambda: (fixture.runtime.connection_status()["blocked_reassessment"] or {}).get("outcome")
+                       == "STILL_BLOCKED")
+            target = fixture.path / ("startup-" + fixture.identity + ".json")
+            eventually(lambda: read_receipt(target).get("connection", {}).get("schedule", {}).get("active_windows")
+                       == ["US:2026-11-16"])
+            value = read_receipt(target)
+            self.assertEqual(value["status"], "BLOCKED")
+            self.assertEqual(value["code"], "KGI_LOGIN_RESPONSE_UNKNOWN")
+            self.assertFalse(value["broker_ready"])
+            self.assertEqual(fixture.factory.attempts, 1)
+            self.assertFalse(any(r["status"] == "READY" for r in fixture.records))
+            self.assertEqual(fixture.factory.broker.attempts, [])
+
+    @unittest.skipUnless(os.name == "nt", "Windows pipe acceptance")
+    def test_stop_wins_pending_waiting_publication_and_next_window_never_logs_in(self):
+        entered, release = Event(), Event()
+        now = [datetime.fromisoformat("2026-11-10T14:00:00+08:00")]
+        def hold_waiting(value):
+            if value["status"] == "WAITING_WINDOW":
+                entered.set()
+                self.assertTrue(release.wait(5))
+        with self.managed_pipe(now, hold_waiting) as fixture:
+            results = []
+            stopper = Thread(target=lambda: results.append(control.request_control({"operation": "stop"})))
+            try:
+                self.assertTrue(entered.wait(2))
+                stopper.start()
+                eventually(lambda: fixture.runtime.connection_status()["desired"] == "OFFLINE")
+                now[0] = datetime.fromisoformat("2026-11-10T22:20:00+08:00")
+            finally:
+                release.set()
+                if stopper.ident is not None:
+                    stopper.join(5)
+            fixture.thread.join(5)
+            self.assertFalse(stopper.is_alive())
+            self.assertTrue(results[0]["ok"])
+            self.assertEqual(fixture.records[-1]["status"], "STOPPING")
+            self.assertEqual(fixture.records[-1]["desired"], "OFFLINE")
+            self.assertEqual(fixture.runtime.connection_status()["actual"], "OFFLINE")
+            self.assertEqual(fixture.factory.attempts, 0)
+            self.assertEqual(fixture.factory.broker.attempts, [])
+
     def test_process_lifetime_suppression_includes_native_fd_and_atexit(self):
         code = "\n".join((
             "import atexit, os, sys",

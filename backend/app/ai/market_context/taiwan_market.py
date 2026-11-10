@@ -616,6 +616,7 @@ def _market_breadth_from_index_summary(
 
     indices = summary.get("indices") if isinstance(summary, dict) else None
     breadth_by_market: dict[str, dict[str, Any]] = {}
+    pending_markets: list[str] = []
     completed_auctions: list[dict[str, Any]] = []
     for index_id, market in (("TAIEX", "TWSE"), ("TPEX", "TPEX")):
         index_item = next(
@@ -631,6 +632,27 @@ def _market_breadth_from_index_summary(
             (raw_breadth.get("latest_completed_auctions", []) if isinstance(raw_breadth, dict) else [])) if isinstance(index_item, dict) else []
         completed_auctions.extend({**_json_event_value(item), "market": market}
             for item in historical if isinstance(item, dict))
+        lanes = index_item.get("breadth_lanes") if isinstance(index_item, dict) else None
+        if isinstance(lanes, dict) and lanes.get("status") == "pending":
+            # Project the owner's selected lane, including absent official counts.
+            # Registered intraday coverage is diagnostic, not an official substitute.
+            official = lanes.get("official_daily") or {}
+            breadth_by_market[market] = {
+                **_json_event_value(official),
+                "market": market, "index_id": index_id, "status": "pending",
+                "trade_date": _json_event_value(lanes.get("trade_date")),
+                "selected_lane": lanes.get("selected_lane"),
+                "reason": lanes.get("reason"),
+                "release_status": "pending_release",
+                "facts_usable": False, "decision_usable": False,
+                "breadth_lanes": _json_event_value(lanes),
+            }
+            for key in ("advance_count", "decline_count", "unchanged_count", "total_count",
+                        "universe_count", "coverage_count", "coverage_ratio", "unknown_count",
+                        "limit_up_count", "limit_down_count", "trade_value"):
+                breadth_by_market[market][key] = None
+            pending_markets.append(market)
+            continue
         if not isinstance(raw_breadth, dict) or not raw_breadth.get("total_count"):
             continue
 
@@ -771,6 +793,45 @@ def _market_breadth_from_index_summary(
     missing_markets = [
         market for market in ("TWSE", "TPEX") if market not in breadth_by_market
     ]
+    if pending_markets:
+        # A sum over only released venues would misstate combined market totals.
+        # Keep available venue facts in markets; aggregate quantities stay unknown.
+        trade_dates = {str(item["trade_date"]) for item in breadth_by_market.values()
+                       if item.get("trade_date")}
+        limitations = list(dict.fromkeys(
+            str(reason)
+            for item in breadth_by_market.values()
+            for reason in [item.get("reason"), *(item.get("limitations") or [])]
+            if reason
+        ))
+        breadth = {
+            "market": "TW", "source": "app.market.indices.summary",
+            "status": "pending" if len(pending_markets) == 2 else "partial",
+            "release_status": "pending_release",
+            "coverage_status": "partial",
+            "facts_usable": False, "decision_usable": False,
+            "current_for_requested_session": False,
+            "trade_date": next(iter(trade_dates)) if len(trade_dates) == 1 else None,
+            "markets": breadth_by_market,
+            "included_markets": sorted(breadth_by_market),
+            "missing_markets": missing_markets,
+            "pending_markets": pending_markets,
+            "market_completion_ratio": (len(breadth_by_market) - len(pending_markets)) / 2,
+            "latest_completed_auctions": completed_auctions,
+            "limitations": limitations,
+            "trade_value_available": False, "trade_value_complete": False,
+            "reconciliation_status": "pending",
+        }
+        for key in (
+            "advance_count", "decline_count", "unchanged_count", "total_count",
+            "universe_count", "coverage_count", "coverage_ratio", "classified_count",
+            "unknown_count", "received_unclassified_count", "not_received_count",
+            "missing_count", "partition_total", "positive_ratio", "advance_decline_ratio",
+            "limit_up_count", "limit_down_count", "trade_value",
+        ):
+            breadth[key] = None
+        _append_source_ref_once(source_refs, {"type": "derived", "name": "app.market.indices.summary"})
+        return breadth
     component_statuses = {
         str(item.get("status") or "ready") for item in breadth_by_market.values()
     }

@@ -97,7 +97,20 @@ Same-session last-trade cache 必須有原始 event／receipt lineage 與 confir
 
 MIS breadth acquisition 在既有 cache 保存下一輪 scan cursor；批次失敗後從未完成區段開始，仍維持單輪 deadline、每 venue IO slot 與 backoff。Receipt 的 `scan_start_code`／`scan_next_code` 記錄實際掃描範圍，每輪 coverage 只計該輪收到的 rows，不合併舊輪來宣稱完整。Scheduler 的 breadth derived market-minute／stock-state 更新共用一次 commit；較早 canonical receipt transaction 與獨立 index job 的提交責任不變。
 
+Breadth command 的 acquisition plan 保持原 requested_at；完成後由 aware、單調的
+completion clock 推進 `resolution_at`，供 canonical reread 與 outward freshness
+projection 使用。Derived minute／stock state 以完成時間檢查資格，event／receipt
+時間保持來源值。Cache-only／歷史讀取不推進截止：repository 在 candidate bound 與
+provider 去重前排除晚於 requested_at 的 event、receipt、snapshot fetch 及 raw fetch。
+MIS parse failure 的內部 batch receipt 可保留原因碼、HTTP status、content type、
+response byte count 與 digest；不保存 response body，不增加重試或 provider budget。
+
 Stock-state 的 `event_time`／`snapshot_as_of` 保持 provider event 語意；receipt time 從 component lineage 獨立投影。Group／sector 可保留近期 receipt 內較舊成交的當日方向事實；`breadth_usable` 不豁免 decision、execution 或短期 rolling metric 的 recency gate。
+
+盤前 indicative ranking 沿用 market owner 的有限 observation age policy；試撮資格
+不因 latency 必然失效，也不因此取得 decision／execution 資格。Price Map 的 receipt
+來自 component lineage，不能將 snapshot event time 當成收件時間；future receipt 或
+event 晚於 receipt 的觀測不得取得即時資格。
 
 ### 1. Market Session
 

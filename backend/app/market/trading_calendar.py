@@ -340,3 +340,18 @@ __all__ = [
     "taiwan_session_is_auction",
     "taiwan_today",
 ]
+
+
+def taiwan_order_acceptance_window(trade_date: date, lot: str):
+    """Official intraday ROD windows; calendar/price eligibility stays separate.
+
+    TWSE 1150016624 / TPEx 11500704631, effective 2026-12-07.
+    No after-hours odd-lot carryover is implied.
+    """
+    if lot not in {"Common", "Odd"}:
+        raise ValueError("UNSUPPORTED_LOT")
+    synchronized = lot == "Common" or trade_date >= date(2026, 12, 7)
+    start = TAIWAN_PREOPEN_TIME if synchronized else TAIWAN_SESSION_OPEN_TIME
+    match = TAIWAN_SESSION_OPEN_TIME if synchronized else time(9, 10)
+    return tuple(datetime.combine(trade_date, value, tzinfo=TAIWAN_TZ)
+                 for value in (start, TAIWAN_SESSION_CLOSE_TIME, match))

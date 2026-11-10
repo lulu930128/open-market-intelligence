@@ -9,6 +9,7 @@ from app.db.models import RawFetchResult
 
 
 TAIPEI_TZ = ZoneInfo("Asia/Taipei")
+PARSER_VERSION = "twse_company_profile.v1"
 
 
 def _normalize_key(value: str | None) -> str:

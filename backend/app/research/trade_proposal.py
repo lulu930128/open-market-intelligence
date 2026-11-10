@@ -6,11 +6,17 @@ import json
 from datetime import date, datetime, timezone
 from typing import Annotated, Literal
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
+from pydantic import AfterValidator, AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 from app.research.market_policy import ResearchMarket, market_timezone, session_close
 
 
-ResearchHorizon = Annotated[int, Field(ge=7, le=20, strict=True)]
+def _research_horizon(value: int) -> int:
+    if 20 < value < 40:
+        raise ValueError("Supported outcome horizons are 7..20 or explicit mid_swing 40.")
+    return value
+
+
+ResearchHorizon = Annotated[int, Field(ge=7, le=40, strict=True), AfterValidator(_research_horizon)]
 
 
 class FrozenInput(BaseModel):
@@ -77,6 +83,14 @@ class PaperTarget(FrozenInput):
     fraction: float = Field(gt=0, le=1)
 
 
+class MidSwingWindow(FrozenInput):
+    profile: Literal["mid_swing"] = "mid_swing"
+    holding_sessions: Literal[20, 40]
+    entry_validity_sessions: int = Field(default=5, ge=1, le=20, strict=True)
+    holding_clock: Literal["simulated_fill_inclusive"] = "simulated_fill_inclusive"
+    stop_policy: Literal["structural_buffered_price_touch"] = "structural_buffered_price_touch"
+
+
 class PaperStrategy(FrozenInput):
     version: str = Field(min_length=1)
     direction: Literal[1, -1]
@@ -125,10 +139,11 @@ class ProposalVersion(FrozenInput):
     initial_risk_amount: float = Field(gt=0)
     # Freeze the calendar too: later closure announcements must not silently
     # shift a previously journaled outcome window during historical replay.
-    planned_trade_dates: tuple[date, ...] = Field(min_length=15, max_length=20)
+    planned_trade_dates: tuple[date, ...] = Field(min_length=15, max_length=59)
     calendar_verified: bool
     # Excluding an absent additive field preserves legacy payload/evidence hashes.
     outcome_horizon_sessions: ResearchHorizon | None = Field(default=None, exclude_if=lambda value: value is None)
+    mid_swing: MidSwingWindow | None = Field(default=None, exclude_if=lambda value: value is None)
     # A terminal visibility event retains the original strategy and calendar.
     # Old payloads omit this field so their immutable hashes remain valid.
     deleted_at: AwareDatetime | None = Field(default=None, exclude_if=lambda value: value is None)
@@ -137,6 +152,12 @@ class ProposalVersion(FrozenInput):
 
     @model_validator(mode="after")
     def valid_window(self):
+        if self.mid_swing is None:
+            if len(self.planned_trade_dates) > 20 or self.outcome_horizon_sessions == 40:
+                raise ValueError("Legacy outcomes support at most 20 frozen sessions.")
+        elif (self.market != "TW" or self.outcome_horizon_sessions != self.mid_swing.holding_sessions
+              or len(self.planned_trade_dates) != self.mid_swing.entry_validity_sessions + self.mid_swing.holding_sessions - 1):
+            raise ValueError("Mid-swing requires its complete entry-plus-holding frozen window.")
         if self.deleted_at is not None and (
             self.deleted_at != self.recorded_at or self.revision < 2 or self.supersedes is None
         ):

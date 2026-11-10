@@ -379,6 +379,7 @@ class TechnicalEvidenceTests(unittest.TestCase):
                 series_fingerprint="a" * 64,
                 series_revision="b" * 64,
             ),
+            analysis_basis=None,
         )
         with (
             patch.object(

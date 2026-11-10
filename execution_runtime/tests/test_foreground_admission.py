@@ -1,0 +1,160 @@
+"""Bounded foreground admission against a busy owner, with no vendor IO."""
+from contextlib import contextmanager
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Event, Thread
+import time
+import unittest
+from unittest.mock import patch
+
+from execution.contracts import ExecutionRejected
+from execution_runtime import service
+from execution_runtime.application import ExecutionApplication
+from execution_runtime.runtime import ExecutionRuntime
+from .fake_sdk import ACCOUNT, DAY, NOW, FakeSession
+from .test_connection_lifecycle import eventually
+
+
+class ForegroundAdmissionTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = TemporaryDirectory(dir=Path(__file__).parent)
+        self.addCleanup(self.temp.cleanup)
+        self.sdk = FakeSession()
+        self.runtime = ExecutionRuntime(Path(self.temp.name) / "native.sqlite", account_id=ACCOUNT,
+            trade_date=DAY, session_factory=self.sdk.binding, clock=lambda: NOW, strategy_effects=False)
+        self.runtime.start()
+        self.addCleanup(self.runtime.close)
+        self.app = ExecutionApplication(self.runtime)
+
+    def handle(self, operation):
+        return service.handle(self.runtime, self.app, {"operation": operation}, simulation=True, loaded="fixture")
+
+    def start_request(self, operation="query"):
+        done, values = Event(), []
+        def run():
+            try:
+                values.append(self.handle(operation))
+            except Exception as exc:
+                values.append(exc)
+            finally:
+                done.set()
+        worker = Thread(target=run)
+        worker.start()
+        return worker, done, values
+
+    @contextmanager
+    def heartbeat(self):
+        entered, release = Event(), Event()
+        def hold():
+            with self.runtime.operation("heartbeat"):
+                entered.set()
+                release.wait(5)
+        worker = Thread(target=hold)
+        worker.start()
+        self.assertTrue(entered.wait(1))
+        try:
+            yield release
+        finally:
+            release.set()
+            worker.join(2)
+            self.assertFalse(worker.is_alive())
+
+    def test_read_waits_for_heartbeat_while_status_stays_responsive(self):
+        with self.heartbeat() as release:
+            worker, done, values = self.start_request()
+            try:
+                self.assertFalse(done.wait(0.1), values)
+                start = time.monotonic()
+                status, _ = self.handle("status")
+                self.assertLess(time.monotonic() - start, 0.3)
+                self.assertEqual(status["connection"]["busy"]["operation"], "heartbeat")
+                self.assertEqual(status["connection"]["foreground_admission"]["state"], "WAITABLE")
+            finally:
+                release.set()
+                worker.join(2)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(values[0][0]["status"], "AVAILABLE")
+        self.assertEqual(self.sdk.broker.attempts, [])
+
+    def test_deadline_rejects_before_dispatch_and_never_runs_later(self):
+        with self.heartbeat(), patch("execution_runtime.runtime.FOREGROUND_WAIT_SECONDS", 0.08), \
+                patch.object(self.app, "query") as query:
+            worker, done, values = self.start_request()
+            self.assertTrue(done.wait(1))
+            worker.join(1)
+            self.assertIsInstance(values[0], ExecutionRejected)
+            self.assertEqual(values[0].code, "EXECUTOR_BUSY")
+            query.assert_not_called()
+        time.sleep(0.05)
+        query.assert_not_called()
+        self.assertEqual(self.runtime.connection_status()["foreground_admission"]["pending"], 0)
+
+    def test_stop_cancels_waiter_without_waiting_for_sdk_release(self):
+        with self.heartbeat() as release, patch.object(self.app, "query") as query:
+            worker, done, values = self.start_request()
+            try:
+                eventually(lambda: self.runtime.connection_status()["foreground_admission"]["pending"] == 1)
+                result, stopping = self.handle("stop")
+                self.assertTrue(stopping)
+                self.assertEqual(result["status"], "STOPPING")
+                self.assertTrue(done.wait(0.5))
+                self.assertEqual(values[0].code, "EXECUTOR_OFFLINE")
+                query.assert_not_called()
+            finally:
+                release.set()
+                worker.join(2)
+
+    def test_command_deadline_has_no_late_dispatch_after_lane_is_released(self):
+        with self.heartbeat(), patch("execution_runtime.runtime.FOREGROUND_WAIT_SECONDS", 0.08), \
+                patch.object(service, "_command") as dispatch:
+            worker, done, values = self.start_request("command")
+            self.assertTrue(done.wait(1))
+            worker.join(1)
+            self.assertEqual(values[0].code, "EXECUTOR_BUSY")
+            dispatch.assert_not_called()
+        time.sleep(0.05)
+        dispatch.assert_not_called()
+
+    def test_fifo_waiters_and_background_yield_before_next_sdk_call(self):
+        order, errors = [], []
+        release_first, first_entered = Event(), Event()
+        def foreground(label):
+            try:
+                with self.runtime.foreground_operation(label):
+                    order.append(label)
+                    if label == "first":
+                        first_entered.set()
+                        release_first.wait(3)
+            except Exception as exc:
+                errors.append(exc)
+        workers = []
+        try:
+            with self.runtime.operation("heartbeat"):
+                for label in ("first", "second"):
+                    worker = Thread(target=foreground, args=(label,))
+                    worker.start(); workers.append(worker)
+                    eventually(lambda: self.runtime.connection_status()["foreground_admission"]["pending"] == len(workers))
+                with self.assertRaisesRegex(ExecutionRejected, "EXECUTOR_BUSY"):
+                    with self.runtime.operation("heartbeat", blocking=False, background=True):
+                        self.fail("background must yield to admitted foreground demand")
+            self.assertTrue(first_entered.wait(1))
+            self.assertEqual(order, ["first"])
+        finally:
+            release_first.set()
+            for worker in workers:
+                worker.join(2)
+        self.assertEqual(errors, [])
+        self.assertEqual(order, ["first", "second"])
+        self.assertEqual(self.runtime.connection_status()["foreground_admission"]["pending"], 0)
+
+    def test_recovery_and_offline_never_advertise_waitable_admission(self):
+        with self.heartbeat():
+            self.runtime._actual = "RECOVERING"
+            self.assertEqual(self.runtime.connection_status()["foreground_admission"]["state"], "BLOCKED")
+            self.runtime._actual = "ONLINE"
+            self.runtime.request_offline()
+            self.assertEqual(self.runtime.connection_status()["foreground_admission"]["state"], "BLOCKED")
+
+
+if __name__ == "__main__":
+    unittest.main()

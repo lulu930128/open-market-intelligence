@@ -1,5 +1,6 @@
 """Real child exit and same canonical leases, exclusively synthetic fixtures."""
 import json
+import io
 import os
 from pathlib import Path
 import subprocess
@@ -12,14 +13,94 @@ from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from execution_runtime.launch import supervise, request_supervisor_stop, read_receipt, optional_receipt
+from execution_runtime import launch
 from execution_runtime.service import record_startup
 from execution_runtime import control
 from .test_connection_lifecycle import eventually
 from execution_runtime.storage import OwnerLease
 
 
+class StartupReceiptTests(unittest.TestCase):
+    def test_waiting_window_is_terminal_without_poll_sleep_or_relaunch(self):
+        with TemporaryDirectory(dir=Path(__file__).parent) as directory:
+            root, identity = Path(directory), uuid4().hex
+            expected = {"status": "WAITING_WINDOW", "service_ready": True, "broker_ready": False,
+                        "code": "WAITING_FOR_TRADING_WINDOW"}
+            record_startup(root, identity, expected)
+            process = Mock()
+            with patch.object(launch.time, "sleep", side_effect=AssertionError("must not wait")):
+                result = launch.wait_startup(process, root, identity, timeout=30)
+            self.assertEqual(result, {**expected, "startup_id": identity})
+            process.poll.assert_not_called()
+            process.kill.assert_not_called()
+            process.terminate.assert_not_called()
+
+    def test_waiting_window_still_requires_this_startup_identity(self):
+        with TemporaryDirectory(dir=Path(__file__).parent) as directory:
+            root, identity = Path(directory), uuid4().hex
+            (root / ("startup-" + identity + ".json")).write_text(json.dumps({
+                "status": "WAITING_WINDOW", "startup_id": uuid4().hex}), encoding="utf-8")
+            self.assertEqual(launch.wait_startup(Mock(), root, identity, timeout=30)["code"],
+                             "STARTUP_RECEIPT_INVALID")
+
+    @unittest.skipUnless(os.name == "nt", "Windows background launcher")
+    def test_background_exit_success_for_waiting_service_preserves_broker_readiness(self):
+        for status, code in (("WAITING_WINDOW", 0), ("READY", 0), ("BLOCKED", 2),
+                             ("STARTING", 2), ("STOPPED", 2)):
+            with self.subTest(status=status), patch.object(launch, "child_environment", return_value={}), \
+                    patch.object(launch.subprocess, "Popen") as spawn, \
+                    patch.object(launch, "wait_startup") as wait, patch("sys.stdout", io.StringIO()) as output:
+                wait.side_effect = lambda process, root, identity: {
+                    "status": status, "startup_id": identity, "service_ready": True,
+                    "broker_ready": status == "READY"}
+                self.assertEqual(launch.main(["--connect", "--background"]), code)
+                result = json.loads(output.getvalue())
+                self.assertEqual(result["status"], status)
+                self.assertEqual(result["broker_ready"], status == "READY")
+                spawn.assert_called_once()
+                self.assertEqual(result["startup_id"], wait.call_args.args[2])
+                self.assertNotIn("--enable-strategy-effects", spawn.call_args.args[0])
+                spawn.return_value.kill.assert_not_called()
+                spawn.return_value.terminate.assert_not_called()
+
+
 @unittest.skipUnless(os.name == "nt", "Windows process/pipe")
 class SupervisionTests(unittest.TestCase):
+    def test_same_child_waiting_ready_blocked_receipts_are_forwarded_without_new_owner(self):
+        with TemporaryDirectory(dir=Path(__file__).parent) as directory:
+            root, identity, records = Path(directory), uuid4().hex, []
+            def record(path, startup_id, value):
+                if startup_id == identity:
+                    records.append(value)
+                record_startup(path, startup_id, value)
+            def spawn(command, **kwargs):
+                child_id = command[-1]
+                record_startup(root, child_id, {"status": "WAITING_WINDOW", "pid": 123,
+                    "service_ready": True, "broker_ready": False})
+                class Child:
+                    pid = 123
+                    calls = 0
+                    def poll(self):
+                        self.calls += 1
+                        if self.calls == 1:
+                            record_startup(root, child_id, {"status": "READY", "pid": self.pid,
+                                "service_ready": True, "broker_ready": True})
+                        elif self.calls == 2:
+                            record_startup(root, child_id, {"status": "BLOCKED", "pid": self.pid,
+                                "service_ready": True, "broker_ready": False,
+                                "code": "KGI_LOGIN_RESPONSE_UNKNOWN"})
+                        return 2 if self.calls >= 3 else None
+                return Child()
+            called = Mock(side_effect=spawn)
+            with patch.object(launch, "record_startup", side_effect=record):
+                self.assertEqual(supervise([], {}, root, identity, spawn=called), 2)
+            progress = [r for r in records if "broker_ready" in r]
+            self.assertEqual([r["status"] for r in progress[:3]], ["WAITING_WINDOW", "READY", "BLOCKED"])
+            self.assertEqual([r["broker_ready"] for r in progress[:3]], [False, True, False])
+            self.assertTrue(all(r["status"] == "BLOCKED" and not r["broker_ready"] for r in progress[3:]))
+            self.assertTrue(all(r["service_ready"] for r in progress))
+            called.assert_called_once()
+
     def scenario(self, mode):
         with TemporaryDirectory(dir=Path(__file__).parent) as directory:
             root = Path(directory).resolve()

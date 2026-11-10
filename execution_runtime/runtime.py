@@ -9,19 +9,26 @@ import random
 import time
 import json
 from pathlib import Path
-from threading import Event, RLock, Thread
+from threading import Condition, Event, RLock, Thread
 
 from execution.contracts import EventKind, ExecutionRejected
 from execution.order_reducer import OrderFact, OrderProgress, OrderStatus, TERMINAL, reduce_order
 from execution.validation import identifier, instant, require
-from .contracts import BrokerKey, Command, Observation, QueryBatch, ReportDiagnostic, SourceRead, command_from, command_payload, decimal, digest, encoded, observation_from
+from .contracts import BrokerKey, Command, Observation, QueryBatch, ReportDiagnostic, SessionRecoveryRequired, SessionTransportError, SourceRead, command_from, command_payload, decimal, digest, encoded, observation_from
+from .connection_windows import ConnectionWindows
 from .kgi import KgiSessionOwner, UsSessionView, callback_observation, price_observation
 from .us_contracts import UsBrokerKey, UsCommand, UsObservation
 from .storage import Journal, OwnerLease, state_from, state_payload
-from .review import Draft, draft_payload, REVIEW_VERSION, expected, replay, snapshot
+from .review import Draft, draft_payload, REVIEW_VERSION, expected, replay, snapshot, stamp
+from .exit_plan import (VERSION as EXIT_PLAN_VERSION, plan_from as exit_plan_from, replay as replay_exit_plans,
+    validate_market as validate_exit_market, admission as exit_admission, leg_status as exit_leg_status,
+    terminal as exit_terminal, daily_command as exit_daily_command)
 from .candidate import validate_binding
 from .strategy import (CONSENT_POLICY, STRATEGY_VERSION, SourceSnapshot, StrategyRules, price_trigger, trigger_target,
                        exit_command, quantities, replay as replay_strategies, source_payload)
+
+
+FOREGROUND_WAIT_SECONDS = 15.0
 
 
 def serialized(operation):
@@ -42,7 +49,8 @@ class ExecutionRuntime:
     """
 
     def __init__(self, journal_path, *, account_id, trade_date, session_factory,
-                 clock=None, fault=None, strategy_effects=True, native_prices=False, _parent=None, _session=None):
+                 clock=None, fault=None, strategy_effects=True, native_prices=False, _parent=None, _session=None,
+                 connection_windows=None, monotonic=None, exit_plan_effects=False):
         self.path = Path(journal_path).resolve()
         self.account_id, self.trade_date = account_id, trade_date
         self._parent = _parent
@@ -53,9 +61,19 @@ class ExecutionRuntime:
         self._us_events = deque(maxlen=256)
         self._us_event_overflow = False
         self._clock = clock or (lambda: datetime.now(timezone.utc))
+        self._connection_windows = connection_windows or ConnectionWindows()
+        self._monotonic = monotonic or time.monotonic
+        self._blocked_windows = set()
+        self._blocked_reassessment = None
         self._fault = fault or (lambda stage: None)
         self._mutex = RLock()
         self._operation_lock = RLock()
+        self._foreground_condition = Condition()
+        self._foreground_waiters = deque()
+        self._last_foreground_admission = None
+        self._connection_intent_lock = RLock()  # Never held across SDK/Journal IO.
+        self._manual_demand = None
+        self._manual_demand_until = 0.0
         self._busy = None
         self._managed = False
         self._desired = "OFFLINE"
@@ -65,6 +83,7 @@ class ExecutionRuntime:
         self._retry_attempt = 0
         self._retry_at = None
         self._last_connection_error = None
+        self._login_recovery = None
         self._last_broker_read = None
         self.stop_reason = None
         self._lease = OwnerLease(self.path)
@@ -79,6 +98,8 @@ class ExecutionRuntime:
         self._strategy_worker = None
         require(type(strategy_effects) is bool, "INVALID_STRATEGY_EFFECTS")
         self.strategy_effects = strategy_effects
+        require(type(exit_plan_effects) is bool, "INVALID_EXIT_PLAN_EFFECTS")
+        self.exit_plan_effects = exit_plan_effects
         self.native_prices = native_prices
         self._prices = {}
         self._price_error = None
@@ -151,12 +172,18 @@ class ExecutionRuntime:
                     self._append(con, "CALLBACK_UNRESOLVED", None, {"reason": value, "market": "US"})
 
     @contextmanager
-    def operation(self, name, *, blocking=True):
+    def operation(self, name, *, blocking=True, background=False):
         if self._parent is not None:
-            with self._parent.operation("US." + name, blocking=blocking):
+            with self._parent.operation("US." + name, blocking=blocking, background=background):
                 yield
             return
-        require(self._operation_lock.acquire(blocking=blocking), "EXECUTOR_BUSY")
+        if background:
+            require(not blocking, "BACKGROUND_OPERATION_MUST_NOT_BLOCK")
+            with self._foreground_condition:
+                require(not self._foreground_waiters, "EXECUTOR_BUSY")
+                require(self._operation_lock.acquire(blocking=False), "EXECUTOR_BUSY")
+        else:
+            require(self._operation_lock.acquire(blocking=blocking), "EXECUTOR_BUSY")
         outer = self._busy is None
         if outer:
             self._busy = {"operation": name, "started_at": datetime.now(timezone.utc).isoformat()}
@@ -166,6 +193,54 @@ class ExecutionRuntime:
             if outer:
                 self._busy = None
             self._operation_lock.release()
+
+    @contextmanager
+    def foreground_operation(self, name):
+        """One bounded admission, never a replay of a dispatched SDK operation."""
+        if self._parent is not None:
+            with self._parent.foreground_operation("US." + name):
+                yield
+            return
+        token, acquired = object(), False
+        started = time.monotonic()
+        deadline = started + FOREGROUND_WAIT_SECONDS
+        with self._foreground_condition:
+            require(len(self._foreground_waiters) < 4, "EXECUTOR_BUSY")
+            self._foreground_waiters.append(token)
+        outcome = "EXECUTOR_BUSY"
+        try:
+            while not acquired:
+                with self._foreground_condition:
+                    if self._desired != "ONLINE" or self._lifecycle_stop.is_set():
+                        outcome = "EXECUTOR_OFFLINE"
+                        raise ExecutionRejected(outcome)
+                    remaining = deadline - time.monotonic()
+                    require(remaining > 0, "EXECUTOR_BUSY")
+                    if self._foreground_waiters[0] is token:
+                        acquired = self._operation_lock.acquire(blocking=False)
+                    if acquired:
+                        self._foreground_waiters.popleft()
+                        outcome = "ADMITTED"
+                        break
+                    self._foreground_condition.wait(min(0.05, remaining))
+            with self._foreground_condition:
+                self._last_foreground_admission = {"outcome": outcome,
+                    "wait_seconds": round(time.monotonic() - started, 3)}
+            with self.operation(name):
+                # Stop may race the last lock acquisition. Never dispatch a queued
+                # request after OFFLINE; an in-flight SDK call remains non-abortable.
+                require(self._desired == "ONLINE" and not self._lifecycle_stop.is_set(), "EXECUTOR_OFFLINE")
+                yield
+        finally:
+            with self._foreground_condition:
+                if token in self._foreground_waiters:
+                    self._foreground_waiters.remove(token)
+                if acquired:
+                    self._operation_lock.release()
+                else:
+                    self._last_foreground_admission = {"outcome": outcome,
+                        "wait_seconds": round(time.monotonic() - started, 3)}
+                self._foreground_condition.notify_all()
 
     def connection_status(self):
         """Memory projection only: no SDK lock, IO, login, Journal or health probe."""
@@ -185,6 +260,22 @@ class ExecutionRuntime:
                     self.session.connected and self.session.date_matches() and self._busy is None,
                 "busy": self._busy, "retry_attempt": self._retry_attempt, "retry_at": self._retry_at,
                 "last_error": self._last_connection_error, "last_broker_read": read}
+        result["schedule"] = self._connection_windows.evaluate(self._now())
+        owner = self._parent or self
+        with owner._foreground_condition:
+            pending = len(owner._foreground_waiters)
+            waitable = (result["desired"] == "ONLINE" and result["actual"] == "ONLINE"
+                and self.session.connected and result["date_ready"] and
+                owner._busy is not None and owner._busy["operation"] == "heartbeat" and pending < 4)
+            result["foreground_admission"] = {"contract": "omi.execution.admission.v1",
+                "state": "READY" if result["ready"] and pending < 4 else "WAITABLE" if waitable else "BLOCKED",
+                "wait_timeout_seconds": FOREGROUND_WAIT_SECONDS, "pending": pending,
+                "last_admission": dict(owner._last_foreground_admission) if owner._last_foreground_admission else None}
+        with owner._connection_intent_lock:
+            result["manual_demand"] = {**(owner._manual_demand or {}),
+                "active": owner._manual_connection_required(), "duration_seconds": 900}
+        result["blocked_reassessment"] = self._blocked_reassessment
+        result["login_recovery"] = dict(self._login_recovery) if self._login_recovery is not None else None
         if self._parent is None:
             result["us"] = self.session.us_status()
             if self.session.bound and self.session._binding.us is not None and not self.session.date_matches():
@@ -196,14 +287,38 @@ class ExecutionRuntime:
 
     def request_offline(self, *, reason=None):
         # Intent changes immediately even while a vendor call cannot be stopped.
-        self._desired = "OFFLINE"
+        with self._connection_intent_lock:
+            self._desired = "OFFLINE"
+            self._manual_demand_until = 0.0
+            self._lifecycle_stop.set()
         if reason is not None:
             self.stop_reason = reason
-        self._lifecycle_stop.set()
         self._strategy_stop.set()
         self._strategy_wake.set()
         if self._actual != "OFFLINE":
             self._actual = "STOPPING"
+
+    def _manual_connection_required(self):
+        return (self._desired == "ONLINE" and not self._lifecycle_stop.is_set()
+                and self._monotonic() < self._manual_demand_until)
+
+    def request_reconnect(self):
+        """Bounded demand only; the existing worker retains all login authority.
+
+        Repeat requests coalesce for 15 minutes, without resetting retry time or
+        unknown-login budgets. A healthy session is not deliberately torn down.
+        """
+        require(self._parent is None and self._managed, "MANAGED_CONNECTION_REQUIRED")
+        with self._connection_intent_lock:
+            require(self._desired == "ONLINE" and not self._lifecycle_stop.is_set(), "EXECUTOR_OFFLINE")
+            require(self._lifecycle_worker is not None and self._lifecycle_worker.is_alive(), "EXECUTOR_NOT_READY")
+            require(self._actual != "BLOCKED", "EXECUTOR_NOT_READY")
+            if not self._manual_connection_required():
+                now = self._now()
+                self._manual_demand = {"reason": "OPERATOR_RECOVERY", "requested_at": now.isoformat(),
+                    "expires_at": (now + timedelta(seconds=900)).isoformat()}
+                self._manual_demand_until = self._monotonic() + 900
+        return {"status": "RECOVERY_REQUESTED", "resend": False, "connection": self.connection_status()}
 
     @serialized
     def probe_us(self, symbol):
@@ -369,7 +484,7 @@ class ExecutionRuntime:
         return self.desk_order(market, execution_id)
 
     def start_managed(self, *, retry_base=5.0, retry_cap=300.0, heartbeat=60.0):
-        """One TW lifecycle worker. Native composition holds its process lease.
+        """One shared lifecycle worker. Native composition holds its process lease.
 
         Account discovery may precede Journal opening, as in native prepare();
         no command is admitted until replay has verified the existing Journal.
@@ -389,15 +504,59 @@ class ExecutionRuntime:
     def _connection_loop(self, retry_base, retry_cap, heartbeat):
         due, healthy_since = 0.0, None
         while not self._lifecycle_stop.is_set():
-            now = time.monotonic()
+            now = self._monotonic()
+            demand = self._connection_windows.evaluate(self._now())
+            windows = set(demand["active_windows"])
+            if not demand["required_online"] and not self._manual_connection_required():
+                # No scheduled/manual demand: keep healthy sessions, no login/probe.
+                self._retry_at = None
+                if not self.session.connected and self._actual != "BLOCKED":
+                    self._actual = "WAITING_WINDOW"
+                self._lifecycle_stop.wait(0.1)
+                continue
             recovering = self.session.needs_reconnect()
-            if self._actual == "BLOCKED" or now < due:
+            if self._actual == "ONLINE" and recovering:
+                self._actual = "RECOVERING"
+                due = now + retry_base
+            if self._actual == "BLOCKED":
+                if windows - self._blocked_windows:
+                    try:
+                        with self.operation("reassess_connection", blocking=False, background=True):
+                            if self._lifecycle_stop.is_set():
+                                break
+                            allowed = (not (self._login_recovery is not None and self._login_recovery["state"] == "BLOCKED")
+                                       and self.session.reassess_blocked(self._last_connection_error))
+                            self._blocked_windows.update(windows)
+                            self._blocked_reassessment = {"windows": sorted(windows),
+                                "outcome": "RETRY_ALLOWED" if allowed else "STILL_BLOCKED",
+                                "reason": self._last_connection_error}
+                            if allowed:
+                                self._actual, due = "RECOVERING", now
+                                recovering = self.session.needs_reconnect()
+                    except ExecutionRejected as exc:
+                        if exc.code != "EXECUTOR_BUSY":
+                            self._blocked_windows.update(windows)
+                            self._last_connection_error = exc.code
+                            self._blocked_reassessment = {"windows": sorted(windows),
+                                "outcome": "STILL_BLOCKED", "reason": exc.code}
+                    except Exception:
+                        self._blocked_windows.update(windows)
+                        self._last_connection_error = "KGI_SESSION_CLOSE_UNVERIFIED" if self.session.close_unverified else "CONNECTION_REASSESSMENT_FAILED"
+                        self._blocked_reassessment = {"windows": sorted(windows),
+                            "outcome": "STILL_BLOCKED", "reason": self._last_connection_error}
+                if self._actual == "BLOCKED":
+                    self._lifecycle_stop.wait(0.1)
+                    continue
+            if now < due:
                 self._lifecycle_stop.wait(0.1)
                 continue
             try:
-                with self.operation("recover" if recovering else "heartbeat", blocking=False):
+                with self.operation("recover" if recovering else "heartbeat", blocking=False, background=True):
                     if self._lifecycle_stop.is_set():
                         break
+                    if (not self._connection_windows.evaluate(self._now())["required_online"]
+                            and not self._manual_connection_required()):
+                        continue
                     previous_day = self.trade_date
                     self.session.refresh_market_dates()
                     self.trade_date = self.session.trade_date
@@ -410,6 +569,8 @@ class ExecutionRuntime:
                         if self.session.bound:
                             self.session.close()  # Must finish before a second login.
                         self.session.trade_date = self.session.current_day()
+                        if self._login_recovery is not None and self._login_recovery["state"] == "RETRY_PENDING":
+                            self._login_recovery = {**self._login_recovery, "state": "RETRYING", "retry_attempts": 1}
                         self.session.start()
                         self.account_id, self.trade_date = self.session.account_id, self.session.trade_date
                         if not self._started:
@@ -422,6 +583,8 @@ class ExecutionRuntime:
                                 self._append(con, "RECONNECT", None, {"resend": False})
                         self._watch_strategy_prices()
                     health = self.reconcile()
+                    if self._login_recovery is not None and self._login_recovery["state"] == "RETRYING":
+                        require(health.get("status") in {"AVAILABLE", "PARTIAL"}, "KGI_RECOVERY_READBACK_UNVERIFIED")
                     if health.get("failure_kind") == "TRANSPORT":
                         raise ConnectionError("BROKER_READ_TRANSPORT_FAILED")
                     if self._strategy_worker is None:
@@ -434,36 +597,62 @@ class ExecutionRuntime:
                     if self.session.needs_reconnect():
                         raise ConnectionError("SESSION_RECOVERY_REQUIRED")
                     self._actual = "ONLINE"
+                    if self._login_recovery is not None and self._login_recovery["state"] == "RETRYING":
+                        self._login_recovery = {**self._login_recovery, "state": "RECOVERED", "readback_status": health["status"]}
                     self._retry_at = None
                     self._last_connection_error = None
-                    healthy_since = healthy_since or time.monotonic()
-                    if time.monotonic() - healthy_since >= heartbeat:
+                    healthy_since = self._monotonic() if healthy_since is None else healthy_since
+                    if self._monotonic() - healthy_since >= heartbeat:
                         self._retry_attempt = 0
-                    due = time.monotonic() + heartbeat
+                    due = self._monotonic() + heartbeat
+            except SessionRecoveryRequired as exc:
+                if self._lifecycle_stop.is_set():
+                    break
+                self._last_connection_error = exc.code
+                if self._login_recovery is not None:
+                    self._actual, self._retry_at = "BLOCKED", None
+                    self._blocked_windows = windows
+                    self._login_recovery = {**self._login_recovery, "state": "BLOCKED", "error_code": exc.code}
+                else:
+                    self._login_recovery = {"code": exc.code, "state": "RETRY_PENDING", "retry_attempts": 0,
+                        "retry_limit": 1, "budget_scope": "NATIVE_OWNER_LIFETIME", "initial_cleanup_verified": True}
+                    self._actual = "BACKOFF"
+                    self._retry_attempt += 1
+                    healthy_since = None
+                    due = self._monotonic() + retry_base
+                    self._retry_at = (self._now() + timedelta(seconds=retry_base)).isoformat()
             except ExecutionRejected as exc:
                 if exc.code == "EXECUTOR_BUSY":
                     self._lifecycle_stop.wait(0.1)
                     continue
                 self._actual, self._last_connection_error = "BLOCKED", exc.code
+                self._retry_at = None
+                self._blocked_windows = windows
+                if self._login_recovery is not None:
+                    self._login_recovery = {**self._login_recovery, "state": "BLOCKED", "error_code": exc.code}
             except Exception as exc:
-                self._last_connection_error = "CONNECTION_TRANSPORT_FAILED" if isinstance(exc, (TimeoutError, ConnectionError)) else "CONNECTION_FAILED_UNCLASSIFIED"
-                if self.session.close_unverified or not isinstance(exc, (TimeoutError, ConnectionError)):
+                self._last_connection_error = (exc.code if isinstance(exc, SessionTransportError) else
+                    "CONNECTION_TRANSPORT_FAILED" if isinstance(exc, (TimeoutError, ConnectionError)) else
+                    "CONNECTION_FAILED_UNCLASSIFIED")
+                bounded_recovery = self._login_recovery is not None and self._login_recovery["state"] in {"RETRY_PENDING", "RETRYING"}
+                if bounded_recovery or self.session.close_unverified or not isinstance(exc, (TimeoutError, ConnectionError)):
                     self._actual = "BLOCKED"
+                    self._retry_at = None
+                    self._blocked_windows = windows
+                    if bounded_recovery:
+                        self._login_recovery = {**self._login_recovery, "state": "BLOCKED",
+                                                "error_code": self._last_connection_error}
                 else:
                     self._actual = "BACKOFF"
                     self._retry_attempt += 1
                     healthy_since = None
                     delay = min(retry_cap, retry_base * 2 ** min(self._retry_attempt - 1, 16))
                     delay = min(retry_cap, random.uniform(delay * 0.8, delay * 1.2))
-                    due = time.monotonic() + delay
-                    self._retry_at = (datetime.now(timezone.utc) + timedelta(seconds=delay)).isoformat()
+                    due = self._monotonic() + delay
+                    self._retry_at = (self._now() + timedelta(seconds=delay)).isoformat()
             # Observe disconnect/date rollover promptly, but never retry inside a
             # callback. A minimum delay also bounds repeated disconnect storms.
-            while not self._lifecycle_stop.wait(0.1) and self._actual == "ONLINE" and time.monotonic() < due:
-                if self.session.needs_reconnect():
-                    self._actual = "RECOVERING"
-                    due = time.monotonic() + retry_base
-                    break
+            self._lifecycle_stop.wait(0.1)
         self._actual = "STOPPING"
         try:
             with self.operation("logout"):
@@ -636,6 +825,10 @@ class ExecutionRuntime:
         if self.market == "US":
             self.session.admit(command)
         execution_id = command.execution_id
+        if command.action == "Sell" and command.condition == "CASH":
+            with self._journal.connection(readonly=True) as con:
+                if any(p.state == "ARMED" for p in self._exit_plans(con).values()):
+                    self._refresh_cash_inventory()
         with self._transaction() as con:
             reviews = self._reviews(con)
             strategy = self._strategies(con).get(command.strategy_id)
@@ -679,6 +872,11 @@ class ExecutionRuntime:
         if existing:
             require(len(existing) == 1 and existing[0]["payload"] == encoded(command_payload(command)), "IDEMPOTENCY_CONFLICT")
             return False
+        if command.action == "Sell" and command.condition == "CASH" and (lineage.get("exit_plan_id")
+                or any(p.state == "ARMED" for p in self._exit_plans(con).values())):
+            capacity = self._cash_exit_view(con, command.symbol, exclude_execution_id=execution_id,
+                                           exclude_exit_plan_id=lineage.get("exit_plan_id"))
+            require(capacity["executable_quantity"] >= command.quantity, "EXIT_PLAN_INVENTORY_RESERVED")
         con.execute("INSERT INTO intents VALUES (?,?,?,?,?)", (execution_id, command.account_id,
                     command.request_id, command.intent_id, encoded(command_payload(command))))
         state = OrderProgress(execution_id, command.quantity, OrderStatus.PENDING, self._now())
@@ -692,6 +890,9 @@ class ExecutionRuntime:
         # The caller owns a newly committed claim. Never scan/replay claims here.
         execution_id = command.execution_id
         self._fault("after_claim")
+        if command.action == "Sell" and command.condition == "CASH":
+            with self._journal.connection(readonly=True) as con:
+                cash_guard = cash_guard or any(p.state == "ARMED" for p in self._exit_plans(con).values())
         try:
             if cash_guard:
                 returned = self.session.submit(command, before_send=lambda: self._check_cash_exit(command))
@@ -1077,7 +1278,7 @@ class ExecutionRuntime:
                 "quarantined_rows": len(evidence.get("diagnostics", ())) if evidence else 0,
                 "source": "Account.InventorySum(B)+Account.OrderReport"}
 
-    def _cash_exit_view(self, con, symbol, *, exclude_execution_id=None):
+    def _cash_exit_view(self, con, symbol, *, exclude_execution_id=None, exclude_exit_plan_id=None):
         view = self.cash_inventory_status()
         evidence = self._cash_inventory
         total, upper, reserved, open_sells = None, None, 0, None
@@ -1098,8 +1299,19 @@ class ExecutionRuntime:
             # Strategy reservations remain occupied even after rejected/cancelled
             # outcomes, matching the existing immutable claim contract.
             child = con.execute("SELECT 1 FROM journal WHERE kind='SUBMIT_CLAIMED' AND execution_id=? AND json_extract(payload,'$.strategy_id') IS NOT NULL", (row[0],)).fetchone()
-            if child or order["reconcile_required"] or order["state"] not in {s.value for s in TERMINAL}:
+            prior_terminal = self._exit_plan_for_order(con, row[0]) is not None and self._exit_prior_terminal(con, order)
+            if child or (order["reconcile_required"] and not prior_terminal) or order["state"] not in {s.value for s in TERMINAL}:
                 reservations[key] = max(0, command.quantity - order["filled_shares"])
+        plan_reserved = self._exit_plan_reservations(con, symbol, exclude_exit_plan_id)
+        staged = sum(r.draft.command.quantity for r in self._reviews(con).values()
+            if r.state in {"DRAFT", "PREVIEW", "CONFIRMED"}
+            and r.draft.command.execution_id != exclude_execution_id
+            and (r.draft.command.symbol, r.draft.command.action, r.draft.command.condition) == (symbol, "Sell", "CASH")
+            and not con.execute("SELECT 1 FROM orders WHERE execution_id=?", (r.draft.command.execution_id,)).fetchone()) if self._exit_plans(con) else 0
+        if plan_reserved:
+            reservations["exit-plan-unclaimed"] = plan_reserved
+        if staged:
+            reservations["staged-manual"] = staged
         reserved = sum(reservations.values())
         if evidence and view["reason"] == "SELLABLE_SEMANTICS_UNVERIFIED":
             total = evidence["holdings"].get(symbol)  # absent is unknown, never zero
@@ -1146,7 +1358,16 @@ class ExecutionRuntime:
         # Never resize/replay an immutable claim when the ceiling has changed.
         self._refresh_cash_inventory()
         with self._transaction() as con:
-            view = self._cash_exit_view(con, command.symbol, exclude_execution_id=command.execution_id)
+            plan_id = self._exit_plan_for_order(con, command.execution_id)
+            if plan_id is not None:
+                plan = self._exit_plans(con)[plan_id]
+                if (not self.exit_plan_effects or plan.state != "ARMED" or self._desired != "ONLINE"
+                    or exit_admission(plan.plan, plan.market, self._now(), self.trade_date)[0] != "ARMED"):
+                    return False
+                if not any(p["legal"] and p["limit_price"] == command.price for p in plan.market["legs"]):
+                    return False
+            view = self._cash_exit_view(con, command.symbol, exclude_execution_id=command.execution_id,
+                                        exclude_exit_plan_id=plan_id)
             allowed = view["executable_quantity"] >= command.quantity
             self._append(con, "CASH_EXIT_CAPACITY_CHECKED", command.execution_id,
                          {"trade_date": self.trade_date, "quantity": command.quantity,
@@ -1162,10 +1383,10 @@ class ExecutionRuntime:
             state = state_from(json.loads(row["state"]))
             require(state.cumulative_filled == 0, "NOT_SENT_PROOF_CONFLICT")
             self._save(con, command.execution_id, self._reduce(state, EventKind.REJECTED))
-            strategy = self._strategy(self._strategies(con), command.strategy_id)
+            strategy = self._strategies(con).get(command.strategy_id)
             self._append(con, "SUBMIT_NOT_SENT", command.execution_id,
                 {"reason": reason, "sdk_attempted": False,
-                 "resume_token": [strategy.revision, len(strategy.requests)]})
+                 "resume_token": [strategy.revision, len(strategy.requests)] if strategy else None})
             con.execute("UPDATE orders SET submit_stage='NOT_SENT',reconcile_required=0 WHERE execution_id=?",
                         (command.execution_id,))
 
@@ -1308,7 +1529,7 @@ class ExecutionRuntime:
         In particular, never wait for the SDK lock from a broker callback that
         may itself be awaited by create_order/cancel_order on another thread.
         """
-        while True:
+        while not self._strategy_stop.is_set():
             self._strategy_wake.wait()
             if self._strategy_stop.is_set():
                 return
@@ -1845,6 +2066,7 @@ class ExecutionRuntime:
             con.execute("BEGIN")
             self._verify_reviews(con)
             self._verify_strategies(con)
+            self._verify_exit_plans(con)
             reviews = {r.draft.command.execution_id: r for r in self._reviews(con).values()}
             for row in con.execute("SELECT execution_id,payload FROM journal WHERE kind='CANDIDATE_REVIEW_BOUND'"):
                 require(row["execution_id"] in reviews, "CANDIDATE_REVIEW_MISSING")
@@ -1909,3 +2131,239 @@ class ExecutionRuntime:
                         and decimal(o.price) == decimal(fill["price"]) and o.source_time == fill["source_time"]
                         for o in observations), "JOURNAL_FILL_EVIDENCE_MISMATCH")
         return True
+
+    @staticmethod
+    def _exit_records(con):
+        return [(r["kind"], r["occurred_at"], json.loads(r["payload"])) for r in con.execute(
+            "SELECT kind,occurred_at,payload FROM journal WHERE kind LIKE 'EXIT_PLAN_%' ORDER BY seq")]
+
+    def _exit_plans(self, con):
+        return replay_exit_plans(self._exit_records(con))
+
+    def _exit_plan_append(self, con, kind, plan_id, extra):
+        self._append(con, kind, None, {"version": EXIT_PLAN_VERSION, "plan_id": plan_id, **extra})
+        self._exit_plans(con)
+
+    def _exit_prior_terminal(self, con, order):
+        if order["trade_date"] >= self.trade_date or order["state"] not in {"FILLED", "CANCELLED"}:
+            return False
+        proof = con.execute("SELECT seq,payload FROM journal WHERE kind='CORROBORATED_SNAPSHOT' AND execution_id=? ORDER BY seq DESC LIMIT 1",
+                            (order["execution_id"],)).fetchone()
+        latest = con.execute("SELECT max(seq) FROM journal WHERE kind='ORDER_REDUCED' AND execution_id=?",
+                             (order["execution_id"],)).fetchone()[0]
+        return bool(proof and (latest is None or latest <= proof["seq"])
+            and json.loads(proof["payload"])["filled_shares"] == order["filled_shares"]
+            and json.loads(proof["payload"])["broker_order_id"] == order["broker_order_id"])
+
+    def _exit_order_status(self, con, execution_id):
+        order = self._status(con, execution_id)
+        return {**order, "prior_day_terminal_proven": self._exit_prior_terminal(con, order)}
+
+    def _exit_plan_orders(self, con, projection):
+        return {command_from(c["command"]).execution_id:
+                self._exit_order_status(con, command_from(c["command"]).execution_id) for c in projection.claims}
+
+    def _exit_plan_output(self, con, projection):
+        plan = projection.plan
+        orders = self._exit_plan_orders(con, projection)
+        legs = [exit_leg_status(projection, leg, orders, self.trade_date) for leg in plan.legs]
+        gate, reason = exit_admission(plan, projection.market, self._now(), self.trade_date)
+        for leg in legs:
+            proof = next((p for p in (projection.market or {}).get("legs", []) if p["leg_id"] == leg["leg_id"]), None)
+            leg["price_evidence"] = proof
+            if leg["state"] == "ARMED":
+                leg["state"] = gate if gate != "ARMED" else "WAITING_VALID_PRICE" if not proof or not proof["legal"] else "ARMED"
+        state = projection.state
+        if all(leg["state"] == "FILLED" for leg in legs):
+            state = "COMPLETED"
+        elif state == "ARMED":
+            state = next((s for s in ("UNKNOWN", "RECONCILING", "PARTIALLY_FILLED", "SUBMITTED", "CLAIMED",
+                "ARMED", "WAITING_VALID_PRICE", "WAITING_SESSION") if any(leg["state"] == s for leg in legs)), gate)
+        return {"contract": "omi.exit-plan.v1", "plan": asdict(plan), "digest": plan.digest,
+            "revision": projection.revision, "lifecycle": projection.state, "state": state,
+            "effects_enabled": self.exit_plan_effects, "reason": reason,
+            "consent": "ONE_ARM_FIXED_QUANTITIES_DAILY_ROD", "cost_basis_source": "USER_ASSERTED_NOT_A_FILL",
+            "trade_date": self.trade_date, "session_date_matches": self.session.date_matches(),
+            "legs": legs, "market_evidence": projection.market,
+            "cash_inventory": self._cash_exit_view(con, plan.symbol, exclude_exit_plan_id=plan.plan_id),
+            "fill_history_complete": False, "pause_cancels_orders": False,
+            "control_receipts": [{"action": "arm" if kind == "EXIT_PLAN_ARMED" else "pause", **payload}
+                for kind, payload in list(projection.requests.values())[-16:]]}
+
+    def exit_plan_status(self, plan_id=None):
+        require(self._journal is not None, "RUNTIME_NOT_STARTED")
+        with self._journal.connection(readonly=True) as con:
+            con.execute("BEGIN")
+            plans = self._exit_plans(con)
+            if plan_id is not None:
+                require(plan_id in plans, "EXIT_PLAN_NOT_FOUND")
+                return self._exit_plan_output(con, plans[plan_id])
+            return {"contract": "omi.exit-plans.v1", "effects_enabled": self.exit_plan_effects,
+                    "plans": [self._exit_plan_output(con, p) for p in plans.values()]}
+
+    @serialized
+    def create_exit_plan(self, value):
+        require(self.market == "TW", "EXIT_PLAN_MARKET_UNSUPPORTED")
+        plan = exit_plan_from(value)
+        with self._transaction() as con:
+            prior = self._exit_plans(con).get(plan.plan_id)
+            if prior:
+                require(prior.plan == plan, "EXIT_PLAN_IDEMPOTENCY_CONFLICT")
+            else:
+                require(len(self._exit_plans(con)) < 128, "EXIT_PLAN_CAPACITY")
+                self._exit_plan_append(con, "EXIT_PLAN_CREATED", plan.plan_id, {"plan": asdict(plan)})
+        return self.exit_plan_status(plan.plan_id)
+
+    @serialized
+    def exit_plan_market(self, plan_id, evidence):
+        # Only Backend's fixed cache-only market owner produces this typed IPC
+        # message. Public HTTP/MCP callers cannot supply evidence or flags.
+        with self._transaction() as con:
+            projection = self._exit_plans(con).get(plan_id)
+            require(projection is not None, "EXIT_PLAN_NOT_FOUND")
+            validate_exit_market(projection.plan, evidence)
+            now = self._now()
+            require(evidence["trade_date"] == self.trade_date
+                and stamp(evidence["evaluated_at"]) <= now < stamp(evidence["valid_until"]),
+                "EXIT_MARKET_DATE_OR_TIME_MISMATCH")
+            if projection.market != evidence:
+                require(projection.market is None or stamp(evidence["evaluated_at"]) >
+                        stamp(projection.market["evaluated_at"]), "EXIT_MARKET_REVISION_REVERSED")
+                self._exit_plan_append(con, "EXIT_PLAN_MARKET", plan_id, {"evidence": evidence})
+        return self.exit_plan_status(plan_id)
+
+    @serialized
+    def set_exit_plan_state(self, plan_id, *, arm, request_id, expected_revision, expected_digest):
+        identifier(request_id)
+        require(type(expected_revision) is int and expected_revision > 0, "STALE_EXIT_PLAN_REVISION")
+        require(type(arm) is bool, "INVALID_EXIT_PLAN_ACTION")
+        kind = "EXIT_PLAN_ARMED" if arm else "EXIT_PLAN_PAUSED"
+        extra = {"request_id": request_id, "expected_revision": expected_revision, "digest": expected_digest}
+        # An exact lost-response retry is a readback, including after deployment
+        # has disabled effects. No new daily command is dispatched here.
+        with self._journal.connection(readonly=True) as con:
+            projection = self._exit_plans(con).get(plan_id)
+            require(projection is not None, "EXIT_PLAN_NOT_FOUND")
+            previous = projection.requests.get(request_id)
+            if previous:
+                require(previous == (kind, {"version": EXIT_PLAN_VERSION, "plan_id": plan_id, **extra}),
+                        "EXIT_PLAN_IDEMPOTENCY_CONFLICT")
+                return self._exit_plan_output(con, projection)
+        if arm:
+            require(self.exit_plan_effects, "EXIT_PLAN_EFFECTS_DISABLED")
+            require(self._desired == "ONLINE" and self.session.connected and self.session.date_matches(),
+                    "EXIT_PLAN_SESSION_UNAVAILABLE")
+            self._refresh_cash_inventory()
+        with self._transaction() as con:
+            projection = self._exit_plans(con)[plan_id]
+            require(projection.revision == expected_revision and projection.plan.digest == expected_digest,
+                    "STALE_EXIT_PLAN_REVISION")
+            if arm:
+                require(projection.state != "ARMED", "EXIT_PLAN_ALREADY_ARMED")
+                legs = [exit_leg_status(projection, leg, self._exit_plan_orders(con, projection), self.trade_date)
+                        for leg in projection.plan.legs]
+                require(not any(leg["state"] in {"UNKNOWN", "RECONCILING"} for leg in legs),
+                        "EXIT_PLAN_RECONCILIATION_REQUIRED")
+                outstanding = sum(max(0, row["quantity"] - row["filled_shares"])
+                    for row in self._exit_plan_orders(con, projection).values() if not exit_terminal(row))
+                needed = sum(leg["remaining_shares"] for leg in legs) - outstanding
+                capacity = self._cash_exit_view(con, projection.plan.symbol, exclude_exit_plan_id=plan_id)
+                require(needed > 0 and capacity["executable_quantity"] >= needed, "EXIT_PLAN_INVENTORY_WAIT")
+            self._exit_plan_append(con, kind, plan_id, extra)
+        return self.exit_plan_status(plan_id)
+
+    def _exit_plan_reservations(self, con, symbol, excluded):
+        reserved = 0
+        for pid, projection in self._exit_plans(con).items():
+            if pid == excluded or projection.state != "ARMED" or projection.plan.symbol != symbol:
+                continue
+            orders = self._exit_plan_orders(con, projection)
+            filled = sum(row["filled_shares"] for row in orders.values())
+            occupied = sum(row["quantity"] - row["filled_shares"] for row in orders.values() if not exit_terminal(row))
+            # Existing order reservations already cover occupied quantities.
+            reserved += max(0, projection.plan.quantity - filled - occupied)
+        return reserved
+
+    def _exit_plan_for_order(self, con, execution_id):
+        row = con.execute("SELECT payload FROM journal WHERE kind='SUBMIT_CLAIMED' AND execution_id=?",
+                          (execution_id,)).fetchone()
+        return json.loads(row[0]).get("exit_plan_id") if row else None
+
+    @serialized
+    def coordinate_exit_plans(self):
+        if not self.exit_plan_effects or self.market != "TW" or self._desired != "ONLINE":
+            return {"status": "DISABLED", "submitted": 0}
+        if not self.session.connected or not self.session.date_matches():
+            return {"status": "WAITING_SESSION", "submitted": 0}
+        with self._journal.connection(readonly=True) as con:
+            active = [p for p in self._exit_plans(con).values() if p.state == "ARMED"]
+        if not active:
+            return {"status": "IDLE", "submitted": 0}
+        # Bounded broker evidence read under the existing operation/session lane.
+        # Reading cannot turn a prior claim into permission to re-send it.
+        if any(p.claims for p in active):
+            if self.query()["status"] != "AVAILABLE":
+                return {"status": "RECONCILING", "submitted": 0}
+        self._refresh_cash_inventory()
+        commands = []
+        with self._transaction() as con:
+            for pid, projection in self._exit_plans(con).items():
+                if projection.state != "ARMED" or exit_admission(projection.plan, projection.market,
+                        self._now(), self.trade_date)[0] != "ARMED":
+                    continue
+                for leg in projection.plan.legs:
+                    state = exit_leg_status(projection, leg, self._exit_plan_orders(con, projection), self.trade_date)
+                    proof = next(p for p in projection.market["legs"] if p["leg_id"] == leg.leg_id)
+                    if not state["claimable"] or not proof["legal"]:
+                        continue
+                    quantity = state["remaining_shares"]
+                    capacity = self._cash_exit_view(con, projection.plan.symbol, exclude_exit_plan_id=pid)
+                    if capacity["executable_quantity"] < quantity:
+                        continue  # Never resize or merge a fixed-share leg.
+                    command = exit_daily_command(projection.plan, leg, quantity, self.account_id, self.trade_date)
+                    require(self._claim_command(con, command, {"exit_plan_id": pid}), "EXIT_PLAN_CLAIM_CONFLICT")
+                    self._exit_plan_append(con, "EXIT_PLAN_CLAIMED", pid, {"revision": projection.revision,
+                        "leg_id": leg.leg_id, "command": command_payload(command),
+                        "market_digest": digest(projection.market)})
+                    commands.append(command)
+            self._fault("before_exit_plan_claim_commit")
+        for command in commands:
+            self._dispatch_claimed(command, cash_guard=True)
+        return {"status": "EVALUATED", "submitted": len(commands)}
+
+    def _verify_exit_plans(self, con):
+        projections = self._exit_plans(con)
+        claimed = {}
+        for row in con.execute("SELECT seq,payload FROM journal WHERE kind='EXIT_PLAN_CLAIMED' ORDER BY seq"):
+            payload = json.loads(row["payload"])
+            command = command_from(payload["command"])
+            eid = command.execution_id
+            engine = con.execute("SELECT seq,payload FROM journal WHERE kind='SUBMIT_CLAIMED' AND execution_id=?", (eid,)).fetchone()
+            require(engine is not None and engine["seq"] < row["seq"]
+                and json.loads(engine["payload"]).get("exit_plan_id") == payload["plan_id"]
+                and self._command(con, eid) == command, "EXIT_PLAN_ENGINE_CLAIM_MISMATCH")
+            # Validate residual using broker facts that existed BEFORE this claim.
+            prior_filled = 0
+            for old_id, old in claimed.items():
+                if (old["plan_id"], old["leg_id"]) != (payload["plan_id"], payload["leg_id"]):
+                    continue
+                reduced = con.execute("SELECT payload FROM journal WHERE execution_id=? AND kind='ORDER_REDUCED' AND seq<? ORDER BY seq",
+                                      (old_id, engine["seq"])).fetchall()
+                initial = con.execute("SELECT payload FROM journal WHERE execution_id=? AND kind='SUBMIT_CLAIMED'", (old_id,)).fetchone()
+                state = state_from(json.loads(initial[0])["initial_state"])
+                for record in reduced:
+                    for event in state_from({**json.loads(state_payload(state)), "events": json.loads(record[0])["events"]}).events:
+                        state = reduce_order(state, event, event.occurred_at)[0]
+                not_sent = con.execute("SELECT 1 FROM journal WHERE execution_id=? AND kind='SUBMIT_NOT_SENT' AND seq<?", (old_id, engine["seq"])).fetchone()
+                proof = con.execute("SELECT payload FROM journal WHERE execution_id=? AND kind='CORROBORATED_SNAPSHOT' AND seq<? ORDER BY seq DESC LIMIT 1", (old_id, engine["seq"])).fetchone()
+                require(not_sent or state.state in {OrderStatus.CANCELLED, OrderStatus.FILLED} and proof is not None
+                    and json.loads(proof[0])["filled_shares"] == state.cumulative_filled,
+                    "EXIT_PLAN_PRIOR_TERMINAL_UNPROVEN")
+                prior_filled += state.cumulative_filled
+            leg = next(leg for leg in projections[payload["plan_id"]].plan.legs if leg.leg_id == payload["leg_id"])
+            require(command.quantity == leg.quantity - prior_filled, "EXIT_PLAN_RESIDUAL_MISMATCH")
+            claimed[eid] = payload
+        for row in con.execute("SELECT execution_id,payload FROM journal WHERE kind='SUBMIT_CLAIMED'"):
+            payload = json.loads(row["payload"])
+            if payload.get("exit_plan_id") is not None:
+                require(row["execution_id"] in claimed, "EXIT_PLAN_ENGINE_CLAIM_MISMATCH")

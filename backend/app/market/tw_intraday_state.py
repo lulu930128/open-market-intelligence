@@ -60,6 +60,11 @@ UNSUPPORTED_INTRADAY_METRICS = {
 # tolerance. A much older observation is not a five/fifteen-minute return.
 ROLLING_REFERENCE_MAX_GAP_SECONDS = 90
 INTRADAY_DECISION_MAX_AGE_SECONDS_BY_SESSION = {
+    # Trial prices have the same bounded observation clock as regular quotes.
+    # Their lane still forbids decision/execution use even when ranking is fresh.
+    "preopen": 90,
+    "preopen_pending": 90,
+    "opening_auction": 90,
     "regular": 90,
     "closing_auction": 90,
     "post_close": 600,
@@ -756,6 +761,7 @@ def persist_taiwan_intraday_stock_states(
             and current_price is not None
             and price_as_of is not None
             and session_phase in {"regular", "closing_auction", "post_close"}
+            and observation_time <= received_at <= checked_at
             and component_lineage["lineage_complete"]
             and freshness_status == "current"
             and _freshness_status(observation_time, now=checked_at) == "current"
@@ -1014,7 +1020,7 @@ def read_tw_price_map_observations(
         if state.stock_id in result:
             continue
         actual_time = _aware_taipei(state.price_as_of)
-        received = _aware_taipei(state.snapshot_as_of)
+        received = _state_received_at(state)
         event_time = _aware_taipei(state.event_time)
         indicative = lane == "indicative"
         observed = event_time if indicative else actual_time
@@ -1032,6 +1038,8 @@ def read_tw_price_map_observations(
             reasons.append("OBSERVATION_NOT_CURRENT")
         if received is None or received > generated or _freshness_status(received, now=generated) != "current":
             reasons.append("OBSERVATION_RECEIPT_NOT_CURRENT")
+        if observed is not None and received is not None and observed > received:
+            reasons.append("OBSERVATION_EVENT_AFTER_RECEIPT")
         if not indicative and not state.decision_usable:
             reasons.append("OBSERVATION_NOT_DECISION_USABLE")
         if not indicative and not any(_aware_taipei(sample["time"]) == actual_time and sample["price"] == price for sample in trade_samples):

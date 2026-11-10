@@ -72,21 +72,46 @@ def test_factual_answer_preserves_indicators_zero_and_quality(indicators):
 def test_tw_selected_daily_facts_use_completed_snapshot_and_keep_corporate_limits():
     evidence = {"as_of": "2026-11-05", "price_basis": "raw_unadjusted", "timeframes": {"daily": {
         "completed_bars": 80,
-        "completed": {"close": 120, "ma": {"ma20": 118}, "kd": {"k9": 0, "d9": 12},
+        "completed": {"time": "2026-11-05", "close": 120, "ma": {"ma20": 118}, "kd": {"k9": 0, "d9": 12},
                       "volume": 0, "volume_unit": "shares", "volume_ma": {"volume_ma20": 1234}},
         "current_partial": {"close": 999},
         "corporate_action": {"adjustment_applied": False, "affected_dates": ["2026-10-01"]},
     }}}
     answer = answer_composer.build_selected_technical_consumer_answer(
         target={"id": "2330"}, projected_data={"technical.indicators": evidence},
-        quality={"capabilities": {"technical.indicators": {"facts_usable": True, "decision_usable": True}}},
+        quality={"capabilities": {"technical.indicators": {"facts_usable": True, "decision_usable": True,
+            "temporal": {"latest_date": "2026-11-09"}}}},
         response_preferences=None,
     )
     assert "日線收盤: 120" in answer["text"] and "999" not in answer["text"]
     assert "MA20 118" in answer["text"] and "K9 0" in answer["text"]
     assert "成交量: 0 (shares)" in answer["text"] and "20 日均量: 1,234" in answer["text"]
     assert "價格尚未還原權息" in answer["text"]
+    assert "資料日期: 2026-11-05" in answer["text"] and "資料日期: 2026-11-09" not in answer["text"]
+    assert "未收盤投影" in answer["text"]
     assert answer["action_plan"] == []
+
+
+@pytest.mark.parametrize("output", ["decision_with_evidence", "evidence_only"])
+def test_index_answer_uses_selected_completed_facts_instead_of_empty_stock_score(indicators, output):
+    response = _v2_response()
+    response["target"] = {"type": "tw_index", "id": "TAIEX", "market": "TW"}
+    response["resolution"]["target"] = dict(response["target"])
+    response["analysis"]["human_answer"]["style"] = "layered_summary"
+    response["query_plan"] = {"target_type": "tw_index", "payload_level": "full",
+        "selection": capability_contract.normalize_selection(
+            selection={"include": ["technical.indicators"]}, output=output,
+            realtime_policy="cache_only", payload_level="full", scope_type="tw_index",
+            target_market="TW", question_intent="general")}
+    response["result"]["data"]["compact"]["technical_indicators"] = indicators
+    canonical = decision_envelope.for_requested_contract(response, requested_contract_version="omi.decision.v4")
+    if output == "evidence_only":
+        assert not canonical["answer"]
+    else:
+        assert canonical["answer"]["style"] == "selected_technical_facts"
+        assert "RSI14 58" in canonical["answer"]["text"]
+        assert canonical["answer"]["action_plan"] == []
+    assert canonical["evidence"]["capability_status"]["technical.indicators"]["decision_usable"] is False
 
 
 @pytest.mark.parametrize("style", ["context_status_summary", "existing_research"])

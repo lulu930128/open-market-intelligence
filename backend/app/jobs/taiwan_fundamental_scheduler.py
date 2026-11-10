@@ -16,7 +16,7 @@ from app.market.taiwan_rules import (
     expected_monthly_revenue_period,
     expected_shareholding_distribution_date,
 )
-from app.market.trading_calendar import TAIWAN_TZ
+from app.market.trading_calendar import TAIWAN_TZ, is_taiwan_trading_day
 
 
 logger = logging.getLogger(__name__)
@@ -168,9 +168,18 @@ def enqueue_taiwan_financial_deadline_refresh() -> None:
 
 
 def enqueue_taiwan_fundamental_startup_catchup() -> None:
+    enqueue_taiwan_company_profile_refresh()
     enqueue_taiwan_shareholding_snapshot_refresh()
     enqueue_taiwan_revenue_market_deadline_refresh()
     enqueue_taiwan_financial_deadline_refresh()
+
+
+def enqueue_taiwan_company_profile_refresh() -> None:
+    now = datetime.now(TAIWAN_TZ)
+    if not is_taiwan_trading_day(now.date()) or (now.hour, now.minute) < (8, 5):
+        return
+    _enqueue_snapshot(category="company_profile", dataset="stock_profile",
+        expected_key=now.date().isoformat(), scope="market", schedule="tw_company_profile_daily")
 
 
 def _bounded_hour_expression(start_hour: int, end_hour: int) -> str | int:
@@ -182,6 +191,10 @@ def _bounded_hour_expression(start_hour: int, end_hour: int) -> str | int:
 def add_taiwan_fundamental_refresh_jobs(scheduler: Any) -> bool:
     if not settings.enable_tw_stock_detail_scheduler:
         return False
+
+    scheduler.add_job(enqueue_taiwan_company_profile_refresh, trigger="cron",
+        day_of_week="mon-fri", hour=8, minute=5, id="tw_company_profile_refresh",
+        replace_existing=True, coalesce=True, max_instances=1)
 
     shareholding_hour, shareholding_minute = _parse_hour_minute(
         settings.scheduler_tw_shareholding_refresh_time

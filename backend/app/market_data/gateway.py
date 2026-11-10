@@ -1542,6 +1542,7 @@ class MarketDataGateway:
         acquisition_port: MarketBreadthAcquisitionPort | None = None,
         transaction_port: MarketBreadthTransactionPort | None = None,
         route_resolution_gate: bool = False,
+        completion_clock=None,
     ) -> MarketDataResultV1:
         if not isinstance(requirement.target, DatasetTarget):
             raise ValueError("market breadth resolution requires a dataset target")
@@ -1552,6 +1553,7 @@ class MarketDataGateway:
             "market.breadth.current",
         }:
             raise ValueError("market breadth resolver requires a breadth capability")
+        resolution_at = requirement.requested_at
         initial_batch = reader.read_market_breadth_candidates(requirement)
         if len(initial_batch.candidates) > requirement.bounds.max_candidates:
             raise ValueError("candidate reader exceeded bounds.max_candidates")
@@ -1591,7 +1593,15 @@ class MarketDataGateway:
                 def post_acquisition(
                     _acquired: MarketBreadthAcquisitionResult,
                 ) -> tuple[MarketBreadthCandidateBatch, object]:
-                    batch = reader.read_market_breadth_candidates(requirement)
+                    nonlocal resolution_at
+                    reread_requirement = requirement
+                    if completion_clock is not None:
+                        completed_at = completion_clock()
+                        if completed_at.utcoffset() is None or completed_at < requirement.requested_at:
+                            raise ValueError("acquisition completion clock must be aware and monotonic")
+                        resolution_at = max(resolution_at, completed_at)
+                        reread_requirement = requirement.model_copy(update={"requested_at": resolution_at})
+                    batch = reader.read_market_breadth_candidates(reread_requirement)
                     if len(batch.candidates) > requirement.bounds.max_candidates:
                         raise ValueError(
                             "candidate reader exceeded bounds.max_candidates"
@@ -1599,11 +1609,11 @@ class MarketDataGateway:
                     return batch, resolve_market_breadth(
                         batch.candidates,
                         policy=requirement.realtime_policy,
-                        now=requirement.requested_at,
+                        now=reread_requirement.requested_at,
                         max_age=timedelta(
                             seconds=requirement.freshness.max_age_seconds
                         ),
-                        requirement=requirement,
+                        requirement=reread_requirement,
                     )
 
                 gate = self._execute_route_resolution_gate(
@@ -1647,17 +1657,24 @@ class MarketDataGateway:
                         acquired,
                     )
                     self._validate_persistence_result(acquired, persistence)
-                    final_batch = reader.read_market_breadth_candidates(requirement)
+                    reread_requirement = requirement
+                    if completion_clock is not None:
+                        completed_at = completion_clock()
+                        if completed_at.utcoffset() is None or completed_at < requirement.requested_at:
+                            raise ValueError("acquisition completion clock must be aware and monotonic")
+                        resolution_at = completed_at
+                        reread_requirement = requirement.model_copy(update={"requested_at": resolution_at})
+                    final_batch = reader.read_market_breadth_candidates(reread_requirement)
                     if len(final_batch.candidates) > requirement.bounds.max_candidates:
                         raise ValueError("candidate reader exceeded bounds.max_candidates")
                     resolved = resolve_market_breadth(
                         final_batch.candidates,
                         policy=requirement.realtime_policy,
-                        now=requirement.requested_at,
+                        now=reread_requirement.requested_at,
                         max_age=timedelta(
                             seconds=requirement.freshness.max_age_seconds
                         ),
-                        requirement=requirement,
+                        requirement=reread_requirement,
                     )
                 elif acquisition.attempted:
                     persistence = _not_persisted(
@@ -1668,6 +1685,7 @@ class MarketDataGateway:
         return MarketDataResultV1(
             requirement=requirement,
             result_kind="market_breadth",
+            resolution_at=resolution_at,
             resolved=resolved,
             provider_health=_merge_provider_health(
                 final_batch.provider_health,

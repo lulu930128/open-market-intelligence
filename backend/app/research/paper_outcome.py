@@ -72,6 +72,8 @@ def _paper_assessment(version: ProposalVersion, bars: list[PaperBar], complete: 
     for index, bar in enumerate(bars):
         entered_at_open = False
         if entry is None:
+            if version.mid_swing is not None and index >= version.mid_swing.entry_validity_sessions:
+                break
             if strategy.entry_rule == "next_open":
                 entry = bar.open_price
                 entered_at_open = True
@@ -173,14 +175,32 @@ def _paper_assessment(version: ProposalVersion, bars: list[PaperBar], complete: 
     return result
 
 
+def _mid_dates(version, selected, expected, horizon):
+    """An unbroken entry prefix pins the fill; later missing bars never bridge it."""
+    entry_dates = expected[:version.mid_swing.entry_validity_sessions]
+    strategy = version.strategy
+    for index, day in enumerate(entry_dates):
+        bar = selected.get(day)
+        if bar is None:
+            break
+        touched = (strategy.entry_rule == "next_open"
+                   or strategy.entry_rule == "at_or_above" and bar.high_price >= strategy.entry_price
+                   or strategy.entry_rule == "at_or_below" and bar.low_price <= strategy.entry_price)
+        if touched:
+            dates = expected[:index + horizon]
+            return dates, len(dates) == index + horizon, index
+    return entry_dates, len(entry_dates) == version.mid_swing.entry_validity_sessions, None
+
+
 def calculate_paper_outcomes(
     *, version: ProposalVersion, decision_at: datetime, outcome_as_of: datetime,
     bars: Iterable[PaperBar], horizon_sessions: int | None = None,
 ) -> dict:
     """Pure replay for a selected T+7..20; legacy default remains T+10/T+15.
 
-    Horizons use the version's frozen calendar after its effective Taiwan date,
-    not after the first touched bar. Later revisions are separate prospective
+    Legacy horizons use the calendar after effectiveness. Explicit mid_swing
+    uses a separate entry-validity window and counts holding sessions from fill,
+    including the fill day. Later revisions are separate prospective
     hypotheses; they are never spliced into an earlier version's paper position.
     A missing session breaks the evaluable prefix; later bars never bridge a gap.
     Multiple providers for a date are rejected, since selection belongs upstream.
@@ -193,7 +213,12 @@ def calculate_paper_outcomes(
         raise ValueError("Outcome knowledge time precedes decision_at.")
     # Storage capacity/preference never changes the established API default.
     selected_horizon = horizon_sessions
-    if selected_horizon is not None and (type(selected_horizon) is not int or not 7 <= selected_horizon <= 20):
+    if version.mid_swing is not None:
+        if selected_horizon is not None and (type(selected_horizon) is not int
+                                            or selected_horizon != version.mid_swing.holding_sessions):
+            raise ValueError("Mid-swing replay must use its frozen holding horizon.")
+        selected_horizon = version.mid_swing.holding_sessions
+    elif selected_horizon is not None and (type(selected_horizon) is not int or not 7 <= selected_horizon <= 20):
         raise ValueError("Outcome horizon must be 7 to 20 trading sessions.")
     anchor = version.effective_at.astimezone(market_timezone(version.market)).date()
     expected = version.planned_trade_dates
@@ -222,6 +247,9 @@ def calculate_paper_outcomes(
     for horizon in (selected_horizon,) if selected_horizon is not None else HORIZONS:
         dates = expected[:horizon]
         calendar_complete = len(dates) == horizon
+        fill_index = None
+        if version.mid_swing is not None:
+            dates, calendar_complete, fill_index = _mid_dates(version, selected, expected, horizon)
         missing = [day.isoformat() for day in dates if day not in selected]
         visible = [selected[day] for day in dates if day in selected]
         limitations = ["research_only_not_execution", "daily_ohlc_unordered",
@@ -254,17 +282,27 @@ def calculate_paper_outcomes(
                           "trade_r": None, "net_trade_r": None, "gross_pnl": None, "net_pnl": None,
                           "exits": [], "limitations": []}
         else:
-            metrics = _path_metrics(version, prefix)
-            assessment = _paper_assessment(version, prefix, not missing and calendar_complete)
+            metrics = _path_metrics(version, prefix[fill_index:]) if version.mid_swing and fill_index is not None else (
+                {} if version.mid_swing else _path_metrics(version, prefix))
+            assessment = _paper_assessment(version, prefix, not missing and calendar_complete
+                and (version.calendar_verified if version.mid_swing else True))
         limitations.extend(assessment.pop("limitations"))
         results.append({
-            "horizon_sessions": horizon, "horizon_end_trade_date": dates[-1].isoformat() if calendar_complete else None,
+            "horizon_sessions": horizon, "horizon_end_trade_date": dates[-1].isoformat()
+                if calendar_complete and (version.mid_swing is None or fill_index is not None) else None,
             "expected_trade_dates": [day.isoformat() for day in dates], "missing_trade_dates": missing,
             "coverage": "complete" if not missing and calendar_complete else "partial",
             "path_metrics": metrics, "paper": assessment,
             "limitations": list(dict.fromkeys(limitations)),
             "bar_receipts": [bar.model_dump(mode="json") for bar in visible],
         })
+        if version.mid_swing is not None:
+            results[-1].update(holding_clock="simulated_fill_inclusive",
+                entry_valid_until_date=expected[version.mid_swing.entry_validity_sessions - 1].isoformat(),
+                holding_sessions_observed=max(0, len(prefix) - fill_index) if fill_index is not None else 0,
+                entry_trade_date=expected[fill_index].isoformat() if fill_index is not None else None)
+            if fill_index is not None and missing:
+                results[-1]["limitations"].append("holding_window_incomplete")
     payload = {
         "contract_version": OUTCOME_VERSION, "creation_id": version.creation_id,
         "revision_id": version.revision_id, "revision": version.revision,

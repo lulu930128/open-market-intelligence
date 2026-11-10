@@ -93,3 +93,18 @@ class ExecutionApplication:
                                expected_revision, symbol, price):
         return self._runtime.observe_strategy_price(strategy_id, source, request_id=request_id,
             expected_revision=expected_revision, symbol=symbol, price=price)
+
+    def exit_plan_create(self, value):
+        return self._runtime.create_exit_plan(value)
+
+    def exit_plan_status(self, plan_id=None):
+        return self._runtime.exit_plan_status(plan_id)
+
+    def exit_plan_market(self, plan_id, evidence):
+        return self._runtime.exit_plan_market(plan_id, evidence)
+
+    def exit_plan_state(self, plan_id, **parameters):
+        return self._runtime.set_exit_plan_state(plan_id, **parameters)
+
+    def exit_plan_evaluate(self):
+        return self._runtime.coordinate_exit_plans()

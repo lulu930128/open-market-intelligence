@@ -61,7 +61,7 @@ def emit(output, value):
     output.flush()
 
 
-def native_run(output, *, strategy_effects=False, probe=False, persistent=False, startup_id=None):
+def native_run(output, *, exit_plan_effects=False, strategy_effects=False, probe=False, persistent=False, startup_id=None):
     # A fixed OMI execution lease is acquired BEFORE login/account discovery.
     # A second invocation cannot evade ownership with another journal or mode.
     lease = OwnerLease(STATE / "native-session")
@@ -74,14 +74,16 @@ def native_run(output, *, strategy_effects=False, probe=False, persistent=False,
         if persistent:
             from .service import record_startup, serve_runtime
             runtime = ExecutionRuntime(journal, account_id=None, trade_date=factory.current_day(),
-                session_factory=factory, strategy_effects=strategy_effects, native_prices=True)
+                session_factory=factory, strategy_effects=strategy_effects, native_prices=True,
+                exit_plan_effects=exit_plan_effects)
             runtime.start_managed()
             serve_runtime(runtime, ExecutionApplication(runtime), settings.simulation, STATE,
                 startup=(lambda value: record_startup(STATE, startup_id, value)) if startup_id else None)
             return
         binding = factory.prepare()
         runtime = ExecutionRuntime(journal, account_id=binding.account_id, trade_date=binding.trade_date,
-                                   session_factory=factory, strategy_effects=strategy_effects, native_prices=True)
+                                   session_factory=factory, strategy_effects=strategy_effects, native_prices=True,
+                exit_plan_effects=exit_plan_effects)
         startup = runtime.start()
         app = ExecutionApplication(runtime)
         emit(output, {"event": "STARTED", "environment": "SIMULATION" if settings.simulation else "PRODUCTION",
@@ -120,6 +122,8 @@ def main(argv=None):
     mode = native.add_mutually_exclusive_group()
     mode.add_argument("--probe", action="store_true", help="Login, read reports, logout; no strategy effects or orders")
     mode.add_argument("--persistent", action="store_true", help="Same-user Windows pipe; independent of controller lifetime")
+    native.add_argument("--enable-exit-plan-effects", action="store_true",
+                        help="Enable explicitly armed held-stock Exit Plans; independent of strategies")
     native.add_argument("--enable-strategy-effects", action="store_true",
                         help="Explicitly resume existing CASH long strategy effects, including cancel/exit")
     native.add_argument("--startup-id", help="Internal launch receipt identity; no credentials")
@@ -129,7 +133,7 @@ def main(argv=None):
         return 0
     if args.route == "native" and not args.connect:
         parser.error("native requires --connect; no login attempted")
-    if args.route == "native" and args.probe and args.enable_strategy_effects:
+    if args.route == "native" and args.probe and (args.enable_strategy_effects or args.enable_exit_plan_effects):
         parser.error("probe forbids strategy effects")
     if args.route == "native" and args.startup_id:
         if not args.persistent or len(args.startup_id) != 32 or any(c not in "0123456789abcdef" for c in args.startup_id):
@@ -155,7 +159,7 @@ def main(argv=None):
                 emit(output, {"native_import": "PASS", "python": ".".join(map(str, sys.version_info[:3])),
                               "bits": struct.calcsize("P") * 8, "broker_session": "NOT_STARTED", "live_order": "NOT_SENT"})
             else:
-                native_run(output, strategy_effects=args.enable_strategy_effects,
+                native_run(output, strategy_effects=args.enable_strategy_effects, exit_plan_effects=args.enable_exit_plan_effects,
                            probe=args.probe, persistent=args.persistent, startup_id=args.startup_id)
         except KeyboardInterrupt:
             emit(output, {"status": "STOPPED", "reason": "INTERRUPTED_CHECK_STATUS_BEFORE_RETRY"})

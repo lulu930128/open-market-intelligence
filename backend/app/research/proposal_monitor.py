@@ -10,7 +10,9 @@ from sqlalchemy.orm import Session
 from app.db.models import utc_now
 from app.market.taiwan_rules import expected_daily_price_date
 from app.market.trading_calendar import TAIWAN_TZ
-from app.market.tw_swing_screening import SwingScreenRequest, build_tw_swing_screening_snapshot
+from app.market.tw_swing_screening import (
+    SwingScreenRequest, build_tw_swing_screening_snapshot, read_tw_swing_evidence, screen_tw_swing_candidates,
+)
 from app.market.tw_trade_eligibility import (
     EligibilityPrice, EligibilityRequest, EvidenceStamp,
     evaluate_tw_trade_eligibility, read_tw_trade_eligibility_evidence,
@@ -34,7 +36,8 @@ def read_proposal_monitor(db: Session, creation_id: str) -> dict:
             horizon = snapshot["request"]["horizon_sessions"]
             qualified = snapshot["eligibility"]["research_eligible"]
             reference = snapshot["eligibility"]["request"].get("reference_price")
-    first, last = version.planned_trade_dates[0], version.planned_trade_dates[horizon - 1]
+    first, last = version.planned_trade_dates[0], version.planned_trade_dates[
+        (version.mid_swing.entry_validity_sessions if version.mid_swing else horizon) - 1]
     today = now.astimezone(TAIWAN_TZ).date()
     result = {"creation_id": creation_id, "revision_id": version.revision_id, "revision": version.revision,
         "checked_at": now.isoformat(), "valid_from_date": first.isoformat(), "valid_until_date": last.isoformat(),
@@ -67,6 +70,33 @@ def read_proposal_monitor(db: Session, creation_id: str) -> dict:
         return finish("EXPIRED", "VALID_UNTIL_PASSED")
     if today < first:
         return finish("WAITING_PRICE", "VALID_FROM_NOT_REACHED")
+    mid_daily = None
+    if version.mid_swing is not None:
+        from app.research.mid_swing import map_limitations, read_period_maps, _signed_score
+        selection = SwingScreenRequest(stock_ids=(version.symbol,), direction="long" if strategy.direction == 1 else "short",
+            as_of_trade_date=expected_daily_price_date(now=now), requested_at=now, horizon_sessions=10)
+        inputs = read_tw_swing_evidence(db, request=selection)
+        mid_daily = screen_tw_swing_candidates(selection, inputs)
+        result.update(research_only=True, promotion_supported=False, holding_clock="simulated_fill_inclusive",
+                      stop_policy=version.mid_swing.stop_policy)
+        if not inputs or not mid_daily.coverage.complete:
+            return finish("DATA_UNKNOWN", "MID_SWING_COMPLETED_DAILY_QUALITY_UNKNOWN")
+        current = inputs[0]
+        weekly = read_period_maps(db, selection, inputs).get(version.symbol, {}).get("weekly")
+        problems = map_limitations(current, weekly, "weekly", selection.as_of_trade_date, now)
+        result["confirmation_evidence"] = {"basis_trade_date": selection.as_of_trade_date.isoformat(),
+            "technical_revision": current.technical.technical_revision,
+            "weekly_basis_revision": weekly.payload.get("basis_revision") if weekly else None,
+            "weekly_published_at": weekly.published_at.isoformat() if weekly and weekly.published_at else None}
+        if problems:
+            return finish("DATA_UNKNOWN", *problems)
+        score = _signed_score((weekly.payload.get("technical") or {}).get("score"))
+        if score is None or strategy.direction * score < 3:
+            return finish("WAITING_RESEARCH", "WEEKLY_DIRECTION_NOT_CONFIRMED")
+        completed = current.bars.bars[-1]
+        extreme = completed.low_price if strategy.direction == 1 else completed.high_price
+        if strategy.direction * (Decimal(str(extreme)) - Decimal(str(strategy.stop_price))) <= 0:
+            return finish("INVALIDATED", "COMPLETED_DAILY_STRUCTURAL_STOP_TOUCHED")
     market = read_research_price_evidence(db, version.symbol, now)
     metric = Metric(kind="price", field="last_trade", timeframe="snapshot")
     price = market.values.get(metric.key)
@@ -77,6 +107,8 @@ def read_proposal_monitor(db: Session, creation_id: str) -> dict:
     # Invalidation is assessed before entry, including a gap beyond the stop.
     sign = strategy.direction
     if sign * (price.value - Decimal(str(strategy.stop_price))) <= 0:
+        if version.mid_swing is not None:
+            return finish("DATA_UNKNOWN", "INTRADAY_STOP_OBSERVATION_ENTRY_BRACKET_UNUSABLE")
         return finish("INVALIDATED", "STOP_BREACHED")
     if strategy.entry_rule == "next_open":
         return finish("DATA_UNKNOWN", "UNSUPPORTED_MONITOR_ENTRY_RULE:next_open")
@@ -112,13 +144,14 @@ def read_proposal_monitor(db: Session, creation_id: str) -> dict:
                                        if r.axis in {"research", "regulation", "quote", "events"}))
     confirmation = Truth.TRUE
     if strategy.mode == "confirmed":
-        daily = build_tw_swing_screening_snapshot(db, request=SwingScreenRequest(
+        daily = mid_daily or build_tw_swing_screening_snapshot(db, request=SwingScreenRequest(
             stock_ids=(version.symbol,), as_of_trade_date=expected_daily_price_date(now=now), requested_at=now,
             horizon_sessions=horizon, direction=request.direction, mode="confirmed"))
         confirmation = (Truth.UNKNOWN if not daily.coverage.complete else Truth.TRUE
             if any(c.direction == request.direction and c.mode == "confirmed" and c.stage == "research_qualified"
                    for c in daily.candidates) else Truth.FALSE)
-        result["confirmation_evidence"] = {"basis_trade_date": daily.request.as_of_trade_date.isoformat(),
+        result["confirmation_evidence"] = {**result.get("confirmation_evidence", {}),
+            "basis_trade_date": daily.request.as_of_trade_date.isoformat(),
             "technical_revisions": sorted({a.basis.technical_revision for a in daily.assessments if a.basis.technical_revision}),
             "reason_codes": sorted({r.value for a in daily.assessments for r in a.reason_codes})}
     result["confirmation"] = confirmation.value

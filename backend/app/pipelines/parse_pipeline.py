@@ -18,11 +18,17 @@ from app.db.models import (
 from app.parsers.financial_metrics import parse_financial_metrics_raw
 from app.parsers.monthly_revenue import parse_monthly_revenue_raw
 from app.parsers.shareholding_distribution import parse_shareholding_distribution_raw
-from app.parsers.twse_company_profile import parse_twse_company_profile_raw
+from app.parsers.twse_company_profile import (
+    PARSER_VERSION as TWSE_COMPANY_PROFILE_PARSER_VERSION,
+    parse_twse_company_profile_raw,
+)
 from app.parsers.twse_daily import parse_twse_daily_raw
 from app.parsers.twse_institutional_trade import parse_twse_institutional_trade_raw
 from app.parsers.twse_margin_trading import parse_twse_margin_trading_raw
-from app.parsers.tpex_company_profile import parse_tpex_company_profile_raw
+from app.parsers.tpex_company_profile import (
+    PARSER_VERSION as TPEX_COMPANY_PROFILE_PARSER_VERSION,
+    parse_tpex_company_profile_raw,
+)
 from app.parsers.tpex_daily_quotes import parse_tpex_daily_quotes_raw
 from app.parsers.tpex_institutional_trade import parse_tpex_institutional_trade_raw
 from app.parsers.tpex_margin_trading import parse_tpex_margin_trading_raw
@@ -258,6 +264,8 @@ def parse_twse_company_profile_raw_result(db: Session, raw_result_id: int) -> di
         stock.last_seen_at = utc_now()
         updated_master_count += 1
 
+    # Stamp only after successful parsing, in the profile persistence transaction.
+    raw_result.parser_version = TWSE_COMPANY_PROFILE_PARSER_VERSION
     db.commit()
 
     return {
@@ -337,6 +345,7 @@ def parse_tpex_company_profile_raw_result(db: Session, raw_result_id: int) -> di
         stock.last_seen_at = utc_now()
         updated_master_count += 1
 
+    raw_result.parser_version = TPEX_COMPANY_PROFILE_PARSER_VERSION
     db.commit()
 
     return {

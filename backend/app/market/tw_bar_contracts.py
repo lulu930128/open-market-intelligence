@@ -366,6 +366,9 @@ class TaiwanBarSeriesRead(CanonicalModel):
     day_states: tuple[TaiwanDailyDayState, ...] = ()
     market_phase: str | None = None
     aggregation_version: str | None = None
+    # Orthogonal to raw execution prices. Set only by the Bar owner's explicit
+    # analysis view; raw reads retain None and the original observations.
+    analysis_basis: dict[str, Any] | None = None
     bars: tuple[BarObservation, ...] = ()
     bar_states: tuple[TaiwanBarOutwardState, ...] = ()
     bucket_coverage: tuple[BarBucketCoverage | TaiwanDerivedBucketCoverage, ...] = ()

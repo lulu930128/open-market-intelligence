@@ -13,6 +13,7 @@ from uuid import uuid4
 from execution.contracts import ExecutionRejected
 from execution_runtime import control, service
 from execution_runtime.application import ExecutionApplication
+from execution_runtime.contracts import SessionTransportError
 from execution_runtime.launch import wait_startup
 from execution_runtime.review import Draft
 from execution_runtime.runtime import ExecutionRuntime
@@ -102,6 +103,34 @@ class ConnectionLifecycleTests(unittest.TestCase):
         time.sleep(0.2)
         self.assertEqual(self.factory.attempts, attempts)
         self.assertEqual(self.runtime.connection_status()["desired"], "OFFLINE")
+
+    def test_prelogin_backoff_status_reads_do_not_retry_and_stop_prevents_retry(self):
+        self.factory.errors = [SessionTransportError("KGI_CONNECT_TIMEOUT")]
+        self.runtime.start_managed(retry_base=0.5, retry_cap=0.5, heartbeat=60)
+        eventually(lambda: self.runtime.connection_status()["actual"] == "BACKOFF")
+        for _ in range(10):
+            view = self.runtime.connection_status()
+            self.assertEqual(view["last_error"], "KGI_CONNECT_TIMEOUT")
+            self.assertEqual(view["retry_attempt"], 1)
+            self.assertIsNotNone(view["retry_at"])
+            self.assertFalse(view["ready"])
+        self.assertEqual(self.factory.attempts, 1)
+        self.runtime.request_offline(reason="OPERATOR_STOP")
+        eventually(lambda: self.runtime.connection_status()["actual"] == "OFFLINE")
+        time.sleep(0.6)
+        self.assertEqual(self.factory.attempts, 1)
+        self.assertEqual(self.factory.broker.attempts, [])
+
+    def test_login_rejection_after_transport_clears_retry_time_and_stays_blocked(self):
+        self.factory.errors = [SessionTransportError("KGI_CONNECT_FAILED"), ExecutionRejected("KGI_LOGIN_REJECTED")]
+        self.start()
+        eventually(lambda: self.runtime.connection_status()["actual"] == "BLOCKED")
+        view = self.runtime.connection_status()
+        self.assertEqual(view["last_error"], "KGI_LOGIN_REJECTED")
+        self.assertIsNone(view["retry_at"])
+        time.sleep(0.2)
+        self.assertEqual(self.factory.attempts, 2)
+        self.assertEqual(self.factory.broker.attempts, [])
 
     def test_tw_rollover_preserves_original_review_intent_and_unknown_without_replay(self):
         self.start()

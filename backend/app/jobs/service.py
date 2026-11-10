@@ -6,12 +6,14 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 import json
 import logging
+from math import isfinite
 import re
 from threading import BoundedSemaphore, RLock
 import time
 from typing import Any
 
 from sqlalchemy import inspect as sa_inspect
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, load_only
 
 from app.config import settings
@@ -108,6 +110,10 @@ class PendingJobTask:
 _pending_tasks: dict[Future, PendingJobTask] = {}
 _paused_tasks: dict[int, dict[str, Any]] = {}
 _resuming_jobs: set[int] = set()
+# The selected continuation owns the sole history slot even while its durable
+# descriptor is validated outside the fence. This is executor capacity, not a
+# second job ledger; the reservation is released by that submit's finally.
+_history_reservation: int | None = None
 PENDING_TASK_DIAGNOSTIC_LIMIT = 12
 _task_failures = 0
 # Historical durable-outcome uncertainty, not a count of executing writers.
@@ -811,6 +817,21 @@ def _tw_eod_waiting():
                for pending in _pending_tasks.values())
 
 
+def _is_history(identity):
+    return identity == ("app.jobs.taiwan_historical_input_repair", "run_taiwan_historical_input_repair_job")
+
+
+def _history_slot_busy():
+    # All callers hold _executor_lock, including reservation and Future publish.
+    return (_history_reservation is not None or any(
+        pending.lane == "default" and _is_history(pending.stop.task_identity)
+        for pending in _pending_tasks.values()))
+
+
+def _paused_history(descriptor):
+    return descriptor["lane"] == "default" and _is_history((descriptor["module"], descriptor["name"]))
+
+
 def _owner_children_ready(descriptor):
     """Read bounded dependency outcomes outside the executor fence.
 
@@ -836,7 +857,7 @@ def _resume_ready_tasks():
     completion can therefore wake the parent without a lost-wakeup reservation.
     No waiting Future, polling timer or second dispatch owner is introduced.
     """
-    global _active_enqueues
+    global _active_enqueues, _history_reservation
     with _executor_lock:
         # Existing durable obligations are the backlog. Admit TW EOD before
         # historical repairs instead of filling the executor's FIFO on rearm.
@@ -862,12 +883,24 @@ def _resume_ready_tasks():
                     or any(t.job_id == job_id for t in _pending_tasks.values())):
                 continue
             candidate = _paused_tasks[job_id]
+            if _paused_history(candidate) and _history_slot_busy():
+                continue  # Known full: no validate/submit/capacity-exception replay.
             if (candidate["lane"] == "default" and _tw_eod_waiting()
                     and not _is_tw_eod((candidate["module"], candidate["name"]),
                                        candidate["args"]["value"])):
                 continue
-            descriptor = _paused_tasks.pop(job_id)
+            if _paused_history(candidate) and job_id != next(
+                    other for other, value in _paused_tasks.items() if _paused_history(value)):
+                # An earlier candidate may have yielded while EOD was queued.
+                # If EOD starts mid-pass, do not let this stale list position
+                # overtake that earlier obligation; its completion will rearm.
+                continue
+            # Keep its FIFO position until a Future actually owns execution.
+            # EOD arriving during validation cannot demote it behind fresh work.
+            descriptor = candidate if _paused_history(candidate) else _paused_tasks.pop(job_id)
             _resuming_jobs.add(job_id)
+            if _paused_history(descriptor):
+                _history_reservation = job_id
             _active_enqueues += 1
         try:
             task, args = validate(descriptor)
@@ -877,26 +910,70 @@ def _resume_ready_tasks():
                 _paused_tasks[job_id] = descriptor
             if isinstance(exc, JobExecutionCapacityFull) and str(exc) == "TW_HISTORICAL_REPAIR_DEFERRED":
                 continue  # No Future or IO; try other obligations, then callback rearm.
-            if isinstance(exc, JobAdmissionClosed) or str(exc) == "MARKET_MATERIALIZATION_QUEUE_FULL":
+            if isinstance(exc, JobAdmissionClosed):
+                # Restart abort can reopen the reversible gate before finally
+                # releases our reservation. Let its retained wakeup iterate;
+                # a still-closed/paused gate exits at the next fenced check.
+                continue
+            if str(exc) == "MARKET_MATERIALIZATION_QUEUE_FULL":
                 return  # Still durable; next rearm/completion can dispatch it.
             raise
         finally:
             with _executor_lock:
                 _resuming_jobs.remove(job_id)
+                if _history_reservation == job_id:
+                    _history_reservation = None
                 _active_enqueues -= 1
-        with _executor_lock:
-            # An immediate completion can pause/rearm while this submit still
-            # owns the reservation. Its callback cannot redispatch the same id
-            # yet; retain that wakeup for this dispatch loop instead.
-            if (job_id in _paused_tasks and not _admission_closed and _admission_pause is None
-                    and not any(t.job_id == job_id for t in _pending_tasks.values())):
-                candidates.append(job_id)
+                if not _admission_closed and _admission_pause is None:
+                    # This also runs on capacity-rejection exits: EOD may have
+                    # finished while our reservation suppressed its callback.
+                    # Append only when capacity is now available, never recurse
+                    # or busy-retry against a still-waiting EOD/history Future.
+                    can_rearm = (not _paused_history(descriptor)
+                                 or not _history_slot_busy() and not _tw_eod_waiting())
+                    if (can_rearm and job_id in _paused_tasks
+                            and not any(t.job_id == job_id for t in _pending_tasks.values())):
+                        candidates.append(job_id)
+                    if _paused_history(descriptor) and can_rearm:
+                        candidates.extend(other for other in _paused_tasks if other not in candidates)
+
+
+def read_job_domain_receipt(job: JobRun) -> dict[str, Any]:
+    """Pure projection of one held JobRun; never restore, query or dispatch.
+
+    A paused result is a lifecycle envelope, not the last domain result. Use
+    the same descriptor/provenance validation as the existing paused reader.
+    Invalid or unobserved domain evidence stays unknown rather than empty.
+    """
+    projection = {"domain_result": None, "domain_observation_status": "unknown",
+                  "receipt_source": "unknown", "pause_reason": None, "receipt_error": None}
+    try:
+        result = _from_json(job.result_json)
+        if not isinstance(result, dict):
+            raise ValueError("JOB_DOMAIN_RESULT_NOT_OBSERVED")
+        if job.status == "paused":
+            projection["pause_reason"] = result.get("reason")
+            descriptor = result.get(RESUME_KEY)
+            validate(descriptor)
+            checkpoint = descriptor["checkpoint"]
+            if "job_id" in checkpoint and checkpoint["job_id"] != job.id:
+                raise ValueError("JOB_RESUME_PROVENANCE_CHANGED")
+            result = descriptor["previous_result"]
+            projection["receipt_source"] = "paused.previous_result"
+        else:
+            projection["receipt_source"] = "job.result_json"
+        if not isinstance(result, dict) or not result:
+            raise ValueError("JOB_DOMAIN_RESULT_NOT_OBSERVED")
+        projection.update(domain_result=result, domain_observation_status="observed")
+    except (ValueError, TypeError, KeyError) as error:
+        projection["receipt_error"] = str(error)[:160]
+    return projection
 
 
 def read_paused_job_obligations(db: Session) -> dict[int, dict[str, Any]]:
     """Validate durable obligations without writes, admission changes or submit."""
     obligations = {}
-    for job in db.query(JobRun).filter(JobRun.status == "paused").all():
+    for job in db.query(JobRun).filter(JobRun.status == "paused").order_by(JobRun.updated_at, JobRun.id).all():
         result = _from_json(job.result_json)
         if not isinstance(result, dict) or RESUME_KEY not in result:
             raise JobQuiescenceUnknown("JOB_RESUME_OBLIGATION_UNKNOWN")
@@ -932,12 +1009,16 @@ def submit_job_task(task: JobTask, job_id: int, *task_args: Any,
     with _executor_lock:
         require_job_admission()
         if (execution_lane == "default"
-                and getattr(task, "__module__", None) == "app.jobs.taiwan_historical_input_repair"
-                and getattr(task, "__name__", None) == "run_taiwan_historical_input_repair_job"
-                and any(pending.lane == "default" for pending in _pending_tasks.values())):
-            # A stock/month step is bounded, but hundreds of independent Futures
-            # still starve EOD. Keep unstarted repairs in the SAME durable pause
-            # owner; never cancel/recreate a JobRun or enlarge executor capacity.
+                and _is_history((getattr(task, "__module__", None), getattr(task, "__name__", None)))
+                and (_tw_eod_waiting()
+                     or _history_reservation is not None and _history_reservation != job_id
+                     or any(pending.lane == "default" and _is_history(pending.stop.task_identity)
+                            for pending in _pending_tasks.values())
+                     or not _resuming and any(_paused_history(value) for value in _paused_tasks.values()))):
+            # Keep at most one queued/running history Future. Waiting for ALL
+            # normal work to disappear starves history under continuous updates.
+            # Excess repairs retain the same durable pause owner; EOD still has
+            # pre-start priority below. Executor/provider budgets do not change.
             raise JobExecutionCapacityFull("TW_HISTORICAL_REPAIR_DEFERRED")
         slots = None
         if execution_lane != "default":
@@ -947,6 +1028,7 @@ def submit_job_task(task: JobTask, job_id: int, *task_args: Any,
             if not slots.acquire(blocking=False):
                 raise JobExecutionCapacityFull("MARKET_MATERIALIZATION_QUEUE_FULL")
         try:
+            resumed_descriptor = _paused_tasks.get(job_id) if _resuming else None
             if execution_lane == "default":
                 executor = _get_executor()
             else:
@@ -1022,6 +1104,10 @@ def submit_job_task(task: JobTask, job_id: int, *task_args: Any,
                 slots.release()
             raise
         _pending_tasks[future] = tracked
+        if _resuming and _paused_tasks.get(job_id) is resumed_descriptor:
+            # Immediate execution may already have persisted a NEW pause. Only
+            # retire the selected descriptor; retain that new wakeup verbatim.
+            _paused_tasks.pop(job_id, None)
 
         def completed(done: Future) -> None:
             global _task_failures, _enqueue_failures, _active_enqueues
@@ -1147,22 +1233,55 @@ def _enqueue_job(
 
 
 @contextmanager
-def job_target_transaction(db: Session):
+def job_target_transaction(db: Session, *, max_wait_seconds: float | None = None):
     """Serialize a durable target decision before enqueue/continuation.
 
     Acquire the existing enqueue lock before SQLite's writer reservation, in
     the same order as enqueue_job. Never hold a DB writer while waiting for
     another enqueue that is itself waiting to commit.
     """
-    with _enqueue_admission(), _enqueue_lock:
-        if db.new or db.dirty or db.deleted:
-            raise RuntimeError("JOB_TARGET_UNEXPECTED_WRITES")
-        db.rollback()
-        db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+    if max_wait_seconds is not None and (isinstance(max_wait_seconds, bool)
+            or not isinstance(max_wait_seconds, (int, float))
+            or not isfinite(max_wait_seconds) or max_wait_seconds <= 0):
+        raise ValueError("max_wait_seconds must be positive and finite")
+    deadline = time.monotonic() + max_wait_seconds if max_wait_seconds is not None else None
+    with _enqueue_admission():
+        acquired = (_enqueue_lock.acquire() if deadline is None else
+                    _enqueue_lock.acquire(timeout=max(0, deadline - time.monotonic())))
+        if not acquired:
+            raise JobExecutionCapacityFull("JOB_TARGET_ADMISSION_BUSY")
         try:
-            yield
+            if db.new or db.dirty or db.deleted:
+                raise RuntimeError("JOB_TARGET_UNEXPECTED_WRITES")
+            try:
+                db.rollback()
+                if deadline is None:
+                    db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+                else:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise JobExecutionCapacityFull("JOB_TARGET_ADMISSION_BUSY")
+                    connection = db.connection()
+                    previous_timeout = connection.exec_driver_sql("PRAGMA busy_timeout").scalar_one()
+                    try:
+                        connection.exec_driver_sql(f"PRAGMA busy_timeout={max(1, int(remaining * 1000))}")
+                        try:
+                            connection.exec_driver_sql("BEGIN IMMEDIATE")
+                        except OperationalError as exc:
+                            if ((getattr(exc.orig, "sqlite_errorcode", 0) or 0) & 255) in {5, 6}:
+                                # Only acquisition failed; no business mutation
+                                # or worker submission has happened inside yield.
+                                raise JobExecutionCapacityFull("JOB_TARGET_ADMISSION_BUSY") from exc
+                            raise
+                    finally:
+                        # Restore before yielding: the owner may commit/close
+                        # this connection. Never change subsequent DB policy.
+                        connection.exec_driver_sql(f"PRAGMA busy_timeout={int(previous_timeout)}")
+                yield
+            finally:
+                db.rollback()
         finally:
-            db.rollback()
+            _enqueue_lock.release()
 
 
 def continue_job(db: Session, *, job_id: int, task: JobTask) -> bool:

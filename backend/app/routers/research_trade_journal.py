@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 
 from app.db.session import get_db
 from app.research import trade_journal_http_service as service
-from app.research.stock_nomination import StockNomination, create_nominations
+from app.research.stock_nomination import StockNomination, create_nominations, ProposalDiscovery, discover_proposals_command
 from app.research.proposal_monitor import read_proposal_monitor
 from app.jobs.us_watchlist_research import ScanRequest, enqueue_scan, read_latest
 from app.research.trade_journal_http_schemas import (
@@ -59,6 +59,11 @@ def get_proposals(limit: int = Query(default=20, ge=1, le=100), offset: int = Qu
 @router.post("/nominations", status_code=201)
 def post_nominations(request: StockNomination, db: Session = Depends(get_db)):
     return _call(create_nominations, db, request)
+
+
+@router.post("/discovery", status_code=201)
+def post_discovery(request: ProposalDiscovery, db: Session = Depends(get_db)):
+    return _call(discover_proposals_command, db, request)
 
 
 @router.post("/us-watchlist-scan", status_code=202)
@@ -207,8 +212,10 @@ def post_paper_outcome(creation_id: str, request: PaperEvaluationRequest, db: Se
 @router.get("/{creation_id}/paper-outcome", response_model=PaperEvaluationRead)
 def get_paper_outcome(creation_id: str, decision_at: AwareDatetime, outcome_as_of: AwareDatetime,
                       expected_revision_id: str | None = Query(default=None, min_length=1, max_length=36),
-                      horizon_sessions: int | None = Query(default=None, ge=7, le=20),
+                      horizon_sessions: int | None = Query(default=None, ge=7, le=40),
                       db: Session = Depends(get_db)):
+    if horizon_sessions is not None and horizon_sessions not in {*range(7, 21), 40}:
+        raise HTTPException(422, detail={"code": "INVALID_HORIZON", "message": "Supported horizons are 7..20 or explicit mid_swing 40."})
     request = PaperEvaluationRequest(decision_at=decision_at, outcome_as_of=outcome_as_of,
                                      expected_revision_id=expected_revision_id, horizon_sessions=horizon_sessions)
     return _call(service.evaluate, db, creation_id, request)

@@ -229,6 +229,7 @@ def _daily_indicator(
         stock_id=stock_id,
         to_date=to_date,
         parameters=technical_parameters,
+        price_view="analysis",
         **({"requested_at": requested_at, "allow_early_regular": True} if requested_at is not None else {}),
     )
 
@@ -320,6 +321,7 @@ def _aggregated_indicator(
         to_time=to_time,
         limit=AGGREGATED_REPORT_BARS[timeframe],
         include_partial=True,
+        price_view="analysis", analysis_anchor=to_date,
     )
     technical = TaiwanTechnicalService().calculate(
         series,
@@ -367,6 +369,7 @@ def _aggregated_indicator(
         "latest_data_date": latest_data_date,
         "period": period,
         "current_partial_indicator": current_partial,
+        "analysis_basis": series.analysis_basis,
         "decision_snapshot": "completed",
         "series_fingerprint": series.identity.series_fingerprint,
         "series_revision": series.identity.series_revision,

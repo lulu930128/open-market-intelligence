@@ -1,6 +1,7 @@
 """Test-only native composition with injected Fake SDK; never import/login SDK."""
 import argparse
 from dataclasses import replace
+from functools import partial
 import io
 import json
 import os
@@ -14,7 +15,7 @@ from execution_runtime.application import ExecutionApplication
 from execution_runtime.native import NativeSettings
 from execution_runtime.review import Draft
 from execution_runtime.launch import optional_receipt
-from .fake_sdk import ACCOUNT, DAY, FakeBroker, FakeSession, command
+from .fake_sdk import ACCOUNT, DAY, NOW, FakeBroker, FakeSession, command
 
 
 def eventually(predicate):
@@ -56,6 +57,7 @@ def main():
         def close_unclaimed(self):
             pass
     entry.NativeSessionFactory = Factory
+    entry.ExecutionRuntime = partial(entry.ExecutionRuntime, clock=lambda: NOW)
     original = service.serve_runtime
     record = service.record_startup
     if args.scenario == "stop_then_crash":

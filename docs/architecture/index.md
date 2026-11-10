@@ -11,11 +11,13 @@
 - [Runtime Control](RuntimeControl.md)：launcher-owned 固定 runtime API、專用授權、durable receipt 與尚未解鎖的 restart gate。
 - [Execution Simulator Qualification](ExecutionSimulatorQualification.md)：獨立 SDK 檢查、LOCAL MOCK command boundary 與真實模擬環境封鎖條件。
 - [Dedicated Execution Runtime](LiveExecutionRuntime.md)：獨立 Journal／KGI session owner、typed 雙 Space 與 mutable strategy；native stdin／local pipe、正式唯讀 Session 與 detached process 已驗證，真實 Order/Deal callback、live order 與 native SL/TP protection 尚未驗收。
+- [Held Stock Exit Plans](HeldStockExitPlans.md)：既有持股固定股數／限價計畫、原 Journal 保留、當日市場證據與每日 scheduler hook；預設關閉，正式 runtime／broker 尚未部署驗收。
 - [OMI Decision Contract](OmiDecisionContract.md)：唯一 outward AI decision contract。
 - [Atlas Company News](AtlasCompanyNews.md)：OLA 個股新聞 Document 的唯讀 API 與 omi.ask 整合。
 - [Financial Date Semantics](FinancialDateSemantics.md)：財務期間與日期語意。
 - [Market Temporal Contract](MarketTemporalContract.md)：Market Session、item finalization、authority、release、reconciliation 與 freshness 的正交 axes。
 - [Taiwan Technical Research](TaiwanTechnicalResearch.md)：技術參數、Price Map 結構、背景 snapshot 與唯讀 Scanner 的責任與驗收。
+- [Mid-Swing Research](MidSwingResearch.md)：中線日／週／月證據、風險股數、進場／持有期、bounded discovery 與 research-only 邊界。
 - [US Watchlist Research](USWatchlistResearch.md)：美股觀察名單技術研究、Journal 市場邊界、分批掃描與公司行動資料限制。
 - [Research Proposal Lifecycle](ResearchProposalLifecycle.md)：台股／美股研究候選的刪除、版本保留、分頁與重掃去重。
 - [Radar v2](RadarV2.md)：Radar contract、evaluation 與 legacy audit boundary。

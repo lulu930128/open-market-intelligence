@@ -155,6 +155,7 @@ def refresh_taiwan_current_breadth_operation(
         requested_at=now,
         policy=RealtimePolicy.PREFER_LIVE,
         acquisition=breadth,
+        completion_clock=lambda: datetime.now(TAIWAN_TZ),
     )
 
 

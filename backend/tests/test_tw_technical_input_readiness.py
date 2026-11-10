@@ -48,6 +48,32 @@ def test_alternate_official_price_seam_fails_closed():
     assert result["reason"] == "ALTERNATE_OFFICIAL_PRICE_ACQUISITION_UNAVAILABLE"
 
 
+def test_mid_reader_matches_full_screen_window_without_relaxing_daily_gate(monkeypatch):
+    from app.market.tw_bar_service import TaiwanBarService
+    from app.market.tw_daily_day_state import resolve_taiwan_daily_day_state
+    from app.market.tw_swing_screening import DAILY_RESEARCH_INPUT_BARS, SwingReason, _daily_reasons
+    from test_tw_swing_screening import _evidence, _request, CUTOFF
+    item = _evidence("1309")
+    bars = item.bars
+    missing_day = bars.expected_sessions[5]  # outside the technical MA60 window
+    state = resolve_taiwan_daily_day_state(instrument=bars.instrument, trade_date=missing_day, market_open=True)
+    broken = bars.model_copy(update={"bars": bars.bars[:5] + bars.bars[6:],
+        "bar_states": bars.bar_states[:5] + bars.bar_states[6:], "day_states": (state,),
+        "history": bars.history.model_copy(update={"requested_coverage_satisfied": False})})
+    reader = Mock(return_value=broken)
+    monkeypatch.setattr(TaiwanBarService, "read_bars", reader)
+    value = readiness.read_taiwan_historical_repair_input(Mock(), stock_id="1309", to_date=CUTOFF,
+                                                         repair_scope="mid_swing")
+    plan = readiness.plan_taiwan_historical_input_repair(value, to_date=CUTOFF)
+    assert reader.call_args_list[0].kwargs["limit"] == DAILY_RESEARCH_INPUT_BARS == 300
+    assert reader.call_args_list[0].kwargs["to_time"].date() == CUTOFF
+    assert reader.call_args_list[1].kwargs["from_time"].date() < min(bar.start_at.date() for bar in bars.bars)
+    assert reader.call_args_list[2].kwargs["interval"] == "1w"
+    assert value["technical_decision_usable"] is True
+    assert plan["dates"] == {str(missing_day): ["instrument_event_refresh", "daily_backfill"]}
+    assert SwingReason.DAILY_HISTORY_GAP in _daily_reasons(_request(("1309",)), item.model_copy(update={"bars": broken}))
+
+
 def test_discord_preparation_has_no_market_semantics():
     import ast
     import inspect
@@ -112,3 +138,36 @@ def test_large_day_states_are_opt_in_and_do_not_expand_existing_preparation_rece
     assert "day_states" not in readiness.read_taiwan_technical_input(Mock(), stock_id="1102", to_date=DAY)
     assert len(readiness.read_taiwan_technical_input(Mock(), stock_id="1102", to_date=DAY,
         include_historical_states=True)["day_states"]) == 400
+
+
+def test_required_window_tracks_catalog_and_rejects_unknown_calendar(monkeypatch):
+    from app.market import technical_evidence, trading_calendar
+    basis = date(2026, 11, 9)
+    ordinary = readiness.mid_swing_history_requirement(basis)
+    assert ordinary["required_weekly_bars"] == 60
+    assert (basis - ordinary["from_date"]).days > 366
+    monkeypatch.setattr(technical_evidence, "indicator_method_catalog", lambda *a: {"fixture": {"warmup_bars": 80}})
+    larger = readiness.mid_swing_history_requirement(basis)
+    assert larger["required_weekly_bars"] == 80 and larger["from_date"] < ordinary["from_date"]
+    monkeypatch.setattr(trading_calendar, "has_taiwan_calendar_year", lambda year: year == 2026)
+    blocked = readiness.mid_swing_history_requirement(basis)
+    assert blocked["blocked_reason"] == "MARKET_CALENDAR_COVERAGE_UNKNOWN" and "from_date" not in blocked
+
+
+def test_mid_executor_and_planner_share_leading_lower_bound(monkeypatch):
+    basis = date(2026, 11, 9)
+    start = readiness.mid_swing_history_requirement(basis)["from_date"]
+    monkeypatch.setattr(readiness, "resolve_taiwan_instrument", lambda *a: InstrumentKey(
+        market="TW", venue="TWSE", symbol="1309", instrument_type="stock"))
+    owner = Mock(return_value={"status": "success"})
+    monkeypatch.setattr(readiness, "backfill_twse_stock_day", owner)
+    readiness.execute_taiwan_historical_input_step(Mock(), stock_id="1309", basis=basis,
+        operation="daily_backfill", days=[str(start)], repair_scope="mid_swing")
+    assert owner.call_args.kwargs["start_date"] == start
+    from datetime import timedelta
+    with pytest.raises(ValueError):
+        readiness.execute_taiwan_historical_input_step(Mock(), stock_id="1309", basis=basis,
+            operation="daily_backfill", days=[str(start - timedelta(days=1))], repair_scope="mid_swing")
+    with pytest.raises(ValueError):
+        readiness.execute_taiwan_historical_input_step(Mock(), stock_id="1309", basis=basis,
+            operation="daily_backfill", days=[str(start)])  # Daily keeps its old bound

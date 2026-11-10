@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 import json
 from hashlib import sha256
 import logging
@@ -42,6 +43,181 @@ from app.runtime_lock import ProcessFileLock
 logger = logging.getLogger(__name__)
 
 CACHE_SCHEMA_VERSION = 1
+ANALYSIS_PRICE_ALGORITHM = "tw.analysis.reference_ratio.v1"
+
+
+def taiwan_analysis_event_history(*, instrument, start: date, anchor: date, available_at: datetime):
+    """Existing cache/receipt owners only; no fetch, write or historical-PIT claim."""
+    history = get_taiwan_stock_event_history(instrument.symbol, market=instrument.venue,
+        years=10, max_results=200, event_types={"ex_dividend"}, date_from=start,
+        date_to=anchor, now=available_at)
+    evidence = read_taiwan_instrument_event_evidence(instrument=instrument, available_at=available_at)
+    def semantics(item):
+        return json.dumps({key: item.get(key) for key in (
+            "event_id", "event_type", "provider", "market", "stock_id", "start_date", "end_date",
+            "title", "cash_dividend", "stock_dividend_ratio", "adjustment_inputs", "source_url", "timing_status")},
+            sort_keys=True, default=str)
+    visible = {semantics(item): item for item in evidence["events"]}
+    # Coverage receipts must themselves be visible, including an EMPTY archive.
+    # The public listing's freshness classification is not a receipt-cutoff check.
+    for source in (history.get("sources") or {}).values():
+        fetched = _parse_datetime(source.get("fetched_at"))
+        coverage_at = _parse_datetime(source.get("coverage_fetched_at")) or fetched
+        if fetched is None or coverage_at is None or max(fetched, coverage_at) > available_at:
+            history = {**history, "result_complete": False, "coverage_evidence_status": "missing"}
+    results = []
+    for item in history["results"]:
+        qualified = visible.get(semantics(item))
+        if qualified is not None:
+            results.append({**qualified, "lineage": qualified["lineage"].model_dump(mode="json")})
+        else:
+            history = {**history, "result_complete": False}
+    results.extend(item for item in evidence["events"] if item.get("event_type") in {
+        "capital_reduction", "price_basis_change"} and start < item["start_date"] <= anchor)
+    return {**history, "results": results}
+
+
+def adjust_taiwan_daily_analysis_prices(bars, *, history, anchor: date):
+    """Backward reference-ratio view of daily prices, BEFORE period aggregation.
+
+    Raw observations are immutable. Volume/turnover remain their original units.
+    Pure cash is proved by the official '除息' label, not by a missing ratio.
+    Composite events need explicit inputs or an official reference/preclose pair.
+    Any unresolved required event leaves this view unadjusted and unusable.
+    """
+    from app.market.trading_calendar import previous_taiwan_trading_day
+    from app.market_data.contracts import AuthorityClass
+
+    def number(value):
+        if value is None or isinstance(value, bool):
+            return None
+        try:
+            parsed = Decimal(str(value))
+            return parsed if parsed.is_finite() else None
+        except (InvalidOperation, ValueError):
+            return None
+
+    ordered = tuple(bars)
+    first = ordered[0].start_at.astimezone(TAIWAN_TZ).date() if ordered else anchor
+    coverage = ("complete" if history.get("coverage_evidence_status", history.get("cache_status")) == "current"
+        and _parse_date(history.get("coverage_start")) is not None
+        and _parse_date(history.get("coverage_end")) is not None
+        and _parse_date(history["coverage_start"]) <= first
+        and _parse_date(history["coverage_end"]) >= anchor
+        and history.get("result_complete") is not False else "partial")
+    unresolved, factors = [], {}
+    if any(bar.interval != "1d" or bar.price_basis != "raw" or bar.derivation_kind == ANALYSIS_PRICE_ALGORITHM for bar in ordered):
+        unresolved.append({"reason": "ANALYSIS_REQUIRES_RAW_DAILY_INPUT"})
+    by_date = {bar.start_at.astimezone(TAIWAN_TZ).date(): bar for bar in ordered}
+    for event in history.get("results") or ():
+        day = _parse_date(event.get("start_date"))
+        if day is None or not first < day <= anchor:
+            continue
+        reason = None
+        inputs = event.get("adjustment_inputs") or {}
+        previous = by_date.get(previous_taiwan_trading_day(day, include_value=False))
+        preclose = number(previous.close_price) if previous else None
+        official_preclose = number(inputs.get("preclose"))
+        reference = number(inputs.get("reference_price"))
+        cash = number(event.get("cash_dividend"))
+        bonus = number(inputs.get("bonus_ratio", event.get("stock_dividend_ratio")))
+        rights = number(inputs.get("rights_ratio"))
+        subscription = number(inputs.get("subscription_price"))
+        if event.get("event_type") != "ex_dividend":
+            reason = "UNSUPPORTED_PRICE_BASIS_EVENT"
+        elif preclose is None or preclose <= 0:
+            reason = "EVENT_PREVIOUS_CANONICAL_CLOSE_MISSING"
+        elif official_preclose is not None and official_preclose != preclose:
+            reason = "OFFICIAL_PRECLOSE_CONFLICT"
+        elif reference is not None and official_preclose is not None:
+            pass  # Qualified official pair already includes the event's terms.
+        elif event.get("title") == "除息" and cash is not None:
+            if (bonus is not None and bonus != 0) or (rights is not None and rights != 0):
+                reason = "CASH_ONLY_EVENT_TERMS_CONFLICT"
+            else:
+                reference = preclose - cash
+        elif cash is not None and bonus is not None and rights is not None and (rights == 0 or subscription is not None):
+            if min(cash, bonus, rights) < 0 or subscription is not None and subscription < 0:
+                reason = "INVALID_EVENT_TERMS"
+            else:
+                reference = (preclose - cash + (subscription * rights if rights else 0)) / (1 + bonus + rights)
+        else:
+            reason = "EVENT_ADJUSTMENT_INPUTS_MISSING"
+        if cash is not None and cash < 0:
+            reason = "INVALID_EVENT_TERMS"
+        if reason is None and (reference is None or reference <= 0):
+            reason = "INVALID_ADJUSTMENT_REFERENCE"
+        if reason:
+            unresolved.append({"event_id": event.get("event_id"), "effective_date": str(day), "reason": reason})
+            continue
+        factor = reference / preclose
+        receipt = {"event_id": event.get("event_id"), "effective_date": str(day),
+            "preclose": str(preclose), "reference_price": str(reference), "factor": str(factor),
+            "cash_dividend": str(cash) if cash is not None else None,
+            "stock_dividend_ratio": str(bonus) if bonus is not None else None,
+            "source": event.get("source_name") or event.get("source"), "lineage": event.get("lineage")}
+        if day in factors and factors[day][0] != factor:
+            unresolved.append({"effective_date": str(day), "reason": "CONFLICTING_EVENT_FACTORS"})
+        else:
+            factors[day] = (factor, receipt)
+    if coverage != "complete":
+        unresolved.append({"reason": "CORPORATE_ACTION_COVERAGE_INCOMPLETE"})
+    receipts = [factors[day][1] for day in sorted(factors)]
+    raw_basis = ("raw_unadjusted" if all(bar.price_basis == "raw" for bar in ordered)
+                 else "adjusted_input" if all(bar.price_basis == "adjusted" for bar in ordered) else "mixed_input")
+    basis = {"algorithm_version": ANALYSIS_PRICE_ALGORITHM, "requested_price_basis": "completed_reference_adjusted",
+        "price_basis": raw_basis,
+        "anchor_trade_date": str(anchor), "status": "partial" if unresolved else "ready",
+        "coverage_status": coverage, "adjustment_applied": False,
+        "coverage_start": str(history.get("coverage_start")) if history.get("coverage_start") else None,
+        "coverage_end": str(history.get("coverage_end")) if history.get("coverage_end") else None,
+        "adjustment_method": "backward_reference_ratio", "event_factors": receipts,
+        "unresolved": unresolved, "volume_basis": "raw_shares", "turnover_basis": "raw_traded_value"}
+    basis.update(adjustment_needed=bool(factors) or bool(unresolved),
+                 adjustment_status="unresolved" if unresolved else "not_required")
+    # Semantic terms/qualification, never generated_at or transport attempt time.
+    semantic = {**basis, "event_factors": [{key: value for key, value in receipt.items()
+                if key != "lineage"} for receipt in receipts]}
+    basis["revision"] = sha256(json.dumps(semantic, sort_keys=True, default=str).encode()).hexdigest()
+    if unresolved:
+        return ordered, basis
+    adjusted = apply_taiwan_analysis_factors(ordered, basis=basis)
+    basis["adjustment_applied"] = any(new is not old for new, old in zip(adjusted, ordered))
+    basis["adjustment_needed"] = basis["adjustment_applied"]
+    if basis["adjustment_applied"]:
+        basis.update(price_basis="completed_reference_adjusted", adjustment_status="applied")
+    return adjusted, basis
+
+
+def apply_taiwan_analysis_factors(bars, *, basis):
+    """Reuse the owner's frozen factors for a short cache-only price window."""
+    from app.market_data.contracts import AuthorityClass
+    ordered = tuple(bars)
+    if basis.get("status") != "ready" or any(bar.price_basis != "raw" or bar.interval != "1d" for bar in ordered):
+        raise ValueError("Analysis factors require resolved raw daily inputs")
+    adjusted = []
+    for bar in ordered:
+        day = bar.start_at.astimezone(TAIWAN_TZ).date()
+        factor = Decimal(1)
+        for event in basis["event_factors"]:
+            effective, value = date.fromisoformat(event["effective_date"]), Decimal(event["factor"])
+            if value <= 0 or not value.is_finite() or effective > date.fromisoformat(basis["anchor_trade_date"]):
+                raise ValueError("Invalid frozen analysis factor")
+            if day < effective:
+                factor *= value
+        if factor == 1:
+            adjusted.append(bar)
+            continue
+        lineage = bar.lineage.model_copy(update={"authority": AuthorityClass.DERIVED,
+            "component_content_hashes": tuple(dict.fromkeys((*bar.lineage.component_content_hashes,
+                bar.lineage.content_hash or sha256(bar.model_dump_json().encode()).hexdigest()))),
+            "content_hash": sha256((str(bar.lineage.content_hash) + basis["revision"] + str(factor)).encode()).hexdigest(),
+            "materialization_version": ANALYSIS_PRICE_ALGORITHM})
+        adjusted.append(bar.model_copy(update={**{key: getattr(bar, key) * factor for key in (
+            "open_price", "high_price", "low_price", "close_price")}, "price_basis": "adjusted",
+            "price_change": None, "lineage": lineage, "derivation_kind": ANALYSIS_PRICE_ALGORITHM,
+            "limitations": (*bar.limitations, "ANALYSIS_OHLC_ADJUSTED_VOLUME_AND_TURNOVER_RAW")}))
+    return tuple(adjusted)
 TAIWAN_TZ = ZoneInfo("Asia/Taipei")
 PROVIDER_CONFIG = {
     "twse_instrument_history": {
@@ -270,17 +446,17 @@ def taiwan_corporate_event_semantic_revision(*, cache_path: Path | None = None,
             fetched = _parse_datetime(provider.get("fetched_at"))
             projected["receipt_available"] = fetched is not None and fetched <= cutoff
             if key in HISTORY_PROVIDER_KEYS:
-                # Existing Price Map corporate-action coverage requires current
-                # history status. Preserve that quality gate, not error wording,
-                # attempt counters or a healthy refresh's changing timestamp.
-                projected["history_status"] = _provider_cache_status(provider, now=cutoff, archive=True)["status"]
+                # Structure depends on qualified retained evidence, separately
+                # from the latest acquisition failure/attempt diagnostics.
+                projected["history_coverage_status"] = _provider_cache_status(
+                    provider, now=cutoff, archive=True)["coverage_evidence_status"]
                 projected["partial_success"] = bool(provider.get("partial_success"))
                 projected["successful_windows"] = sorted(set(provider.get("successful_windows") or []))
                 projected["failure_scopes"] = _semantic_rows([
                     {name: detail.get(name) for name in ("market", "window")}
                     for detail in provider.get("last_failure_details") or []])
         providers[key] = projected
-    return sha256(json.dumps({"version": "tw.corporate.semantic.v1", "providers": providers},
+    return sha256(json.dumps({"version": "tw.corporate.semantic.v2", "providers": providers},
         sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")).hexdigest()
 
 
@@ -804,6 +980,7 @@ def _provider_cache_status(
     if not isinstance(entry, dict):
         return {
             "status": "missing",
+            "coverage_evidence_status": "missing",
             "fetched_at": None,
             "last_attempt_at": None,
             "last_error": None,
@@ -895,6 +1072,21 @@ def _provider_cache_status(
         status = "stale"
     else:
         status = "current"
+    coverage_evidence_status = status
+    if archive and last_error and not is_stale and coverage_fetched_at is not None:
+        # A failed new attempt does not erase a recent fully checked archive.
+        # Require explicit annual proof, not the min/max dates of positive events.
+        # Failed/partial years and future receipts remain ineligible.
+        coverage_start = _parse_date(entry.get("coverage_start"))
+        coverage_end = _parse_date(entry.get("coverage_end"))
+        checked_years = {str(year) for year in entry.get("coverage_years") or []}
+        if (coverage_start is not None and coverage_end is not None
+                and coverage_start <= coverage_end
+                and coverage_fetched_at <= now.astimezone(timezone.utc)
+                and fetched_at is not None and fetched_at <= now.astimezone(timezone.utc)
+                and not entry.get("failed_years") and not entry.get("partial_success")
+                and all(str(year) in checked_years for year in range(coverage_start.year, coverage_end.year + 1))):
+            coverage_evidence_status = "current"
     warning = None
     if last_error:
         warning = (
@@ -906,6 +1098,8 @@ def _provider_cache_status(
         warning = "官方公司事件 cache 已超過 freshness 門檻。"
     return {
         "status": status,
+        "coverage_evidence_status": coverage_evidence_status,
+        "coverage_fetched_at": coverage_fetched_at,
         "fetched_at": fetched_at,
         "last_attempt_at": last_attempt_at,
         "last_error": last_error,
@@ -1262,6 +1456,12 @@ def get_taiwan_stock_event_history(
     )
     if listing.get("uncovered_event_types"):
         cache_status = "missing"
+    evidence_statuses = [source.get("coverage_evidence_status", source.get("status", "missing"))
+                         for source in listing["sources"].values()]
+    coverage_evidence_status = (
+        max(evidence_statuses, key=lambda value: status_rank.get(str(value), 3))
+        if evidence_statuses and not listing.get("uncovered_event_types") else "missing"
+    )
     fetched_dates = [
         source.get("fetched_at")
         for source in listing["sources"].values()
@@ -1282,6 +1482,7 @@ def get_taiwan_stock_event_history(
         "checked_at": local_now,
         "history_years": history_years,
         "cache_status": cache_status,
+        "coverage_evidence_status": coverage_evidence_status,
         "cache_fetched_at": min(fetched_dates) if fetched_dates else None,
         "coverage_start": max(coverage_starts) if cache_status != "missing" and len(coverage_starts) == len(statuses) and coverage_starts else None,
         "coverage_end": min(coverage_ends) if cache_status != "missing" and len(coverage_ends) == len(statuses) and coverage_ends else None,

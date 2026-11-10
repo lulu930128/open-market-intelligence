@@ -1409,7 +1409,7 @@ class AiCapabilityContractTests(unittest.TestCase):
         )
         self.assertEqual(
             default_selection["max_response_ceiling_bytes"],
-            65_536,
+            131_072,
         )
         self.assertEqual(
             default_selection["response_budget_source"],

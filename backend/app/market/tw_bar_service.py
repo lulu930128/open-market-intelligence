@@ -1099,6 +1099,14 @@ class TaiwanBarService:
             requested_at=requested_at,
         )
 
+    def analysis_daily_prices(self, bars, *, anchor: date, requested_at: datetime):
+        """The same bounded owner is used by full analysis and cheap projections."""
+        from app.market.tw_corporate_events import taiwan_analysis_event_history, adjust_taiwan_daily_analysis_prices
+        history = (taiwan_analysis_event_history(instrument=bars[0].instrument,
+            start=bars[0].start_at.astimezone(TAIWAN_TZ).date(), anchor=anchor, available_at=requested_at)
+            if bars else {})
+        return adjust_taiwan_daily_analysis_prices(bars, history=history, anchor=anchor)
+
     @exchange_calendar_read_scope()
     @_deduplicate_request_read
     def read_bars(
@@ -1113,9 +1121,15 @@ class TaiwanBarService:
         requested_at: datetime | None = None,
         _session_scope: TaiwanBarSessionScope = TaiwanBarSessionScope.HISTORY,
         allow_early_regular: bool = False,
+        price_view: str = "raw",
+        analysis_anchor: date | None = None,
         _current_session_base_snapshot: TaiwanBarSeriesRead | None = None,
     ) -> TaiwanBarSeriesRead:
         requested_interval = normalize_taiwan_bar_interval(interval)
+        if price_view not in {"raw", "analysis"}:
+            raise ValueError("Unsupported Taiwan price view")
+        if price_view == "analysis" and requested_interval not in TAIWAN_DAILY_INTERVALS:
+            raise ValueError("Analysis price view requires daily-based bars")
         if limit < 1 or limit > 5000:
             raise ValueError("limit must be between 1 and 5000")
 
@@ -1129,6 +1143,7 @@ class TaiwanBarService:
                 include_partial=include_partial,
                 requested_at=requested_at,
                 allow_early_regular=allow_early_regular,
+                price_view=price_view, analysis_anchor=analysis_anchor,
             )
         if requested_interval not in TAIWAN_INTRADAY_INTERVALS:
             raise ValueError("unsupported Taiwan Bar interval")
@@ -1490,9 +1505,18 @@ class TaiwanBarService:
         include_partial: bool,
         requested_at: datetime | None,
         allow_early_regular: bool = False,
+        price_view: str = "raw",
+        analysis_anchor: date | None = None,
     ) -> TaiwanBarSeriesRead:
         now = _aware_taipei(requested_at or datetime.now(TAIWAN_TZ))
         requested_to = _aware_taipei(to_time or now)
+        anchor = None
+        if price_view == "analysis":
+            from app.market.taiwan_rules import expected_daily_research_date
+            upper_day = (requested_to - timedelta(microseconds=1)).date()
+            anchor = analysis_anchor or min(upper_day, expected_daily_research_date(now=now))
+            if anchor > min(upper_day, now.date()):
+                raise ValueError("Analysis anchor exceeds event-date bound")
         instrument = resolve_taiwan_instrument(self._db, instrument_id)
         repository = TaiwanOfficialDailyBarRepository(
             self._db,
@@ -1615,6 +1639,7 @@ class TaiwanBarService:
         )
         if (
             include_partial
+            and (anchor is None or current_date <= anchor)
             and requested_from.date() <= current_date <= requested_to.date()
             and not any(item.start_at.date() == current_date for item in base_bars)
             and current_session_to > current_session_from
@@ -1682,6 +1707,29 @@ class TaiwanBarService:
                         )
                     )
 
+        analysis_basis = None
+        if price_view == "analysis":
+            pairs = [(bar, state) for bar, state in zip(base_bars, base_states)
+                     if bar.start_at.astimezone(TAIWAN_TZ).date() <= anchor]
+            # The raw reader over-reads daily components to find N periods.
+            # Only periods actually returned can require a rebasing event.
+            if pairs and requested_interval != "1d":
+                def period_start(bar):
+                    day = bar.start_at.astimezone(TAIWAN_TZ).date()
+                    return day - timedelta(days=day.weekday()) if requested_interval == "1w" else day.replace(day=1)
+                lower = sorted({period_start(bar) for bar, _ in pairs})[-limit:][0]
+                pairs = [(bar, state) for bar, state in pairs if bar.start_at.astimezone(TAIWAN_TZ).date() >= lower]
+                requested_from = max(requested_from, datetime.combine(lower, time.min, TAIWAN_TZ))
+            base_bars, base_states = [p[0] for p in pairs], [p[1] for p in pairs]
+            base_bars, analysis_basis = self.analysis_daily_prices(tuple(base_bars), anchor=anchor, requested_at=now)
+            base_states = [state.model_copy(update={"authority": bar.lineage.authority,
+                "official": False, "persisted": False}) if bar.price_basis == "adjusted" else state
+                for bar, state in zip(base_bars, base_states)]
+            day_states = tuple(state for state in day_states if requested_from.date() <= state.trade_date <= anchor)
+            expected_sessions = tuple(day for day in expected_sessions if requested_from.date() <= day <= anchor)
+            projection_limitations = [f"TW_DAILY_DAY_STATE:{item.trade_date}:{item.state.value}:{blocker}"
+                for item in day_states for blocker in item.blockers]
+            projection_limitations.extend(limitation for bar in base_bars for limitation in bar.limitations)
         paired = sorted(zip(base_bars, base_states), key=lambda item: item[0].start_at)
         ordered_base = tuple(item[0] for item in paired)
         ordered_states = tuple(item[1] for item in paired)
@@ -1713,7 +1761,7 @@ class TaiwanBarService:
                     if requested_interval == "1w"
                     else (first.replace(day=28) + timedelta(days=4)).replace(day=1) - timedelta(days=1)
                 )
-                last = min(period_end, current_date, requested_to.astimezone(TAIWAN_TZ).date())
+                last = min(period_end, current_date, anchor or requested_to.astimezone(TAIWAN_TZ).date())
                 if not all(has_taiwan_calendar_year(year) for year in range(first.year, last.year + 1)):
                     # Weekday fallback cannot prove historical holiday gaps.
                     return None
@@ -1751,7 +1799,7 @@ class TaiwanBarService:
         )
         requested_dates = _trading_dates(
             requested_from.date(),
-            min(requested_to.date(), current_date),
+            min(requested_to.date(), current_date, anchor or current_date),
         )
         requested_dates = [day for day in requested_dates if day not in nontrading_dates]
         covered_dates = {item.start_at.date() for item in ordered_base}
@@ -1792,6 +1840,7 @@ class TaiwanBarService:
                 "history_status": history_status.value,
                 "day_states": [item.model_dump(mode="json") for item in day_states],
                 "bar_states": [item.model_dump(mode="json") for item in outward_states],
+                **({"analysis_basis": analysis_basis["revision"]} if analysis_basis else {}),
             },
         )
         return TaiwanBarSeriesRead(
@@ -1810,6 +1859,7 @@ class TaiwanBarService:
             history=history,
             session_resolution=(),
             identity=identity,
+            analysis_basis=analysis_basis,
             limitations=tuple(
                 dict.fromkeys(
                     (

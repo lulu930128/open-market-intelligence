@@ -90,10 +90,12 @@ def _proposal_read(version: ProposalVersion, as_of: datetime) -> ProposalRead:
         math = {"status": "DATA_BLOCKED", "reason_codes": [str(exc)]}
     return ProposalRead(status="scheduled" if version.effective_at > as_of else "proposed", proposal=version,
                         workflow_origin=trade_journal.workflow_origin(version),
-                        currency="USD" if version.market == "US" else "TWD", promotion_supported=version.market == "TW",
+                        currency="USD" if version.market == "US" else "TWD",
+                        promotion_supported=version.market == "TW" and version.mid_swing is None,
                         setup_evaluation=math,
                         valid_from_date=version.planned_trade_dates[0].isoformat() if horizon else None,
-                        valid_until_date=version.planned_trade_dates[horizon - 1].isoformat() if horizon else None,
+                        valid_until_date=version.planned_trade_dates[
+                            (version.mid_swing.entry_validity_sessions if version.mid_swing else horizon) - 1].isoformat() if horizon else None,
                         eligibility=eligibility)
 
 
@@ -111,7 +113,9 @@ def evaluate_strategy(symbol, basis_date, strategy, costs, horizon=10, *, market
               if costs.short_borrow_per_share_session is not None else None)
     result = evaluate_tw_trade_setup(TradeSetup(symbol=symbol, as_of_trade_date=basis_date,
         direction="long" if strategy.direction == 1 else "short", entry=strategy.entry_price,
-        stop=strategy.stop_price, targets=tuple(t.price for t in strategy.targets), quantity=strategy.shares),
+        stop=strategy.stop_price, targets=tuple(t.price for t in strategy.targets), quantity=strategy.shares,
+        target_quantities=(strategy.shares // 2, strategy.shares - strategy.shares // 2)
+            if strategy.version == "tw.nomination.mid_swing.v1" else None),
         TradeCosts(commission_rate=costs.commission_rate, minimum_commission=costs.minimum_commission,
                    sell_tax_rate=costs.sell_tax_rate, entry_slippage_bps=slippage,
                    exit_slippage_bps=slippage, short_borrow_cost=borrow))
@@ -142,6 +146,9 @@ def promote(db: Session, creation_id: str, request: ProposalPromote) -> dict:
               "status": "DATA_BLOCKED", "reason_codes": [], "warnings": [],
               "candidate": None, "preview": None, "execution_ready": False}
     reasons = result["reason_codes"]
+    if version.mid_swing is not None:
+        reasons.append("MID_SWING_RESEARCH_ONLY_EXIT_AND_TTL_NOT_REPRESENTABLE")
+        return result
     if version.market != "TW":
         reasons.append("US_RESEARCH_PROMOTION_UNSUPPORTED")
         return result
@@ -269,6 +276,8 @@ def revise(db: Session, creation_id: str, request: ProposalRevise, *, ai_scope=F
             if versions[-1].revision_id != request.expected_revision_id:
                 raise JournalHttpError(409, "REVISION_CONFLICT", "The expected revision is no longer the journal head.")
             previous = versions[-1]
+            if previous.mid_swing is not None:
+                raise JournalHttpError(422, "MID_SWING_RENOMINATION_REQUIRED", "Re-nominate to change frozen cross-timeframe research.")
             if request.strategy.direction != previous.strategy.direction:
                 # A reversed thesis is a successor research idea, with its own
                 # initial risk baseline; historical performance keeps its lineage.

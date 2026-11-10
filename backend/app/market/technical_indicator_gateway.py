@@ -46,6 +46,7 @@ def calculate_active_daily_indicators(
     parameters: TechnicalAnalysisParameters | None = None,
     requested_at: datetime | None = None,
     allow_early_regular: bool = False,
+    price_view: str = "raw",
 ) -> list[Any]:
     resolved = parameters or get_technical_analysis_parameters()
     requested_at = requested_at or datetime.now(TAIWAN_TZ)
@@ -68,6 +69,7 @@ def calculate_active_daily_indicators(
         include_partial=False,
         requested_at=requested_at,
         allow_early_regular=allow_early_regular,
+        price_view=price_view, analysis_anchor=to_date,
     )
     technical = TaiwanTechnicalService().calculate(bars, parameters=resolved, allow_early_regular=allow_early_regular)
     return [
@@ -91,6 +93,7 @@ def calculate_active_latest_daily_indicator(
     parameters: TechnicalAnalysisParameters | None = None,
     requested_at: datetime | None = None,
     allow_early_regular: bool = False,
+    price_view: str = "raw",
 ) -> Any | None:
     points = calculate_active_daily_indicators(
         db=db,
@@ -100,6 +103,7 @@ def calculate_active_latest_daily_indicator(
         parameters=parameters,
         requested_at=requested_at,
         allow_early_regular=allow_early_regular,
+        price_view=price_view,
     )
     return points[-1] if points else None
 

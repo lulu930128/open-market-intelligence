@@ -1009,6 +1009,7 @@ def _canonical_freshness_status(
 
 def _canonical_release_status(
     *,
+    capability_id: str,
     payload: Any,
     payload_included: bool,
     applicability_status: str,
@@ -1016,6 +1017,17 @@ def _canonical_release_status(
 ) -> str:
     if applicability_status == "not_applicable":
         return "not_applicable"
+    if capability_id == "quote.snapshot" and isinstance(payload, dict):
+        selected = payload.get("selected_candidate")
+        selected_candidates = [
+            candidate for candidate in _list(payload.get("quote_candidates"))
+            if isinstance(candidate, dict) and isinstance(selected, str)
+            and selected and candidate.get("candidate") == selected
+        ]
+        if len(selected_candidates) == 1:
+            # Rejected comparison candidates do not own the selected quote's
+            # release state. Keep the selected candidate's own restrictions.
+            payload = {**payload, "quote_candidates": selected_candidates}
     explicit = _normalized_status(
         _first_semantic_value(
             payload,
@@ -1039,6 +1051,26 @@ def _canonical_coverage_status(
     payload_included: bool,
     continuity: dict[str, Any],
 ) -> str:
+    if (
+        capability_id == "technical.indicators"
+        and isinstance(payload, dict)
+        and payload.get("schema_version") == "tw.technical.indicators.v4"
+        and "corporate_action" in payload
+    ):
+        # The technical owner qualifies the completed daily analysis at the
+        # top level. A forming bar or another timeframe has its own coverage
+        # and must not become the capability's coverage by traversal order.
+        coverage = _normalized_status(
+            payload.get("coverage_status")
+            or _dict(payload.get("corporate_action")).get("coverage_status")
+        )
+        return coverage if coverage in {"complete", "partial", "missing"} else "unknown"
+    if capability_id == "screening.price_map" and isinstance(payload, dict):
+        # This is whole-request qualification, not returned page/payload size.
+        # A qualified row cannot make an incomplete requested universe complete.
+        complete = _dict(payload.get("coverage")).get("complete")
+        if isinstance(complete, bool):
+            return "complete" if complete else "partial"
     if capability_id == "market.volume_state" and isinstance(payload, dict):
         # Market owner qualifies the total independently of payload presence or
         # consumer projection limits. A partial component is not a full market.
@@ -1558,7 +1590,10 @@ def _quality_for_capability(
         manifest_item=item,
         payload_included=payload_included,
     )
-    if explicitly_unavailable:
+    if explicitly_unavailable and not (
+        capability_id == "screening.price_map"
+        and isinstance(_dict(_dict(payload).get("coverage")).get("complete"), bool)
+    ):
         coverage_status = "missing"
     current_session_limited = bool(
         capability_id == "intraday.bars"
@@ -1589,6 +1624,7 @@ def _quality_for_capability(
         payload_included=payload_included,
     )
     release_status = _canonical_release_status(
+        capability_id=capability_id,
         payload=payload,
         payload_included=payload_included,
         applicability_status=applicability_status,
@@ -1719,6 +1755,16 @@ def _quality_for_capability(
             and freshness_status in {"current", "delayed"}
         )
     )
+    if capability_id == "screening.price_map" and isinstance(payload, dict):
+        owner_research_usable = payload.get("intraday_research_usable")
+        if isinstance(owner_research_usable, bool):
+            # Partial-universe results can contain qualified research rows.
+            # Preserve the market owner's axis without promoting whole-market
+            # decision/execution usability or bypassing the request policy.
+            intraday_research_usable = bool(
+                payload_included and facts_usable and owner_research_usable
+                and not realtime_policy_unsatisfied
+            )
     execution_grade_usable = bool(
         realtime.get("execution_grade_usable")
         if isinstance(realtime.get("execution_grade_usable"), bool)

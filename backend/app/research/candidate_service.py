@@ -128,9 +128,13 @@ class CandidateService:
             status = self.control({"operation": "status"})
         except ControlUnavailable as exc:
             self._stage_not_attempted(identity, pin, exc)
+        connection = status.get("connection") if isinstance(status, dict) else None
+        admission = connection.get("foreground_admission") if isinstance(connection, dict) else None
+        waitable = (isinstance(admission, dict) and
+            admission.get("contract") == "omi.execution.admission.v1" and admission.get("state") == "WAITABLE")
         ready = (isinstance(status, dict) and status.get("broker_session") == "CONNECTED" and
             status.get("session_date_matches") is True and
-            ("connection" not in status or isinstance(status["connection"], dict) and status["connection"].get("ready") is True) and
+            ("connection" not in status or isinstance(connection, dict) and (connection.get("ready") is True or waitable)) and
             status.get("trade_date") == self.clock().astimezone(TAIPEI).date().isoformat())
         if record["raw"].get("market") == "US":
             ready = isinstance(status, dict) and status.get("broker_session") == "CONNECTED"

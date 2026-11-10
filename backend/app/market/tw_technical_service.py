@@ -156,6 +156,7 @@ def _bar_subset_revision(
             "contract_version": "tw.technical.bar_subset_revision.v1",
             "instrument": series.instrument.model_dump(mode="json"),
             "interval": series.requested_interval,
+            **({"analysis_basis_revision": series.analysis_basis["revision"]} if series.analysis_basis else {}),
             "expected_sessions": [day.isoformat() for day in series.expected_sessions],
             "day_states": [item.model_dump(mode="json") for item in series.day_states],
             "bars": [
@@ -271,6 +272,7 @@ def _bar_points(series: TaiwanBarSeriesRead) -> list[dict[str, Any]]:
             "high": float(bar.high_price),
             "low": float(bar.low_price),
             "close": float(bar.close_price),
+            "price_basis": (series.analysis_basis or {}).get("price_basis", "raw_unadjusted"),
             "volume": (
                 float(bar.volume.value) if bar.volume is not None else None
             ),
@@ -668,6 +670,12 @@ class TaiwanTechnicalService:
             eligible=bool(points) and partial_index != -1,
             allow_early_regular=allow_early_regular,
         )
+        if bars.analysis_basis is not None:
+            input_quality["analysis_basis"] = bars.analysis_basis
+            if bars.analysis_basis.get("status") != "ready":
+                input_quality["decision_usable"] = False
+                input_quality["research_usable"] = False
+                input_quality["reason_codes"].append("TW_ANALYSIS_PRICE_BASIS_UNRESOLVED")
         if status is TaiwanTechnicalStatus.AVAILABLE and not input_quality["decision_usable"]:
             status = TaiwanTechnicalStatus.PARTIAL
         latest = points[decision_bar_count - 1] if points and decision_bar_count else {}

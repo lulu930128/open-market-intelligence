@@ -7,6 +7,23 @@ import hashlib
 import json
 
 from execution.validation import identifier, integer, require
+from execution.contracts import ExecutionRejected
+
+
+class SessionTransportError(ConnectionError):
+    """Sanitized pre-login transport evidence; cleanup must precede retry."""
+
+    def __init__(self, code):
+        require(code in {"KGI_CONNECT_FAILED", "KGI_CONNECT_TIMEOUT"}, "INVALID_SESSION_TRANSPORT_CODE")
+        self.code = code
+        super().__init__(code)
+
+
+class SessionRecoveryRequired(ExecutionRejected):
+    """One owner-bounded retry authorized only after unknown-login cleanup."""
+
+    def __init__(self):
+        super().__init__("KGI_LOGIN_RESPONSE_UNKNOWN")
 
 
 def encoded(value: object) -> str:

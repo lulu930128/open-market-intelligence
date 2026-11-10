@@ -1,19 +1,21 @@
-"""Single-stock history repair, admitted only by the existing Price Map producer.
+"""Single-stock history repair, admitted by bounded producer/research jobs.
 
 JobRun is the only durable ledger. Each dispatch makes at most one stock/month
-official call; the next normal producer visit continues the SAME JobRun. There
+official call; the next owning producer/research visit continues the SAME JobRun. There
 is no polling task, market scan, executor or provider implementation here.
 """
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta, timezone
 from collections import Counter
+from time import monotonic
+from typing import Literal
 from hashlib import sha256
 import json
 import logging
 
 from app.db.models import JobRun
-from sqlalchemy import func
+from sqlalchemy import case, func, select
 from app.jobs import service as jobs
 from app.jobs.job_types import TAIWAN_HISTORICAL_INPUT_REPAIR_JOB_TYPE as JOB_TYPE
 from app.jobs import tw_technical_input_readiness as readiness
@@ -22,6 +24,7 @@ from app.market.price_map_snapshot_repository import read_input_revisions
 logger = logging.getLogger(__name__)
 MAX_ATTEMPTS = 3
 RETRY_DELAY = timedelta(hours=6)
+MID_SWING_READINESS_POLICY = "tw.mid_swing.history.required_periods.v2"
 
 
 def _load(value):
@@ -49,6 +52,20 @@ def _steps(plan):
             for month, action in sorted(groups, key=lambda item: (-int(item[0].replace("-", "")), order[item[1]]))]
 
 
+def _date_attempts(attempt):
+    """Read legacy month claims as exact-date claims in the SAME JobRun ledger."""
+    if "date_attempts" in attempt:
+        return attempt["date_attempts"]
+    return {day: {name: attempt[name] for name in ("count", "retry_at", "status", "receipt") if name in attempt}
+            for day in attempt.get("dates", [])}
+
+
+def _retry_times(plan, state):
+    return [attempt["retry_at"] for key, _, days in _steps(plan)
+            for day, attempt in _date_attempts(state.get("attempts", {}).get(key, {})).items()
+            if day in days and attempt["count"] < MAX_ATTEMPTS]
+
+
 def _next_step(plan, state, now):
     if state.get("owner_denied"):
         return None
@@ -58,12 +75,16 @@ def _next_step(plan, state, now):
     # that first attempt, unattempted work proceeds even if the page was empty:
     # genuine positive traded evidence can resolve UNKNOWN at canonical owner.
     for key, action, days in steps:
-        if key not in attempts:
-            return key, action, days
+        claimed = _date_attempts(attempts.get(key, {}))
+        fresh = [day for day in days if day not in claimed]
+        if fresh:
+            return key, action, fresh
     for key, action, days in steps:
-        attempt = attempts[key]
-        if attempt["count"] < MAX_ATTEMPTS and datetime.fromisoformat(attempt["retry_at"]) <= now:
-            return key, action, days
+        claimed = _date_attempts(attempts.get(key, {}))
+        due = [day for day in days if claimed[day]["count"] < MAX_ATTEMPTS
+               and datetime.fromisoformat(claimed[day]["retry_at"]) <= now]
+        if due:
+            return key, action, due
     return None
 
 
@@ -76,6 +97,7 @@ def read_pending_historical_repair_stocks(db, *, now):
     action = func.json_extract(JobRun.result_json, "$.next_action")
     retry = func.json_extract(JobRun.result_json, "$.next_retry_at")
     rows = db.query(JobRun.target, action, retry).filter(JobRun.job_type == JOB_TYPE,
+        func.coalesce(func.json_extract(JobRun.request_json, "$.repair_scope"), "daily") != "mid_swing",
         JobRun.status.in_(jobs.TERMINAL_STATUSES), action.in_(
             ("NEXT_PRODUCER_VISIT_CONTINUES_SAME_JOB", "WAIT_RETRY"))).all()
     return {target.split(":", 1)[0] for target, next_action, retry_at in rows
@@ -87,6 +109,8 @@ def continue_existing_historical_input_repair(db, *, stock_id, now):
         JobRun.target.startswith(stock_id + ":daily:")).order_by(JobRun.id.desc()).first()
     if job is None or job.status not in jobs.TERMINAL_STATUSES:
         return {"submitted": False}
+    if _load(job.request_json).get("repair_scope") == "mid_swing":
+        return {"submitted": False}  # The research tick owns its shared IO budget.
     state = _load(job.result_json)
     if (state.get("next_action") not in {"NEXT_PRODUCER_VISIT_CONTINUES_SAME_JOB", "WAIT_RETRY"}
             or _next_step(state["remaining"], state, now) is None):
@@ -94,60 +118,257 @@ def continue_existing_historical_input_repair(db, *, stock_id, now):
     return {"submitted": jobs.continue_job(db, job_id=job.id, task=run_taiwan_historical_input_repair_job)}
 
 
-def admit_taiwan_historical_input_repair(db, *, stock_id, basis, input_revision, now):
+def read_due_mid_swing_history_repairs(db, *, stock_ids, now, after_stock=""):
+    """Bounded existing JobRun obligations for this tick, including crash recovery.
+
+    Latest Mid-Swing job per stock wins within its owning scope. No market IO.
+    Rotation lives in the original research checkpoint; future retries yield.
+    """
+    if not stock_ids:
+        return {"stock_ids": [], "examined": 0, "after_stock": after_stock}
+    symbol = func.substr(JobRun.target, 1, func.instr(JobRun.target, ":") - 1)
+    latest = (select(func.max(JobRun.id)).where(JobRun.job_type == JOB_TYPE,
+        func.json_extract(JobRun.request_json, "$.repair_scope") == "mid_swing",
+        symbol.in_(stock_ids)).group_by(symbol))
+    rows = list(db.query(JobRun).filter(JobRun.id.in_(latest), JobRun.status.in_(jobs.TERMINAL_STATUSES),
+        func.json_extract(JobRun.request_json, "$.repair_scope") == "mid_swing",
+        func.json_extract(JobRun.result_json, "$.next_action").in_(
+            ("NEXT_PRODUCER_VISIT_CONTINUES_SAME_JOB", "WAIT_RETRY"))).order_by(
+                case((symbol > after_stock, 0), else_=1), symbol).limit(50).all())
+    due = [job.target.split(":", 1)[0] for job in rows
+            if _next_step((_load(job.result_json).get("remaining") or {"dates": {}}),
+                          _load(job.result_json), now) is not None][:10]
+    return {"stock_ids": due, "examined": len(rows),
+            "after_stock": rows[-1].target.split(":", 1)[0] if rows else after_stock}
+
+
+def read_mid_swing_repaired_handoff(db, *, records, after_stock=""):
+    """One locally executable handoff from the original checkpoint/JobRun.
+
+    A repaired receipt is only a wakeup. Today's canonical readiness, snapshot
+    revisions and final research qualification are still checked by the runner.
+    """
+    obligations = {}
+    for symbol, item in records.items():
+        handoff = item.get("repair_handoff") or {}
+        result = item.get("repair") or {}
+        job_id = handoff.get("job_id") if handoff.get("status") == "pending" else result.get("job_id")
+        if (not job_id or item.get("research_attempts", 0) >= 2
+                or handoff.get("job_id") == job_id and handoff.get("status") in {"completed", "waiting_repair"}
+                or item.get("reason") in {"MID_SWING_HISTORY_BLOCKED", "MID_SWING_INPUT_BLOCKED"}
+                    and not item.get("source_change_pending")):
+            continue
+        if (item.get("reason") == "MID_SWING_HISTORY_REPAIR_PENDING"
+                or handoff.get("job_id") == job_id and handoff.get("status") == "pending"):
+            obligations[job_id] = symbol
+    if not obligations:
+        return None
+    symbol = func.substr(JobRun.target, 1, func.instr(JobRun.target, ":") - 1)
+    rows = list(db.query(JobRun.id, symbol).filter(JobRun.id.in_(obligations), JobRun.job_type == JOB_TYPE,
+        JobRun.status == "success", func.json_extract(JobRun.request_json, "$.repair_scope") == "mid_swing",
+        func.json_extract(JobRun.result_json, "$.status") == "repaired",
+        func.json_extract(JobRun.result_json, "$.next_action") == "WAIT_ORIGINAL_PRICE_MAP_PRODUCER").order_by(
+            case((symbol > after_stock, 0), else_=1), symbol).limit(1).all())
+    row = rows[0] if rows else None
+    return {"job_id": row[0], "stock_id": row[1]} if row and obligations[row[0]] == row[1] else None
+
+
+def _operation_error(attempt):
+    receipt = attempt.get("receipt") or {}
+    return (attempt.get("status") in {"error", "denied"} or bool(receipt.get("error_type"))
+        or str(receipt.get("status", "")).lower() in {"error", "failed", "deny", "denied", "policy_deny"}
+        or any(str(row.get("status", "")).lower() in {"error", "failed"} for row in receipt.get("months", [])))
+
+
+def summarize_historical_input_job(job, *, now):
+    """JSON-safe bounded observation; worker status and domain outcome are orthogonal."""
+    receipt = jobs.read_job_domain_receipt(job)
+    state, request = receipt["domain_result"] or {}, _load(job.request_json)
+    if state and not any(key in state for key in ("remaining", "after", "attempts", "before", "before_revision", "after_revision")):
+        state = {}
+        receipt.update(domain_observation_status="unknown", receipt_error="JOB_DOMAIN_RESULT_NOT_OBSERVED")
+    plan = state.get("remaining") or {"dates": {}}
+    step = _next_step(plan, state, now)
+    attempts_observed = isinstance(state.get("attempts"), dict)
+    attempts = state.get("attempts") if attempts_observed else {}
+    ordered = sorted(attempts.items(), key=lambda item: item[1].get("retry_at", ""), reverse=True)
+    errors = sum(_operation_error(attempt) for attempt in attempts.values())
+    unresolved = sum((attempt.get("receipt") or {}).get("status") in {"unresolved", "partial"}
+                     and not _operation_error(attempt) for attempt in attempts.values())
+    workflow = ("active" if job.status in jobs.ACTIVE_STATUSES else "owner_denied" if state.get("owner_denied")
+        else "unknown" if not state else "repaired" if state.get("status") == "repaired" else "due" if step
+        else "cooldown" if any(datetime.fromisoformat(value) > now for value in _retry_times(plan, state))
+        else "blocked")
+    return {"job_id": job.id, "job_status": job.status, "job_basis": request.get("basis"),
+        **{key: receipt[key] for key in ("domain_observation_status", "receipt_source", "pause_reason", "receipt_error")},
+        "observed_at": now.isoformat(), "job_updated_at": (
+            job.updated_at.replace(tzinfo=timezone.utc) if job.updated_at.tzinfo is None else job.updated_at
+        ).isoformat() if job.updated_at else None,
+        "repair_status": state.get("status"), "continuation_status": workflow,
+        "next_action": state.get("next_action"), "next_retry_at": state.get("next_retry_at"),
+        "remaining_date_count": len(plan["dates"]) if isinstance((state.get("remaining") or {}).get("dates"), dict) else None,
+        "blocked_count": len(plan["blocked"]) if isinstance(plan.get("blocked"), list) else None,
+        "blocked_reason_counts": dict(Counter(reason for row in plan["blocked"] for reason in row.get("reasons", [])))
+            if isinstance(plan.get("blocked"), list) else None,
+        "after": state.get("after"), "before_revision": state.get("before_revision"), "after_revision": state.get("after_revision"),
+        "operation_error_count": errors if attempts_observed else None, "unresolved_operation_count": unresolved if attempts_observed else None,
+        "current_unresolved_operation": bool(ordered and workflow not in {"active", "repaired"}
+            and (ordered[0][1].get("receipt") or {}).get("status") in {"unresolved", "partial"}
+            and not _operation_error(ordered[0][1])) if attempts_observed else None,
+        "historical_operation_error": bool(errors) if attempts_observed else None,
+        "current_operation_error": bool(ordered and _operation_error(ordered[0][1]) and workflow not in {"active", "repaired"}) if attempts_observed else None,
+        "attempt_outcomes": dict(Counter(attempt.get("status", "unknown") for attempt in attempts.values())) if attempts_observed else None,
+        "owner_outcomes": dict(Counter((attempt.get("receipt") or {}).get("status", "unknown") for attempt in attempts.values())) if attempts_observed else None,
+        "next_step": {"month": step[0].split(":", 1)[0], "operation": step[1], "date_count": len(step[2])} if step else None,
+        "recent_operations": [{"key": key, "attempt_status": attempt.get("status"), "count": attempt.get("count"),
+            "date_count": len(attempt.get("dates", [])), "retry_at": attempt.get("retry_at"),
+            "receipt": attempt.get("receipt")} for key, attempt in ordered[:3]] if attempts_observed else None}
+
+
+def admit_taiwan_historical_input_repair(db, *, stock_id, basis, input_revision, now,
+                                       repair_scope: Literal["daily", "mid_swing"] = "daily",
+                                       allow_submit: bool = True, deadline: float | None = None):
     """Bounded local reread and durable gap dedupe; never provider IO."""
-    before = readiness.read_taiwan_historical_repair_input(db, stock_id=stock_id, to_date=basis)
+    if repair_scope not in {"daily", "mid_swing"}:
+        raise ValueError("Unsupported historical repair scope")
+    before = readiness.read_taiwan_historical_repair_input(db, stock_id=stock_id, to_date=basis,
+        **({"repair_scope": repair_scope} if repair_scope != "daily" else {}))
     plan = readiness.plan_taiwan_historical_input_repair(before, to_date=basis)
     if not plan["dates"]:
-        return {"status": "not_repairable", "submitted": False}
+        return {"status": "ready" if repair_scope == "mid_swing" and readiness._ready(before) else "not_repairable",
+                "submitted": False, "pending": False, "readiness": _summary(before), "blocked": plan["blocked"],
+                "blocked_reason_counts": dict(Counter(reason for row in plan["blocked"] for reason in row["reasons"])),
+                "next_action": "REVIEW_CANONICAL_BLOCKERS" if plan["blocked"] else "USE_CURRENT_CANONICAL_INPUTS"}
     # Pin exact gap identity, independent of basis rollover, global event-cache
     # fetch times and revision bumps caused solely by a failed Raw receipt.
     gap_id = sha256(_dump(plan["dates"]).encode()).hexdigest()
     prefix = stock_id + ":daily:"
+    if not allow_submit or deadline is not None and monotonic() >= deadline:
+        # Classifying a pending/cooldown gap with no IO reservation cannot
+        # create/continue a Job. It needs no enqueue lock or SQLite writer.
+        if db.new or db.dirty or db.deleted:
+            raise RuntimeError("JOB_TARGET_UNEXPECTED_WRITES")
+        return _admit_locked(db, stock_id=stock_id, basis=basis, input_revision=input_revision,
+            now=now, plan=plan, gap_id=gap_id, prefix=prefix, repair_scope=repair_scope,
+            allow_submit=False, deadline=deadline)
     # JobService reserves the existing SQLite writer before read/create, also
     # covering independent producers without a new schema or job ledger.
-    with jobs.job_target_transaction(db):
-        return _admit_locked(db, stock_id=stock_id, basis=basis, input_revision=input_revision,
-                             now=now, plan=plan, gap_id=gap_id, prefix=prefix)
+    options = {"max_wait_seconds": min(1.0, max(0.001, deadline - monotonic()))} if (
+        repair_scope == "mid_swing" and deadline is not None) else {}
+    try:
+        with jobs.job_target_transaction(db, **options):
+            return _admit_locked(db, stock_id=stock_id, basis=basis, input_revision=input_revision,
+                                 now=now, plan=plan, gap_id=gap_id, prefix=prefix, repair_scope=repair_scope,
+                                 allow_submit=allow_submit, deadline=deadline)
+    except jobs.JobExecutionCapacityFull as exc:
+        if not options or str(exc) != "JOB_TARGET_ADMISSION_BUSY":
+            raise
+        return {"status": "capacity_deferred", "submitted": False, "pending": True,
+                "next_action": "WAIT_JOB_ADMISSION_CAPACITY"}
 
 
-def _admit_locked(db, *, stock_id, basis, input_revision, now, plan, gap_id, prefix):
+def _admit_locked(db, *, stock_id, basis, input_revision, now, plan, gap_id, prefix, repair_scope="daily",
+                  allow_submit=True, deadline=None):
     prior = db.query(JobRun).filter(JobRun.job_type == JOB_TYPE,
         JobRun.target.startswith(prefix)).order_by(JobRun.id.desc()).all()
     for job in prior:
         if job.status in jobs.ACTIVE_STATUSES:
             db.rollback()
-            return {"status": "active", "submitted": False, "job_id": job.id}
+            return {"status": "active", "submitted": False, "pending": True, "job_id": job.id}
     for job in prior:
         request = _load(job.request_json)
         if _load(job.result_json).get("owner_denied"):
             db.rollback()
-            return {"status": "owner_denied", "submitted": False, "job_id": job.id}
+            return {"status": "owner_denied", "submitted": False, "pending": False, "job_id": job.id}
+        if (request.get("repair_scope") == "mid_swing" and repair_scope == "daily"
+                and set(plan["dates"]) & set(request["dates"])):
+            db.rollback()
+            return {"status": "owned_by_mid_swing", "submitted": False, "job_id": job.id}
         if set(plan["dates"]) <= set(request["dates"]):
             state = _load(job.result_json)
             if _next_step(plan, state, now) is None:
                 db.rollback()
-                return {"status": "cooldown_or_exhausted", "submitted": False, "job_id": job.id}
+                retries = _retry_times(plan, state)
+                return {"status": "cooldown_or_exhausted", "submitted": False, "job_id": job.id,
+                        "pending": bool(retries), "next_retry_at": min(retries) if retries else None}
+            if not allow_submit or deadline is not None and monotonic() >= deadline:
+                db.rollback()
+                return {"status": "budget_deferred", "submitted": False, "pending": True, "job_id": job.id}
+            if repair_scope == "mid_swing" and request.get("repair_scope") != "mid_swing":
+                # Expand the reader of the SAME gap, never its dates/attempts.
+                request["repair_scope"] = repair_scope
+                job.request_json = _dump(request)
             submitted = jobs.continue_job(db, job_id=job.id, task=run_taiwan_historical_input_repair_job)
-            return {"status": "continued", "submitted": submitted, "job_id": job.id}
+            return {"status": "continued", "submitted": submitted, "pending": True, "job_id": job.id}
+    if not allow_submit or deadline is not None and monotonic() >= deadline:
+        db.rollback()
+        return {"status": "budget_deferred", "submitted": False, "pending": True}
     request = {"stock_id": stock_id, "timeframe": "daily", "basis": basis.isoformat(),
                "input_revision": input_revision, "gap_id": gap_id, "dates": plan["dates"]}
+    if repair_scope != "daily":
+        request["repair_scope"] = repair_scope
     # A genuinely new gap may coexist with an exhausted older gap. Carry the
     # older month's attempt budget forward instead of bootstrapping it daily.
     inherited = {}
     for key, _, days in _steps(plan):
+        carried_dates = {}
         for job in prior:
             attempt = _load(job.result_json).get("attempts", {}).get(key)
-            if attempt and set(days) <= set(attempt["dates"]):
-                inherited[key] = {**{name: attempt[name] for name in ("count", "dates", "retry_at", "status")},
-                                  "prior_job_id": job.id}
-                break
+            for day, claim in _date_attempts(attempt or {}).items():
+                if day in days and day not in carried_dates:
+                    carried_dates[day] = {**claim, "prior_job_id": job.id}
+        if carried_dates:
+            inherited[key] = {"count": max(claim["count"] for claim in carried_dates.values()),
+                "dates": sorted(carried_dates), "date_attempts": carried_dates,
+                "retry_at": max(claim["retry_at"] for claim in carried_dates.values()), "status": "inherited"}
     if inherited:
         request["inherited_attempts"] = inherited
     job, created = jobs.enqueue_job(db, job_type=JOB_TYPE, target=prefix + gap_id,
         request=request, task=run_taiwan_historical_input_repair_job, dedupe_active=True,
         message="Queued single-stock bounded historical input repair.")
-    return {"status": "queued", "submitted": created, "job_id": job.id}
+    return {"status": "queued", "submitted": created, "pending": True, "job_id": job.id}
+
+
+def prepare_taiwan_mid_swing_history(db, *, stock_id, basis, input_revision, now, budget, persist):
+    """Reserve at most one existing JobRun step from the shared tick budget.
+
+    The worker owns IO/attempt receipts and finishes one stock/month operation;
+    it never chains. Producer admission stays disabled for this scheduler call.
+    """
+    if monotonic() >= budget["deadline"]:
+        return {"status": "budget_deferred", "submitted": False, "pending": True,
+                "canonical_read_observed": False}
+    # An active Mid-Swing job already owns the stock's history preparation.
+    # Do not reconstruct daily/history/weekly bars merely to rediscover that
+    # queued/running/paused owner. Completion returns through the normal fresh
+    # canonical read below; this receipt is pending, never readiness evidence.
+    active = db.query(JobRun).populate_existing().filter(JobRun.job_type == JOB_TYPE,
+        JobRun.target.startswith(stock_id + ":daily:"), JobRun.status.in_(jobs.ACTIVE_STATUSES),
+        func.json_extract(JobRun.request_json, "$.repair_scope") == "mid_swing").order_by(JobRun.id.desc()).first()
+    if active is not None:
+        return {"status": "active", "submitted": False, "pending": True, "job_id": active.id,
+                "canonical_read_observed": False, "observed_at": now.isoformat(),
+                "next_action": "WAIT_EXISTING_HISTORY_JOB",
+                "latest_job": summarize_historical_input_job(active, now=now)}
+    allowed = budget["remaining_calls"] > 0
+    if allowed:
+        budget["remaining_calls"] -= 1  # reserve before enqueue, including uncertainty
+        persist()
+    result = admit_taiwan_historical_input_repair(db, stock_id=stock_id, basis=basis,
+        input_revision=input_revision, now=now, repair_scope="mid_swing",
+        allow_submit=allowed, deadline=budget["deadline"])
+    result["canonical_read_observed"] = True
+    if allowed and not result.get("submitted"):
+        # Admission/readback is local. Only an accepted worker step can spend
+        # this tick's IO reservation; cache-ready neighbours retain the budget.
+        budget["remaining_calls"] += 1
+        persist()
+    job = (db.query(JobRun).populate_existing().filter(JobRun.id == result["job_id"], JobRun.job_type == JOB_TYPE,
+        JobRun.target.startswith(stock_id + ":daily:")).first()) if result.get("job_id") else None
+    if job is not None:
+        result["latest_job"] = summarize_historical_input_job(job, now=now)
+    result["observed_at"] = now.isoformat()
+    return result
 
 
 def _receipt(receipt):
@@ -161,11 +382,21 @@ def _receipt(receipt):
 
 def _summary(value):
     blockers = value.get("day_state_blockers") or []
-    return {**{key: value.get(key) for key in (
+    result = {**{key: value.get(key) for key in (
         "available_bar_count", "expected_minimum_bar_count", "coverage_status", "from_date", "to_date",
-        "technical_decision_usable", "technical_reasons", "required_bars", "decision_window")},
+        "technical_decision_usable", "technical_reasons", "required_bars", "decision_window",
+        "weekly_decision_usable", "weekly_completed_bar_count", "weekly_required_bars", "history_requirement")},
         "day_state_blocker_count": len(blockers),
         "day_state_reason_counts": dict(Counter(reason for item in blockers for reason in item["reasons"]))}
+    def dates_to_iso(item):
+        if isinstance(item, (date, datetime)):
+            return item.isoformat()
+        if isinstance(item, dict):
+            return {key: dates_to_iso(child) for key, child in item.items()}
+        if isinstance(item, (tuple, list)):
+            return [dates_to_iso(child) for child in item]
+        return item
+    return dates_to_iso(result)
 
 
 def repair_taiwan_historical_input_job_step(db, job_id, *, clock=lambda: datetime.now(timezone.utc)):
@@ -174,7 +405,8 @@ def repair_taiwan_historical_input_job_step(db, job_id, *, clock=lambda: datetim
     if not state.get("attempts"):
         state["attempts"] = request.get("inherited_attempts", {})
     symbol, basis = request["stock_id"], date.fromisoformat(request["basis"])
-    before = readiness.read_taiwan_historical_repair_input(db, stock_id=symbol, to_date=basis)
+    scope = {"repair_scope": request["repair_scope"]} if "repair_scope" in request else {}
+    before = readiness.read_taiwan_historical_repair_input(db, stock_id=symbol, to_date=basis, **scope)
     plan = readiness.plan_taiwan_historical_input_repair(before, to_date=basis)
     # A continuation is pinned to its original gap, never to a newer market scan.
     plan["dates"] = {day: actions for day, actions in plan["dates"].items() if day in request["dates"]}
@@ -185,7 +417,12 @@ def repair_taiwan_historical_input_job_step(db, job_id, *, clock=lambda: datetim
         key, operation, days = step
         attempts = state.setdefault("attempts", {})
         attempt = attempts.setdefault(key, {"count": 0})
-        attempt.update(count=attempt["count"] + 1, status="attempting", dates=days,
+        date_attempts = _date_attempts(attempt)
+        for day in days:
+            claim = date_attempts.setdefault(day, {"count": 0})
+            claim.update(count=claim["count"] + 1, status="attempting",
+                         retry_at=(clock() + RETRY_DELAY).isoformat())
+        attempt.update(count=attempt["count"] + 1, status="attempting", dates=sorted(date_attempts), date_attempts=date_attempts,
                        retry_at=(clock() + RETRY_DELAY).isoformat())
         # Crash/timeout after this commit is an uncertain attempt, not permission
         # to replay immediately. Owner commits and receipts remain authoritative.
@@ -193,7 +430,7 @@ def repair_taiwan_historical_input_job_step(db, job_id, *, clock=lambda: datetim
         db.commit()
         try:
             receipt = readiness.execute_taiwan_historical_input_step(db, stock_id=symbol,
-                basis=basis, operation=operation, days=days, timeout_seconds=8)
+                basis=basis, operation=operation, days=days, timeout_seconds=8, **scope)
             attempt.update(status="attempted", receipt=_receipt(receipt))
             if (receipt.get("error_type") == "PermissionError"
                     or str(receipt.get("status", "")).upper() in {"DENY", "DENIED", "POLICY_DENY"}):
@@ -206,8 +443,12 @@ def repair_taiwan_historical_input_job_step(db, job_id, *, clock=lambda: datetim
             db.rollback()
             attempt.update(status="error", receipt={"status": "unresolved", "error_type": type(exc).__name__})
             logger.exception("Single-stock history repair failed stock=%s month=%s", symbol, key)
+        for day in days:
+            date_attempts[day].update(status=attempt["status"], receipt=attempt.get("receipt"))
+            if state.get("owner_denied"):
+                date_attempts[day]["count"] = MAX_ATTEMPTS
     db.rollback()
-    after = readiness.read_taiwan_historical_repair_input(db, stock_id=symbol, to_date=basis)
+    after = readiness.read_taiwan_historical_repair_input(db, stock_id=symbol, to_date=basis, **scope)
     remaining = readiness.plan_taiwan_historical_input_repair(after, to_date=basis)
     remaining["dates"] = {day: actions for day, actions in remaining["dates"].items() if day in request["dates"]}
     state.update(after=_summary(after), after_revision=read_input_revisions(db, [symbol]).get(symbol, 0),
@@ -220,8 +461,7 @@ def repair_taiwan_historical_input_job_step(db, job_id, *, clock=lambda: datetim
     elif _next_step(remaining, state, clock()):
         state["next_action"] = "NEXT_PRODUCER_VISIT_CONTINUES_SAME_JOB"
     else:
-        retries = [state["attempts"][key]["retry_at"] for key, _, _ in _steps(remaining)
-                   if state.get("attempts", {}).get(key, {}).get("count", MAX_ATTEMPTS) < MAX_ATTEMPTS]
+        retries = _retry_times(remaining, state)
         state["next_action"] = "WAIT_RETRY" if retries else "REVIEW_CANONICAL_BLOCKERS"
         if retries:
             state["next_retry_at"] = min(retries)

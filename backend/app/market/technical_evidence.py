@@ -444,7 +444,7 @@ def calculate_canonical_indicator_points(
             {
                 **base_point,
                 "algorithm_version": INDICATOR_ALGORITHM_VERSION,
-                "price_basis": PRICE_BASIS,
+                "price_basis": _point_price_basis(points),
                 "calculation_role": "backend_authoritative",
                 "parameter_contract": parameter_contract,
                 "ema": {
@@ -616,6 +616,10 @@ def _snapshot_for_timeframe(
     }
 
 
+def _point_price_basis(points):
+    return points[0].get("price_basis", PRICE_BASIS) if points else PRICE_BASIS
+
+
 def build_corporate_action_contract(
     history: Mapping[str, Any] | None,
     *,
@@ -623,7 +627,10 @@ def build_corporate_action_contract(
     analysis_end: date | None,
 ) -> dict[str, Any]:
     history = history or {}
+    analysis_basis = history.get("analysis_basis") or {}
+    anchor = point_date(analysis_basis.get("anchor_trade_date")) or analysis_end
     cache_status = str(history.get("cache_status") or "missing")
+    coverage_evidence_status = str(history.get("coverage_evidence_status") or cache_status)
     coverage_start = point_date(history.get("coverage_start"))
     coverage_end = point_date(history.get("coverage_end"))
     actions: list[dict[str, Any]] = []
@@ -636,7 +643,7 @@ def build_corporate_action_contract(
             continue
         if analysis_start and event_date < analysis_start:
             continue
-        if analysis_end and event_date > analysis_end:
+        if anchor and event_date > anchor:
             continue
         affected_dates.add(event_date)
         actions.append(
@@ -648,11 +655,21 @@ def build_corporate_action_contract(
                 "source": event.get("source_name") or event.get("source"),
             }
         )
+    if analysis_basis:
+        actions = [dict(item) for item in analysis_basis.get("event_factors", ())
+            if (analysis_start is None or point_date(item["effective_date"]) > analysis_start)
+            and (anchor is None or point_date(item["effective_date"]) <= anchor)]
+        affected_dates = {point_date(item["effective_date"]) for item in actions if float(item["factor"]) != 1}
+        for item in analysis_basis.get("unresolved", ()):
+            day = point_date(item.get("effective_date"))
+            if day and (analysis_start is None or day > analysis_start) and (anchor is None or day <= anchor):
+                actions.append(dict(item))
+                affected_dates.add(day)
     coverage_status = (
         "missing"
-        if cache_status == "missing"
+        if coverage_evidence_status == "missing"
         else "complete"
-        if cache_status == "current"
+        if coverage_evidence_status == "current"
         and analysis_start is not None
         and analysis_end is not None
         and coverage_start is not None
@@ -663,12 +680,16 @@ def build_corporate_action_contract(
         and history.get("total_count", 0) <= history.get("returned_count", history.get("total_count", 0))
         else "partial"
     )
+    if analysis_basis:
+        coverage_status = analysis_basis.get("coverage_status", "partial")
     warnings = []
+    if history.get("warning"):
+        warnings.append(str(history["warning"]))
     if coverage_status != "complete":
         warnings.append(
             "Corporate-action coverage is incomplete; calculations use raw unadjusted prices and affected-window signals are downgraded."
         )
-    if actions:
+    if affected_dates and not analysis_basis.get("adjustment_applied"):
         warnings.append(
             "Known ex-dividend events occur inside the analysis window; affected pivots and breakout evidence are excluded or suppressed."
         )
@@ -690,11 +711,16 @@ def build_corporate_action_contract(
         else "unknown_outside_checked_range"
     )
     return {
-        "price_basis": PRICE_BASIS,
-        "adjustment_applied": False,
-        "adjustment_method": "none",
+        "price_basis": analysis_basis.get("price_basis", PRICE_BASIS),
+        "adjustment_applied": analysis_basis.get("adjustment_applied", False),
+        "adjustment_method": analysis_basis.get("adjustment_method", "none"),
+        "analysis_basis": analysis_basis or None,
+        "adjustment_status": analysis_basis.get("adjustment_status", "not_applied"),
+        "suppression_dates": sorted(value.isoformat() for value in affected_dates)
+            if not analysis_basis or analysis_basis.get("status") != "ready" else [],
         "coverage_status": coverage_status,
         "cache_status": cache_status,
+        "coverage_evidence_status": coverage_evidence_status,
         "coverage_start": _json_date(coverage_start),
         "coverage_end": _json_date(coverage_end),
         "checked_through_date": _json_date(coverage_end),
@@ -743,6 +769,9 @@ def _corporate_summary(contract: Mapping[str, Any]) -> dict[str, Any]:
             "relevant_analysis_start",
             "relevant_analysis_end",
             "affected_dates",
+            "suppression_dates",
+            "analysis_basis",
+            "adjustment_status",
         )
     }
 
@@ -754,6 +783,7 @@ def _apply_capability_corporate_contract(
     source_refs: list[dict[str, str]],
 ) -> None:
     payload["corporate_action"] = _corporate_summary(contract)
+    payload["price_basis"] = contract.get("price_basis", PRICE_BASIS)
     payload["source_refs"] = source_refs
     payload["warnings"] = list(
         dict.fromkeys(
@@ -764,7 +794,8 @@ def _apply_capability_corporate_contract(
         )
     )
     if (
-        contract.get("coverage_status") != "complete"
+        (contract.get("coverage_status") != "complete"
+         or (contract.get("analysis_basis") or {}).get("status", "ready") != "ready")
         and payload.get("status") not in {"missing", "unavailable"}
     ):
         payload["status"] = "partial"
@@ -839,7 +870,7 @@ def build_swing_evidence(
                     "prominence": _round(prominence),
                     "prominence_atr": _round(prominence / atr_value) if atr_value not in {None, 0} else None,
                     "status": "confirmed",
-                    "price_basis": PRICE_BASIS,
+                    "price_basis": _point_price_basis(points),
                 }
             )
     provisional: list[dict[str, Any]] = []
@@ -872,7 +903,7 @@ def build_swing_evidence(
                     "left_bars": left_bars,
                     "right_bars": right_bars,
                     "status": "provisional",
-                    "price_basis": PRICE_BASIS,
+                    "price_basis": _point_price_basis(points),
                 }
             )
     return {
@@ -885,7 +916,7 @@ def build_swing_evidence(
             "atr_multiplier": atr_multiplier,
         },
         "status": "ready" if pivots else "partial",
-        "price_basis": PRICE_BASIS,
+        "price_basis": _point_price_basis(points),
         "pivots": pivots[-16:],
         "provisional": provisional[-4:],
         "confirmed_count": len(pivots),
@@ -943,7 +974,7 @@ def build_fibonacci_evidence(swings: Mapping[str, Any]) -> dict[str, Any]:
                 "kind": "retracement",
                 "ratio": ratio,
                 "price": _round(price),
-                "price_basis": PRICE_BASIS,
+                "price_basis": swings.get("price_basis", PRICE_BASIS),
             }
         )
     for ratio in (1.272, 1.618):
@@ -953,7 +984,7 @@ def build_fibonacci_evidence(swings: Mapping[str, Any]) -> dict[str, Any]:
                 "kind": "extension",
                 "ratio": ratio,
                 "price": _round(price),
-                "price_basis": PRICE_BASIS,
+                "price_basis": swings.get("price_basis", PRICE_BASIS),
             }
         )
     return {
@@ -967,7 +998,7 @@ def build_fibonacci_evidence(swings: Mapping[str, Any]) -> dict[str, Any]:
         "anchor_end_id": end.get("evidence_id"),
         "anchor_start": start,
         "anchor_end": end,
-        "price_basis": PRICE_BASIS,
+        "price_basis": swings.get("price_basis", PRICE_BASIS),
         "levels": levels,
         "confluence_method": "exact_level_only_v1",
     }
@@ -1164,7 +1195,8 @@ def build_breakout_evidence(
             if high is not None and candidate_level is not None and high > candidate_level >= close:
                 state = "rejected_attempt"
                 quality = "negative"
-    affected_dates = set(corporate_action_contract.get("affected_dates") or [])
+    affected_dates = set(corporate_action_contract.get("suppression_dates",
+        corporate_action_contract.get("affected_dates")) or [])
     corporate_coverage = str(
         corporate_action_contract.get("coverage_status") or "missing"
     )
@@ -1217,7 +1249,7 @@ def build_breakout_evidence(
         "pvo": _round(pvo),
         "previously_confirmed": previously_confirmed,
         "bar_status": "completed",
-        "price_basis": PRICE_BASIS,
+        "price_basis": _point_price_basis(points),
         "decision_usable": (
             not suppressed
             and resistance is not None
@@ -1295,7 +1327,7 @@ def build_volume_profile(
         "source_granularity": "daily_ohlcv",
         "volume_unit": "shares",
         "confidence": "low",
-        "price_basis": PRICE_BASIS,
+        "price_basis": _point_price_basis(points),
         "lookback_bars": len(selected),
         "source_row_count": len(rows),
         "poc": bin_rows[poc_index]["mid"],
@@ -1351,7 +1383,7 @@ def build_anchored_vwap(
         "value": _round(numerator / denominator) if denominator > 0 else None,
         "cumulative_volume": _round(denominator, 2) if denominator > 0 else None,
         "used_bars": used,
-        "price_basis": PRICE_BASIS,
+        "price_basis": _point_price_basis(points),
         "limitations": ["Daily-bar typical price is used; this is not an official intraday VWAP."],
     }
 
@@ -1481,7 +1513,7 @@ def build_relative_strength(
         "method": "aligned_trading_date_total_price_return_difference",
         "benchmark": "TAIEX",
         "sector": sector,
-        "price_basis": PRICE_BASIS,
+        "price_basis": _point_price_basis(stock_points),
         "limitations": [
             "This is price relative strength, not RSI and not total return adjusted for distributions."
         ],
@@ -1741,6 +1773,7 @@ def _daily_points(
         include_partial=False,
         requested_at=requested_at,
         allow_early_regular=allow_early_regular,
+        price_view="analysis", analysis_anchor=to_date,
     )
     bars = series.bars
     points = [
@@ -1752,6 +1785,7 @@ def _daily_points(
             "close": float(bar.close_price),
             "volume": int(bar.volume.value) if bar.volume is not None else None,
             "price_change": None,
+            "price_basis": (series.analysis_basis or {}).get("price_basis", PRICE_BASIS),
         }
         for bar in bars
     ]
@@ -1827,6 +1861,7 @@ def _series_points(series: Any) -> list[dict[str, Any]]:
             "close": float(bar.close_price),
             "volume": int(bar.volume.value) if bar.volume is not None else None,
             "price_change": None,
+            "price_basis": (series.analysis_basis or {}).get("price_basis", PRICE_BASIS),
         }
         for bar in series.bars
     ]
@@ -1892,6 +1927,7 @@ def build_tw_stock_price_map_evidence(
             ],
         }
     end_date = point_date(daily[-1].get("time"))
+    corporate_event_history = {**(corporate_event_history or {}), "analysis_basis": daily_series.analysis_basis}
     canonical_daily, daily_technical = _technical_points(daily_series, parameters, allow_early_regular=True)
     daily_snapshot = _snapshot_for_timeframe(
         daily,
@@ -1903,7 +1939,7 @@ def build_tw_stock_price_map_evidence(
         allow_internal_calculation=False,
     )
     daily_corporate_actions = _corporate_contract_for_points(
-        corporate_event_history,
+        {**(corporate_event_history or {}), "analysis_basis": daily_series.analysis_basis},
         daily,
         lookback_bars=maximum_indicator_warmup,
     )
@@ -1939,7 +1975,7 @@ def build_tw_stock_price_map_evidence(
         points=daily,
         canonical_points=canonical_daily,
         parameters=parameters,
-        affected_swing_dates=tuple(swing_corporate_actions["affected_dates"]),
+        affected_swing_dates=tuple(swing_corporate_actions["suppression_dates"]),
         breakout_corporate_action_contract=dict(breakout_corporate_actions),
     )
     profile_corporate_actions = _corporate_contract_for_points(
@@ -2012,7 +2048,7 @@ def build_tw_stock_price_map_evidence(
         ),
         "stock_id": stock_id,
         "as_of": _json_date(end_date),
-        "price_basis": PRICE_BASIS,
+        "price_basis": daily_corporate_actions.get("price_basis", PRICE_BASIS),
         "timeframes": {"daily": daily_snapshot},
         "decision_usable": daily_snapshot["decision_usable"],
         "research_usable": daily_snapshot["research_usable"],
@@ -2037,7 +2073,7 @@ def build_tw_stock_price_map_evidence(
         "version": "tw.stock.price_map.evidence.v1",
         "status": status,
         "as_of": _json_date(end_date),
-        "price_basis": PRICE_BASIS,
+        "price_basis": daily_corporate_actions.get("price_basis", PRICE_BASIS),
         "indicators": indicators,
         **{
             capability_name: advanced[capability_name]
@@ -2065,6 +2101,7 @@ def build_tw_stock_period_price_map_evidence(
         instrument_id=stock_id, interval={"weekly": "1w", "monthly": "1mo"}[timeframe],
         to_time=datetime.combine(to_date + timedelta(days=1), datetime.min.time(), TAIWAN_TZ) if to_date else None,
         limit=min(required + 5, 1000), include_partial=False,
+        price_view="analysis", analysis_anchor=to_date,
     )
     points = _series_points(series)
     calculated, technical = _technical_points(series, parameters)
@@ -2074,7 +2111,7 @@ def build_tw_stock_period_price_map_evidence(
         calculated_points=calculated, allow_internal_calculation=False)
     completed_count = snapshot["completed_bars"]
     completed_bars = series.bars[:completed_count]
-    corporate = build_corporate_action_contract(corporate_event_history,
+    corporate = build_corporate_action_contract({**(corporate_event_history or {}), "analysis_basis": series.analysis_basis},
         analysis_start=completed_bars[0].start_at.date() if completed_bars else None,
         analysis_end=completed_bars[-1].end_at.date() if completed_bars else None)
     usable = bool(technical.decision_usable and completed_count >= required
@@ -2089,7 +2126,7 @@ def build_tw_stock_period_price_map_evidence(
         "input_quality": technical.input_quality,
     }
     return {"kind": "tw_stock_price_map_evidence", "version": "tw.stock.price_map.evidence.v2",
-        "status": "ready" if usable else "partial", "price_basis": PRICE_BASIS,
+        "status": "ready" if usable else "partial", "price_basis": corporate.get("price_basis", PRICE_BASIS),
         "indicators": indicators, "as_of": last_component_date, "period": snapshot["period"],
         "missing": [] if usable else ["completed_period_input_not_usable"],
         "warnings": list(corporate.get("warnings") or []),
@@ -2144,6 +2181,7 @@ def build_tw_stock_technical_evidence(
         weekly_series = bar_service.read_bars(
             instrument_id=stock_id,
             interval="1w",
+            price_view="analysis", analysis_anchor=point_date(daily[-1].get("time")),
             to_time=to_time,
             limit=MAX_DAILY_BARS,
             include_partial=False,
@@ -2153,6 +2191,7 @@ def build_tw_stock_technical_evidence(
         monthly_series = bar_service.read_bars(
             instrument_id=stock_id,
             interval="1mo",
+            price_view="analysis", analysis_anchor=point_date(daily[-1].get("time")),
             to_time=to_time,
             limit=MAX_DAILY_BARS,
             include_partial=False,
@@ -2203,6 +2242,7 @@ def build_tw_stock_technical_evidence(
         canonical_daily, daily_technical = _technical_points(daily_series, parameters)
         canonical_weekly, weekly_technical = _technical_points(weekly_series, parameters)
         canonical_monthly, monthly_technical = _technical_points(monthly_series, parameters)
+        corporate_event_history = {**(corporate_event_history or {}), "analysis_basis": daily_series.analysis_basis}
         timeframes = {
             "daily": _snapshot_for_timeframe(
                 daily,
@@ -2238,23 +2278,21 @@ def build_tw_stock_technical_evidence(
             int(method.get("warmup_bars") or 1)
             for method in methods.values()
         )
-        daily_coverage_points = [
-            *daily,
-            *([current_partial_daily] if current_partial_daily is not None else []),
-        ]
+        # A forming observation has its own coverage window. It must not shift
+        # the completed indicator window or revoke qualified historical facts.
         timeframe_corporate_actions = {
             "daily": _corporate_contract_for_points(
                 corporate_event_history,
-                daily_coverage_points,
+                daily,
                 lookback_bars=maximum_indicator_warmup,
             ),
             "weekly": _corporate_contract_for_points(
-                corporate_event_history,
+                {**corporate_event_history, "analysis_basis": weekly_series.analysis_basis},
                 weekly,
                 lookback_bars=maximum_indicator_warmup,
             ),
             "monthly": _corporate_contract_for_points(
-                corporate_event_history,
+                {**corporate_event_history, "analysis_basis": monthly_series.analysis_basis},
                 monthly,
                 lookback_bars=maximum_indicator_warmup,
             ),
@@ -2274,6 +2312,17 @@ def build_tw_stock_technical_evidence(
                 and snapshot.get("completed")
                 and technical_series.decision_usable
             )
+
+        if current_partial_daily is not None and timeframes["daily"].get("current_partial") is not None:
+            partial_contract = _corporate_contract_for_points(
+                corporate_event_history, [*daily, current_partial_daily],
+                lookback_bars=maximum_indicator_warmup,
+            )
+            partial_snapshot = timeframes["daily"]["current_partial"]
+            partial_snapshot["corporate_action"] = _corporate_summary(partial_contract)
+            partial_snapshot["warnings"] = list(dict.fromkeys([
+                *(partial_snapshot.get("warnings") or []), *partial_contract.get("warnings", []),
+            ]))
 
         swing_daily = daily[-SWING_LOOKBACK:]
         swing_corporate_actions = _corporate_contract_for_points(
@@ -2311,7 +2360,7 @@ def build_tw_stock_technical_evidence(
             sector_benchmark=sector_benchmark,
             requested_capabilities=requested_capabilities,
             parameters=parameters,
-            affected_swing_dates=tuple(swing_corporate_actions["affected_dates"]),
+            affected_swing_dates=tuple(swing_corporate_actions["suppression_dates"]),
             breakout_corporate_action_contract=dict(breakout_corporate_actions),
         )
     with technical_read_phase(db, "assemble"):
@@ -2416,7 +2465,7 @@ def build_tw_stock_technical_evidence(
             "input_quality": daily_technical.input_quality,
             "stock_id": stock_id,
             "as_of": _json_date(end_date),
-            "price_basis": PRICE_BASIS,
+            "price_basis": daily_corporate_actions.get("price_basis", PRICE_BASIS),
             "currency": "TWD",
             "price_unit": "TWD",
             "volume_unit": "shares",
@@ -2463,7 +2512,7 @@ def build_tw_stock_technical_evidence(
             "version": "tw.stock.technical.evidence.v1",
             "status": status,
             "as_of": _json_date(end_date),
-            "price_basis": PRICE_BASIS,
+            "price_basis": daily_corporate_actions.get("price_basis", PRICE_BASIS),
             "indicators": indicators,
             "swings": swings,
             "fibonacci": fibonacci,

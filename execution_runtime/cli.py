@@ -97,11 +97,36 @@ def parser():
         if name == "strategy-price":
             route.add_argument("--symbol", required=True)
             route.add_argument("--price", required=True)
+    routes.add_parser("exit-plan-create").add_argument("--plan-json", required=True)
+    routes.add_parser("exit-plan-list")
+    routes.add_parser("exit-plan-evaluate")
+    for name in ("exit-plan-status", "exit-plan-market", "exit-plan-arm", "exit-plan-pause"):
+        route = routes.add_parser(name)
+        route.add_argument("plan_id")
+        if name == "exit-plan-market":
+            route.add_argument("--evidence-json", required=True)
+        if name in {"exit-plan-arm", "exit-plan-pause"}:
+            route.add_argument("--request-id", required=True)
+            route.add_argument("--expected-revision", required=True, type=int)
+            route.add_argument("--expected-digest", required=True)
     return result
 
 
 def run(application, argv, *, selected_account=None):
     args = parser().parse_args(argv)
+    if args.route == "exit-plan-create":
+        return application.exit_plan_create(json_value(args.plan_json))
+    if args.route == "exit-plan-list":
+        return application.exit_plan_status()
+    if args.route == "exit-plan-status":
+        return application.exit_plan_status(args.plan_id)
+    if args.route == "exit-plan-market":
+        return application.exit_plan_market(args.plan_id, json_value(args.evidence_json))
+    if args.route == "exit-plan-evaluate":
+        return application.exit_plan_evaluate()
+    if args.route in {"exit-plan-arm", "exit-plan-pause"}:
+        return application.exit_plan_state(args.plan_id, arm=args.route == "exit-plan-arm",
+            request_id=args.request_id, expected_revision=args.expected_revision, expected_digest=args.expected_digest)
     if args.route == "desk-submit":
         return application.desk_submit(json_value(args.order_json), json_value(args.selection_json))
     if args.route in {"desk-order", "desk-cancel"}:

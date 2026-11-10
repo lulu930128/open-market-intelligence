@@ -1,6 +1,6 @@
 """Technical transport must not hide quality evidence behind a row limit."""
 from copy import deepcopy
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 import json
 
 import pytest
@@ -78,6 +78,27 @@ def test_row_limit_preserves_all_quality_groups_reasons_and_numerical_snapshots(
     assert original == before
 
 
+def test_required_core_keeps_current_partial_corporate_window():
+    from test_ai_implemented_feature_contracts import response_for, public
+    response = response_for(["technical.indicators"])
+    response["query_plan"]["selection"] = capability_contract.normalize_selection(
+        selection={"include": ["technical.indicators"]}, output="evidence_only",
+        realtime_policy="cache_only", payload_level="compact", scope_type="stock",
+        target_market="TW", question_intent="analysis")
+    payload = technical_payload(3)
+    contract = {"coverage_status": "partial", "relevant_analysis_end": "2026-11-09",
+        "checked_through_date": "2026-11-06", "affected_dates": []}
+    payload["timeframes"]["daily"]["current_partial"]["corporate_action"] = contract
+    response["result"]["data"]["compact"]["technical_indicators"] = payload
+    response["warnings"] = ["required-" + "x" * 40_000]
+    result = public(response)
+    assert result["ok"] and result["projection"]["required_payload_preserved"]
+    assert "response.required_core_projection" in result["projection"]["trimmed_fields"]
+    partial = result["evidence"]["data"]["technical.indicators"]["timeframes"]["daily"]["current_partial"]
+    assert partial["corporate_action"] == contract
+    assert partial["decision_usable"] is False
+
+
 def test_narrow_fields_keep_quality_axes_and_long_warning_verbatim():
     original = technical_payload(2)
     original["warnings"] = ["warning " * 1000]
@@ -89,6 +110,40 @@ def test_narrow_fields_keep_quality_axes_and_long_warning_verbatim():
     assert "timeframes" not in result
 
 
+@pytest.mark.parametrize("completed_coverage,expected_coverage", [
+    ("complete", "complete"), ("partial", "partial"), ("missing", "missing"),
+    ("unknown", "unknown"), (None, "unknown"), ("invalid", "unknown"),
+])
+@pytest.mark.parametrize("forming_coverage", ["complete", "partial"])
+@pytest.mark.parametrize("owner_usable", [True, False])
+def test_completed_technical_coverage_does_not_depend_on_forming_bar(
+    completed_coverage, expected_coverage, forming_coverage, owner_usable,
+):
+    from test_ai_implemented_feature_contracts import response_for, public
+
+    payload = {
+        "schema_version": "tw.technical.indicators.v4", "status": "ready",
+        "decision_usable": owner_usable, "as_of": "2026-11-06",
+        # Keep timeframes first to reproduce the live payload traversal order.
+        "timeframes": {"daily": {
+            "completed": {"close": 100},
+            "current_partial": {"time": "2026-11-09", "decision_usable": False,
+                "corporate_action": {"coverage_status": forming_coverage}},
+        }, "monthly": {"decision_usable": False,
+            "corporate_action": {"coverage_status": "partial"}}},
+        "corporate_action": {"coverage_status": completed_coverage},
+    }
+    response = response_for(["technical.indicators"])
+    response["result"]["data"]["compact"]["technical_indicators"] = payload
+    result = public(response)
+    quality = result["evidence"]["capability_status"]["technical.indicators"]
+    assert quality["coverage_status"] == expected_coverage
+    assert quality["decision_usable"] is (owner_usable and expected_coverage == "complete")
+    projected = result["evidence"]["data"]["technical.indicators"]
+    assert projected["timeframes"]["daily"]["current_partial"] == payload["timeframes"]["daily"]["current_partial"]
+    assert projected["timeframes"]["monthly"]["decision_usable"] is False
+
+
 def test_us_quality_is_preserved_without_taiwan_day_state_projection():
     value = {"schema_version": "omi.research.technical.indicators.v1", "market": "US",
              "quality": {"decision_usable": False, "reason_codes": [str(i) for i in range(31)]},
@@ -97,6 +152,60 @@ def test_us_quality_is_preserved_without_taiwan_day_state_projection():
     assert result["quality"] == value["quality"]
     assert result["current"] == value["current"]
     assert "quality_projection" not in result
+
+
+def test_index_technical_without_stock_corporate_contract_keeps_coverage():
+    from test_ai_implemented_feature_contracts import response_for, public
+
+    response = response_for(["technical.indicators"])
+    response["result"]["data"]["compact"]["technical_indicators"] = {
+        "schema_version": "tw.technical.indicators.v4", "stock_id": "TAIEX",
+        "status": "ready", "decision_usable": True, "price_unit": "index_points",
+        "as_of": "2026-11-06", "timeframes": {"daily": {"completed": {"close": 100}}},
+    }
+    result = public(response)
+    quality = result["evidence"]["capability_status"]["technical.indicators"]
+    assert quality["coverage_status"] == "complete"
+    assert quality["decision_usable"] is True
+
+
+@pytest.mark.parametrize("selected_release,expected", [
+    (None, "released"), ("pending_release", "pending_release"),
+])
+@pytest.mark.parametrize("selected_first", [True, False])
+@pytest.mark.parametrize("selected_count", [0, 1, 2])
+def test_live_quote_release_ignores_unselected_completed_candidate(
+    selected_release, expected, selected_first, selected_count, monkeypatch,
+):
+    from app.ai import realtime_contract
+    from test_ai_implemented_feature_contracts import response_for, public
+
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            observed = datetime(2026, 11, 9, 3, 55, 1, tzinfo=timezone.utc)
+            return observed.astimezone(tz) if tz is not None else observed.replace(tzinfo=None)
+
+    monkeypatch.setattr(realtime_contract, "datetime", FrozenDateTime)
+    response = response_for(["quote.snapshot"])
+    selected = {"candidate": "intraday_last_trade", "release_status": selected_release}
+    comparison = {"candidate": "completed_daily_bar", "release_status": "pending_release"}
+    quote = {"status": "live", "research_usable": True, "decision_usable": True,
+        "price": 323, "trade_date": "2026-11-09", "quote_time": "2026-11-09T11:55:00+08:00",
+        "event_time": "2026-11-09T11:55:00+08:00", "last_trade_time": "2026-11-09T11:55:00+08:00",
+        "market_status": "open", "quote_semantics": "current_session_last_trade", "is_live": True,
+        "freshness": {"status": "live", "is_live": True, "is_stale": False},
+        "provider": "twse_mis", "source": "twse_mis_index_snapshot",
+        "selected_candidate": "intraday_last_trade",
+        "quote_candidates": ([selected] * selected_count + [comparison]) if selected_first
+            else ([comparison] + [selected] * selected_count)}
+    response["result"]["data"]["compact"]["quote"] = quote
+    result = public(response)
+    quality = result["evidence"]["capability_status"]["quote.snapshot"]
+    assert quality["release_status"] == (expected if selected_count == 1 else "pending_release")
+    assert quality["decision_usable"] is (selected_count == 1 and selected_release is None), (
+        quality["freshness_status"], quality["release_status"], quality["reason_codes"])
+    assert result["evidence"]["data"]["quote.snapshot"]["quote_candidates"] == quote["quote_candidates"]
 
 
 @pytest.mark.parametrize("bad_states", [None, "unknown", [None], [{"state": "unknown"}]])

@@ -89,10 +89,13 @@ def handle(runtime, application, request, *, simulation, loaded):
     if operation == "stop" and set(request) == {"operation"}:
         runtime.request_offline(reason="OPERATOR_STOP")
         return {"status": "STOPPING", "pid": os.getpid()}, True
-    # Commands wait behind an admitted health/read operation. A benign heartbeat
-    # racing Backend readiness must not become a terminal staged rejection.
-    # A caller timeout does NOT abort this lane or prove zero external effects.
-    with runtime.operation(str(operation), blocking=operation in {"command", "us-order", "us-status", "us-cancel"}):
+    if operation == "reconnect" and set(request) == {"operation"} and runtime._managed:
+        # Cold start has no Journal/session yet. Register demand without waiting
+        # on the SDK lane; only the managed worker may actually recover it.
+        return runtime.request_reconnect(), False
+    # Foreground reads and commands share bounded FIFO admission. Waiting never
+    # replays a request; a transport timeout after dispatch still has UNKNOWN effects.
+    with runtime.foreground_operation(str(operation)):
         require(runtime.connection_status()["desired"] == "ONLINE", "EXECUTOR_OFFLINE")
         require(runtime._started, "EXECUTOR_NOT_READY")
         return _command(runtime, application, request, operation)
@@ -129,7 +132,7 @@ def serve_runtime(runtime, application, simulation, state_path, *, startup=None)
     startup_lock = Lock()
 
     def publish(value, *, stop=False):
-        # One monotone receipt writer: READY can never overwrite an accepted stop.
+        # Connection updates can never overwrite an accepted durable stop.
         with startup_lock:
             if stopping.is_set() and not stop:
                 return
@@ -180,13 +183,28 @@ def serve_runtime(runtime, application, simulation, state_path, *, startup=None)
                     continue
                 Thread(target=respond, args=(connection,), name="execution-control", daemon=True).start()
         Thread(target=accept, name="execution-pipe", daemon=True).start()
-        announced = False
+        last_connection = None
         while True:
             state = runtime.connection_status()
-            if startup is not None and not announced and state["actual"] in {"ONLINE", "BLOCKED"} and state["busy"] is None:
-                publish({"status": "READY" if state["ready"] else "BLOCKED", "pid": os.getpid(),
-                         "loaded_source": loaded, "code": state["last_error"], "connection": state})
-                announced = True
+            status = state["actual"]
+            if status == "ONLINE":
+                status = "READY"
+            if (startup is not None and state["desired"] == "ONLINE"
+                    and (state["actual"] != "ONLINE" or state["ready"])
+                    and status in {"READY", "WAITING_WINDOW", "BLOCKED", "CONNECTING", "RECOVERING", "BACKOFF"}):
+                # Publish lifecycle changes, not every health read/age tick. A
+                # bound control pipe is distinct from a ready broker session.
+                # Let the worker classify disconnects; ONLINE/ready=false during
+                # a callback/heartbeat race is not a classified BLOCKED outcome.
+                connection = (status, state["last_error"], state["session_generation"],
+                              state["trade_date"], state["date_ready"],
+                              tuple(state.get("schedule", {}).get("active_windows", ())))
+                if connection != last_connection:
+                    publish({"status": status, "pid": os.getpid(), "service_ready": True,
+                             "broker_ready": status == "READY", "loaded_source": loaded,
+                             "code": "WAITING_FOR_TRADING_WINDOW" if status == "WAITING_WINDOW" else state["last_error"],
+                             "connection": state, "observed_at": datetime.now(timezone.utc).isoformat()})
+                    last_connection = connection
             # Leave the pipe observable while an uncancellable SDK call finishes.
             if stopping.is_set() and state["busy"] is None and (not runtime._managed or state["actual"] == "OFFLINE"):
                 break

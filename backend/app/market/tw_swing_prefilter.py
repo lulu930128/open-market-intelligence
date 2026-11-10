@@ -26,7 +26,7 @@ from app.market.trading_calendar import (
     TAIWAN_TZ, has_taiwan_calendar_year, is_taiwan_trading_day,
 )
 from app.market.tw_swing_screening import (
-    SwingInstitutionalEvidence, SwingReason, SwingScreenRequest, SwingScreenResult,
+    SwingInstitutionalEvidence, SwingReason, SwingRiskBudget, SwingScreenRequest, SwingScreenResult,
     _daily_receipt, _digest, _mapping, _number,
     build_tw_swing_screening_snapshot,
 )
@@ -41,7 +41,10 @@ PREFILTER_POLICY = "tw.swing.prefilter.eligibility.v2"
 class SwingDiscoveryRequest(CanonicalModel):
     as_of_trade_date: date
     requested_at: AwareDatetime
-    horizon_sessions: Literal[10, 15] = 10
+    horizon_sessions: Literal[10, 15, 20, 40] = 10
+    strategy_profile: Literal["daily", "mid_swing"] = Field(default="daily", exclude_if=lambda value: value == "daily")
+    risk: SwingRiskBudget | None = Field(default=None, exclude_if=lambda value: value is None)
+    entry_validity_sessions: int = Field(default=5, ge=1, le=20, strict=True, exclude_if=lambda value: value == 5)
     direction: Literal["long", "short", "both"] = "both"
     mode: Literal["aggressive", "confirmed", "both"] = "both"
     markets: tuple[Literal["TWSE", "TPEX"], ...] = ("TWSE", "TPEX")
@@ -58,6 +61,11 @@ class SwingDiscoveryRequest(CanonicalModel):
 
     @model_validator(mode="after")
     def _validate(self) -> SwingDiscoveryRequest:
+        if self.strategy_profile == "mid_swing":
+            if self.horizon_sessions not in {20, 40} or self.risk is None:
+                raise ValueError("MID_SWING_REQUIRES_20_OR_40_AND_RISK_BUDGET")
+        elif self.horizon_sessions not in {10, 15} or self.risk is not None or "entry_validity_sessions" in self.model_fields_set:
+            raise ValueError("DAILY_PROFILE_REQUIRES_10_OR_15_WITHOUT_MID_SWING_INPUTS")
         self.detail_request(self.stock_ids or ("scope_validation",))
         if not self.markets or len(set(self.markets)) != len(self.markets):
             raise ValueError("markets must be a nonempty distinct TWSE/TPEX selection")
@@ -65,7 +73,7 @@ class SwingDiscoveryRequest(CanonicalModel):
 
     def detail_request(self, stock_ids: tuple[str, ...]) -> SwingScreenRequest:
         return SwingScreenRequest(stock_ids=stock_ids, as_of_trade_date=self.as_of_trade_date,
-            requested_at=self.requested_at, horizon_sessions=self.horizon_sessions,
+            requested_at=self.requested_at, horizon_sessions=10 if self.strategy_profile == "mid_swing" else self.horizon_sessions,
             direction=self.direction, mode=self.mode, short_price_cap=self.short_price_cap,
             minimum_turnover_twd=self.minimum_turnover_twd, near_structure_pct=self.near_structure_pct,
             top_n=100, limit=200)
@@ -187,8 +195,32 @@ def _sessions(request: SwingDiscoveryRequest) -> tuple[tuple[date, ...], bool]:
     raise ValueError("No bounded completed-session calendar window is available")
 
 
+def swing_preparation_candidate(row) -> bool:
+    """Write-side preparation eligibility, never research qualification.
+
+    Only the existing snapshot-dependent limits may precede their own producer.
+    Instrument, receipt, calendar, direction and liquidity exclusions still win.
+    """
+    if getattr(row, "status", "eligible") == "excluded":
+        return False
+    reasons = {reason.value for reason in row.reason_codes}
+    if SwingReason.DAILY_HISTORY_GAP.value in reasons:
+        return True
+    snapshot = {reason.value for reason in (SwingReason.SNAPSHOT_NOT_COMPUTED,
+        SwingReason.SNAPSHOT_REVISION_STALE, SwingReason.SNAPSHOT_NOT_USABLE,
+        SwingReason.SNAPSHOT_BASIS_MISMATCH)}
+    return (getattr(row, "status", "eligible") == "eligible" or
+        getattr(row, "daily_usable", False) and bool(reasons & snapshot)
+        and reasons <= snapshot | {SwingReason.CORPORATE_ACTION_UNKNOWN.value,
+            SwingReason.INSTITUTIONAL_UNKNOWN.value, SwingReason.SHORT_PRICE_CAP.value,
+            # daily_usable already qualifies daily receipt time; these merged
+            # reasons can therefore be from the snapshot that must be rebuilt.
+            SwingReason.SOURCE_TIME_UNKNOWN.value, SwingReason.SOURCE_AFTER_CUTOFF.value})
+
+
 def _prefilter_row(request, stock, sessions, bars, snapshot, generation, params, external, rejections, calendar_known):
     reasons = []
+    analysis_basis = None
     dates = tuple(bar.start_at.astimezone(TAIWAN_TZ).date() for bar in bars)
     by_date = {day: bar for day, bar in zip(dates, bars)}
     last = by_date.get(request.as_of_trade_date)
@@ -262,6 +294,7 @@ def _prefilter_row(request, stock, sessions, bars, snapshot, generation, params,
         if snapshot.status not in {"ready", "empty"} or payload.get("structure_input_usable") is not True or not identity_matches:
             reasons.append(SwingReason.SNAPSHOT_NOT_USABLE)
         corporate = _mapping(payload.get("corporate_action")) if published and published <= request.requested_at and matches and identity_matches else {}
+        analysis_basis = corporate.get("analysis_basis")
         if corporate.get("coverage_status") != "complete":
             reasons.append(SwingReason.CORPORATE_ACTION_UNKNOWN)
         elif corporate.get("affected_dates") and corporate.get("adjustment_applied") is not True:
@@ -271,6 +304,14 @@ def _prefilter_row(request, stock, sessions, bars, snapshot, generation, params,
             corporate_quality = "complete"
     first = by_date.get(sessions[0])
     momentum = (close / float(first.close_price) - 1) * 100 if last and first else None
+    if analysis_basis is not None:
+        if (analysis_basis.get("status") == "ready" and corporate_quality == "complete"
+                and analysis_basis.get("anchor_trade_date") == request.as_of_trade_date.isoformat()):
+            from app.market.tw_corporate_events import apply_taiwan_analysis_factors
+            comparable = apply_taiwan_analysis_factors(bars, basis=analysis_basis)
+            momentum = (float(comparable[-1].close_price / comparable[0].close_price) - 1) * 100 if comparable and first and last else None
+        else:
+            momentum = None
     # Known future/noncompleted/wrong-identity evidence cannot rank even as
     # discovery. Missing middle sessions stay limited, never filled or zeroed.
     if after or corporate_quality == "affected" or SwingReason.DAILY_NOT_COMPLETED in reasons or SwingReason.SOURCE_IDENTITY_MISMATCH in reasons:
@@ -398,13 +439,15 @@ def build_tw_swing_discovery_snapshot(db: Session, *, request: SwingDiscoveryReq
             row.institutional.status != "qualified" for row in rows)} if rows else {})
     limitations = ["Cheap completed-daily ranking selects Top-N stocks for research; it is not an exhaustive ranking of all trade setups.",
         "Universe membership is the current active ordinary-stock master pinned for continuation, not a reconstructed historical listing universe.",
-        "Momentum compares canonical closes without applying corporate adjustments; unknown corporate coverage stays limited and known affected windows do not rank.",
+        "Momentum reuses the published analysis owner's verified reference-scale factors; unresolved corporate coverage or incomparable windows stay limited.",
         "Institutional flow is unknown/deferred in cheap discovery; only Top-N detailed research queries the existing institutional owner.",
         "Corporate/technical/price-map quality, current price, borrow, regulation and funding remain independent gates; no live trigger is inferred."]
     if not storage:
         limitations.append("Canonical generation tracking is unavailable; fixed receipt cutoff and frozen checkpoint rows do not establish immutable PIT replay.")
     if not calendar_known:
         limitations.append("Trading-calendar coverage is unknown; weekday fallback is not verified session continuity.")
+    if request.strategy_profile == "mid_swing":
+        limitations.append("MID_SWING_DAILY_TIMING_ONLY: prefilter/detail coverage describes daily evidence; weekly/monthly setup qualification and saved proposals belong to discover_trade_proposals.")
     return SwingDiscoveryResult(status="in_progress" if not all_considered or (with_detail and detail_considered < len(top)) else "empty" if not ids else "ready" if prefilter_complete and research_complete else "limited",
         request=request, feature_revision=feature_revision, snapshot_id=_digest({"source": source_revision, "state": state.model_dump(mode="json")}),
         expected_sessions=sessions, calendar_coverage_known=calendar_known, canonical_generations_pinned=storage,

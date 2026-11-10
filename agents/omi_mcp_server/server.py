@@ -1442,6 +1442,18 @@ WORKSPACE_TOOLS = [
 ]
 
 
+EXIT_PLAN_TOOL = {
+    "name": "omi.exit_plan", "title": "管理既有現股 Exit Plan",
+    "description": "建立關閉草稿、讀取、預覽、明確授權啟用或暫停固定股數計畫。arm 需要使用者明確同意完整計畫；未知結果保留同一 request_id，先讀回，禁止自動換 ID 重送。evaluate 會要求 Native 檢查已授權計畫，可能送出委託。",
+    "inputSchema": {"type": "object", "additionalProperties": False,
+        "properties": {"operation": {"type": "string", "enum": ["create", "list", "get", "preview", "arm", "pause", "evaluate"]},
+            "plan_id": {"type": "string"}, "plan": {"type": "object"},
+            "request_id": {"type": "string"}, "expected_revision": {"type": "integer", "minimum": 1},
+            "expected_digest": {"type": "string", "pattern": "^[a-f0-9]{64}$"}}, "required": ["operation"]},
+    "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False},
+}
+
+
 PUBLIC_TOOLS = [
     _augment_market_payload_control_schema(tool)
     for tool in [
@@ -1452,6 +1464,7 @@ PUBLIC_TOOLS = [
         READ_TAIWAN_TECHNICAL_TOOL,
         READ_TAIWAN_CHART_TOOL,
         *WORKSPACE_TOOLS,
+        EXIT_PLAN_TOOL,
     ]
 ]
 INTERNAL_TOOLS = [_augment_market_payload_control_schema(tool) for tool in INTERNAL_TOOLS]
@@ -1652,6 +1665,7 @@ def _backend_public_tools() -> list[dict[str, Any]]:
         READ_TAIWAN_TECHNICAL_TOOL,
         READ_TAIWAN_CHART_TOOL,
         *WORKSPACE_TOOLS,
+        EXIT_PLAN_TOOL,
     ]
     return (
         [*public_tools, *INTERNAL_TOOLS]
@@ -2205,7 +2219,30 @@ def _summarize_ask_response(response: Any) -> Any:
     return output
 
 
+def _call_exit_plan(arguments):
+    operation = _require(arguments, "operation")
+    allowed = {"list": {"operation"}, "create": {"operation", "plan"},
+        "get": {"operation", "plan_id"}, "preview": {"operation", "plan_id"},
+        "evaluate": {"operation", "plan_id"},
+        "arm": {"operation", "plan_id", "request_id", "expected_revision", "expected_digest"},
+        "pause": {"operation", "plan_id", "request_id", "expected_revision", "expected_digest"}}
+    if operation not in allowed or set(arguments) != allowed[operation]:
+        raise ValueError("Invalid Exit Plan arguments.")
+    path = "/api/research/conditional-candidates/exit-plans"
+    if operation == "list":
+        return _api_get(path)
+    if operation == "create":
+        return _api_post(path, payload=_dict_arg(arguments, "plan"))
+    path += "/" + quote(str(_require(arguments, "plan_id")), safe="")
+    if operation == "get":
+        return _api_get(path)
+    payload = {key: arguments[key] for key in ("request_id", "expected_revision", "expected_digest")} if operation in {"arm", "pause"} else {}
+    return _api_post(path + "/" + operation, payload=payload)
+
+
 def _call_tool(name: str, arguments: dict[str, Any]) -> Any:
+    if name == "omi.exit_plan":
+        return _call_exit_plan(arguments)
     if name in WORKSPACE_ROUTES:
         route = WORKSPACE_ROUTES[name]
         properties = route["inputSchema"]["properties"]

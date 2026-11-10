@@ -1,5 +1,6 @@
 ﻿from pathlib import Path
 
+from decimal import Decimal
 from typing import Annotated, Literal
 
 from pydantic import BeforeValidator, Field
@@ -87,6 +88,7 @@ class Settings(BaseSettings):
     openfigi_max_jobs_per_sync: int = 5000
     runtime_schema_lock_timeout_seconds: float = 60.0
 
+    enable_exit_plan_scheduler: bool = False
     enable_scheduler: bool = False
     timezone: str = "Asia/Taipei"
     job_worker_max_concurrency: int = 1
@@ -225,7 +227,18 @@ class Settings(BaseSettings):
     )
     enable_taiwan_session_close_scheduler: bool = True
     enable_taiwan_price_map_snapshot_scheduler: bool = False
-    enable_taiwan_swing_research_scheduler: bool = True
+    # Retired Daily automatic nomination switch; manual Daily research remains.
+    enable_taiwan_swing_research_scheduler: bool = False
+    enable_taiwan_mid_swing_research_scheduler: bool = True
+    taiwan_mid_swing_research_horizon_sessions: Annotated[Literal[20, 40], BeforeValidator(
+        lambda value: int(value) if isinstance(value, str) else value)] = 20
+    # Hypothetical paper sizing only, never a user's risk tolerance or an order.
+    taiwan_mid_swing_research_risk_budget_twd: Decimal = Field(default=Decimal("12000"), gt=0, allow_inf_nan=False)
+    taiwan_mid_swing_research_lot_size: Annotated[Literal[1, 1000], BeforeValidator(
+        lambda value: int(value) if isinstance(value, str) else value)] = 1000
+    taiwan_mid_swing_research_atr_multiple: Decimal = Field(default=Decimal("1"), ge=Decimal("0.5"), le=3, allow_inf_nan=False)
+    taiwan_mid_swing_research_max_notional_twd: Decimal | None = Field(default=None, gt=0, allow_inf_nan=False)
+    taiwan_mid_swing_research_entry_validity_sessions: int = Field(default=5, ge=1, le=20)
     enable_us_watchlist_research_scheduler: bool = True
     taiwan_swing_research_batch_size: Annotated[Literal[50, 100], BeforeValidator(
         lambda value: int(value) if isinstance(value, str) else value)] = 50

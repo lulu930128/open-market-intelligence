@@ -12,6 +12,7 @@ import sys
 
 from execution.validation import require
 from execution.contracts import ExecutionRejected
+from .contracts import SessionRecoveryRequired, SessionTransportError
 from .kgi import SessionBinding
 from .storage import OwnerLease
 from .us_contracts import UsAccountBinding
@@ -93,7 +94,13 @@ def load_sdk():
 def close_api(api):
     logout = getattr(api, "logout", None)
     if not callable(logout):
-        # Same partial-login cleanup supported by the OMI quote bridge.
+        # SDK 2.1.0 initializes quote/data before trading login completes. Its
+        # public alias is installed only after login, but _logout also stops
+        # the quote worker and clears the partial facade. Raw trading Logout
+        # alone is not sufficient when that worker already exists.
+        logout = getattr(api, "_logout", None)
+    if not callable(logout):
+        require(not hasattr(api, "_Q"), "KGI_SESSION_CLOSE_UNVERIFIED")
         logout = getattr(getattr(api, "_ObjOrder", None), "Logout", None)
     require(callable(logout), "KGI_SESSION_CLOSE_UNVERIFIED")
     logout()
@@ -112,6 +119,29 @@ class NativeSessionFactory:
         self._selected_us_account = None
         self._us_requested = False
         self._failed = False
+        self._window_recovery_code = None
+        self._unknown_recovery_used = False
+        self._unknown_recovery_pending = False
+
+    def reassess_blocked(self, code):
+        """Called only by the existing owner, once in a later connection window.
+
+        A positive login flag and completed facade cleanup can qualify an
+        incomplete interface for another attempt. Unknown login never acquires
+        this window-reset permission; _connect owns its separate one-shot retry.
+        Constructor unknown, rejection and unverified cleanup stay fatal.
+        """
+        require(self._owner_lease.held, "KGI_OWNER_LEASE_REQUIRED")
+        if self._prepared is not None:
+            return False
+        if self._failed:
+            if code != self._window_recovery_code or self._window_recovery_code is None:
+                return False
+            self._failed = False
+            self._window_recovery_code = None
+            return True
+        return code in {"SESSION_DISCONNECTED", "SESSION_NOT_STARTED",
+                        "KGI_CONNECT_FAILED", "KGI_CONNECT_TIMEOUT"}
 
     def prepare(self):
         """Discover account once under the process lease, then hand off this session."""
@@ -169,18 +199,39 @@ class NativeSessionFactory:
     def _connect(self):
         require(self._owner_lease.held, "KGI_OWNER_LEASE_REQUIRED")
         require(not self._failed, "KGI_FACTORY_FAILED_NO_RETRY")
+        retrying_unknown = self._unknown_recovery_pending
+        self._unknown_recovery_pending = False
         # A new binding gets today's TW date; existing intents keep their date.
         self.trade_date = self.current_day()
         api = None
         login_entered = False
+        known_incomplete_login = False
+        self._window_recovery_code = None
         try:
             sdk = self._sdk_loader()
             login_entered = True
             api = sdk.login(self.settings.person_id, self.settings.password, self.settings.simulation)
-            require(callable(getattr(api, "show_account", None))
-                    and callable(getattr(api, "set_Account", None))
-                    and callable(getattr(api, "logout", None))
-                    and callable(getattr(api, "set_disconnect_cb", None)), "KGI_LOGIN_INCOMPLETE")
+            if not all(callable(getattr(api, name, None)) for name in
+                       ("show_account", "set_Account", "logout", "set_disconnect_cb")):
+                # SDK 2.1.0 CA._login returns a partial facade when Connect fails
+                # before Login. Exact tri-state flags distinguish this from an
+                # auth rejection or an unknown login response. Missing/malformed
+                # fields fail closed; never infer transient from exception text.
+                owner = getattr(api, "_ObjOrder", None)
+                missing = object()
+                connected = getattr(owner, "FIsConnected", missing)
+                logged_on = getattr(owner, "FIsLogon", missing)
+                known_incomplete_login = connected is True and logged_on is True
+                if logged_on is False:
+                    raise ExecutionRejected("KGI_LOGIN_REJECTED")
+                if logged_on is None:
+                    if connected is False:
+                        raise SessionTransportError("KGI_CONNECT_FAILED")
+                    if connected is None:
+                        raise SessionTransportError("KGI_CONNECT_TIMEOUT")
+                    if connected is True:
+                        raise ExecutionRejected("KGI_LOGIN_RESPONSE_UNKNOWN")
+                raise ExecutionRejected("KGI_LOGIN_INCOMPLETE")
             accounts = api.show_account()
             selected = select_account(accounts, self.settings.account)
             require(self._selected_account in {None, selected}, "KGI_RECONNECT_ACCOUNT_CHANGED")
@@ -207,10 +258,10 @@ class NativeSessionFactory:
             return SessionBinding(api, sdk, selected, self.trade_date, self.current_day,
                                   cash_inventory_required=True, us=us, us_reason=us_reason, native_session=True)
         except BaseException as exc:
-            # Only explicit transport exceptions are retryable. SDK 2.1.0 can
-            # return an incomplete facade for auth/CA errors without raising;
-            # never guess that such a failure is transient or parse private text.
-            self._failed = not isinstance(exc, (TimeoutError, ConnectionError))
+            # Unknown login is a separate classification, never a transport
+            # error. Its single recovery attempt fails closed on any failure.
+            unknown = isinstance(exc, ExecutionRejected) and exc.code == "KGI_LOGIN_RESPONSE_UNKNOWN"
+            self._failed = retrying_unknown or not isinstance(exc, (TimeoutError, ConnectionError))
             if login_entered and api is None:
                 # SDK login is a constructor: an exception can leave native
                 # resources alive without returning an object we can close.
@@ -218,8 +269,27 @@ class NativeSessionFactory:
                 raise ExecutionRejected("KGI_LOGIN_OUTCOME_UNKNOWN") from None
             if api is not None:
                 try:
+                    old_order = getattr(api, "_ObjOrder", None) if unknown else None
                     close_api(api)
+                    if unknown:
+                        # SDK 2.1.0 _logout stops quote APIs and clears these
+                        # facade references. A no-op/raw Logout is not proof.
+                        require(not hasattr(api, "_ObjOrder") and not hasattr(api, "_Q")
+                                and getattr(old_order, "FIsConnected", None) is False,
+                                "KGI_SESSION_CLOSE_UNVERIFIED")
                 except BaseException:
                     self._failed = True
                     raise ExecutionRejected("KGI_SESSION_CLOSE_UNVERIFIED") from None
+                if unknown and not self._unknown_recovery_used:
+                    require(self._owner_lease.held, "KGI_OWNER_LEASE_REQUIRED")
+                    self._unknown_recovery_used = True  # Never reset on window rollover.
+                    self._unknown_recovery_pending = True
+                    self._failed = False
+                    raise SessionRecoveryRequired() from None
+                if (not retrying_unknown and known_incomplete_login and isinstance(exc, ExecutionRejected)
+                        and exc.code == "KGI_LOGIN_INCOMPLETE"):
+                    self._window_recovery_code = exc.code
+            if retrying_unknown and not isinstance(exc, ExecutionRejected):
+                raise ExecutionRejected(exc.code if isinstance(exc, SessionTransportError)
+                                        else "KGI_UNKNOWN_RECOVERY_FAILED") from None
             raise

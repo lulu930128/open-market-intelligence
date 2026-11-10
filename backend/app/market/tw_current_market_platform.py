@@ -582,6 +582,7 @@ def refresh_taiwan_current_breadth(
     ] = TW_CURRENT_BREADTH_DESCRIPTORS,
     acquisition: TaiwanCurrentBreadthAcquisitionExecutor,
     transaction_port: MarketBreadthTransactionPort | None = None,
+    completion_clock=None,
 ) -> MarketDataResultV1:
     if policy not in {RealtimePolicy.PREFER_LIVE, RealtimePolicy.REQUIRE_LIVE}:
         raise ValueError("current breadth refresh requires prefer_live or require_live")
@@ -601,6 +602,7 @@ def refresh_taiwan_current_breadth(
         acquisition_port=acquisition,
         transaction_port=transaction_port if transaction_port is not None else TaiwanCurrentMarketTransaction(db),
         route_resolution_gate=True,
+        completion_clock=completion_clock,
     )
 
 
@@ -668,7 +670,7 @@ def project_taiwan_current_trade_value(result: MarketDataResultV1) -> dict[str, 
 def _project_auction_breadth(result: MarketDataResultV1) -> dict[str, object]:
     observation = result.resolved.breadth
     auction = observation.auction if observation else None
-    requested_at = result.requirement.requested_at
+    requested_at = result.resolution_at or result.requirement.requested_at
     session = taiwan_market_session(requested_at)
     applicable = session in {MarketSession.PRE_OPEN, MarketSession.OPENING_AUCTION, MarketSession.CLOSING_AUCTION}
     if auction is None:
@@ -714,6 +716,7 @@ def _project_auction_breadth(result: MarketDataResultV1) -> dict[str, object]:
 
 
 def project_taiwan_current_breadth(result: MarketDataResultV1) -> dict[str, object]:
+    requested_at = result.resolution_at or result.requirement.requested_at
     observation = result.resolved.breadth
     if observation is None:
         return {
@@ -742,7 +745,7 @@ def project_taiwan_current_breadth(result: MarketDataResultV1) -> dict[str, obje
         if partition_total == observation.universe_count
         else "inconsistent"
     )
-    presentation = taiwan_presentation_session(result.requirement.requested_at)
+    presentation = taiwan_presentation_session(requested_at)
     completed_session = bool(
         presentation["state"] in {"completed", "previous_session"}
         and observation.trade_date == presentation["trade_date"]
@@ -781,18 +784,18 @@ def project_taiwan_current_breadth(result: MarketDataResultV1) -> dict[str, obje
         "observation_received_freshness": (
             "latest_completed_session" if completed_session
             else "stale" if observation.state.value == "stale"
-            or observation.trade_date != result.requirement.requested_at.astimezone(TAIWAN_TZ).date()
+            or observation.trade_date != requested_at.astimezone(TAIWAN_TZ).date()
             else "missing" if observation.lineage.received_at is None
-            else "current" if 0 <= (result.requirement.requested_at - observation.lineage.received_at).total_seconds() <= 90
-            else "delayed" if 0 <= (result.requirement.requested_at - observation.lineage.received_at).total_seconds() <= 600
+            else "current" if 0 <= (requested_at - observation.lineage.received_at).total_seconds() <= 90
+            else "delayed" if 0 <= (requested_at - observation.lineage.received_at).total_seconds() <= 600
             else "stale"
         ),
         "last_trade_recency": (
             "not_applicable" if observation.valid_no_trade_count == observation.universe_count and observation.universe_count
             else "missing" if not observation.price_states
-            else "current" if max((result.requirement.requested_at - state.price_as_of).total_seconds()
+            else "current" if max((requested_at - state.price_as_of).total_seconds()
                                   for state in observation.price_states.values()) <= 90
-            else "delayed" if max((result.requirement.requested_at - state.price_as_of).total_seconds()
+            else "delayed" if max((requested_at - state.price_as_of).total_seconds()
                                   for state in observation.price_states.values()) <= 600
             else "stale"
         ),

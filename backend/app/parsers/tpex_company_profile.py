@@ -3,6 +3,8 @@ import re
 from app.db.models import RawFetchResult
 from app.parsers.twse_common import load_json_payload, normalize_text, payload_trade_date
 
+PARSER_VERSION = "tpex_company_profile.v1"
+
 
 def _extract_first_table(payload: dict) -> dict:
     tables = payload.get("tables") or payload.get("Tables") or []

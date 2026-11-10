@@ -1118,7 +1118,14 @@ def build_tw_stock_price_map(
         and corporate_complete
         and _dict(evidence.get("indicators")).get("research_usable", _dict(evidence.get("indicators")).get("decision_usable")) is True
     )
-    decision_usable = structure_input_usable and bool(levels) and next_plan.get("official_final", True)
+    unadjusted_action_window = bool(corporate_action.get("affected_dates")) and corporate_action.get("adjustment_applied") is not True
+    decision_usable = bool(
+        structure_input_usable and bool(levels) and next_plan.get("official_final", True)
+        and not unadjusted_action_window
+    )
+    if unadjusted_action_window:
+        missing.append("UNADJUSTED_CORPORATE_ACTION_WINDOW")
+        warnings.append("Known corporate actions affect this raw unadjusted window; price levels remain research-only.")
     if status == "ready" and not decision_usable:
         status = "partial"
         missing.append("technical_input_not_usable")

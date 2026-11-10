@@ -22,7 +22,7 @@ from app.market.price_map_snapshot_repository import (
 from app.market.price_map_snapshot_transaction import claim_price_map_snapshot, fail_price_map_snapshot, publish_price_map_snapshot, snapshot_claim_skip_reason
 from app.market.stock_price_map import build_tw_stock_price_map
 from app.market.technical_parameters import get_technical_analysis_parameters
-from app.market.trading_calendar import latest_completed_taiwan_session_date
+from app.market.taiwan_rules import expected_daily_research_date
 from app.jobs.taiwan_historical_input_repair import (
     historical_repair_candidate, admit_taiwan_historical_input_repair,
     read_pending_historical_repair_stocks, continue_existing_historical_input_repair,
@@ -39,9 +39,11 @@ def produce_taiwan_price_map_snapshots(*, session_factory: Callable = SessionLoc
         builder: Callable = build_tw_stock_price_map, clock: Callable = lambda: datetime.now(timezone.utc),
         batch_size: int = 12, time_budget_seconds: float = 45,
         timeframes: tuple[str, ...] = ("daily",),
-        stock_ids: tuple[str, ...] | None = None) -> dict[str, Any]:
+        stock_ids: tuple[str, ...] | None = None,
+        allow_historical_repair: bool = True) -> dict[str, Any]:
     global _repair_after_stock
-    if (type(batch_size) is not int or not 1 <= batch_size <= 50
+    if (type(allow_historical_repair) is not bool
+            or type(batch_size) is not int or not 1 <= batch_size <= 50
             or isinstance(time_budget_seconds, bool) or not isinstance(time_budget_seconds, (int, float))
             or not isfinite(time_budget_seconds) or not 1 <= time_budget_seconds <= 120
             or not isinstance(timeframes, tuple) or not timeframes
@@ -61,6 +63,11 @@ def produce_taiwan_price_map_snapshots(*, session_factory: Callable = SessionLoc
               "selected_stock_ids": [], "unavailable_stock_ids": [], "publication_status_counts": {},
               "skipped_reason_counts": {}, "repair_inspected": 0, "repair_submitted": 0,
               "repair_admission_errors": 0}
+    # Continuation signal only, not evidence usability. Research validates the
+    # published payload separately; optional monthly cannot substitute weekly.
+    report["pending_timeframes"] = []
+    def pending(timeframe):
+        report["pending_timeframes"] = sorted(set(report["pending_timeframes"]) | {timeframe})
     with session_factory() as db:
         if not snapshot_storage_available(db):
             return {**report, "status": "migration_required"}
@@ -70,8 +77,8 @@ def produce_taiwan_price_map_snapshots(*, session_factory: Callable = SessionLoc
         parameters = get_technical_analysis_parameters()
         corporate_revision = read_price_map_external_revision()
         now = clock()
-        pending_repairs = read_pending_historical_repair_stocks(db, now=now)
-        basis = latest_completed_taiwan_session_date(now)
+        pending_repairs = read_pending_historical_repair_stocks(db, now=now) if allow_historical_repair else set()
+        basis = expected_daily_research_date(now=now)
         revisions = read_input_revisions(db, selected)
         headers = {tf: read_price_map_snapshots(db, selected, tf, include_payload=False) for tf in timeframes}
         states: Counter[str] = Counter()
@@ -93,7 +100,7 @@ def produce_taiwan_price_map_snapshots(*, session_factory: Callable = SessionLoc
 
     def consider_repair(stock_id, timeframe, payload=None):
         global _repair_after_stock
-        if (timeframe != "daily" or report["repair_inspected"] >= REPAIR_ADMISSION_LIMIT
+        if (not allow_historical_repair or timeframe != "daily" or report["repair_inspected"] >= REPAIR_ADMISSION_LIMIT
                 or monotonic() >= admission_deadline
                 or monotonic() - started >= time_budget_seconds):
             return
@@ -127,11 +134,16 @@ def produce_taiwan_price_map_snapshots(*, session_factory: Callable = SessionLoc
             skip = snapshot_claim_skip_reason(headers[timeframe].get(stock_id),
                 input_revision=revisions.get(stock_id, 0), parameter_revision=parameters.revision,
                 corporate_revision=corporate_revision, basis_date=basis, now=now)
+            # A durable repair is independent of the snapshot revision. Resume
+            # it during the cheap walk even if that header is stale; waiting
+            # for its later build can exhaust admission time on every tick.
+            if stock_id in repair_window and (stock_id in pending_repairs or skip == "current_published"):
+                consider_repair(stock_id, timeframe)
             if skip:
+                if skip != "current_published":
+                    pending(timeframe)
                 counts = report["skipped_reason_counts"]
                 counts[skip] = counts.get(skip, 0) + 1
-                if skip == "current_published" and stock_id in repair_window:
-                    consider_repair(stock_id, timeframe)
                 continue
             due.append((stock_id, timeframe))
 
@@ -145,8 +157,11 @@ def produce_taiwan_price_map_snapshots(*, session_factory: Callable = SessionLoc
     # Oldest attempt first: never-computed items can advance past a repeatedly
     # stale prefix. The existing durable claim time also rotates stale work;
     # restart needs no new cursor/store and claim still rechecks every gate.
-    for stock_id, timeframe in sorted(due, key=work_order):
+    ordered = sorted(due, key=work_order)
+    for index, (stock_id, timeframe) in enumerate(ordered):
         if report["attempted"] >= batch_size or monotonic() - started >= time_budget_seconds:
+            for _, remaining_timeframe in ordered[index:]:
+                pending(remaining_timeframe)
             logger.info("Price Map bounded production: %s", report)
             return report
         now = clock()
@@ -157,9 +172,10 @@ def produce_taiwan_price_map_snapshots(*, session_factory: Callable = SessionLoc
             with session_factory() as db:
                 token = claim_price_map_snapshot(db, stock_id=stock_id, timeframe=timeframe,
                     parameters=parameters, corporate_revision=corporate_revision,
-                    basis_date=latest_completed_taiwan_session_date(now), now=now)
+                    basis_date=expected_daily_research_date(now=now), now=now)
                 db.commit()
             if token is None:
+                pending(timeframe)
                 continue
             report["attempted"] += 1
             with session_factory() as db:
@@ -181,7 +197,10 @@ def produce_taiwan_price_map_snapshots(*, session_factory: Callable = SessionLoc
                 if publication_status == "partial" or stock_id in pending_repairs:
                     consider_repair(stock_id, timeframe, payload)
             report["published" if published else "superseded"] += 1
+            if not published:
+                pending(timeframe)
         except Exception as exc:
+            pending(timeframe)
             if isinstance(exc, IntegrityError) and token is None:
                 continue  # Another process claimed this primary key.
             logger.exception("Price Map snapshot failed stock=%s timeframe=%s", stock_id, timeframe)
@@ -207,5 +226,9 @@ def add_taiwan_price_map_snapshot_jobs(scheduler: Any) -> bool:
         raise ValueError("Invalid Price Map scheduler pilot selection")
     scheduler.add_job(produce_taiwan_price_map_snapshots, trigger="interval", seconds=60,
         id="taiwan_price_map_snapshots", replace_existing=True, max_instances=1, coalesce=True,
-        kwargs={"stock_ids": stock_ids, "timeframes": timeframes})
+        # A full-universe date/revision rollover must use the existing bounded
+        # local build capacity. The 45s deadline, durable claims and two repair
+        # admissions still bound each tick; single-stock callers stay unchanged.
+        kwargs={"stock_ids": stock_ids, "timeframes": timeframes,
+                **({"batch_size": 50} if stock_ids is None else {})})
     return True

@@ -33,7 +33,9 @@ ADAPTIVE_RESPONSE_BYTE_CEILINGS = {
     # canonical required core.  Optional payload still follows the normal
     # trimming path; only the minimum required envelope may adapt this far.
     "summary": 65_536,
-    "compact": 65_536,
+    # Combined technical/price-map evidence can exceed 64 KiB even after all
+    # optional context is removed. Adapt only the required core, still bounded.
+    "compact": 131_072,
     "standard": 262_144,
     "full": 786_432,
 }
@@ -2918,6 +2920,9 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
         scopes=ALL_MARKET_SCOPES,
         paths=("compact.breadth", "data.breadth", "data.market_breadth"),
         fields=(
+            "coverage_status",
+            "release_status",
+            "pending_markets",
             "facts_usable",
             "schema_version",
             "sample_only",
@@ -3030,6 +3035,9 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
             "freshness",
         ),
         default_fields=(
+            "coverage_status",
+            "release_status",
+            "pending_markets",
             "facts_usable",
             "schema_version",
             "sample_only",
@@ -7065,6 +7073,9 @@ def project_selected_data(
             continue
         raw_value = _canonical_capability_value(capability_id, raw_value)
         fields = tuple(field_map.get(capability_id) or spec.default_fields)
+        if capability_id == "market.breadth" and isinstance(raw_value, dict) and raw_value.get("pending_markets"):
+            fields = tuple(dict.fromkeys((*fields, "status", "coverage_status", "release_status",
+                "pending_markets", "facts_usable", "decision_usable", "limitations")))
         if isinstance(raw_value, dict) and raw_value.get("schema_version") == dict(spec.market_schema_versions).get("US") and raw_value.get("market") == "US":
             fields = tuple(dict.fromkeys((*fields, "schema_version", "market", "sample_only",
                 "data_mode", "decision_usable", "coverage", "classification_coverage",

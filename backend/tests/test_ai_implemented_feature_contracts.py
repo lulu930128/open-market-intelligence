@@ -155,12 +155,19 @@ def test_f3_generated_intent_public_mcp_command_and_cache_only_resume(db, monkey
     monkeypatch.setattr(ask_module.portfolio_service, "get_position_context_for_scope", lambda *a, **kw: None)
     monkeypatch.setattr(demand, "_now", lambda: NOW)
     monkeypatch.setattr(agentic_common, "_now", lambda: NOW)
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW.astimezone(tz)
+    # Fill-plan session identity must use the same clock as the demand owner.
+    monkeypatch.setattr(contract, "datetime", FrozenDateTime)
     submitted = []
     monkeypatch.setattr(demand.jobs, "submit_job_task", lambda *a, **kw: submitted.append((a, kw)))
     request = AiAskRequest(contract_version="omi.decision.v4", question="6488 intraday evidence",
         target={"type": "tw_stock", "id": "6488", "market": "TW"}, mode="data_only", output="evidence_only",
         selection={"include": ["intraday.bars"], "max_response_bytes": 350000}, payload_level="full",
         realtime_policy="cache_only", allow_external_fetch=False, allow_write=False, allow_llm=False,
+        market_data_params={"trade_date": NOW.date().isoformat()},
         refresh_policy={"before_answer": False})
     initial = ask_module.ask(db, request)
     invoke = initial["continuation"]["fill_plan"]["actions"][0]["invoke"]["arguments"]

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import date
 from typing import Any
 
 from sqlalchemy import func
@@ -16,6 +17,7 @@ from app.observability.provider_health import record_provider_event
 
 
 _CATEGORY_CONTRACTS = {
+    "company_profile": {"dataset": "stock_profile", "provider": "twse+tpex"},
     "shareholding_distribution": {
         "dataset": "shareholding_distribution_weekly",
         "model": ShareholdingDistributionWeekly,
@@ -106,17 +108,22 @@ def refresh_taiwan_fundamental_snapshot(
             f"Dataset '{dataset}' does not match category '{category}'."
         )
 
-    provider_result = ensure_fundamental_metrics(
-        db=db,
-        categories=[category],
-        force=True,
-        sleep_seconds=sleep_seconds,
-    )
-    coverage = _source_coverage(
-        db,
-        category=category,
-        expected_key=expected_key,
-    )
+    if category == "company_profile":
+        from app.stocks.bootstrap import refresh_stock_master_profiles
+        provider_result = refresh_stock_master_profiles(db, expected_date=date.fromisoformat(expected_key))
+        coverage = provider_result["coverage"]
+    else:
+        provider_result = ensure_fundamental_metrics(
+            db=db,
+            categories=[category],
+            force=True,
+            sleep_seconds=sleep_seconds,
+        )
+        coverage = _source_coverage(
+            db,
+            category=category,
+            expected_key=expected_key,
+        )
     provider_status = str(provider_result.get("status") or "unknown")
     if provider_status == "error":
         status = "failed"

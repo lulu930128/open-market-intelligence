@@ -3934,6 +3934,9 @@ def _compact_index_quote(
         "index_id": index_id,
         "trade_date": resolution.get("selected_trade_date"),
         "quote_time": _json_value(quote_time),
+        # The selected quote owns its clock. Without a top-level event_time,
+        # generic quality projection can borrow an older candidate's time.
+        "event_time": _json_value(quote_time),
         "latest_price": latest_price,
         "price": latest_price,
         "last_price": latest_price,

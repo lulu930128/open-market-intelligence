@@ -126,7 +126,7 @@ def test_status_failure_after_stage_changed_never_emits_not_attempted(desk, pipe
     assert len(desk.sdk.broker.attempts) == (1 if race == "claim" else 0)
 
 
-@pytest.mark.parametrize("phase", ["draft", "preview", "confirm"])
+@pytest.mark.parametrize("phase", ["status", "draft", "preview", "confirm"])
 def test_real_pipe_staged_chain_waits_for_periodic_health_read_without_busy_latch(desk, pipeline, tmp_path, monkeypatch, phase):
     from uuid import uuid4
     address = r"\\.\pipe\omi-staged-health-fixture-" + uuid4().hex
@@ -151,7 +151,8 @@ def test_real_pipe_staged_chain_waits_for_periodic_health_read_without_busy_latc
         assert release.wait(5)
         return original_report()
     def exchange(value):
-        if value.get("request", {}).get("argv", [None])[0] == phase:
+        if (phase == "status" and value.get("operation") == "status" or
+                value.get("request", {}).get("argv", [None])[0] == phase):
             desk.sdk.Account.OrderReport = slow_report
             assert entered.wait(2)
             view = native_control.request_control({"operation": "status"})["result"]
@@ -176,6 +177,27 @@ def test_real_pipe_staged_chain_waits_for_periodic_health_read_without_busy_latc
         server.join(5)
         runtime.close()
         assert not server.is_alive()
+
+
+@pytest.mark.parametrize("admission", [None, {}, {"state": "WAITABLE"},
+    {"contract": "omi.execution.admission.v0", "state": "WAITABLE"},
+    {"contract": "omi.execution.admission.v1", "state": "BLOCKED"}])
+def test_unqualified_busy_readiness_never_stages_a_send(desk, pipeline, admission):
+    stage = pipeline("POST", "/desk/draft", draft_body()).json()
+    original = desk.state["exchange"]
+    calls = []
+    def exchange(request):
+        calls.append(request["operation"])
+        status = original(request)
+        assert request == {"operation": "status"}
+        return {**status, "connection": {"ready": False, "foreground_admission": admission}}
+    desk.state["exchange"] = exchange
+    result = pipeline("POST", "/desk/staged/" + stage["id"] + "/confirm", selection(stage))
+    assert result.status_code == 503
+    assert result.json()["error"]["code"] == "EXECUTOR_NOT_READY"
+    assert calls == ["status"]
+    assert desk.sdk.broker.attempts == []
+    assert pipeline("GET", "/desk/staged/" + stage["id"]).json() == stage
 
 
 def test_real_pipe_timeout_after_broker_acceptance_stays_unknown_without_resend(desk, pipeline, tmp_path, monkeypatch):

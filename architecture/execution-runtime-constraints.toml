@@ -84,7 +84,7 @@ forbidden_call_names = ["reduce_order", "transition", "create_order", "cancel_or
 id = "execution_clients_no_engine_or_storage"
 kind = "python_forbidden_import"
 description = "Normal application/CLI surfaces cannot own broker sessions or persistence."
-roots = ["execution_runtime/application.py", "execution_runtime/cli.py", "execution_runtime/headless.py", "execution_runtime/control.py", "execution_runtime/service.py", "execution_runtime/review.py", "execution_runtime/strategy.py"]
+roots = ["execution_runtime/application.py", "execution_runtime/cli.py", "execution_runtime/headless.py", "execution_runtime/control.py", "execution_runtime/service.py", "execution_runtime/review.py", "execution_runtime/strategy.py", "execution_runtime/exit_plan.py"]
 extensions = [".py"]
 forbidden_prefixes = ["sqlite3", "execution_runtime.storage", "execution_runtime.kgi"]
 
@@ -100,7 +100,7 @@ forbidden_call_names = ["submit", "_submit_engine", "_claim_command", "_dispatch
 id = "execution_review_no_io"
 kind = "python_forbidden_call"
 description = "Typed review replay has no IO, transaction, clock acquisition or order reduction."
-roots = ["execution_runtime/review.py", "execution_runtime/strategy.py"]
+roots = ["execution_runtime/review.py", "execution_runtime/strategy.py", "execution_runtime/exit_plan.py"]
 extensions = [".py"]
 forbidden_call_names = ["open", "read_text", "write_text", "connect", "commit", "rollback", "now", "utcnow", "reduce_order", "create_order", "cancel_order"]
 
@@ -110,7 +110,7 @@ kind = "python_forbidden_import"
 description = "Dumb KGI IO/normalizer must not import mutable strategy or review policy."
 roots = ["execution_runtime/kgi.py", "execution_runtime/kgi_us.py", "execution_runtime/storage.py", "execution_runtime/contracts.py", "execution_runtime/us_contracts.py", "execution_runtime/native.py"]
 extensions = [".py"]
-forbidden_prefixes = ["execution_runtime.strategy", "execution_runtime.review"]
+forbidden_prefixes = ["execution_runtime.strategy", "execution_runtime.review", "execution_runtime.exit_plan"]
 
 [[rules]]
 id = "execution_native_no_order_io"

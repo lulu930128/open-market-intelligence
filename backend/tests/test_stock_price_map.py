@@ -235,6 +235,11 @@ class StockPriceMapServiceTests(unittest.TestCase):
         patcher = patch("app.market.stock_price_map.snapshot_storage_available", return_value=True)
         patcher.start()
         self.addCleanup(patcher.stop)
+        event_owner = patch("app.market.tw_corporate_events.taiwan_analysis_event_history", return_value={
+            "cache_status": "current", "coverage_start": "2000-01-01", "coverage_end": "2030-12-31",
+            "results": [], "result_complete": True})
+        event_owner.start()
+        self.addCleanup(event_owner.stop)
 
     def tearDown(self) -> None:
         engine = self.db.get_bind()
@@ -449,6 +454,24 @@ class StockPriceMapServiceTests(unittest.TestCase):
         self.assertTrue(profile_levels)
         self.assertTrue(all(item.confidence == "low" for item in profile_levels))
         self.assertTrue(all("not execution-grade" in " ".join(item.limitations) for item in profile_levels))
+
+        # Qualified archive coverage does not mean its unadjusted levels are
+        # decision-safe. Keep research geometry while blocking all triggers.
+        indicators = evidence_mock.return_value["indicators"]
+        indicators.update(research_usable=True, decision_usable=False)
+        indicators["corporate_action"]["affected_dates"] = ["2026-07-16"]
+        for adjustment_applied in (False, None):
+            with self.subTest(adjustment_applied=adjustment_applied):
+                indicators["corporate_action"]["adjustment_applied"] = adjustment_applied
+                blocked = build_tw_stock_price_map(db=self.db, stock_id="2330", candidate_close=191.2,
+                    now=datetime(2026, 8, 9, 10, tzinfo=TAIWAN_TZ))
+                self.assertEqual(blocked["status"], "partial")
+                self.assertTrue(blocked["structure_input_usable"])
+                self.assertTrue(blocked["zones"])
+                self.assertFalse(blocked["decision_usable"])
+                self.assertIn("UNADJUSTED_CORPORATE_ACTION_WINDOW", blocked["missing"])
+                self.assertTrue(all(not item["decision_usable"] for item in blocked["markers"]))
+                self.assertTrue(all(not item["decision_usable"] for item in blocked["decision_changes"]))
 
 
 class StockPriceMapApiContractTests(unittest.TestCase):

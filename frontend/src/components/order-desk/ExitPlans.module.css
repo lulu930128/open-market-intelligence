@@ -1,0 +1,28 @@
+.page { color: var(--omi-color-text); background: var(--omi-color-canvas); min-height: 100vh; padding: 24px; font: 14px/1.6 "Segoe UI", "Microsoft JhengHei", sans-serif; max-width: 1200px; margin: auto; }
+.page * { box-sizing: border-box; }
+.header { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 16px; }
+.page h1 { font-size: 26px; margin: 0; }
+.page h2 { font-size: 19px; }
+.page h3 { font-size: 17px; margin: 0; }
+.section { margin: 20px 0; padding: 20px; border: 1px solid var(--omi-color-border); border-radius: 8px; background: var(--omi-color-surface); }
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; }
+.page fieldset { min-width: 0; border: 0; padding: 0; }
+.page label { display: flex; flex-direction: column; gap: 4px; }
+.page input, .page select, .page button { font: inherit; color: inherit; background: var(--omi-color-surface); border: 1px solid var(--omi-color-border); border-radius: 5px; padding: 8px 12px; min-height: 40px; }
+.page button { cursor: pointer; }
+.page button:hover:enabled { background: var(--omi-color-info-soft); }
+.page button:disabled, .page fieldset:disabled { opacity: .55; cursor: not-allowed; }
+.page :is(button, input, select, a, summary):focus-visible { outline: 3px solid var(--omi-color-info); outline-offset: 3px; }
+.legForm { display: grid; grid-template-columns: minmax(100px, 240px) minmax(80px, 160px); gap: 12px; margin: 12px 0; }
+.notice { padding: 12px; border-left: 3px solid var(--omi-color-warning); background: var(--omi-color-warning-soft); color: var(--omi-color-warning-strong); }
+.error { padding: 12px; color: var(--omi-color-danger-strong); background: var(--omi-color-danger-soft); overflow-wrap: anywhere; }
+.actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0; }
+.tableWrap { overflow-x: auto; }
+.page table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+.page td, .page th { text-align: right; padding: 10px; border-bottom: 1px solid var(--omi-color-border); white-space: nowrap; }
+.page td:last-child, .page th:last-child { text-align: left; }
+.page details { margin-top: 16px; }
+.page summary { cursor: pointer; color: var(--omi-color-text-muted); }
+.page code, .page pre { font: 12px/1.5 Consolas, monospace; overflow-wrap: anywhere; white-space: pre-wrap; }
+.order { padding: 12px 0; border-bottom: 1px solid var(--omi-color-border); }
+@media (max-width: 600px) { .page { padding: 12px; } .section { padding: 12px; } }

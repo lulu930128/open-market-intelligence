@@ -71,7 +71,7 @@ class EligibilityRequest(CanonicalModel):
     as_of_trade_date: date
     requested_at: AwareDatetime
     entry_trade_date: date
-    horizon_sessions: Literal[10, 15]
+    horizon_sessions: Literal[10, 15, 20, 40]
     quantity: int = Field(gt=0, strict=True)
     candidate_research_eligible: Truth = "unknown"
     reference_price: EligibilityPrice | None = None

@@ -64,6 +64,11 @@ decision denial、price／volume applicability、observation revision 與限制�
 
 ## 架構原則
 
+台股廣度沿用 indices summary 已選定的 `breadth_lanes`。官方日彙總待發布時，AI 保留
+pending／pending_release、原原因及各市場證據，不因 `breadth=null` 改報 missing。
+任一市場仍待發布時，跨市合計數量保持 null；已發布市場的數量留在各市場 component，
+盤中 registered 資料僅保留為診斷，不能補成官方日彙總。
+
 Canonical read selection 不以 external acquisition／fallback permission 為條件；明確排除的能力仍不讀取。`require_live` 可讀取本機 evidence，但必須獨立通過既有 realtime policy，不能把 cache 存在視為即時成功。
 
 TW stock 的 public v4 selection 由 `capability_resolution_registry` 編譯為 `capability_graph`，在同一 logical `omi.ask` 執行 selected readers、必要 trust metadata 與 read dependency closure。Read nodes 與 fill operations 分開宣告；read 不根據 fill operation 自動 acquisition。Compact／standard／full 使用同一 graph 與 canonical market readers，差別由 output projection、fields、limits 與 byte budget 處理；wide selection 只合併 graph，不回退 monolithic standard context。`data.freshness` 只讀 selected datasets 的 freshness，不隱含完整 source health 或跨市場資料。
@@ -77,6 +82,12 @@ ReadExecution 的逐 node 診斷保留既有 `duration_ms`，並附加同值 `wa
 市場 Human Answer 由既有 answer composer 渲染同一份 selected canonical evidence，再進單一 v4 projection。Breadth、指數與盤中 ranking 不另讀 snapshot；排名保留時間、metric 與 eligible／universe 的有限樣本限制。非 `evidence_only` 的 `answer_ready` 需在最終 response budget projection 後仍有實質文字；`response_ready` 只代表回應已完成。必要盤中 bars 不可用時，intraday 主結論與 action synthesis 必須由 canonical quality 降級，完成日線只作有日期的背景。
 
 TW current quote 與 completed daily technical structure 的跨日融合，只接受 backend 已分類的 expected session-date relation，且 target、日線 timeframe、completed snapshot、raw-unadjusted basis 與 daily lineage 相符。此例外不要求 caller 額外選 `daily.ohlcv`，也不提升原本 stale／unusable technical evidence。
+
+TW `tw.technical.indicators.v4` 若附有頂層 corporate-action contract，capability coverage 讀取 technical owner 頂層的已收盤分析 coverage／corporate-action coverage，不以遞迴遇到的第一個週期或 `current_partial` coverage 取代。沒有個股 corporate-action contract 的指數不套用此規則。每個週期與形成中投影仍保留各自的 coverage、暖機與 decision 限制；頂層 unknown／missing／partial 或 owner decision=false 不因形成中資料完整而被提升。HTTP／SSE／MCP 共用此 v4 quality projection，沒有新的 consumer 判斷或版本分支。
+
+`quote.snapshot` 若附有唯一對應 `selected_candidate` 的候選紀錄，release 判定只讀選中候選及主報價；未選中的歷史收盤候選不可把當前 live quote 降為 pending_release。所有候選仍完整保留供稽核，選中候選本身的 pending_release 也不得被隱藏；未能唯一對應時不套用此例外。
+
+已選取的技術事實文字使用 completed snapshot 的時間／owner as_of，不把含 current_partial 的最大觀測日期標在已收盤指標上。形成中投影與其他週期的暖機限制另列。TW 指數沿用同一 factual composer，呈現已選取報價與技術資料；不套用沒有指數證據的個股評分摘要。若必要分鐘資料不足，盤中限制優先，但仍保留有日期的已收盤技術背景，且不產生進出場建議。
 
 已授權的 TW／US 個股 external refresh 執行可在
 `enable_market_refresh_priority` 啟用後，向 jobs transaction owner 登記有限時效的
@@ -202,6 +213,8 @@ Capability payload 明確回報 `unsupported`／`unavailable` 時，quality 與 
 各走既有 capability。只要量能或族群時不隱性追加法人排行。
 
 Response budget 不得悄悄移除 required capability 的 explicit fields 或所需 rows。
+未明示 byte budget 時，必要 evidence 可在 capability contract 的 density 上限內適應；
+optional context 仍先裁切，明示 `max_response_bytes` 不自動擴張。
 若保留 required evidence 後仍超出上限，回 `RESPONSE_BUDGET_TOO_SMALL`。
 收盤 presentation events 與 Bar count 分開投影；brief response 保留展示事件與其
 cache diagnostics，不能藉收盤事件使 missing bars 變成可用分 K。
@@ -355,6 +368,9 @@ continuation 表達，不靜默回傳完整大包。
   Payload存在不等於coverage complete；`is_full_market=false`的
   `market.sample_ranking`固定為`coverage_status=sample_only`，不得由generic
   payload truthiness升級成complete或decision usable。
+  `screening.price_map` 的 coverage 沿用 market owner 對完整 requested universe 的判定；
+  partial universe 中仍可存在合格 research rows。其 `intraday_research_usable` 保留
+  owner 的獨立資格及 request policy 限制，不因此提升整體 decision／execution usability。
 - `evidence.passport.source_trust`：依本次 selected capabilities 的 canonical
   quality 聚合，`trust_scope=selected_capabilities`；不得被未選取的基本面或跨市場
   context 缺口降級。producer 原始 passport trust 保留在

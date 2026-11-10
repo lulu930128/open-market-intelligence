@@ -148,6 +148,26 @@ def test_indicative_ranking_and_groups_share_pure_read_lane(db):
     assert not db.dirty
 
 
+@pytest.mark.parametrize("delay,eligible", [(1, True), (59, True), (90, True), (91, False), (180, False)])
+@pytest.mark.parametrize("phase", ["preopen", "preopen_pending", "opening_auction"])
+def test_indicative_ranking_allows_bounded_observation_delay(db, delay, eligible, phase):
+    ids = auction_states(db)
+    for state in db.query(TaiwanIntradayStockState).all():
+        state.session_phase = phase
+    db.commit()
+    db.execute(text("PRAGMA query_only=ON"))
+    generated = NOW + timedelta(seconds=delay)
+    ranking = build_tw_intraday_screening_snapshot(db, generated_at=generated,
+        parameters={"lane": "indicative", "universe": {"stock_ids": ids}})
+    groups = build_tw_intraday_group_snapshots(db, generated_at=generated)["hot_groups"]
+    assert bool(ranking["rows"]) is eligible
+    assert ranking["facts_usable_for_ranking"] is eligible
+    assert groups["facts_usable_for_ranking"] is eligible
+    assert not ranking["decision_usable"] and not groups["decision_usable"]
+    assert not ranking["intraday_research_usable"]
+    assert not db.dirty
+
+
 @pytest.mark.parametrize("failure", ["stale", "prior_date", "future", "missing_reference", "missing_lineage"])
 def test_indicative_invalid_observations_cannot_rank(db, failure):
     ids = auction_states(db)

@@ -5288,6 +5288,7 @@ def _refresh_current_market_summary(
                     requested_at=now,
                     acquisition=_timed_current_acquisition(db, breadth_acquisition,
                         "acquire_market_breadth_observations", f"breadth_acquisition_{config['market']}"),
+                    completion_clock=lambda: datetime.now(TAIPEI_TZ),
                 )
             refresh_limitations.extend(breadth_result.limitations)
     with current_market_summary_phase(db, "current_summary_reread"):

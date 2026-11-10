@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field
 PRICE_MAP_KIND = "tw_stock_price_map"
 PRICE_MAP_VERSION = "tw.stock.price_map.v4"
 METHODOLOGY_ID = "tw_stock_price_map_confluence"
-METHODOLOGY_VERSION = "3.0.0"
+METHODOLOGY_VERSION = "3.1.0"
 
 
 PriceMapStatus = Literal[
