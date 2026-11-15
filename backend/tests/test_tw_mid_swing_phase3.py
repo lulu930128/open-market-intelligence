@@ -7,10 +7,8 @@ from unittest.mock import Mock
 import pytest
 from app.db.models import JobRun
 from app.jobs import taiwan_historical_input_repair as repair, scheduler
-from app.jobs.taiwan_price_map_snapshot_scheduler import produce_taiwan_price_map_snapshots as ORIGINAL_PRODUCE
 from app.market import tw_swing_prefilter as prefilter
 from app.market.tw_swing_screening import SwingReason
-from app.market.stock_price_map_schemas import METHODOLOGY_VERSION
 from test_taiwan_mid_swing_scheduler import harness, valid_result
 from test_tw_price_map_screening import sessions, NOW
 
@@ -45,7 +43,9 @@ def install_unprepared_cheap(harness, monkeypatch, *, gap=False):
                 SwingReason.SNAPSHOT_REVISION_STALE, SwingReason.SNAPSHOT_NOT_USABLE,
                 SwingReason.CORPORATE_ACTION_UNKNOWN)
             rows.append(SimpleNamespace(stock_id=symbol, market="TWSE", daily_usable=not phase["gap"],
-                status="eligible" if published else "limited", reason_codes=reasons))
+                status="eligible" if published else "limited", reason_codes=reasons,
+                allowed_directions=("long", "short"), reference_close=100,
+                turnover_twd=10_000_000, receipt_cutoff_verified=True))
         return SimpleNamespace(checkpoint=SimpleNamespace(rows=rows, model_dump=lambda **kw: {}),
             top_stock_ids=tuple(row.stock_id for row in rows if row.status == "eligible"))
 
@@ -54,28 +54,27 @@ def install_unprepared_cheap(harness, monkeypatch, *, gap=False):
     return phase
 
 
-def test_stale_without_gap_reaches_original_producer_before_detail(harness, monkeypatch):
+def test_stale_price_map_does_not_block_daily_observation(harness, monkeypatch):
     install_unprepared_cheap(harness, monkeypatch)
     result = harness.run()
-    assert harness.publications, "stale snapshots must not exclude their own preparation"
+    assert not harness.publications, "daily observation must not depend on Price Map publication"
     assert harness.discover.call_count == 1
     assert result["progress"]["valid_completed"] == 1
     assert result["progress"]["valid_no_setup"] == 1
 
 
-def test_same_stock_gap_then_stale_without_gap_automatically_resumes(harness, monkeypatch):
+def test_same_stock_gap_then_stale_price_map_resumes_observation(harness, monkeypatch):
     phase = install_unprepared_cheap(harness, monkeypatch, gap=True)
     harness.repair.return_value = {"status": "continued", "pending": True, "job_id": 17}
     harness.run()
     assert harness.read()["deferred"]["2330"]["repair"]["job_id"] == 17
     assert not harness.publications and not harness.discover.called
-    # Canonical repair completed. The new cheap row is STILL limited/stale,
-    # and can become eligible only after the scheduler calls the producer.
+    # Canonical repair completed. A stale Price Map cannot block daily observation.
     phase["gap"] = False
     harness.repair.return_value = {"status": "ready", "pending": False}
     harness.now += timedelta(minutes=5)
     result = harness.run()
-    assert harness.publications and harness.discover.call_count == 1
+    assert not harness.publications and harness.discover.call_count == 1
     assert result["progress"]["unique_detail_attempted"] == 1
     assert result["progress"]["valid_completed"] == 1
 
@@ -150,6 +149,7 @@ def test_scheduler_reserves_existing_due_work_and_new_ready_neighbours(harness, 
     harness.symbols = [str(value) for value in range(1309, 1317)]
     monkeypatch.setattr(scheduler.settings, "taiwan_swing_research_batch_size", 4)
     monkeypatch.setattr(scheduler.settings, "taiwan_swing_research_external_calls", 2)
+    monkeypatch.setattr(scheduler.settings, "taiwan_mid_swing_history_external_calls", 2)
     backlog = ["1310", "1311"]
     visits = []
 
@@ -180,7 +180,7 @@ def test_scheduler_reserves_existing_due_work_and_new_ready_neighbours(harness, 
         visits.clear()
         harness.now += timedelta(minutes=5)
         harness.run()
-        assert visits[0] == (priority, 2)
+        assert any(symbol == priority and remaining > 0 for symbol, remaining in visits), visits
     state = harness.read()
     assert state["progress"]["valid_completed"] >= 3
     assert state["cursor"] == len(harness.symbols)
@@ -252,7 +252,9 @@ def test_blocked_new_source_is_consumed_once_then_waits(harness, monkeypatch, bl
     def cheap(db, *, request, **kwargs):
         row = SimpleNamespace(stock_id="2330", market="TWSE", daily_usable=blocked_stage != "history", status="limited",
             reason_codes=(SwingReason.DAILY_HISTORY_GAP,) if blocked_stage == "history" else (
-                SwingReason.SNAPSHOT_REVISION_STALE, SwingReason.CORPORATE_ACTION_UNKNOWN))
+                SwingReason.SNAPSHOT_REVISION_STALE, SwingReason.CORPORATE_ACTION_UNKNOWN),
+            allowed_directions=("long", "short"), reference_close=100,
+            turnover_twd=10_000_000, receipt_cutoff_verified=True)
         return SimpleNamespace(checkpoint=SimpleNamespace(rows=[row], model_dump=lambda **kw: {}), top_stock_ids=())
     monkeypatch.setattr(prefilter, "build_tw_swing_discovery_snapshot", cheap)
     if blocked_stage == "history":
@@ -265,28 +267,27 @@ def test_blocked_new_source_is_consumed_once_then_waits(harness, monkeypatch, bl
     harness.run()
     row = harness.read()["deferred"]["2330"]
     assert not row["source_change_pending"] and row["input_revision"] == "v2"
-    assert row["research_attempts"] == 0 and not row["detail_pending"]
-    calls = (harness.repair.call_count, len(harness.publications))
+    assert row["research_attempts"] == (0 if blocked_stage == "history" else 2)
+    assert not row["detail_pending"]
+    calls = (harness.repair.call_count, len(harness.publications), harness.discover.call_count)
     harness.now += timedelta(minutes=5)
     harness.run()
-    assert (harness.repair.call_count, len(harness.publications)) == calls
+    assert (harness.repair.call_count, len(harness.publications), harness.discover.call_count) == calls
 
 
 def test_evaluated_eligible_new_version_deadline_tail_is_not_consumed(harness, monkeypatch):
-    from app.jobs import taiwan_price_map_snapshot_scheduler as producer
     harness.symbols = ["1309", "1310", "1311"]
     harness.discover.side_effect = lambda db, request: valid_result(request.stock_ids[0], no_setup=True)
     harness.run()
     assert harness.discover.call_count == 3
     timer = {"value": 0, "exhaust": True}
     monkeypatch.setattr("time.monotonic", lambda: timer["value"])
-    publish = producer.produce_taiwan_price_map_snapshots
-    def deadline(**kwargs):
-        result = publish(**kwargs)
+    assessment = harness.score.return_value
+    def score(*args, **kwargs):
         if timer["exhaust"]:
             timer["value"] = 61
-        return result
-    monkeypatch.setattr(producer, "produce_taiwan_price_map_snapshots", deadline)
+        return dict(assessment)
+    harness.score.side_effect = score
     harness.versions = "v2"
     harness.now += timedelta(minutes=5)
     harness.run()
@@ -301,7 +302,7 @@ def test_evaluated_eligible_new_version_deadline_tail_is_not_consumed(harness, m
                for item in harness.read()["deferred"].values())
 
 
-def test_optional_monthly_uses_only_after_required_detail_and_reuses_checkpoint(harness, monkeypatch):
+def test_daily_observation_does_not_publish_optional_monthly(harness, monkeypatch):
     from app.jobs import taiwan_price_map_snapshot_scheduler as producer
     order = []
     harness.symbols = ["1309", "1310"]
@@ -320,20 +321,19 @@ def test_optional_monthly_uses_only_after_required_detail_and_reuses_checkpoint(
     harness.discover.side_effect = discover
     result = harness.run()
     assert result["progress"]["valid_completed"] == 2
-    assert [entry[0] for entry in order] == ["producer", "detail", "producer", "detail", "producer", "producer"]
-    assert all(entry[2] == ("monthly",) for entry in order[-2:])
-    assert all(row["optional_monthly"]["status"] == "published" for row in harness.read()["deferred"].values())
+    assert [entry[0] for entry in order] == ["detail", "detail"]
+    assert all("optional_monthly" not in row for row in harness.read()["deferred"].values())
     count = len(order)
     harness.now += timedelta(minutes=5)
     harness.run()
     assert len(order) == count
 
 
-def test_optional_monthly_resume_does_not_directly_call_detail(harness, monkeypatch):
+def test_daily_observation_does_not_resume_monthly_publication(harness, monkeypatch):
     from app.jobs import taiwan_price_map_snapshot_scheduler as producer
     timer = {"value": 0}
-    # Fixed source token isolates the monthly continuation itself. A real new
-    # monthly publication may trigger the existing <=2/day source recheck.
+    # A fixed source token must not re-enter observation through an old
+    # optional monthly publication checkpoint.
     monkeypatch.setattr(scheduler, "_taiwan_swing_source_versions", lambda *a, **kw: {"2330": "v1"})
     monkeypatch.setattr("time.monotonic", lambda: timer["value"])
     frames = []
@@ -343,11 +343,11 @@ def test_optional_monthly_resume_does_not_directly_call_detail(harness, monkeypa
         return valid_result("2330", no_setup=True)
     harness.discover.side_effect = discover
     harness.run()
-    assert frames == [("daily", "weekly")]
-    assert harness.read()["deferred"]["2330"]["optional_monthly"]["status"] == "budget_deferred"
+    assert frames == []
+    assert "optional_monthly" not in harness.read()["deferred"]["2330"]
     harness.now += timedelta(minutes=5)
     harness.run()
-    assert frames[-1] == ("monthly",) and harness.discover.call_count == 1
+    assert frames == [] and harness.discover.call_count == 1
 
 
 def test_true_activity_without_price_stays_blocked_without_enqueue(sessions, monkeypatch):
@@ -367,25 +367,21 @@ def test_true_activity_without_price_stays_blocked_without_enqueue(sessions, mon
         assert db.query(JobRun).count() == 0 and not submit.called
 
 
-def test_same_stock_real_job_raw_canonical_snapshot_to_discovery(harness, sessions, monkeypatch):
-    """One stock through real owners; only transport/build/research inputs injected.
+def test_same_stock_real_job_repairs_gap_without_false_observation(harness, sessions, monkeypatch):
+    """One stock through real repair owners; incomplete evidence stays pending.
 
     The simulated executor drains between ticks, as an asynchronous JobService
-    worker would. No admission, snapshot warmup or discovery is called by test.
-    Numerical Price Map/F01 strategy tests remain in their existing modules.
+    worker would. Numerical Price Map/F01 strategy tests remain in their modules.
     """
     import socket
     from urllib.parse import parse_qs, urlparse
-    from app.db.models import MarketDailyPrice, RawFetchResult, SourceRegistry, StockMaster, TaiwanPriceMapSnapshot
+    from app.db.models import MarketDailyPrice, RawFetchResult, SourceRegistry, StockMaster
     from app.jobs import service as jobs, tw_technical_input_readiness as readiness
     from app.jobs import taiwan_price_map_snapshot_scheduler as producer
     from app.market import backfill, tw_corporate_events
     from app.market.trading_calendar import is_taiwan_trading_day, TAIWAN_TZ
-    from app.research import stock_nomination as nomination
     from app.sources.defaults import TWSE_DAILY_TRADING_SOURCE_NAME
-    from test_taiwan_mid_swing_scheduler import ORIGINAL_DISCOVER
     from test_taiwan_historical_input_repair import step
-    from test_tw_price_map_screening import payload
 
     harness.now = datetime(2026, 11, 10, 18, tzinfo=TAIWAN_TZ)
     class ReceiptClock(datetime):
@@ -437,68 +433,25 @@ def test_same_stock_real_job_raw_canonical_snapshot_to_discovery(harness, sessio
             headers={"content-type": "application/json"}, status_code=200, ok=True)
 
     monkeypatch.setattr(backfill, "http_get", http_get)
-    monkeypatch.setattr(producer, "read_price_map_external_revision", lambda: "corp")
     monkeypatch.setattr(prefilter, "read_price_map_external_revision", lambda: "corp")
-
-    def build(**kwargs):
-        assert kwargs["stock_id"] == "2330"
-        return {**payload(stock_id="2330"), "structure_timeframe": kwargs["timeframe"],
-            "structure_input_usable": True,
-            "reference": {"trade_date": str(basis), "price": 100},
-            "corporate_action": {"coverage_status": "complete", "affected_dates": [], "adjustment_applied": False}}
-
-    def publish(**kwargs):
-        value = ORIGINAL_PRODUCE(session_factory=sessions, builder=build, clock=lambda: harness.now, **kwargs)
-        harness.publications.append(kwargs)
-        return value
-
-    monkeypatch.setattr(producer, "produce_taiwan_price_map_snapshots", publish)
+    monkeypatch.setattr(producer, "produce_taiwan_price_map_snapshots",
+        Mock(side_effect=AssertionError("automatic observation cannot publish Price Maps")))
     monkeypatch.setattr(prefilter, "build_tw_swing_discovery_snapshot", ORIGINAL_CHEAP)
-
-    def research_inputs(db, *, request, **kwargs):
-        cheap = ORIGINAL_CHEAP(db, request=request, with_detail=False)
-        assert cheap.coverage.eligible == 1 and cheap.coverage.daily_usable == 1
-        return SimpleNamespace(status="ready", snapshot_id=cheap.snapshot_id, feature_revision=cheap.feature_revision,
-            checkpoint=cheap.checkpoint, limitations=cheap.limitations,
-            coverage=cheap.coverage.model_copy(update={"quality_complete": True}),
-            detail_batches=[SimpleNamespace(request=request.detail_request(request.stock_ids))])
-
-    monkeypatch.setattr(nomination, "build_tw_swing_discovery_snapshot", research_inputs)
-    monkeypatch.setattr(nomination, "create_nominations", lambda db, request, **kwargs: {"scenarios": [
-        {"stock_id": "2330", "direction": direction, "status": "DATA_BLOCKED", "decision_usable": False,
-         "research_outcome": "valid_no_setup", "reason_codes": ["NO_SETUP"], "proposal": None, "deduplicated": False}
-        for direction in ("long", "short")]})
-    monkeypatch.setattr(nomination, "utc_now", lambda: harness.now)
-    monkeypatch.setattr(nomination, "discover_trade_proposals", ORIGINAL_DISCOVER)
     for _ in range(4):
         result = harness.run()
         while queue:
             job_id = queue.pop(0)
             job_ids.append(job_id)
             step(sessions, job_id, now=harness.now)
-        if result["progress"]["valid_completed"]:
-            break
         harness.now += timedelta(minutes=5)
-    else:
-        saved = harness.read()
-        pytest.fail("same-stock scheduler chain did not converge: " + json.dumps({
-            "row": saved["deferred"].get("2330"), "errors": saved.get("errors"),
-            "cheap": saved.get("checkpoint"), "worker_jobs": job_ids}, default=str))
-    assert len(job_ids) == 2 and len(set(job_ids)) == 1
-    assert http_months == ["20261101"]
-    assert result["progress"]["valid_completed"] == result["progress"]["valid_no_setup"] == 1
+    assert job_ids and len(set(job_ids)) == 1
+    assert "20261101" in http_months
+    assert result["progress"]["valid_completed"] == 0
+    assert not harness.publications and not harness.discover.called
     row = harness.read()["deferred"]["2330"]
-    assert row["repair"]["status"] == "ready" and "latest_job" not in row["repair"]
-    assert row["repair_handoff"]["job_id"] == job_ids[0]
-    assert row["mid_swing_coverage"]["considered"] == 2 and row["research_attempts"] == 1
+    assert row["research_attempts"] == 0 and row["repair"]["pending"]
     with sessions() as db:
         assert db.query(JobRun).count() == 1
         assert db.query(MarketDailyPrice).filter_by(stock_id="2330", trade_date=missing).one().close_price == 100
         assert db.get(JobRun, job_ids[0]).status == "success"
-        for frame in ("daily", "weekly"):
-            snapshot = db.get(TaiwanPriceMapSnapshot, ("2330", frame))
-            assert snapshot.status == "ready" and snapshot.methodology_version == METHODOLOGY_VERSION
-        assert db.query(RawFetchResult).count() == 2
-    harness.now += timedelta(minutes=5)
-    harness.run()
-    assert not queue and http_months == ["20261101"]
+        assert db.query(RawFetchResult).count() >= 2

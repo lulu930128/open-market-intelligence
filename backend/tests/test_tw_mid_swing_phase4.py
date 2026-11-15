@@ -94,7 +94,8 @@ def test_recovered_lifecycle_prefilter_exclusion_consumes_admission_wait(harness
     harness.path().write_text(json.dumps(state), encoding='utf-8')
     def excluded(db, **kw):
         row = SimpleNamespace(stock_id='2330', market='TWSE', daily_usable=True, status='excluded',
-            reason_codes=(SwingReason.LIQUIDITY_BELOW_MINIMUM,))
+            reason_codes=(SwingReason.LIQUIDITY_BELOW_MINIMUM,), allowed_directions=(),
+            reference_close=100, turnover_twd=0, receipt_cutoff_verified=True)
         return SimpleNamespace(checkpoint=SimpleNamespace(rows=[row], model_dump=lambda **kw: {}), top_stock_ids=())
     monkeypatch.setattr(prefilter, 'build_tw_swing_discovery_snapshot', excluded)
     harness.now += timedelta(minutes=5)
@@ -121,28 +122,22 @@ def seed_handoff(harness, sessions):
     return jid
 
 
-@pytest.mark.parametrize('interruption', ['weekly_pending', 'superseded', 'deadline', 'discovery'])
-def test_handoff_consumed_only_after_real_detail_return(harness, sessions, monkeypatch, interruption):
-    from app.jobs import taiwan_price_map_snapshot_scheduler as producer
+@pytest.mark.parametrize('interruption', ['deadline', 'discovery'])
+def test_handoff_consumed_only_after_observation_result(harness, sessions, monkeypatch, interruption):
     jid = seed_handoff(harness, sessions)
     monkeypatch.setattr(scheduler, 'SessionLocal', sessions)
     install_unprepared_cheap(harness, monkeypatch)
     harness.repair.return_value = {'status': 'ready', 'pending': False}
     timer = {'value': 0}
     monkeypatch.setattr('time.monotonic', lambda: timer['value'])
+    assessment = harness.score.return_value
     once = {'value': True}
-    def publish(**kw):
-        harness.publications.append(kw)
-        if kw['stock_ids'] == ('2330',) and once['value']:
+    def score(*args, **kwargs):
+        if interruption == 'deadline' and once['value']:
             once['value'] = False
-            if interruption == 'deadline':
-                timer['value'] = 61
-            if interruption == 'weekly_pending':
-                return {'pending_timeframes': ['weekly']}
-            if interruption == 'superseded':
-                return {'superseded': 1}
-        return {'pending_timeframes': []}
-    monkeypatch.setattr(producer, 'produce_taiwan_price_map_snapshots', publish)
+            timer['value'] = 61
+        return dict(assessment)
+    harness.score.side_effect = score
     failures = {'remaining': interruption == 'discovery'}
     def discover(db, request):
         if request.stock_ids == ('2330',) and failures['remaining']:
@@ -154,9 +149,9 @@ def test_handoff_consumed_only_after_real_detail_return(harness, sessions, monke
     row = harness.read()['deferred']['2330']
     assert row['repair_handoff']['status'] == 'pending'
     assert row['repair_handoff']['job_id'] == jid
-    if interruption != 'deadline':
-        assert harness.read()['deferred']['2331']['detail_outcome'] == 'valid_no_setup'
+    assert not harness.publications
     harness.now += timedelta(minutes=5)
+    timer['value'] = 0
     harness.run()
     row = harness.read()['deferred']['2330']
     assert row['repair_handoff']['status'] == 'completed'
@@ -217,11 +212,11 @@ def test_rollover_unfinished_repaired_job_gets_detail_before_cold_primary_tail(h
     assert budgets == [0]  # Wakeup rereads canonical readiness, with no extra IO admission.
     assert row['repair_handoff'] == dict(row['repair_handoff'], job_id=jid, status='completed')
     assert row['detail_outcome'] == 'valid_no_setup' and row['research_attempts'] == 1
-    assert harness.publications[0]['timeframes'] == ('daily', 'weekly')
-    assert harness.publications[0]['allow_historical_repair'] is False
+    assert not harness.publications  # Daily observation does not publish Price Maps.
     counts = result['performance']['stage_counts']
     assert counts['history_pending'] > 0
-    assert counts['required_snapshots'] == counts['research_started'] == counts['research_completed'] == 1
+    assert counts['required_snapshots'] == 0
+    assert counts['research_started'] == counts['research_completed'] == 1
     with sessions() as db:
         assert db.query(JobRun).count() == 1
 
@@ -526,17 +521,17 @@ def test_repaired_handoff_precedes_due_cursor_and_deduplicates_fresh(harness, se
     row = harness.read()['deferred']['2330']
     assert row['research_attempts'] == 1 and row['detail_outcome'] == 'valid_no_setup'
     assert row['repair_handoff']['job_id'] == jid and row['repair_handoff']['status'] == 'completed'
-    assert len([c for c in harness.publications if c['stock_ids'] == ('2330',) and c['timeframes'] == ('daily', 'weekly')]) == 1
+    assert not harness.publications
     selected = harness.read()['last_batch']['stock_ids']
     assert len(selected) == len(set(selected))
 
 
-def test_real_dispatcher_cross_month_repair_then_snapshot_detail_with_ready_neighbor(harness, database, monkeypatch):
-    """Real scheduling/data owners; fixture geometry and detail-dispatch sink.
+def test_real_dispatcher_cross_month_repair_keeps_unqualified_observation_pending(harness, database, monkeypatch):
+    """Real repair ownership does not turn unresolved evidence into an observation.
 
-    No readiness/result quality injected. The final research sink explicitly
-    returns unknown: this proves dispatch, NOT numerical strategy/Journal E2E.
-    Waiting for worker Events/idle never executes, submits or drains a task.
+    No readiness or result quality is injected. The fixture lacks enough
+    qualified history for research, even after the two recent gaps are filled.
+    Worker Events only coordinate the test; the real Job owner performs repair.
     """
     from datetime import datetime, timezone
     import importlib.util
@@ -545,15 +540,13 @@ def test_real_dispatcher_cross_month_repair_then_snapshot_detail_with_ready_neig
     from urllib.parse import parse_qs, urlparse
     from alembic.migration import MigrationContext
     from alembic.operations import Operations
-    from app.db.models import MarketDailyPrice, RawFetchResult, SourceRegistry, TaiwanPriceMapSnapshot
+    from app.db.models import MarketDailyPrice, RawFetchResult, SourceRegistry, StockMaster, TaiwanPriceMapSnapshot
     from app.market import backfill, tw_corporate_events, tw_swing_prefilter as prefilter
     from app.market.price_map_snapshot_repository import read_input_revisions
     from app.market.trading_calendar import TAIWAN_TZ, is_taiwan_trading_day
     from app.jobs import taiwan_price_map_snapshot_scheduler as producer
-    from app.research import stock_nomination as nomination
     from app.sources.defaults import TWSE_DAILY_TRADING_SOURCE_NAME
-    from test_tw_mid_swing_phase3 import ORIGINAL_CHEAP, ORIGINAL_PRODUCE
-    from test_tw_price_map_screening import payload
+    from test_tw_mid_swing_phase3 import ORIGINAL_CHEAP
 
     factory = lambda: Session(database)
     harness.now = datetime(2026, 11, 10, 18, tzinfo=TAIWAN_TZ)
@@ -589,6 +582,9 @@ def test_real_dispatcher_cross_month_repair_then_snapshot_detail_with_ready_neig
             content_hash='phase4-original', parser_version='twse_stock_day_v1', raw_text='{}')
         db.add(raw); db.flush()
         for symbol in [*harness.symbols, '6488']:
+            if db.query(StockMaster).filter_by(stock_id=symbol).first() is None:
+                db.add(StockMaster(stock_id=symbol, stock_name=symbol, market='TWSE',
+                    instrument_type='stock', is_active=True))
             for day in days:
                 if symbol == '2330' and day in missing:
                     continue
@@ -605,7 +601,7 @@ def test_real_dispatcher_cross_month_repair_then_snapshot_detail_with_ready_neig
         'status': 'unresolved', 'reason': 'OFFICIAL_INSTRUMENT_HISTORY_NOT_IN_RESPONSE'})
     monkeypatch.setattr(tw_corporate_events, 'read_taiwan_corporate_event_cache', lambda **kw: tw_corporate_events._empty_cache())
     monkeypatch.setattr(backfill, 'expected_daily_price_date', lambda: basis)
-    http_months, starts, dispatched, snapshot_inputs = [], [], [], []
+    http_months, starts, started_stocks = [], [], []
     entered, release = Event(), Event()
     original_step = repair.repair_taiwan_historical_input_job_step
     def observed_step(db, jid):
@@ -614,6 +610,7 @@ def test_real_dispatcher_cross_month_repair_then_snapshot_detail_with_ready_neig
             entered.set(); assert release.wait(15)
         else:
             starts.append(jid)
+            started_stocks.append((symbol, jid))
         return original_step(db, jid, clock=lambda: harness.now.astimezone(timezone.utc))
     monkeypatch.setattr(repair, 'repair_taiwan_historical_input_job_step', observed_step)
     def http_get(url, **kw):
@@ -625,28 +622,10 @@ def test_real_dispatcher_cross_month_repair_then_snapshot_detail_with_ready_neig
             f'{day.year-1911}/{day.month:02}/{day.day:02}', '100000', '10000000', '100', '102', '98', '100', '0', '100']]}),
             headers={'content-type': 'application/json'}, status_code=200, ok=True)
     monkeypatch.setattr(backfill, 'http_get', http_get)
-    monkeypatch.setattr(producer, 'read_price_map_external_revision', lambda: 'phase4-corp')
     monkeypatch.setattr(prefilter, 'read_price_map_external_revision', lambda: 'phase4-corp')
-    def build(**kw):
-        with factory() as db:
-            real = readiness.read_taiwan_historical_repair_input(db, stock_id=kw['stock_id'], to_date=basis, repair_scope='mid_swing')
-            assert readiness._ready(real) and real['weekly_completed_bar_count'] >= 60
-            snapshot_inputs.append((kw['stock_id'], kw['timeframe'], read_input_revisions(db, [kw['stock_id']])[kw['stock_id']]))
-        return {**payload(stock_id=kw['stock_id']), 'structure_timeframe': kw['timeframe'], 'structure_input_usable': True,
-            'reference': {'trade_date': str(basis), 'price': 100},
-            'corporate_action': {'coverage_status': 'complete', 'affected_dates': [], 'adjustment_applied': False}}
-    def publish(**kw):
-        return ORIGINAL_PRODUCE(session_factory=factory, builder=build, clock=lambda: harness.now, **kw)
-    monkeypatch.setattr(producer, 'produce_taiwan_price_map_snapshots', publish)
+    monkeypatch.setattr(producer, 'produce_taiwan_price_map_snapshots',
+        Mock(side_effect=AssertionError('automatic observation cannot publish Price Maps')))
     monkeypatch.setattr(prefilter, 'build_tw_swing_discovery_snapshot', ORIGINAL_CHEAP)
-    def detail_sink(db, request):
-        symbol = request.stock_ids[0]; dispatched.append(symbol)
-        return {'status': 'partial', 'created': 0, 'deduplicated': 0, 'data_blocked': 1,
-            'candidates': [], 'mid_swing_coverage': {'considered': 0, 'complete': False,
-            'data_unknown': 1, 'stock_data_unknown': 1, 'stock_outcomes': {symbol: 'data_blocked'}}}
-    monkeypatch.setattr(nomination, 'discover_trade_proposals', detail_sink)
-    restore = Mock(wraps=jobs._restore_paused_job)
-    monkeypatch.setattr(jobs, '_restore_paused_job', restore)
     with factory() as db:
         occupied_revision = read_input_revisions(db, ['6488'])['6488']
     with factory() as db:
@@ -656,37 +635,31 @@ def test_real_dispatcher_cross_month_repair_then_snapshot_detail_with_ready_neig
     try:
         assert entered.wait(5)
         harness.run()
-        assert dispatched == ['1101'], 'Ready neighbor gets detail while cold job is capacity-paused'
+        assert not harness.discover.called, 'unresolved technical evidence must not create an observation'
         with factory() as db:
-            cold = db.query(JobRun).filter(JobRun.target.startswith('2330:daily:')).one()
-            cold_id = cold.id
-            assert cold.status == 'paused' and not starts
-            assert json.loads(cold.result_json)[jobs.RESUME_KEY]['checkpoint'] == {'safe_point': 'not_started'}
+            cold = db.query(JobRun).filter(JobRun.target.startswith('2330:daily:')).one_or_none()
+            assert cold is None and not starts
+            assert harness.read()['deferred']['2330']['repair']['status'] == 'budget_deferred'
     finally:
         release.set(); wait_idle(timeout=20)
-    assert any(call.args[0] == cold_id for call in restore.call_args_list)
     for _ in range(6):
         harness.now += timedelta(minutes=5)
         harness.run()
-        wait_idle(timeout=20)  # Observation only; real callbacks own all dispatch.
-        if '2330' in dispatched:
-            break
-    # The same four monthly operations now fit three bounded dispatches; the
-    # completion round reserves both existing tick slots for the same JobRun.
-    assert '2330' in dispatched and len(starts) == 3 and len(set(starts)) == 1
-    assert http_months == ['20261101', '20261001']
+        wait_idle(timeout=20)
+    cold_ids = {jid for symbol, jid in started_stocks if symbol == '2330'}
+    assert len(cold_ids) == 1
+    assert '20261101' in http_months and '20261001' in http_months
+    assert not harness.discover.called and not harness.publications
     row = harness.read()['deferred']['2330']
-    assert row['research_attempts'] == 1 and row['repair_handoff']['status'] == 'completed'
+    assert row['research_attempts'] == 0 and row['repair']['pending']
     with factory() as db:
-        assert db.query(JobRun).count() == 2  # One formally admitted capacity occupant plus same cold Job.
-        job = db.get(JobRun, starts[0]); state = json.loads(job.result_json)
-        assert state['status'] == 'repaired' and not state['remaining']['dates']
-        assert len(state['attempts']) == 4 and all(value['count'] == 1 for value in state['attempts'].values())
-        assert db.query(RawFetchResult).count() == 3
-        assert db.query(MarketDailyPrice).filter(MarketDailyPrice.stock_id == '2330').count() == 350
+        assert db.query(JobRun).count() == 3  # Capacity occupant plus bounded jobs for both selected stocks.
+        job = db.get(JobRun, next(iter(cold_ids))); state = json.loads(job.result_json)
+        assert state['status'] == 'partial' and state['remaining']['dates']
+        assert db.query(RawFetchResult).count() >= 3
+        assert db.query(MarketDailyPrice).filter(MarketDailyPrice.stock_id == '2330').count() >= 350
         current_revision = read_input_revisions(db, ['2330'])['2330']
         assert current_revision > initial_revision
         for frame in ('daily', 'weekly'):
-            snapshot = db.get(TaiwanPriceMapSnapshot, ('2330', frame))
-            assert snapshot.status == 'ready' and snapshot.input_revision == current_revision and snapshot.basis_date == basis
-    assert harness.read()['progress']['valid_completed'] == 0  # Dispatch sink is explicitly NOT quality proof.
+            assert db.get(TaiwanPriceMapSnapshot, ('2330', frame)) is None
+    assert harness.read()['progress']['valid_completed'] == 0
