@@ -1530,6 +1530,18 @@ def _tool_result(data: Any, *, is_error: bool = False) -> dict[str, Any]:
     }
 
 
+class BackendHTTPError(RuntimeError):
+    """Transport metadata; Backend retains the error's business semantics."""
+    def __init__(self, status: int, body: str, *, request_id: str | None = None):
+        super().__init__(f"OMI API HTTP {status}: {body}")
+        self.status = status
+        self.request_id = request_id
+        try:
+            self.backend_error = json.loads(body)
+        except json.JSONDecodeError:
+            self.backend_error = None
+
+
 def _api_request(
     method: str,
     path: str,
@@ -1572,7 +1584,7 @@ def _api_request(
             return json.loads(body) if body else None
     except HTTPError as exc:
         body = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"OMI API HTTP {exc.code}: {body}") from exc
+        raise BackendHTTPError(exc.code, body, request_id=exc.headers.get("x-request-id") if exc.headers else None) from exc
     except URLError as exc:
         raise RuntimeError(f"OMI API unavailable at {API_BASE_URL}: {exc}") from exc
 
@@ -2600,7 +2612,26 @@ def _handle_request(message: dict[str, Any]) -> dict[str, Any] | None:
             )
         except KeyError as exc:
             return _error(request_id, -32602, str(exc))
+        except BackendHTTPError as exc:
+            payload = {"error": str(exc), "tool": name}
+            if name == "omi.ask" or name in WORKSPACE_ROUTES:
+                body = exc.backend_error if isinstance(exc.backend_error, dict) else {}
+                detail = body.get("error") or body.get("detail") or {}
+                detail = detail if isinstance(detail, dict) else {"message": detail}
+                payload.update(http_status=exc.status, backend_error=exc.backend_error,
+                    code=detail.get("code") or "OMI_BACKEND_HTTP_ERROR", stage="backend_http",
+                    request_id=detail.get("request_id") or body.get("request_id") or exc.request_id,
+                    retryable=detail.get("retryable"), suggestion=detail.get("suggestion"))
+            return _response(request_id, _tool_result(payload, is_error=True))
         except Exception as exc:
+            if name == "omi.ask" or name in WORKSPACE_ROUTES:
+                cause = exc.__cause__ or exc
+                if isinstance(cause, (URLError, TimeoutError)):
+                    timed_out = isinstance(cause, TimeoutError) or isinstance(getattr(cause, "reason", None), TimeoutError)
+                    return _response(request_id, _tool_result({"error": str(exc), "tool": name,
+                        "code": "OMI_BACKEND_TIMEOUT" if timed_out else "OMI_BACKEND_TRANSPORT_FAILURE",
+                        "stage": "backend_transport", "http_status": None, "request_id": None,
+                        "retryable": True, "automatic_retry": False}, is_error=True))
             return _response(
                 request_id,
                 _tool_result(

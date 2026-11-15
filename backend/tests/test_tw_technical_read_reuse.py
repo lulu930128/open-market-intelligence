@@ -66,14 +66,16 @@ def test_technical_evidence_opens_read_scope_with_one_receipt_cutoff(db, monkeyp
         requested_capabilities={'technical.swings'})
     assert result['swings']
     # Before the opening, the owner cannot produce a forming regular bar.
-    assert len(calls) == 2 and len(set(calls)) == 1
+    assert len(calls) == 1 and len(set(calls)) == 1  # Swings need no weekly/monthly inputs.
 
 
 import pytest
 
 
-def test_read_scope_never_reuses_another_session_on_the_same_engine(db, monkeypatch):
+def test_read_scope_never_reuses_another_session_on_the_same_engine(db, monkeypatch, tmp_path):
     from sqlalchemy.orm import Session
+    from app.config import settings
+    monkeypatch.setattr(settings, "tw_corporate_event_cache_path", tmp_path / "missing-events.json")
     seed(db)
     original = TaiwanBarService._read_daily_bars
     sessions = []

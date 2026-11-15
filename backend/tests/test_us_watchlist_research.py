@@ -177,7 +177,7 @@ def test_us_revision_retains_market_evidence_and_original_risk(engine, qualified
         assert revised.proposal.planned_trade_dates == frozen_sessions("US", later, 15)[0]
 
 
-def test_scheduler_continues_only_pending_receipts_and_never_replays_errors(engine, monkeypatch):
+def test_scheduler_runs_one_whole_job_per_session_without_cursor_jobs(engine, monkeypatch):
     monkeypatch.setattr("app.db.session.SessionLocal", lambda: Session(engine))
     monkeypatch.setattr(scans, "utc_now", lambda: datetime(2026, 11, 4, 22, tzinfo=timezone.utc))
     monkeypatch.setattr(scans.settings, "enable_us_watchlist_research_scheduler", True)
@@ -185,33 +185,29 @@ def test_scheduler_continues_only_pending_receipts_and_never_replays_errors(engi
     monkeypatch.setattr(scans, "enqueue_scan", lambda db, request: calls.append(request))
     latest = {"id": 8, "status": "success", "request": {"basis_trade_date": DAY.isoformat()}, "result": {"next_cursor": 1}}
     monkeypatch.setattr(scans, "read_latest", lambda db: {"job": latest})
-    scans.run_scheduled_scan()
-    assert calls[-1].resume_job_id == 8
-    latest["status"] = "error"
-    scans.run_scheduled_scan()
-    assert len(calls) == 1
-    latest.update(status="success", result={"next_cursor": None})
-    scans.run_scheduled_scan()
-    assert len(calls) == 1
+    for status in ("success", "error", "running"):
+        latest["status"] = status
+        scans.run_scheduled_scan()
+    assert calls == []
     latest["request"]["basis_trade_date"] = "2026-11-03"
     scans.run_scheduled_scan()
-    assert len(calls) == 2 and calls[-1].resume_job_id is None
+    assert len(calls) == 1 and calls[0].symbols is None
 
 
-def test_scan_empty_and_frozen_membership_bounded_resume(engine, qualified, monkeypatch):
-    payload = {"symbols": [], "cursor": 0, "basis_trade_date": DAY.isoformat(),
+def test_scan_empty_and_all_batches_finish_in_same_job(engine, monkeypatch):
+    payload = {"symbols": [], "basis_trade_date": DAY.isoformat(), "history_bars": 400,
                "requested_at": NOW.isoformat(), "membership_hash": "empty"}
+    calls = []
+    monkeypatch.setattr(scans, "ensure_watchlist_history", lambda db, **k: calls.append(k["symbols"]) or {"external_calls": 1})
+    monkeypatch.setattr(scans.observation_research, "liquidity_screen", lambda *a, **k: {"status": "rejected"})
     with Session(engine) as db:
         empty = scans.scan_slice(db, payload, lambda **k: None)
-        assert empty["processed_symbols"] == 0 and empty["scenarios"] == []
-        assert empty["next_cursor"] is None and empty["provider_calls"] == 0
-        monkeypatch.setattr(scans, "MAX_SYMBOLS_PER_SLICE", 1)
-        payload.update(symbols=["NVDA", "REMOVED"], membership_hash="frozen")
-        first = scans.scan_slice(db, payload, lambda **k: None)
-        assert first["next_cursor"] == 1 and first["created"] == 2
-        last = scans.scan_slice(db, {**payload, "cursor": 1}, lambda **k: None)
-        assert last["processed_symbols"] == 2 and last["next_cursor"] is None
-        assert last["data_blocked"] == 2  # Removal does not broaden the frozen scope.
+        assert empty["processed_symbols"] == 0 and empty["provider_calls"] == 0
+        payload.update(symbols=[f"S{i}" for i in range(26)], membership_hash="frozen")
+        result = scans.scan_slice(db, payload, lambda **k: None)
+        assert result["processed_symbols"] == 26 and result["next_cursor"] is None
+        assert result["rejected"] == 26 and len(calls) == 3
+        assert result["provider_calls"] == 3
 
 
 def test_monitor_is_close_only_readonly_and_observation_id_stable(engine, qualified, monkeypatch):
@@ -272,7 +268,7 @@ def test_canonical_receipts_and_corporate_unknown_fail_closed(monkeypatch):
     assert "US_DAILY_IDENTITY_FINALIZATION_OR_RECEIPT_INVALID" in us.read_evidence(None, "NVDA", DAY, NOW)["reason_codes"]
 
 
-def test_scan_enqueue_and_resume_are_commands_status_get_is_readonly(engine, monkeypatch):
+def test_scan_enqueue_subset_deduplication_and_status_get_is_readonly(engine, monkeypatch):
     JobRun.__table__.create(engine)
     monkeypatch.setattr(scans, "utc_now", lambda: NOW)
     monkeypatch.setattr(scans, "list_us_watchlist_symbols", lambda *a, **k: ["NVDA", "AAPL"])
@@ -286,8 +282,8 @@ def test_scan_enqueue_and_resume_are_commands_status_get_is_readonly(engine, mon
         job.status = "success"
         job.result_json = json.dumps({"next_cursor": 1})
         db.commit()
-        next_job = scans.enqueue_scan(db, scans.ScanRequest(resume_job_id=job.id))
-        assert next_job["request"]["symbols"] == ["NVDA", "AAPL"] and next_job["request"]["cursor"] == 1
+        next_job = scans.enqueue_scan(db, scans.ScanRequest(symbols=("AAPL",)))
+        assert next_job["request"]["symbols"] == ["AAPL"] and "cursor" not in next_job["request"]
         db.rollback()
         db.execute(text("PRAGMA query_only=ON"))
         assert scans.read_latest(db)["job"]["id"] == next_job["id"]

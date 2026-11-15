@@ -444,6 +444,10 @@ class MarketDailyChartRead(BaseModel):
     release_status: str | None = None
     trading_scope: str | None = None
     official_final: bool | None = None
+    indicator_eligible: bool | None = None
+    technical_eligible: bool | None = None
+    is_partial: bool | None = None
+    finalized: bool | None = None
     limitations: list[str] = Field(default_factory=list)
     raw_receipt_id: str | None = None
     source: str | None = None
@@ -523,6 +527,10 @@ class MarketOhlcChartRead(BaseModel):
     warnings: list[str] = Field(default_factory=list)
     latest_data_date: date | None = None
     latest_finalized_data_date: date | None = None
+    base_latest_data_date: date | None = None
+    base_official_final: bool | None = None
+    display_latest_data_date: date | None = None
+    display_has_provisional: bool = False
     expected_data_date: date | None = None
     freshness_status: str = "missing"
     is_current: bool = False
@@ -2498,6 +2506,20 @@ class OvernightImpactRead(BaseModel):
     evidence_passport: dict[str, Any] = Field(default_factory=dict)
 
 
+class SqueezePointRead(BaseModel):
+    state: Literal["on", "off", "neutral"] | None = None
+    on: bool | None = None
+    off: bool | None = None
+    released: bool | None = None
+    momentum: float | None = None
+    direction: Literal["positive", "negative", "neutral"] | None = None
+    momentum_change: float | None = None
+    bb_upper: float | None = None
+    bb_lower: float | None = None
+    kc_upper: float | None = None
+    kc_lower: float | None = None
+
+
 class DailyIndicatorPointRead(BaseModel):
     time: date
 
@@ -2521,6 +2543,12 @@ class DailyIndicatorPointRead(BaseModel):
     adx: dict[str, float | None] = Field(default_factory=dict)
     roc: dict[str, float | None] = Field(default_factory=dict)
     mfi: dict[str, float | None] = Field(default_factory=dict)
+    cmf: dict[str, float | None] = Field(default_factory=dict)
+    cci: dict[str, float | None] = Field(default_factory=dict)
+    keltner: dict[str, float | None] = Field(default_factory=dict)
+    supertrend: dict[str, float | None] = Field(default_factory=dict)
+    williams_r: dict[str, float | None] = Field(default_factory=dict)
+    squeeze: SqueezePointRead | None = None
     donchian: dict[str, float | None] = Field(default_factory=dict)
     bollinger: dict[str, float | None] = Field(default_factory=dict)
     kd: dict[str, float | None] = Field(default_factory=dict)

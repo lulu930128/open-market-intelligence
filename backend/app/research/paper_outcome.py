@@ -7,6 +7,7 @@ this module performs no acquisition, market-data fallback, or database writes.
 from __future__ import annotations
 
 from datetime import datetime
+import json
 from typing import Iterable
 
 from sqlalchemy.orm import Session
@@ -14,6 +15,7 @@ from sqlalchemy.orm import Session
 from app.research.market_policy import market_timezone
 from app.research.trade_journal import proposal_at
 from app.research.trade_proposal import PaperBar, ProposalVersion, content_hash, utc_text
+from app.research.screening_management import close_invalidated, next_stop, entry_quality_failure
 from app.watchlists.radar_outcome_v2_service import (
     OutcomePathBar, calculate_outcome_path,
 )
@@ -69,7 +71,24 @@ def _paper_assessment(version: ProposalVersion, bars: list[PaperBar], complete: 
     entry_index = 0
     remaining = 1.0
     target_index = 0
+    management = strategy.management
+    entry_policy = None
+    if management is not None:
+        from app.research.screening_contract import MultiStrategySettings
+        for item in version.evidence.items:
+            snapshot = json.loads(item.snapshot_json)
+            if isinstance(snapshot, dict) and "screening_settings" in snapshot:
+                entry_policy = MultiStrategySettings.model_validate(snapshot["screening_settings"])
+                break
+    active_stop = strategy.stop_price
+    pending_exit = None
     for index, bar in enumerate(bars):
+        if entry is not None and pending_exit:
+            result["exits"].append({"kind": pending_exit, "price": bar.open_price,
+                "fraction": remaining, "trade_date": bar.trade_date.isoformat(),
+                "held_sessions": index - entry_index + 1})
+            result["state"], remaining = pending_exit, 0
+            break
         entered_at_open = False
         if entry is None:
             if version.mid_swing is not None and index >= version.mid_swing.entry_validity_sessions:
@@ -84,6 +103,9 @@ def _paper_assessment(version: ProposalVersion, bars: list[PaperBar], complete: 
                 entry = min(bar.open_price, strategy.entry_price)
                 entered_at_open = bar.open_price <= strategy.entry_price
             if entry is None:
+                if management is not None and close_invalidated(strategy, bar.close_price):
+                    result.update(triggered=False, fill_assessment="unfilled", state="invalidated_before_entry")
+                    return result
                 continue
             entry_index = index
             result.update(triggered=True, entry_price=entry, entry_trade_date=bar.trade_date.isoformat())
@@ -98,11 +120,17 @@ def _paper_assessment(version: ProposalVersion, bars: list[PaperBar], complete: 
                 result["limitations"].append("entry_gap_outside_strategy_bracket")
                 return result
             result.update(fill_assessment="paper", state="open")
+            if management is not None:
+                failure = entry_quality_failure(strategy, entry, entry_policy) if entry_policy is not None else "SCREENING_FROZEN_QUALITY_MISSING"
+                if failure:
+                    result.update(fill_assessment="unknown", state="entry_quality_unresolved")
+                    result["limitations"].extend([failure, "daily_path_cannot_establish_later_qualified_fill"])
+                    return result
 
-        stop_hit = bar.low_price <= strategy.stop_price if direction == 1 else bar.high_price >= strategy.stop_price
+        stop_hit = bar.low_price <= active_stop if direction == 1 else bar.high_price >= active_stop
         target_hit = direction * ((bar.high_price if direction == 1 else bar.low_price)
                                   - strategy.targets[target_index].price) >= 0
-        gap_stop = direction * (bar.open_price - strategy.stop_price) <= 0
+        gap_stop = direction * (bar.open_price - active_stop) <= 0
         if index == entry_index and not entered_at_open and (stop_hit or target_hit):
             result.update(fill_assessment="ambiguous", state="ambiguous")
             result["limitations"].append("entry_exit_order_unknown_in_daily_bar")
@@ -112,7 +140,7 @@ def _paper_assessment(version: ProposalVersion, bars: list[PaperBar], complete: 
             result["limitations"].append("stop_target_order_unknown_in_daily_bar")
             return result
         if stop_hit:
-            result["exits"].append({"kind": "stop", "price": bar.open_price if gap_stop else strategy.stop_price,
+            result["exits"].append({"kind": "stop", "price": bar.open_price if gap_stop else active_stop,
                                     "fraction": remaining, "trade_date": bar.trade_date.isoformat(),
                                     "held_sessions": index - entry_index + 1})
             remaining = 0
@@ -133,17 +161,29 @@ def _paper_assessment(version: ProposalVersion, bars: list[PaperBar], complete: 
                 result["state"] = "target"
         if remaining == 0:
             break
+        if management is not None:
+            active_stop = next_stop(strategy, current_stop=active_stop, entry=entry, bar=bar,
+                first_target_taken=target_index > 0)
+            if close_invalidated(strategy, bar.close_price):
+                pending_exit = "structure_exit"
+            elif management.time_exit_sessions is not None and index - entry_index + 1 >= management.time_exit_sessions:
+                pending_exit = "time_exit"
 
     if entry is None:
         return result
-    if remaining and complete:
+    if remaining and complete and management is None:
         result["exits"].append({"kind": "expiry", "price": bars[-1].close_price,
                                 "fraction": remaining, "trade_date": bars[-1].trade_date.isoformat(),
                                 "held_sessions": len(bars) - entry_index})
         result["state"] = "expired"
         remaining = 0
     if remaining:
-        result["limitations"].append("outcome_window_incomplete")
+        if management is not None:
+            result.update(state="open_at_observation_limit" if complete else "open",
+                remaining_fraction=remaining, next_stop_price=active_stop, pending_next_open_exit=pending_exit,
+                partial_gross_pnl=sum(direction * (exit["price"] - entry) * strategy.shares * exit["fraction"] for exit in result["exits"]),
+                unrealized_gross_pnl=direction * (bars[-1].close_price - entry) * strategy.shares * remaining)
+        result["limitations"].append("observation_limit_not_forced_exit" if complete and management is not None else "outcome_window_incomplete")
         return result
     gross = sum(direction * (exit["price"] - entry) * strategy.shares * exit["fraction"]
                 for exit in result["exits"])
@@ -189,6 +229,8 @@ def _mid_dates(version, selected, expected, horizon):
         if touched:
             dates = expected[:index + horizon]
             return dates, len(dates) == index + horizon, index
+        if strategy.management is not None and close_invalidated(strategy, bar.close_price):
+            return entry_dates[:index+1], True, None
     return entry_dates, len(entry_dates) == version.mid_swing.entry_validity_sessions, None
 
 
@@ -205,6 +247,8 @@ def calculate_paper_outcomes(
     A missing session breaks the evaluable prefix; later bars never bridge a gap.
     Multiple providers for a date are rejected, since selection belongs upstream.
     """
+    if version.contract_version == "research.observation.v1":
+        raise ValueError("OBSERVATION_HAS_NO_PAPER_TRADE")
     utc_text(decision_at)
     utc_text(outcome_as_of)
     if max(version.recorded_at, version.effective_at, version.evidence.cutoff) > decision_at:
@@ -213,11 +257,17 @@ def calculate_paper_outcomes(
         raise ValueError("Outcome knowledge time precedes decision_at.")
     # Storage capacity/preference never changes the established API default.
     selected_horizon = horizon_sessions
+    quality_horizons = None
     if version.mid_swing is not None:
-        if selected_horizon is not None and (type(selected_horizon) is not int
+        if version.strategy.management is not None:
+            quality_horizons = tuple(h for h in (20, 40) if h <= version.mid_swing.holding_sessions)
+            if selected_horizon is not None and (type(selected_horizon) is not int or selected_horizon not in quality_horizons):
+                raise ValueError("Quality replay must use a 20/40 checkpoint within its frozen observation window.")
+        elif selected_horizon is not None and (type(selected_horizon) is not int
                                             or selected_horizon != version.mid_swing.holding_sessions):
             raise ValueError("Mid-swing replay must use its frozen holding horizon.")
-        selected_horizon = version.mid_swing.holding_sessions
+        if quality_horizons is None:
+            selected_horizon = version.mid_swing.holding_sessions
     elif selected_horizon is not None and (type(selected_horizon) is not int or not 7 <= selected_horizon <= 20):
         raise ValueError("Outcome horizon must be 7 to 20 trading sessions.")
     anchor = version.effective_at.astimezone(market_timezone(version.market)).date()
@@ -244,7 +294,7 @@ def calculate_paper_outcomes(
                 continue
         selected[bar.trade_date] = bar
     results = []
-    for horizon in (selected_horizon,) if selected_horizon is not None else HORIZONS:
+    for horizon in (selected_horizon,) if selected_horizon is not None else quality_horizons or HORIZONS:
         dates = expected[:horizon]
         calendar_complete = len(dates) == horizon
         fill_index = None

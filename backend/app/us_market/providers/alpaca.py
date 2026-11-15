@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import Any
 from urllib.parse import quote
 
@@ -115,3 +115,45 @@ def fetch_alpaca_stock_bars_payload(
 
 
 __all__ = ["fetch_alpaca_stock_bars_payload"]
+
+
+def fetch_alpaca_batch_page(*, symbols: tuple[str, ...], start: date, end: date,
+                           api_key_id: str, api_secret_key: str, resource: str,
+                           timeout_seconds: int = 25, page_token: str | None = None,
+                           end_at: datetime | None = None):
+    """One page only. The acquisition owner owns pagination and its budget."""
+    symbols = tuple(dict.fromkeys(normalize_us_symbol(s) for s in symbols))
+    if not symbols or len(symbols) > 50 or start > end or (end - start).days >= 3650:
+        raise ValueError("ALPACA_BATCH_BOUNDS_INVALID")
+    if not api_key_id.strip() or not api_secret_key.strip():
+        raise USProviderDataError(provider=PROVIDER_NAME, code="ALPACA_CREDENTIALS_NOT_CONFIGURED",
+                                  category="configuration", message="Alpaca credentials are not configured.")
+    params = {"symbols": ",".join(symbols), "start": start.isoformat(),
+              "end": end.isoformat(), "sort": "asc"}
+    if resource == "bars":
+        url = "https://data.alpaca.markets/v2/stocks/bars"
+        # Explicit session end, not midnight at the start of the requested day.
+        if end_at is None:
+            raise ValueError("ALPACA_BATCH_SESSION_END_REQUIRED")
+        params.update(timeframe="1Day", feed="sip", adjustment="raw", limit="10000",
+                      asof=end.isoformat(),
+                      end=_rfc3339(end_at))
+    elif resource == "corporate_actions":
+        url = "https://data.alpaca.markets/v1/corporate-actions"
+        params.update(limit="1000", data_quality="all")
+    else:
+        raise ValueError("ALPACA_BATCH_RESOURCE_UNSUPPORTED")
+    if page_token:
+        params["page_token"] = page_token
+    response = provider_get(url, provider=PROVIDER_NAME, resource=resource,
+        target=",".join(symbols), params=params, timeout_seconds=timeout_seconds,
+        headers={"APCA-API-KEY-ID": api_key_id, "APCA-API-SECRET-KEY": api_secret_key,
+                 "Accept": "application/json"})
+    payload = response.json()
+    if not isinstance(payload, dict) or not isinstance(payload.get(resource), dict):
+        raise USProviderDataError(provider=PROVIDER_NAME, code="ALPACA_BATCH_SCHEMA_INVALID",
+                                  category="schema", message="Expected a keyed batch response.")
+    token = payload.get("next_page_token")
+    if token is not None and (not isinstance(token, str) or not token):
+        raise ValueError("ALPACA_PAGE_TOKEN_INVALID")
+    return payload, response.url

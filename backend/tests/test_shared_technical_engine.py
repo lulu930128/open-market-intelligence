@@ -29,14 +29,14 @@ def _bars(count: int, *, first_close: float = 100.0) -> list[dict]:
 
 
 def test_market_profiles_are_versioned_and_market_specific() -> None:
-    assert US_DAILY_PROFILE.profile_version == "us.equity.daily.v1"
+    assert US_DAILY_PROFILE.profile_version == "us.equity.daily.v2"
     assert US_DAILY_PROFILE.market == "US"
     assert 200 in US_DAILY_PROFILE.moving_average_periods
     assert US_DAILY_PROFILE.calendar_id == "us.exchange_calendar.v1"
     assert US_DAILY_PROFILE.timezone == "America/New_York"
     assert US_DAILY_PROFILE.benchmark_symbol is None
     assert US_DAILY_PROFILE.benchmark_status == "not_configured"
-    assert US_INDEX_DAILY_PROFILE.profile_version == "us.index.daily.v1"
+    assert US_INDEX_DAILY_PROFILE.profile_version == "us.index.daily.v2"
     assert US_INDEX_DAILY_PROFILE.volume_unit is None
     assert US_INDEX_DAILY_PROFILE.corporate_action_policy == "not_applicable"
     assert TW_DAILY_PROFILE.market == "TW"
@@ -56,7 +56,7 @@ def test_shared_engine_returns_stable_us_indicator_methods() -> None:
     )
 
     assert result["schema_version"] == "omi.research.technical.indicators.v1"
-    assert result["algorithm_version"] == "omi.research.technical.shared.v1"
+    assert result["algorithm_version"] == "omi.research.technical.shared.v2"
     assert result["status"] == "available"
     assert result["quality"]["decision_usable"] is True
     assert result["current"]["moving_averages"]["ma20"] == pytest.approx(309.5)

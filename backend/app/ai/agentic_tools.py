@@ -923,6 +923,7 @@ def run_tw_stock_tool_session(
     force_selected_capabilities: bool = False,
     progress_callback: progress_events.ProgressCallback | None = None,
     trade_date: str | None = None,
+    intraday_interval: str = "1m",
 ) -> dict[str, Any]:
     normalized_stock_id = str(stock_id or "").strip()
     budget = normalize_tool_budget(raw_budget)
@@ -968,6 +969,7 @@ def run_tw_stock_tool_session(
     )
     for step in plan.get("tool_plan") or []:
         if step.get("tool") == "tw.refresh_intraday_bars":
+            step.setdefault("args", {})["requested_interval"] = intraday_interval
             step.setdefault("args", {})["policy"] = (
                 (policy.get("query_plan") or {}).get("realtime_policy") or "prefer_live"
             )

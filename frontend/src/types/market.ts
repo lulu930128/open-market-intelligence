@@ -1025,6 +1025,21 @@ export type TaiwanTechnicalSeriesRead = {
   parameter_contract: Record<string, unknown>;
   status: "available" | "partial" | "warming_up" | "missing" | "unavailable";
   warmup: Record<string, Record<string, unknown>>;
+  decision_usable?: boolean;
+  availability?: {
+    contract_version: string;
+    numeric_status: "available" | "partial" | "warming_up" | "unavailable";
+    requested_price_view: "raw" | "analysis";
+    effective_price_basis: string;
+    basis_status: "ready" | "unresolved" | "not_requested";
+    messages: string[];
+  } | null;
+  input_quality?: {
+    status?: string;
+    reason_codes?: string[];
+    missing_trading_day_count?: number;
+    history_coverage?: { calendar_unknown_day_count?: number };
+  };
   points: StockIndicatorPoint[];
   current_partial: {
     contract_version: string;
@@ -3042,6 +3057,19 @@ export type StockIndicatorPoint = {
   adx?: Record<string, number | null>;
   roc?: Record<string, number | null>;
   mfi?: Record<string, number | null>;
+  cmf?: Record<string, number | null>;
+  cci?: Record<string, number | null>;
+  keltner?: Record<string, number | null>;
+  supertrend?: Record<string, number | null>;
+  williams_r?: Record<string, number | null>;
+  squeeze?: {
+    state: "on" | "off" | "neutral" | null;
+    on: boolean | null; off: boolean | null; released: boolean | null;
+    momentum: number | null; momentum_change: number | null;
+    direction: "positive" | "negative" | "neutral" | null;
+    bb_upper: number | null; bb_lower: number | null;
+    kc_upper: number | null; kc_lower: number | null;
+  };
   donchian?: Record<string, number | null>;
   bollinger?: Record<string, number | null>;
   kd?: Record<string, number | null>;

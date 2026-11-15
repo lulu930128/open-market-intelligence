@@ -2,6 +2,7 @@
 import json
 
 from app.db.models import JobRun
+from app.db.write_coordination import run_with_sqlite_write_retry
 from app.jobs.cooperative import JobPaused, current_job_stop, checkpoint_after_transaction
 from app.jobs.resumption import OWNER_TASKS, period_binding
 from app.utils.owner_checkpoint import OwnerOutcomeUnknown, validate_owner_state
@@ -47,7 +48,11 @@ def owner_continuation_arguments(db, owner):
             if phase == "wait_children":
                 raise JobPaused(evidence, reason="children_pending")
             return
-        try:
+        # Only a ledger-only save may restart its read transaction. A staged
+        # business write still belongs to its caller and must fail closed.
+        ledger_only = phase == "save" and not (db.new or db.dirty or db.deleted)
+
+        def persist():
             job = db.get(JobRun, token.job_id)
             result = json.loads(job.result_json or "{}")
             result[LEDGER_KEY] = state
@@ -56,6 +61,11 @@ def owner_continuation_arguments(db, owner):
                 db.commit()
             elif phase != "stage":
                 raise ValueError("JOB_OWNER_PHASE_INVALID")
+        try:
+            if ledger_only:
+                run_with_sqlite_write_retry(db, persist, reset_session_before_attempt=True)
+            else:
+                persist()
         except Exception as exc:
             raise OwnerOutcomeUnknown("JOB_OWNER_PERSISTENCE_UNKNOWN") from exc
 

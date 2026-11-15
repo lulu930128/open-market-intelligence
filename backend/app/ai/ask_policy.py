@@ -36,6 +36,7 @@ class AiAskServerPolicy:
     can_write: bool = False
     can_external_fetch: bool = False
     trust_source: str = "untrusted"
+    request_id: str | None = None
 
 
 _contains_hint = decision_core.contains_hint
@@ -178,6 +179,7 @@ def _policy(payload: AiAskRequest, server_policy: AiAskServerPolicy) -> dict[str
     can_external_fetch = bool(payload.allow_external_fetch and server_policy.can_external_fetch)
     tool_budget = agentic_tools.normalize_tool_budget(payload.tool_budget)
     return {
+        **({"request_id": server_policy.request_id} if server_policy.request_id else {}),
         "allow_llm": payload.allow_llm,
         "allow_write": payload.allow_write,
         "allow_external_fetch": payload.allow_external_fetch,

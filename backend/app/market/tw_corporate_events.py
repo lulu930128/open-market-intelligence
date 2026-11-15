@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import tempfile
 from threading import RLock
+from time import monotonic
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -162,12 +163,26 @@ def adjust_taiwan_daily_analysis_prices(bars, *, history, anchor: date):
             factors[day] = (factor, receipt)
     if coverage != "complete":
         unresolved.append({"reason": "CORPORATE_ACTION_COVERAGE_INCOMPLETE"})
+    coverage_start = _parse_date(history.get("coverage_start"))
+    coverage_end = _parse_date(history.get("coverage_end"))
+    coverage_gaps = []
+    if (coverage_start is None or coverage_end is None or coverage_start > coverage_end
+            or history.get("coverage_evidence_status", history.get("cache_status")) != "current"
+            or history.get("result_complete") is False):
+        coverage_gaps.append({"from_date": str(first), "to_date": str(anchor)})
+    else:
+        if first < coverage_start:
+            coverage_gaps.append({"from_date": str(first), "to_date": str(min(anchor, coverage_start - timedelta(days=1)))})
+        if anchor > coverage_end:
+            coverage_gaps.append({"from_date": str(max(first, coverage_end + timedelta(days=1))), "to_date": str(anchor)})
     receipts = [factors[day][1] for day in sorted(factors)]
     raw_basis = ("raw_unadjusted" if all(bar.price_basis == "raw" for bar in ordered)
                  else "adjusted_input" if all(bar.price_basis == "adjusted" for bar in ordered) else "mixed_input")
     basis = {"algorithm_version": ANALYSIS_PRICE_ALGORITHM, "requested_price_basis": "completed_reference_adjusted",
         "price_basis": raw_basis,
         "anchor_trade_date": str(anchor), "status": "partial" if unresolved else "ready",
+        "required_from": str(first), "required_to": str(anchor),
+        "coverage_gaps": coverage_gaps,
         "coverage_status": coverage, "adjustment_applied": False,
         "coverage_start": str(history.get("coverage_start")) if history.get("coverage_start") else None,
         "coverage_end": str(history.get("coverage_end")) if history.get("coverage_end") else None,
@@ -294,6 +309,8 @@ STOCK_REMINDER_EVENT_TYPES = frozenset(
 )
 
 _CACHE_LOCK = RLock()
+_INSTRUMENT_REFRESH_LOCK = RLock()
+INSTRUMENT_LIST_REUSE_AGE = timedelta(minutes=30)
 HISTORY_COVERAGE_CONTRACT = "tw.corporate.checked_range.v2"
 _CACHE_STATE: dict[str, Any] | None = None
 _CACHE_PATH: Path | None = None
@@ -464,21 +481,60 @@ def refresh_taiwan_instrument_event_history(
     *, instrument, start_date: date, end_date: date, timeout_seconds: int = 20,
     cache_path: Path | None = None,
 ) -> dict[str, Any]:
+    # Acquisition is serialized only inside this owner; cache reads never join
+    # this lock or acquire providers. The existing persisted receipt is shared.
+    started = monotonic()
+    if not _INSTRUMENT_REFRESH_LOCK.acquire(timeout=max(0, timeout_seconds)):
+        return {"status": "unresolved", "reason": "INSTRUMENT_EVENT_OWNER_BUSY",
+                "error_type": "TimeoutError", "request_count": 0}
+    try:
+        remaining = timeout_seconds - (monotonic() - started)
+        if remaining <= 0:
+            return {"status": "unresolved", "reason": "INSTRUMENT_EVENT_OWNER_BUSY",
+                    "error_type": "TimeoutError", "request_count": 0}
+        return _refresh_taiwan_instrument_event_history(instrument=instrument,
+            start_date=start_date, end_date=end_date, timeout_seconds=remaining, cache_path=cache_path)
+    finally:
+        _INSTRUMENT_REFRESH_LOCK.release()
+
+
+def _refresh_taiwan_instrument_event_history(
+    *, instrument, start_date: date, end_date: date, timeout_seconds: int,
+    cache_path: Path | None,
+) -> dict[str, Any]:
     """Explicit bounded acquisition -> normalized events -> existing atomic cache.
 
     No manual status/price-basis import surface. Failed acquisition preserves the
     previous official evidence and never asserts negative event coverage.
     """
-    from app.market.providers.tw_trading_status import fetch_taiwan_instrument_events
+    from app.market.providers.tw_trading_status import (
+        fetch_taiwan_instrument_events, parse_taiwan_instrument_event_receipt, TWSE_ANNOUNCEMENTS_URL)
     if not 0 <= (end_date - start_date).days <= 366:
         raise ValueError("instrument event history exceeds bounded 366-day window")
     key = {"TWSE": "twse_instrument_history", "TPEX": "tpex_instrument_history"}.get(instrument.venue)
     if key is None:
         return {"status": "unresolved", "reason": "UNSUPPORTED_INSTRUMENT_EVENT_MARKET"}
     attempted = datetime.now(timezone.utc)
+    previous = (read_taiwan_corporate_event_cache(path=cache_path).get("providers") or {}).get(key) or {}
+    batch = None
+    if instrument.venue == "TWSE":
+        for raw in sorted((r for r in previous.get("raw_receipts") or [] if isinstance(r, dict)),
+                          key=lambda r: str(r.get("fetched_at", "")), reverse=True):
+            fetched = _parse_datetime(raw.get("fetched_at"))
+            if (fetched is None or not timedelta(0) <= attempted - fetched < INSTRUMENT_LIST_REUSE_AGE
+                    or raw.get("url") != TWSE_ANNOUNCEMENTS_URL):
+                continue
+            try:
+                batch = parse_taiwan_instrument_event_receipt(instrument=instrument,
+                    start_date=start_date, end_date=end_date, receipt=raw)
+            except (ValueError, TypeError, KeyError):
+                continue  # Invalid receipt cannot suppress a real acquisition.
+            batch["acquisition_reused"] = True
+            break
     try:
-        batch = fetch_taiwan_instrument_events(instrument=instrument,
-            start_date=start_date, end_date=end_date, timeout_seconds=timeout_seconds)
+        if batch is None:
+            batch = fetch_taiwan_instrument_events(instrument=instrument,
+                start_date=start_date, end_date=end_date, timeout_seconds=timeout_seconds)
     except Exception as error:
         logger.exception("Instrument event acquisition failed market=%s symbol=%s", instrument.venue, instrument.symbol)
         _write_refresh(updates={}, errors={key: type(error).__name__}, attempted_at=attempted, path=cache_path)
@@ -486,7 +542,9 @@ def refresh_taiwan_instrument_event_history(
         return {"status": "unresolved", "reason": "OFFICIAL_INSTRUMENT_HISTORY_ACQUISITION_FAILED",
                 "error_type": type(error).__name__,
                 "provider_failure": failure.diagnostic_fields() if failure else None}
-    if batch.get("raw_receipts"):
+    known = {item["event_id"]: item for item in previous.get("entries") or []}
+    changed = any(known.get(item["event_id"]) != _json_entry(item) for item in batch.get("entries") or [])
+    if batch.get("raw_receipts") and (not batch.get("acquisition_reused") or changed):
         _write_refresh(updates={key: {**batch, "merge_instrument_evidence": True}},
             errors={}, attempted_at=attempted, path=cache_path)
     return {name: value for name, value in batch.items() if name not in {"entries", "raw_receipts", "evidence_windows"}} | {
@@ -563,6 +621,8 @@ def refresh_taiwan_price_basis_events(*, instrument, start_date, end_date, timeo
     """Bounded existing official corporate-event refresh, no per-day truth import."""
     if not 0 <= (end_date - start_date).days <= 366:
         raise ValueError("price-basis event refresh exceeds bounded window")
+    if not 0 < timeout_seconds <= 20:
+        raise ValueError("price-basis event refresh timeout must be within 20 seconds")
     key, fetch = {
         "TWSE": ("twse_ex_dividend_history", fetch_twse_ex_dividend_history),
         "TPEX": ("tpex_ex_dividend_history", fetch_tpex_ex_dividend_history),
@@ -764,6 +824,11 @@ def _write_refresh(
                     **({field: update.get(field, []) for field in ("raw_receipts", "evidence_windows")}
                        if update.get("merge_instrument_evidence") else {}),
                 }
+                if update.get("acquisition_reused"):
+                    # Reparsing does not renew freshness or heal a failed fetch.
+                    for field in ("fetched_at", "last_attempt_at", "last_error", "last_failure_details",
+                                  "partial_success", "request_count"):
+                        providers[provider_key][field] = previous.get(field)
 
             for provider_key, error_message in errors.items():
                 previous = providers.get(provider_key)

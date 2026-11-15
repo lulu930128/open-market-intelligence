@@ -14,6 +14,8 @@ from app.market.technical_report import build_stock_technical_report
 from app.market.tw_corporate_events import refresh_taiwan_instrument_event_history, refresh_taiwan_price_basis_events
 from app.market.tw_instrument import resolve_taiwan_instrument
 from app.market.exchange_calendar_cache import exchange_calendar_read_scope
+from app.market.tw_bar_service import taiwan_bar_read_scope
+from app.market.providers.tw_trading_status import instrument_event_history_supported
 
 logger = logging.getLogger(__name__)
 
@@ -113,6 +115,8 @@ def read_taiwan_technical_input(db, *, stock_id, to_date, bars=90, include_histo
             and report.get("status") not in {"partial", "missing", "unavailable"},
         "technical_status": report.get("status") or quality.get("status"),
         "technical_reasons": quality.get("reason_codes") or report.get("missing") or [],
+        "history_coverage": quality.get("history_coverage") or {},
+        "analysis_basis": quality.get("analysis_basis"),
         "day_state_blockers": [item for item in quality.get("day_state_blockers", [])
                                if item["trade_date"] <= to_date.isoformat()],
         "technical_limitations": quality.get("canonical_limitations") or []}
@@ -123,6 +127,7 @@ def read_taiwan_technical_input(db, *, stock_id, to_date, bars=90, include_histo
             decision_window=quality.get("decision_window") or {}, day_states=quality.get("day_states") or [],
             history_coverage=quality.get("history_coverage") or {},
             earliest_available_trade_date=chart.get("earliest_available_trade_date"))
+    value["evidence_requirements"] = plan_taiwan_technical_evidence_requirements(value)
     return value
 
 
@@ -138,13 +143,16 @@ def mid_swing_history_requirement(to_date):
     Calendar knowledge is required. No weekday fallback, listing-date inference,
     monthly warmup or arbitrary multi-year bootstrap is used here.
     """
-    from app.market.technical_evidence import indicator_method_catalog
+    from app.market.technical_evidence import period_research_input_requirement, daily_price_map_input_bars
+    from app.market.technical_indicator_gateway import DAILY_INDICATOR_INPUT_BARS
     from app.market.technical_parameters import get_technical_analysis_parameters
     from app.market.tw_swing_screening import DAILY_RESEARCH_INPUT_BARS
     from app.market.trading_calendar import has_taiwan_calendar_year, is_taiwan_trading_day
-    methods = indicator_method_catalog(get_technical_analysis_parameters())
-    weekly = max(int(item.get("warmup_bars") or 1) for item in methods.values())
-    daily = max(DAILY_RESEARCH_INPUT_BARS, weekly)
+    parameters = get_technical_analysis_parameters()
+    period = period_research_input_requirement(parameters)
+    weekly = period["required_bars"]
+    daily = max(DAILY_RESEARCH_INPUT_BARS, DAILY_INDICATOR_INPUT_BARS,
+                daily_price_map_input_bars(parameters))
     current_week = to_date - timedelta(days=to_date.weekday())
     sessions, weeks = [], set()
     # Same hard local-read bound as the canonical Bar owner. Unsupported long
@@ -159,7 +167,7 @@ def mid_swing_history_requirement(to_date):
             week = day - timedelta(days=day.weekday())
             if week < current_week:
                 weeks.add(week)
-        if len(sessions) >= daily and len(weeks) >= weekly:
+        if len(sessions) >= daily and len(weeks) >= period["read_limit"]:
             start = min(sessions[-1], min(weeks))
             return {"required_daily_bars": daily, "required_weekly_bars": weekly,
                     "from_date": start, "to_date": to_date}
@@ -168,6 +176,7 @@ def mid_swing_history_requirement(to_date):
 
 
 @exchange_calendar_read_scope()
+@taiwan_bar_read_scope()
 def read_taiwan_historical_repair_input(db, *, stock_id, to_date,
                                       repair_scope: Literal["daily", "mid_swing"] = "daily"):
     """Recover older blocker eligibility through the canonical Bar owner.
@@ -180,32 +189,48 @@ def read_taiwan_historical_repair_input(db, *, stock_id, to_date,
     from app.market.tw_bar_service import TaiwanBarService
     from app.market.trading_calendar import TAIWAN_TZ
     if repair_scope == "mid_swing":
-        # Retain F01's exact daily input, then ask the same canonical owner for
-        # required leading day states and completed weekly decision quality.
-        from app.market.tw_swing_screening import DAILY_RESEARCH_INPUT_BARS
+        # Prepare the superset consumed by discovery, Price Map and its report;
+        # the final research owner still evaluates its own unchanged scope.
         from app.market.tw_technical_service import TaiwanTechnicalService
+        from app.market.technical_evidence import period_research_input_requirement
+        from app.market.technical_parameters import get_technical_analysis_parameters
+        cutoff = datetime.now(timezone.utc)
+        requirement = mid_swing_history_requirement(to_date)
         series = TaiwanBarService(db).read_bars(instrument_id=stock_id, interval="1d",
             to_time=datetime.combine(to_date, time.max, TAIWAN_TZ),
-            requested_at=datetime.now(timezone.utc), include_partial=False, limit=DAILY_RESEARCH_INPUT_BARS)
+            requested_at=cutoff, include_partial=False,
+            limit=requirement["required_daily_bars"], price_view="analysis", analysis_anchor=to_date)
         technical = TaiwanTechnicalService().calculate(series)
         quality = technical.input_quality
         days = [bar.start_at.astimezone(TAIWAN_TZ).date() for bar in series.bars]
-        requirement = mid_swing_history_requirement(to_date)
         start = requirement.get("from_date")
+        listing = _historical_listing_boundary(db, instrument=series.instrument, cutoff=cutoff)
+        if start is not None and listing is not None:
+            start = max(start, date.fromisoformat(listing["listed_date"]))
         states = series.day_states
-        if start is not None:
+        from app.market.trading_calendar import is_taiwan_trading_day
+        observed_days = {state.trade_date for state in states}
+        range_observed = start is not None and all(
+            not is_taiwan_trading_day(start + timedelta(days=offset))
+            or start + timedelta(days=offset) in observed_days
+            for offset in range((to_date - start).days + 1))
+        # Day-state coverage, not the first price row, establishes that this
+        # required range has already been read by the canonical owner.
+        if start is not None and not range_observed:
             history = TaiwanBarService(db).read_bars(instrument_id=stock_id, interval="1d",
                 from_time=datetime.combine(start, time.min, TAIWAN_TZ),
                 to_time=datetime.combine(to_date, time.max, TAIWAN_TZ),
-                requested_at=datetime.now(timezone.utc), include_partial=False,
+                requested_at=cutoff, include_partial=False,
                 limit=min(5000, (to_date - start).days + 1))
             states = history.day_states
         weekly = TaiwanBarService(db).read_bars(instrument_id=stock_id, interval="1w",
             to_time=datetime.combine(to_date + timedelta(days=1), time.min, TAIWAN_TZ),
-            requested_at=datetime.now(timezone.utc), include_partial=False,
-            limit=min(1000, requirement["required_weekly_bars"] + 5))
+            requested_at=cutoff, include_partial=False,
+            limit=period_research_input_requirement(get_technical_analysis_parameters())["read_limit"],
+            price_view="analysis", analysis_anchor=to_date)
         weekly_technical = TaiwanTechnicalService().calculate(weekly)
         return {"repair_scope": repair_scope, "available_bar_count": len(days),
+            "instrument_event_history_supported": instrument_event_history_supported(series.instrument.venue),
             "coverage_status": "complete" if series.history.requested_coverage_satisfied else "partial",
             "technical_decision_usable": technical.decision_usable,
             "technical_reasons": quality.get("reason_codes", []),
@@ -213,7 +238,7 @@ def read_taiwan_historical_repair_input(db, *, stock_id, to_date,
             "history_coverage": quality.get("history_coverage", {}),
             "earliest_available_trade_date": min(days) if days else None,
             "from_date": min(days) if days else None, "to_date": max(days) if days else None,
-            "repair_from_date": start, "history_requirement": requirement,
+            "repair_from_date": start, "history_requirement": requirement, "listing_boundary": listing,
             "weekly_decision_usable": weekly_technical.decision_usable,
             "weekly_completed_bar_count": weekly_technical.decision_bar_count,
             "weekly_required_bars": requirement["required_weekly_bars"],
@@ -225,15 +250,17 @@ def read_taiwan_historical_repair_input(db, *, stock_id, to_date,
     states = {item["trade_date"]: item for item in value["day_states"]}
     missing = {item["trade_date"] for item in value["day_state_blockers"]
                if item["trade_date"] not in states
-               and 0 <= (to_date - date.fromisoformat(item["trade_date"])).days <= 366}
+               and 0 <= (to_date - date.fromisoformat(item["trade_date"])).days <= 5000}
     if missing:
         series = TaiwanBarService(db).read_bars(instrument_id=stock_id, interval="1d",
             from_time=datetime.combine(date.fromisoformat(min(missing)), time.min, TAIWAN_TZ),
             to_time=datetime.combine(date.fromisoformat(max(missing)), time.max, TAIWAN_TZ),
-            requested_at=datetime.now(timezone.utc), include_partial=False, limit=400)
+            requested_at=datetime.now(timezone.utc), include_partial=False, limit=5000)
         states.update({item.trade_date.isoformat(): item.model_dump(mode="json")
                        for item in series.day_states if item.trade_date.isoformat() in missing})
-    return {**value, "day_states": list(states.values())}
+    return {**value, "day_states": list(states.values()),
+            "instrument_event_history_supported": instrument_event_history_supported(
+                resolve_taiwan_instrument(db, stock_id).venue)}
 
 
 def plan_taiwan_historical_input_repair(value, *, to_date: date):
@@ -248,10 +275,11 @@ def plan_taiwan_historical_input_repair(value, *, to_date: date):
                or bool((value.get("history_coverage") or {}).get("missing_trading_day_count")))
     decision_gap = (value.get("repair_scope") == "mid_swing" and not value.get("weekly_decision_usable")) or bool(reasons & {
         "TW_TECHNICAL_INSUFFICIENT_BARS", "TW_TECHNICAL_DECISION_WINDOW_GAP",
-        "TW_TECHNICAL_BAR_STATE_NOT_ELIGIBLE",
+        "TW_TECHNICAL_BAR_STATE_NOT_ELIGIBLE", "TW_TECHNICAL_SEED_GAP",
     })
     dates = {}
     blocked = []
+    unsupported = []
     # No pre-listing/leading repair from a chart count deficit. The first known
     # canonical bar or the technical decision window bounds historical intents.
     first = value.get("repair_from_date") or value.get("earliest_available_trade_date") or (value.get("decision_window") or {}).get("from_time")
@@ -260,12 +288,14 @@ def plan_taiwan_historical_input_repair(value, *, to_date: date):
     if is_mid and (value.get("history_requirement") or {}).get("blocked_reason"):
         return {"dates": {}, "blocked": [{"trade_date": str(to_date), "reasons": [
             value["history_requirement"]["blocked_reason"]]}], "decision_usable": False}
-    max_age = (to_date - lower).days if is_mid and lower else 366
+    seed_gap = ("TW_TECHNICAL_SEED_GAP" in reasons
+                or bool((value.get("history_coverage") or {}).get("missing_trading_day_count")))
+    max_age = (to_date - lower).days if is_mid and lower else 5000 if seed_gap else 366
     sessions = sorted({item["trade_date"] for item in value.get("day_states", [])
                        if item.get("market_open") is True and item.get("expected_session") is True
                        and item["trade_date"] <= to_date.isoformat()})
     target = max(90, value.get("required_bars") or 60)
-    if value.get("repair_scope") != "mid_swing" and lower is not None and len(sessions) >= target:
+    if not is_mid and not seed_gap and lower is not None and len(sessions) >= target:
         lower = max(lower, date.fromisoformat(sessions[-target]))
     for state in value.get("day_states") or ():
         day = date.fromisoformat(state["trade_date"])
@@ -277,19 +307,49 @@ def plan_taiwan_historical_input_repair(value, *, to_date: date):
         actions = []
         if state.get("market_open") is True and state.get("expected_session") is True:
             if state.get("state") == "MISSING_EVIDENCE" and (decision_gap or history):
-                if "HISTORICAL_INSTRUMENT_STATUS_UNKNOWN" in blockers:
+                if "HISTORICAL_INSTRUMENT_STATUS_UNKNOWN" in blockers and value.get("instrument_event_history_supported") is not False:
                     actions.append("instrument_event_refresh")
                 if "OFFICIAL_DAILY_EVIDENCE_REQUIRED" in blockers:
                     actions.append("daily_backfill")
             if (state.get("state") == "VERIFIED_NO_TRADE"
                     and "PRICE_BASIS_EVENT_COVERAGE_REQUIRED" in blockers):
                 actions.extend(("instrument_event_refresh", "corporate_event_refresh"))
+            if value.get("instrument_event_history_supported") is False and (
+                    "HISTORICAL_INSTRUMENT_STATUS_UNKNOWN" in blockers or "instrument_event_refresh" in actions):
+                actions = [action for action in actions if action != "instrument_event_refresh"]
+                unsupported.append({"trade_date": day.isoformat(), "operation": "instrument_event_refresh",
+                                    "reason": "OFFICIAL_INSTRUMENT_HISTORY_ACQUISITION_UNAVAILABLE"})
         if actions:
             dates[day.isoformat()] = list(dict.fromkeys(actions))
         else:
             blocked.append({"trade_date": day.isoformat(), "reasons": sorted(blockers)})
     return {"dates": dict(sorted(dates.items(), reverse=True)), "blocked": blocked,
+            "unsupported_operations": unsupported,
             "decision_usable": _ready(value)}
+
+
+def _historical_listing_boundary(db, *, instrument, cutoff):
+    from app.market.backfill import _historical_listing_boundary as read_boundary
+    return read_boundary(db, instrument=instrument, cutoff=cutoff)
+
+
+def execute_taiwan_historical_price_range(db, *, stock_id, basis, days, max_fetch_months,
+                                        before_month, after_month, checkpoint, timeout_seconds=8):
+    """One Mid-Swing intent through the existing range writer and month cursor."""
+    parsed = tuple(dict.fromkeys(date.fromisoformat(day) for day in days))
+    lower = mid_swing_history_requirement(basis).get("from_date")
+    if (not parsed or lower is None or min(parsed) < lower or max(parsed) > basis
+            or not 0 < timeout_seconds <= 8):
+        raise ValueError("historical price range exceeds Mid-Swing bounds")
+    instrument = resolve_taiwan_instrument(db, stock_id)
+    db.rollback()
+    owner = {"TWSE": backfill_twse_stock_day, "TPEX": backfill_tpex_trading_stock}.get(instrument.venue)
+    if owner is None:
+        return {"status": "unresolved", "reason": "UNSUPPORTED_OFFICIAL_HISTORY_OWNER"}
+    return owner(db=db, stock_id=stock_id, start_date=min(parsed), end_date=max(parsed),
+        repair_dates=parsed, missing_only=True, sleep_seconds=0, timeout_seconds=timeout_seconds,
+        max_fetch_months=max_fetch_months, before_month=before_month, after_month=after_month,
+        checkpoint=checkpoint)
 
 
 def execute_taiwan_historical_input_step(db, *, stock_id, basis, operation, days,
@@ -299,19 +359,24 @@ def execute_taiwan_historical_input_step(db, *, stock_id, basis, operation, days
     if repair_scope not in {"daily", "mid_swing"}:
         raise ValueError("Unsupported historical repair scope")
     lower = (mid_swing_history_requirement(basis).get("from_date") if repair_scope == "mid_swing"
-             else basis - timedelta(days=366))
+             else basis - timedelta(days=5000))
     if (not parsed or len({(day.year, day.month) for day in parsed}) != 1
             or lower is None or parsed[0] < lower or parsed[-1] > basis
             or not 0 < timeout_seconds <= 8):
         raise ValueError("historical input step exceeds single-month bounds")
     instrument = resolve_taiwan_instrument(db, stock_id)
+    listing = _historical_listing_boundary(db, instrument=instrument, cutoff=datetime.now(timezone.utc))
     db.rollback()  # End identity/read transaction before any external IO.
+    if listing is not None and parsed[0] < date.fromisoformat(listing["listed_date"]):
+        return {"status": "unresolved", "reason": "REPAIR_BEFORE_VERIFIED_LISTING",
+                "listing_boundary": listing}
     if operation == "daily_backfill":
         owner = {"TWSE": backfill_twse_stock_day, "TPEX": backfill_tpex_trading_stock}.get(instrument.venue)
         if owner is None:
             return {"status": "unresolved", "reason": "UNSUPPORTED_OFFICIAL_HISTORY_OWNER"}
         return owner(db=db, stock_id=stock_id, start_date=parsed[0], end_date=parsed[-1],
-                     skip_existing_months=False, sleep_seconds=0, timeout_seconds=timeout_seconds)
+                     skip_existing_months=False, sleep_seconds=0, timeout_seconds=timeout_seconds,
+                     repair_dates=tuple(parsed))
     if operation == "instrument_event_refresh":
         return refresh_taiwan_instrument_event_history(instrument=instrument,
             start_date=parsed[0], end_date=parsed[-1], timeout_seconds=timeout_seconds)
@@ -321,11 +386,51 @@ def execute_taiwan_historical_input_step(db, *, stock_id, basis, operation, days
     raise ValueError("unsupported historical input operation")
 
 
+def plan_taiwan_technical_evidence_requirements(value):
+    """Describe missing evidence without enqueueing or expanding a repair job.
+
+    Historical calendar acquisition is an explicit shared bootstrap, separate
+    from per-stock OHLC/event operations and their one-month call budgets.
+    Corporate events use the existing one-year, one-source owner only after an
+    explicit acquisition request. These requirements are not executable intents.
+    """
+    requirements = []
+    history = value.get("history_coverage") or {}
+    years = history.get("calendar_unknown_years") or []
+    if years:
+        from app.market.providers.twse import twse_calendar_history_year_supported
+        acquirable = [year for year in years if twse_calendar_history_year_supported(year) and year < date.today().year]
+        unsupported = [year for year in years if year not in acquirable]
+        requirements.append({"dataset": "exchange_calendar", "required_years": years,
+            "acquirable_years": acquirable, "unsupported_years": unsupported,
+            "status": "requires_review" if not unsupported else "partial" if acquirable else "unavailable",
+            "reason": "HISTORICAL_CALENDAR_INITIALIZATION_REQUIRED" if not unsupported
+                else "HISTORICAL_CALENDAR_SPECIAL_OPEN_EVIDENCE_REQUIRED",
+            "operation": "initialize_taiwan_calendar_history",
+            "from_date": history.get("calendar_unknown_from"), "to_date": history.get("calendar_unknown_to"),
+            "automatic_execution": False})
+    basis = value.get("analysis_basis") or {}
+    if basis and basis.get("status") != "ready":
+        requirements.append({"dataset": "corporate_events", "status": "requires_review",
+            "from_date": basis.get("required_from"), "to_date": basis.get("required_to"),
+            "coverage_from": basis.get("coverage_start"), "coverage_to": basis.get("coverage_end"),
+            "coverage_gaps": basis.get("coverage_gaps") or [],
+            "reasons": [item.get("reason") for item in basis.get("unresolved", [])],
+            "operation": "corporate_event_refresh", "max_window_days": 366,
+            "max_provider_calls_per_step": 1, "automatic_execution": False,
+            "limitation": "EX_DIVIDEND_HISTORY_DOES_NOT_PROVE_OTHER_EVENT_FAMILIES"})
+    return requirements
+
+
 def plan_taiwan_technical_input_repairs(value):
     """Classify explicit canonical blockers; never infer market semantics."""
     blockers = {reason for item in value.get("day_state_blockers", []) for reason in item["reasons"]}
     actions = []
-    if value.get("coverage_status") != "complete" or blockers & {"OFFICIAL_DAILY_EVIDENCE_REQUIRED", "PRIOR_CANONICAL_CLOSE_MISSING"}:
+    history = value.get("history_coverage") or {}
+    unknown_calendar = bool(history.get("calendar_unknown_day_count")) or "MARKET_CALENDAR_COVERAGE_UNKNOWN" in blockers
+    confirmed_gap = bool(history.get("missing_trading_day_count"))
+    legacy_shortfall = value.get("coverage_status") != "complete" and not history and not unknown_calendar
+    if confirmed_gap or legacy_shortfall or blockers & {"OFFICIAL_DAILY_EVIDENCE_REQUIRED", "PRIOR_CANONICAL_CLOSE_MISSING"}:
         actions.append("daily_backfill")
     if "HISTORICAL_INSTRUMENT_STATUS_UNKNOWN" in blockers:
         actions.append("instrument_event_refresh")

@@ -892,7 +892,9 @@
                   "horizon_sessions": {
                     "enum": [
                       10,
-                      15
+                      15,
+                      20,
+                      40
                     ],
                     "title": "Horizon Sessions",
                     "type": "integer"
@@ -1626,11 +1628,20 @@
                     "title": "Direction",
                     "type": "string"
                   },
+                  "entry_validity_sessions": {
+                    "default": 5,
+                    "maximum": 20,
+                    "minimum": 1,
+                    "title": "Entry Validity Sessions",
+                    "type": "integer"
+                  },
                   "horizon_sessions": {
                     "default": 10,
                     "enum": [
                       10,
-                      15
+                      15,
+                      20,
+                      40
                     ],
                     "title": "Horizon Sessions",
                     "type": "integer"
@@ -1699,6 +1710,79 @@
                     "title": "Requested At",
                     "type": "string"
                   },
+                  "risk": {
+                    "anyOf": [
+                      {
+                        "additionalProperties": false,
+                        "description": "Shared research selection input; sizing belongs to the strategy owner.",
+                        "properties": {
+                          "atr_multiple": {
+                            "anyOf": [
+                              {
+                                "maximum": 3.0,
+                                "minimum": 0.5,
+                                "type": "number"
+                              },
+                              {
+                                "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+                                "type": "string"
+                              }
+                            ],
+                            "default": "1",
+                            "title": "Atr Multiple"
+                          },
+                          "lot_size": {
+                            "default": 1000,
+                            "enum": [
+                              1,
+                              1000
+                            ],
+                            "title": "Lot Size",
+                            "type": "integer"
+                          },
+                          "max_notional_twd": {
+                            "anyOf": [
+                              {
+                                "exclusiveMinimum": 0.0,
+                                "type": "number"
+                              },
+                              {
+                                "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+                                "type": "string"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ],
+                            "default": null,
+                            "title": "Max Notional Twd"
+                          },
+                          "risk_budget_twd": {
+                            "anyOf": [
+                              {
+                                "exclusiveMinimum": 0.0,
+                                "type": "number"
+                              },
+                              {
+                                "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+                                "type": "string"
+                              }
+                            ],
+                            "title": "Risk Budget Twd"
+                          }
+                        },
+                        "required": [
+                          "risk_budget_twd"
+                        ],
+                        "title": "SwingRiskBudget",
+                        "type": "object"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "default": null
+                  },
                   "short_price_cap": {
                     "default": 200,
                     "exclusiveMinimum": 0,
@@ -1723,6 +1807,15 @@
                     "default": null,
                     "title": "Stock Ids"
                   },
+                  "strategy_profile": {
+                    "default": "daily",
+                    "enum": [
+                      "daily",
+                      "mid_swing"
+                    ],
+                    "title": "Strategy Profile",
+                    "type": "string"
+                  },
                   "top_n": {
                     "default": 20,
                     "maximum": 100,
@@ -1743,6 +1836,149 @@
                 "title": "SwingDiscoveryParameters",
                 "type": "object"
               },
+              "technical.indicators": {
+                "additionalProperties": false,
+                "properties": {
+                  "analysis_anchor": {
+                    "format": "date",
+                    "type": "string"
+                  },
+                  "calculation_from": {
+                    "maxLength": 80,
+                    "type": "string"
+                  },
+                  "calculation_limit": {
+                    "default": 1800,
+                    "maximum": 1800,
+                    "minimum": 1,
+                    "title": "Calculation Limit",
+                    "type": "integer"
+                  },
+                  "calculation_to": {
+                    "maxLength": 80,
+                    "type": "string"
+                  },
+                  "cursor": {
+                    "maxLength": 16384,
+                    "type": "string"
+                  },
+                  "expected_read_revision": {
+                    "maxLength": 80,
+                    "type": "string"
+                  },
+                  "include_partial": {
+                    "default": true,
+                    "title": "Include Partial",
+                    "type": "boolean"
+                  },
+                  "indicators": {
+                    "items": {
+                      "enum": [
+                        "ma",
+                        "volume_ma",
+                        "ema_macd",
+                        "rsi",
+                        "atr_dmi_adx",
+                        "roc",
+                        "mfi",
+                        "cmf",
+                        "cci",
+                        "keltner",
+                        "supertrend",
+                        "williams_r",
+                        "squeeze",
+                        "donchian_bollinger",
+                        "kd",
+                        "support_resistance",
+                        "pvo",
+                        "vwap",
+                        "obv"
+                      ],
+                      "type": "string"
+                    },
+                    "maxItems": 32,
+                    "minItems": 1,
+                    "type": "array",
+                    "uniqueItems": true
+                  },
+                  "intervals": {
+                    "default": [
+                      "1d",
+                      "1w",
+                      "1mo"
+                    ],
+                    "items": {
+                      "enum": [
+                        "15m",
+                        "1d",
+                        "1h",
+                        "1m",
+                        "1mo",
+                        "1w",
+                        "30m",
+                        "4h",
+                        "5m"
+                      ],
+                      "type": "string"
+                    },
+                    "maxItems": 11,
+                    "minItems": 1,
+                    "title": "Intervals",
+                    "type": "array"
+                  },
+                  "page_size": {
+                    "default": 100,
+                    "maximum": 500,
+                    "minimum": 1,
+                    "title": "Page Size",
+                    "type": "integer"
+                  },
+                  "price_view": {
+                    "description": "Defaults to analysis for daily-based intervals, raw if any intraday interval is selected. Explicit analysis requires daily-based intervals.",
+                    "enum": [
+                      "analysis",
+                      "raw"
+                    ],
+                    "title": "Price View",
+                    "type": "string"
+                  },
+                  "sections": {
+                    "default": [
+                      "methods",
+                      "input_quality",
+                      "corporate_action",
+                      "lineage",
+                      "limitations"
+                    ],
+                    "items": {
+                      "enum": [
+                        "methods",
+                        "input_quality",
+                        "corporate_action",
+                        "lineage",
+                        "limitations"
+                      ],
+                      "type": "string"
+                    },
+                    "maxItems": 5,
+                    "minItems": 1,
+                    "title": "Sections",
+                    "type": "array"
+                  },
+                  "view": {
+                    "default": "snapshot",
+                    "enum": [
+                      "snapshot",
+                      "series",
+                      "detail"
+                    ],
+                    "title": "View",
+                    "type": "string"
+                  }
+                },
+                "title": "TechnicalReadScope",
+                "type": "object"
+              },
               "technical.price_map": {
                 "additionalProperties": false,
                 "properties": {
@@ -1761,6 +1997,149 @@
                     "type": "string"
                   }
                 },
+                "type": "object"
+              },
+              "technical.structure": {
+                "additionalProperties": false,
+                "properties": {
+                  "analysis_anchor": {
+                    "format": "date",
+                    "type": "string"
+                  },
+                  "calculation_from": {
+                    "maxLength": 80,
+                    "type": "string"
+                  },
+                  "calculation_limit": {
+                    "default": 1800,
+                    "maximum": 1800,
+                    "minimum": 1,
+                    "title": "Calculation Limit",
+                    "type": "integer"
+                  },
+                  "calculation_to": {
+                    "maxLength": 80,
+                    "type": "string"
+                  },
+                  "cursor": {
+                    "maxLength": 16384,
+                    "type": "string"
+                  },
+                  "expected_read_revision": {
+                    "maxLength": 80,
+                    "type": "string"
+                  },
+                  "include_partial": {
+                    "default": true,
+                    "title": "Include Partial",
+                    "type": "boolean"
+                  },
+                  "indicators": {
+                    "items": {
+                      "enum": [
+                        "ma",
+                        "volume_ma",
+                        "ema_macd",
+                        "rsi",
+                        "atr_dmi_adx",
+                        "roc",
+                        "mfi",
+                        "cmf",
+                        "cci",
+                        "keltner",
+                        "supertrend",
+                        "williams_r",
+                        "squeeze",
+                        "donchian_bollinger",
+                        "kd",
+                        "support_resistance",
+                        "pvo",
+                        "vwap",
+                        "obv"
+                      ],
+                      "type": "string"
+                    },
+                    "maxItems": 32,
+                    "minItems": 1,
+                    "type": "array",
+                    "uniqueItems": true
+                  },
+                  "intervals": {
+                    "default": [
+                      "1d",
+                      "1w",
+                      "1mo"
+                    ],
+                    "items": {
+                      "enum": [
+                        "15m",
+                        "1d",
+                        "1h",
+                        "1m",
+                        "1mo",
+                        "1w",
+                        "30m",
+                        "4h",
+                        "5m"
+                      ],
+                      "type": "string"
+                    },
+                    "maxItems": 11,
+                    "minItems": 1,
+                    "title": "Intervals",
+                    "type": "array"
+                  },
+                  "page_size": {
+                    "default": 100,
+                    "maximum": 500,
+                    "minimum": 1,
+                    "title": "Page Size",
+                    "type": "integer"
+                  },
+                  "price_view": {
+                    "description": "Defaults to analysis for daily-based intervals, raw if any intraday interval is selected. Explicit analysis requires daily-based intervals.",
+                    "enum": [
+                      "analysis",
+                      "raw"
+                    ],
+                    "title": "Price View",
+                    "type": "string"
+                  },
+                  "sections": {
+                    "default": [
+                      "methods",
+                      "input_quality",
+                      "corporate_action",
+                      "lineage",
+                      "limitations"
+                    ],
+                    "items": {
+                      "enum": [
+                        "methods",
+                        "input_quality",
+                        "corporate_action",
+                        "lineage",
+                        "limitations"
+                      ],
+                      "type": "string"
+                    },
+                    "maxItems": 5,
+                    "minItems": 1,
+                    "title": "Sections",
+                    "type": "array"
+                  },
+                  "view": {
+                    "default": "snapshot",
+                    "enum": [
+                      "snapshot",
+                      "series",
+                      "detail"
+                    ],
+                    "title": "View",
+                    "type": "string"
+                  }
+                },
+                "title": "TechnicalReadScope",
                 "type": "object"
               }
             },
@@ -2929,6 +3308,7 @@
           "requested_trade_date",
           "session_coverage",
           "series_coverage",
+          "coverage_status",
           "is_partial",
           "trade_date",
           "expected_trade_date",
@@ -3106,6 +3486,7 @@
           "requested_trade_date",
           "session_coverage",
           "series_coverage",
+          "coverage_status",
           "is_partial",
           "trade_date",
           "expected_trade_date",
@@ -3266,6 +3647,7 @@
           "kr_index": "kr.refresh_index_intraday_trend",
           "kr_stock": "kr.refresh_stock_intraday_trend",
           "stock": "tw.refresh_intraday_bars",
+          "tw_index": "tw.refresh_index_intraday_bars",
           "us_stock": "us.refresh_intraday_bars"
         },
         "frequency": "request",
@@ -3350,6 +3732,10 @@
           "requested_bar_count",
           "interval",
           "latest_data_date",
+          "latest_finalized_data_date",
+          "release_status",
+          "trading_scope",
+          "official_final",
           "expected_data_date",
           "point_count",
           "returned_bar_count",
@@ -3420,6 +3806,10 @@
           "requested_bar_count",
           "interval",
           "latest_data_date",
+          "latest_finalized_data_date",
+          "release_status",
+          "trading_scope",
+          "official_final",
           "expected_data_date",
           "point_count",
           "returned_bar_count",
@@ -3561,6 +3951,7 @@
           "input_quality",
           "lineage",
           "decision_usable",
+          "quality_projection",
           "decision_snapshot",
           "current_period",
           "momentum_confirmation",
@@ -3640,6 +4031,7 @@
           "input_quality",
           "lineage",
           "decision_usable",
+          "quality_projection",
           "decision_snapshot",
           "current_period",
           "momentum_confirmation",
@@ -3663,7 +4055,145 @@
         ],
         "parameter_schema": {
           "additionalProperties": false,
-          "properties": {},
+          "properties": {
+            "analysis_anchor": {
+              "format": "date",
+              "type": "string"
+            },
+            "calculation_from": {
+              "maxLength": 80,
+              "type": "string"
+            },
+            "calculation_limit": {
+              "default": 1800,
+              "maximum": 1800,
+              "minimum": 1,
+              "title": "Calculation Limit",
+              "type": "integer"
+            },
+            "calculation_to": {
+              "maxLength": 80,
+              "type": "string"
+            },
+            "cursor": {
+              "maxLength": 16384,
+              "type": "string"
+            },
+            "expected_read_revision": {
+              "maxLength": 80,
+              "type": "string"
+            },
+            "include_partial": {
+              "default": true,
+              "title": "Include Partial",
+              "type": "boolean"
+            },
+            "indicators": {
+              "items": {
+                "enum": [
+                  "ma",
+                  "volume_ma",
+                  "ema_macd",
+                  "rsi",
+                  "atr_dmi_adx",
+                  "roc",
+                  "mfi",
+                  "cmf",
+                  "cci",
+                  "keltner",
+                  "supertrend",
+                  "williams_r",
+                  "squeeze",
+                  "donchian_bollinger",
+                  "kd",
+                  "support_resistance",
+                  "pvo",
+                  "vwap",
+                  "obv"
+                ],
+                "type": "string"
+              },
+              "maxItems": 32,
+              "minItems": 1,
+              "type": "array",
+              "uniqueItems": true
+            },
+            "intervals": {
+              "default": [
+                "1d",
+                "1w",
+                "1mo"
+              ],
+              "items": {
+                "enum": [
+                  "15m",
+                  "1d",
+                  "1h",
+                  "1m",
+                  "1mo",
+                  "1w",
+                  "30m",
+                  "4h",
+                  "5m"
+                ],
+                "type": "string"
+              },
+              "maxItems": 11,
+              "minItems": 1,
+              "title": "Intervals",
+              "type": "array"
+            },
+            "page_size": {
+              "default": 100,
+              "maximum": 500,
+              "minimum": 1,
+              "title": "Page Size",
+              "type": "integer"
+            },
+            "price_view": {
+              "description": "Defaults to analysis for daily-based intervals, raw if any intraday interval is selected. Explicit analysis requires daily-based intervals.",
+              "enum": [
+                "analysis",
+                "raw"
+              ],
+              "title": "Price View",
+              "type": "string"
+            },
+            "sections": {
+              "default": [
+                "methods",
+                "input_quality",
+                "corporate_action",
+                "lineage",
+                "limitations"
+              ],
+              "items": {
+                "enum": [
+                  "methods",
+                  "input_quality",
+                  "corporate_action",
+                  "lineage",
+                  "limitations"
+                ],
+                "type": "string"
+              },
+              "maxItems": 5,
+              "minItems": 1,
+              "title": "Sections",
+              "type": "array"
+            },
+            "view": {
+              "default": "snapshot",
+              "enum": [
+                "snapshot",
+                "series",
+                "detail"
+              ],
+              "title": "View",
+              "type": "string"
+            }
+          },
+          "title": "TechnicalReadScope",
           "type": "object"
         },
         "paths": [
@@ -3697,14 +4227,27 @@
         "capability_id": "technical.indicators",
         "compatibility_schema_versions": [],
         "default_fields": [
+          "projection_version",
+          "read_scope",
+          "read_page",
+          "shared_evidence",
+          "detail_read",
+          "parameter_contract",
           "schema_version",
           "status",
           "stock_id",
+          "decision_usable",
+          "quality_projection",
+          "bar_series_fingerprint",
+          "bar_series_revision",
+          "technical_revision",
           "as_of",
           "requested_trade_date",
           "temporal_semantics",
           "request_status",
           "price_basis",
+          "currency",
+          "price_unit",
           "methods",
           "timeframes",
           "corporate_action",
@@ -3732,10 +4275,21 @@
         "domain": "technical",
         "event_time_basis": "latest_resolved_completed_market_period",
         "fields": [
+          "projection_version",
+          "read_scope",
+          "read_page",
+          "shared_evidence",
+          "detail_read",
+          "parameter_contract",
           "kind",
           "schema_version",
           "status",
           "stock_id",
+          "decision_usable",
+          "quality_projection",
+          "bar_series_fingerprint",
+          "bar_series_revision",
+          "technical_revision",
           "as_of",
           "requested_trade_date",
           "temporal_semantics",
@@ -3774,7 +4328,145 @@
         ],
         "parameter_schema": {
           "additionalProperties": false,
-          "properties": {},
+          "properties": {
+            "analysis_anchor": {
+              "format": "date",
+              "type": "string"
+            },
+            "calculation_from": {
+              "maxLength": 80,
+              "type": "string"
+            },
+            "calculation_limit": {
+              "default": 1800,
+              "maximum": 1800,
+              "minimum": 1,
+              "title": "Calculation Limit",
+              "type": "integer"
+            },
+            "calculation_to": {
+              "maxLength": 80,
+              "type": "string"
+            },
+            "cursor": {
+              "maxLength": 16384,
+              "type": "string"
+            },
+            "expected_read_revision": {
+              "maxLength": 80,
+              "type": "string"
+            },
+            "include_partial": {
+              "default": true,
+              "title": "Include Partial",
+              "type": "boolean"
+            },
+            "indicators": {
+              "items": {
+                "enum": [
+                  "ma",
+                  "volume_ma",
+                  "ema_macd",
+                  "rsi",
+                  "atr_dmi_adx",
+                  "roc",
+                  "mfi",
+                  "cmf",
+                  "cci",
+                  "keltner",
+                  "supertrend",
+                  "williams_r",
+                  "squeeze",
+                  "donchian_bollinger",
+                  "kd",
+                  "support_resistance",
+                  "pvo",
+                  "vwap",
+                  "obv"
+                ],
+                "type": "string"
+              },
+              "maxItems": 32,
+              "minItems": 1,
+              "type": "array",
+              "uniqueItems": true
+            },
+            "intervals": {
+              "default": [
+                "1d",
+                "1w",
+                "1mo"
+              ],
+              "items": {
+                "enum": [
+                  "15m",
+                  "1d",
+                  "1h",
+                  "1m",
+                  "1mo",
+                  "1w",
+                  "30m",
+                  "4h",
+                  "5m"
+                ],
+                "type": "string"
+              },
+              "maxItems": 11,
+              "minItems": 1,
+              "title": "Intervals",
+              "type": "array"
+            },
+            "page_size": {
+              "default": 100,
+              "maximum": 500,
+              "minimum": 1,
+              "title": "Page Size",
+              "type": "integer"
+            },
+            "price_view": {
+              "description": "Defaults to analysis for daily-based intervals, raw if any intraday interval is selected. Explicit analysis requires daily-based intervals.",
+              "enum": [
+                "analysis",
+                "raw"
+              ],
+              "title": "Price View",
+              "type": "string"
+            },
+            "sections": {
+              "default": [
+                "methods",
+                "input_quality",
+                "corporate_action",
+                "lineage",
+                "limitations"
+              ],
+              "items": {
+                "enum": [
+                  "methods",
+                  "input_quality",
+                  "corporate_action",
+                  "lineage",
+                  "limitations"
+                ],
+                "type": "string"
+              },
+              "maxItems": 5,
+              "minItems": 1,
+              "title": "Sections",
+              "type": "array"
+            },
+            "view": {
+              "default": "snapshot",
+              "enum": [
+                "snapshot",
+                "series",
+                "detail"
+              ],
+              "title": "View",
+              "type": "string"
+            }
+          },
+          "title": "TechnicalReadScope",
           "type": "object"
         },
         "paths": [
@@ -3789,7 +4481,8 @@
         "schema_version": "omi.research.technical.indicators.v1",
         "scopes": [
           "stock",
-          "us_stock"
+          "us_stock",
+          "tw_index"
         ],
         "side_effect_policy": "read_only",
         "slot": "technical",
@@ -5633,6 +6326,9 @@
         "capability_id": "market.breadth",
         "compatibility_schema_versions": [],
         "default_fields": [
+          "coverage_status",
+          "release_status",
+          "pending_markets",
           "facts_usable",
           "schema_version",
           "sample_only",
@@ -5736,6 +6432,9 @@
         "domain": "breadth",
         "event_time_basis": "capability_defined",
         "fields": [
+          "coverage_status",
+          "release_status",
+          "pending_markets",
           "facts_usable",
           "schema_version",
           "sample_only",
@@ -5852,7 +6551,7 @@
         "market_schema_versions": [
           [
             "US",
-            "us.market.breadth.v1"
+            "us.market.breadth.v2"
           ]
         ],
         "market_scopes": [
@@ -6599,7 +7298,7 @@
         "market_schema_versions": [
           [
             "US",
-            "us.market.sectors.v1"
+            "us.market.sectors.v2"
           ]
         ],
         "market_scopes": [
@@ -7488,11 +8187,20 @@
               "title": "Direction",
               "type": "string"
             },
+            "entry_validity_sessions": {
+              "default": 5,
+              "maximum": 20,
+              "minimum": 1,
+              "title": "Entry Validity Sessions",
+              "type": "integer"
+            },
             "horizon_sessions": {
               "default": 10,
               "enum": [
                 10,
-                15
+                15,
+                20,
+                40
               ],
               "title": "Horizon Sessions",
               "type": "integer"
@@ -7561,6 +8269,79 @@
               "title": "Requested At",
               "type": "string"
             },
+            "risk": {
+              "anyOf": [
+                {
+                  "additionalProperties": false,
+                  "description": "Shared research selection input; sizing belongs to the strategy owner.",
+                  "properties": {
+                    "atr_multiple": {
+                      "anyOf": [
+                        {
+                          "maximum": 3.0,
+                          "minimum": 0.5,
+                          "type": "number"
+                        },
+                        {
+                          "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+                          "type": "string"
+                        }
+                      ],
+                      "default": "1",
+                      "title": "Atr Multiple"
+                    },
+                    "lot_size": {
+                      "default": 1000,
+                      "enum": [
+                        1,
+                        1000
+                      ],
+                      "title": "Lot Size",
+                      "type": "integer"
+                    },
+                    "max_notional_twd": {
+                      "anyOf": [
+                        {
+                          "exclusiveMinimum": 0.0,
+                          "type": "number"
+                        },
+                        {
+                          "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "default": null,
+                      "title": "Max Notional Twd"
+                    },
+                    "risk_budget_twd": {
+                      "anyOf": [
+                        {
+                          "exclusiveMinimum": 0.0,
+                          "type": "number"
+                        },
+                        {
+                          "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+                          "type": "string"
+                        }
+                      ],
+                      "title": "Risk Budget Twd"
+                    }
+                  },
+                  "required": [
+                    "risk_budget_twd"
+                  ],
+                  "title": "SwingRiskBudget",
+                  "type": "object"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
             "short_price_cap": {
               "default": 200,
               "exclusiveMinimum": 0,
@@ -7584,6 +8365,15 @@
               ],
               "default": null,
               "title": "Stock Ids"
+            },
+            "strategy_profile": {
+              "default": "daily",
+              "enum": [
+                "daily",
+                "mid_swing"
+              ],
+              "title": "Strategy Profile",
+              "type": "string"
             },
             "top_n": {
               "default": 20,
@@ -8274,7 +9064,9 @@
             "horizon_sessions": {
               "enum": [
                 10,
-                15
+                15,
+                20,
+                40
               ],
               "title": "Horizon Sessions",
               "type": "integer"
@@ -8796,7 +9588,7 @@
         "market_schema_versions": [
           [
             "US",
-            "us.market.hot_groups.v1"
+            "us.market.hot_groups.v2"
           ]
         ],
         "market_scopes": [
@@ -8871,6 +9663,8 @@
           "included_markets",
           "missing_markets",
           "current_value_source",
+          "trade_value_freshness",
+          "latest_trade_value_attempt",
           "previous_minute_cumulative_trade_value",
           "one_minute_trade_value_change",
           "field_status",
@@ -8913,6 +9707,8 @@
           "trade_value_estimate",
           "trade_value_estimate_method",
           "current_value_source",
+          "trade_value_freshness",
+          "latest_trade_value_attempt",
           "trade_value_coverage_status",
           "trade_value_authority_status",
           "previous_minute_cumulative_trade_value",
@@ -10078,10 +10874,10 @@
         "writes_cache": false
       }
     ],
-    "x-omi-capability-registry-digest": "6e902eb0fe0e11590253404231ff226345682762dbe99905a22a8548afeb4102",
+    "x-omi-capability-registry-digest": "8d4b77777a38b357afef457f1f6d697cc08e3b606a04cc8d15207b8236ed3d0f",
     "x-omi-capability-registry-version": "omi.capability.registry.v3",
     "x-omi-capability-selection-version": "omi.capability.selection.v2",
-    "x-omi-public-contract-digest": "6e902eb0fe0e11590253404231ff226345682762dbe99905a22a8548afeb4102",
+    "x-omi-public-contract-digest": "8d4b77777a38b357afef457f1f6d697cc08e3b606a04cc8d15207b8236ed3d0f",
     "x-omi-targets": [
       {
         "deprecated": false,
@@ -10428,7 +11224,7 @@
   ],
   "capability_registry_version": "omi.capability.registry.v3",
   "contract_version": "omi.decision.v4",
-  "digest": "6e902eb0fe0e11590253404231ff226345682762dbe99905a22a8548afeb4102",
+  "digest": "8d4b77777a38b357afef457f1f6d697cc08e3b606a04cc8d15207b8236ed3d0f",
   "schema_version": "omi.mcp.public_contract_snapshot.v1",
   "selection_version": "omi.capability.selection.v2",
   "target_types": [

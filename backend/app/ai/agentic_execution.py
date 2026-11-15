@@ -93,6 +93,11 @@ def _background_job_request(tool_name: str, args: dict[str, Any]) -> dict[str, A
             "to": args.get("to_date") or args.get("end_date"),
         },
         "include_today": args.get("include_today"),
+        **({"market_data_params": {
+            "trade_date": args.get("trade_date"),
+            "intraday_interval": args.get("requested_interval"),
+            "realtime_policy": args.get("policy", "prefer_live"),
+        }} if tool_name == "tw.refresh_index_intraday_bars" else {}),
         "requested_capabilities": sorted(
             {
                 tool_name,
@@ -524,6 +529,42 @@ def _execute_tool(
     crypto_provider = normalize_crypto_provider(args.get("provider"))
     stock_id = str(args.get("stock_id") or "").strip()
     group_id_text = str(args.get("group_id") or "").strip()
+    if tool_name == "tw.refresh_index_intraday_bars":
+        from app.ai.market_context.taiwan_bar_projection import project_taiwan_bar_series
+        from app.ai.market_date_request import parse_market_trade_date
+        from app.market.tw_bar_service import taiwan_requested_bar_scope
+        from app.market.tw_current_market_operations import refresh_taiwan_index_intraday_bars_operation
+        from app.market_data.policies import RealtimePolicy
+
+        index_id = str(args.get("index_id") or "").strip().upper()
+        requested_interval = str(args.get("requested_interval") or "1m")
+        now = agentic_common._now()
+        scope, target_date, _ = taiwan_requested_bar_scope(
+            parse_market_trade_date(args.get("trade_date")), requested_at=now,
+        )
+        if index_id not in {"TAIEX", "TPEX"}:
+            raise ValueError("Unsupported Taiwan index")
+        if scope.value != "current_session":
+            raise ValueError("TW_INDEX_INTRADAY_HISTORY_REFRESH_UNAVAILABLE")
+        series = refresh_taiwan_index_intraday_bars_operation(
+            db, index_id=index_id, interval=requested_interval,
+            trade_date=target_date, requested_at=now,
+            policy=RealtimePolicy(args.get("policy") or "prefer_live"),
+        )
+        projection = project_taiwan_bar_series(
+            series, session_scope=scope.value, expected_trade_date=target_date,
+        )
+        operation_incomplete = any(code in series.limitations for code in (
+            "TW_INDEX_INTRADAY_ACQUISITION_INCOMPLETE", "TW_INDEX_INTRADAY_PERSISTENCE_INCOMPLETE",
+        ))
+        ready = not operation_incomplete and bool(series.bars) and projection["is_partial"] is False and all(
+            point["is_partial"] is False for point in projection["points"]
+        )
+        return {
+            **projection, "status": "completed" if ready else "partial" if series.bars else "failed",
+            "reread_ready": ready,
+            "reason_code": "CANONICAL_INDEX_SESSION_READY" if ready else "TW_INDEX_INTRADAY_COVERAGE_INCOMPLETE",
+        }
     if (
         tool_name == "tw.refresh_stock_evidence"
         or tool_name in TW_GRANULAR_TOOL_STEPS
@@ -1156,6 +1197,14 @@ def execute_tool_plan(
                 if job is None:
                     run = _empty_tool_run(step=step, definition=definition, status="skipped", error="TW_INTRADAY_DEMAND_OUTSIDE_SESSION")
                 else:
+                    from app.ai.refresh_status import taiwan_intraday_resume
+                    from app.jobs.taiwan_intraday_demand import consumer_request
+                    demand_request = consumer_request(job)
+                    resume = taiwan_intraday_resume(
+                        target={"type": "tw_stock", "id": demand_request["stock_id"]},
+                        trade_date=demand_request["trade_date"],
+                        requested_interval=str(args.get("requested_interval") or "1m"),
+                    )
                     if created:
                         external_fetches += calls
                     active = job.status in {"queued", "running"}
@@ -1172,6 +1221,7 @@ def execute_tool_plan(
                         "background_completion_possible": active,
                         "job": {"job_id": job.id, "status": _public_job_status(job),
                                 "deduplicated": not created,
+                                "resume": resume,
                                 "poll_url": f"/api/ai/refresh-status/{job.id}",
                                 "status_url": f"/api/ai/refresh-status/{job.id}"},
                     }

@@ -8,7 +8,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, RootModel, model_validator
 
 from app.market.schemas import MarketOhlcChartRead, TechnicalReportRead
-from app.market.tw_workspace_research import TaiwanWorkspaceResearchRead
+from app.market.tw_workspace_research import TaiwanWorkspaceResearchRead, TaiwanTechnicalResearchRead
 
 
 class TaiwanDashboardSessionRead(BaseModel):
@@ -342,6 +342,7 @@ class TaiwanDashboardIntradayChartPointRead(BaseModel):
     volume_status: str = "not_provided"
     is_partial: bool = False
     finalized: bool = False
+    indicator_eligible: bool | None = None
 
 
 class TaiwanDashboardSeriesCoverageRead(BaseModel):
@@ -360,11 +361,20 @@ class TaiwanDashboardSeriesCoverageRead(BaseModel):
     current_cumulative_volume_complete: bool | None = None
 
 
+class TaiwanDashboardPreviousSessionRead(BaseModel):
+    trade_date: date
+    points: list[TaiwanDashboardIntradayChartPointRead] = Field(default_factory=list)
+
+
 class TaiwanDashboardIntradayChartRead(BaseModel):
     source: str
     interval: str
     trade_date: date | None = None
     session_relation: Literal["current_session", "previous_session", "missing"] = "missing"
+    presentation_state: str | None = None
+    status: str = "missing"
+    last_available_session_date: date | None = None
+    previous_session: TaiwanDashboardPreviousSessionRead | None = None
     point_count: int
     cache_status: str
     cache_hit: bool
@@ -416,7 +426,7 @@ class TaiwanStockResearchRead(BaseModel):
     warnings: list[str] = Field(default_factory=list)
 
 
-class TaiwanStockResearchResponseRead(RootModel[TaiwanStockResearchRead | TaiwanWorkspaceResearchRead]):
+class TaiwanStockResearchResponseRead(RootModel[TaiwanStockResearchRead | TaiwanWorkspaceResearchRead | TaiwanTechnicalResearchRead]):
     """Preserve the full v1 envelope while exposing opt-in workspace v1."""
 
 

@@ -54,6 +54,12 @@ def _known_time(value: datetime, now: datetime) -> datetime:
 def _proposal_read(version: ProposalVersion, as_of: datetime) -> ProposalRead:
     if version.deleted_at is not None:
         raise JournalHttpError(410, "PROPOSAL_DELETED", "The research proposal was deleted.")
+    if version.contract_version == "research.observation.v1":
+        return ProposalRead(status="proposed", proposal=version,
+            workflow_origin=trade_journal.workflow_origin(version), currency="USD" if version.market == "US" else "TWD",
+            promotion_supported=False, setup_evaluation=None,
+            eligibility={"research_eligible": True, "execution_ready": False,
+                         "trade_structure_status": "pending_confirmation"})
     horizon = None
     eligibility = None
     if version.market == "US":
@@ -115,7 +121,7 @@ def evaluate_strategy(symbol, basis_date, strategy, costs, horizon=10, *, market
         direction="long" if strategy.direction == 1 else "short", entry=strategy.entry_price,
         stop=strategy.stop_price, targets=tuple(t.price for t in strategy.targets), quantity=strategy.shares,
         target_quantities=(strategy.shares // 2, strategy.shares - strategy.shares // 2)
-            if strategy.version == "tw.nomination.mid_swing.v1" else None),
+            if strategy.version == "tw.nomination.mid_swing.v1" or strategy.screening is not None else None),
         TradeCosts(commission_rate=costs.commission_rate, minimum_commission=costs.minimum_commission,
                    sell_tax_rate=costs.sell_tax_rate, entry_slippage_bps=slippage,
                    exit_slippage_bps=slippage, short_borrow_cost=borrow))
@@ -123,7 +129,10 @@ def evaluate_strategy(symbol, basis_date, strategy, costs, horizon=10, *, market
     # F03 has no Paper other-cost field. Do not publish a net estimate omitting it.
     if costs.other_cost != 0:
         payload["net_stop_loss"] = None
-        for scenario in [payload["stop_scenario"], *payload["target_scenarios"]]:
+        scenarios = [payload["stop_scenario"], *payload["target_scenarios"]]
+        if payload.get("staged_target_scenario") is not None:
+            scenarios.append(payload["staged_target_scenario"])
+        for scenario in scenarios:
             scenario["net_pnl"] = scenario["net_rr"] = None
             scenario["costs"]["total"] = None
         payload["missing_costs"].append("paper_other_cost")
@@ -146,6 +155,9 @@ def promote(db: Session, creation_id: str, request: ProposalPromote) -> dict:
               "status": "DATA_BLOCKED", "reason_codes": [], "warnings": [],
               "candidate": None, "preview": None, "execution_ready": False}
     reasons = result["reason_codes"]
+    if version.contract_version == "research.observation.v1":
+        reasons.append("OBSERVATION_REQUIRES_SEPARATE_TRADE_PLAN")
+        return result
     if version.mid_swing is not None:
         reasons.append("MID_SWING_RESEARCH_ONLY_EXIT_AND_TTL_NOT_REPRESENTABLE")
         return result
@@ -160,7 +172,7 @@ def promote(db: Session, creation_id: str, request: ProposalPromote) -> dict:
     nomination_request = nomination_request if isinstance(nomination_request, dict) else {}
     origin = nomination_request.get("nomination_origin")
     horizon = version.outcome_horizon_sessions or nomination_request.get("horizon_sessions")
-    if not isinstance(origin, str) or origin not in {"USER_NOMINATION", "AI_NOMINATION", "OMI_SCREEN"}:
+    if not isinstance(origin, str) or origin not in {"USER_NOMINATION", "AI_NOMINATION", "PROGRAM_NOMINATION", "OMI_SCREEN"}:
         reasons.append("RESEARCH_ORIGIN_MISSING")
     if version.effective_at > now:
         reasons.append("PROPOSAL_NOT_EFFECTIVE")
@@ -240,7 +252,7 @@ def create(db: Session, request: ProposalCreate) -> ProposalRead:
 
 
 def require_ai_scope(version):
-    if trade_journal.workflow_origin(version) not in {"AI_NOMINATION", "OMI_SCREEN"}:
+    if trade_journal.workflow_origin(version) not in {"AI_NOMINATION", "PROGRAM_NOMINATION", "OMI_SCREEN"}:
         raise JournalHttpError(403, "RESEARCH_OUTSIDE_AI_SCOPE", "AI can manage AI nominations and post-close research only.")
 
 
@@ -276,6 +288,9 @@ def revise(db: Session, creation_id: str, request: ProposalRevise, *, ai_scope=F
             if versions[-1].revision_id != request.expected_revision_id:
                 raise JournalHttpError(409, "REVISION_CONFLICT", "The expected revision is no longer the journal head.")
             previous = versions[-1]
+            if previous.contract_version == "research.observation.v1":
+                raise JournalHttpError(422, "OBSERVATION_REQUIRES_SEPARATE_TRADE_PLAN",
+                                       "Create a separate trade proposal from the observation evidence.")
             if previous.mid_swing is not None:
                 raise JournalHttpError(422, "MID_SWING_RENOMINATION_REQUIRED", "Re-nominate to change frozen cross-timeframe research.")
             if request.strategy.direction != previous.strategy.direction:
@@ -341,7 +356,7 @@ def _proposal_summary(version: ProposalVersion, as_of: datetime) -> ProposalSumm
         if item.source_ref in {"research.stock_nomination.v1", "research.us_watchlist_nomination.v1"}), {})
     snapshot = snapshot if isinstance(snapshot, dict) else {}
     price_map = snapshot.get("price_map")
-    identity = price_map.get("payload") if isinstance(price_map, dict) else None
+    identity = price_map.get("payload") if isinstance(price_map, dict) else snapshot.get("identity")
     identity = identity if isinstance(identity, dict) else {}
     name = identity.get("stock_name") if identity.get("stock_id") == version.symbol else None
     assessment = snapshot.get("assessment")
@@ -353,7 +368,8 @@ def _proposal_summary(version: ProposalVersion, as_of: datetime) -> ProposalSumm
         creation_id=version.creation_id, revision_id=version.revision_id, revision=version.revision,
         market=version.market, symbol=version.symbol,
         stock_name=name.strip() if isinstance(name, str) and name.strip() else None,
-        direction="long" if version.strategy.direction == 1 else "short",
+        direction={1: "long", -1: "short", 0: "neutral"}[version.strategy.direction],
+        screening=getattr(version.strategy, "screening", None),
         status="scheduled" if version.effective_at > as_of else "proposed",
         workflow_origin=trade_journal.workflow_origin(version),
         as_of_trade_date=version.evidence.as_of_trade_date.isoformat(), cutoff=version.evidence.cutoff,
@@ -364,10 +380,11 @@ def _proposal_summary(version: ProposalVersion, as_of: datetime) -> ProposalSumm
 
 
 def read_list(db: Session, limit: int = 20, offset: int = 0, *, market=None, origin=None, direction=None, ai_scope=False,
-              view: str = "full") -> ProposalListRead | ProposalSummaryListRead:
+              view: str = "full", screening_family=None, latest_events=False) -> ProposalListRead | ProposalSummaryListRead:
     now = utc_now()
     versions = trade_journal.list_proposal_heads(db, as_of=now, limit=limit + 1, offset=offset,
-                                               market=market, origin=origin, direction=direction, ai_scope=ai_scope)
+                                               market=market, origin=origin, direction=direction, ai_scope=ai_scope,
+                                               screening_family=screening_family, latest_events=latest_events)
     if view == "summary":
         return ProposalSummaryListRead(as_of=now, items=tuple(_proposal_summary(v, now) for v in versions[:limit]),
                                        limit=limit, offset=offset, has_more=len(versions) > limit)
@@ -457,6 +474,8 @@ def evaluate(db: Session, creation_id: str, request: PaperEvaluationRequest) -> 
         raise JournalHttpError(422, "INVALID_OUTCOME_CUTOFF", "Outcome cutoff precedes decision_at.")
     proposal_read = read_at(db, creation_id, request.decision_at)
     version = proposal_read.proposal
+    if version.contract_version == "research.observation.v1":
+        raise JournalHttpError(422, "OBSERVATION_HAS_NO_PAPER_TRADE", "An observation has no executable or simulated trade plan.")
     if request.expected_revision_id is not None and version.revision_id != request.expected_revision_id:
         raise JournalHttpError(409, "REVISION_CONFLICT", "The pinned revision does not match decision_at.")
     if request.bars is None:
@@ -485,6 +504,7 @@ def evaluate(db: Session, creation_id: str, request: PaperEvaluationRequest) -> 
         missing = tuple(reason for reason in outcome["limitations"] if reason.startswith((
             "missing_daily_bars:", "corporate_action_", "trading_calendar_", "cost_unknown",
             "paper_qualification:unknown", "entry_gap_outside_", "frozen_calendar_insufficient:",
+            "SCREENING_", "daily_path_cannot_establish_later_qualified_fill",
         )))
         state = outcome["paper"]
         status = ("ambiguous" if state["fill_assessment"] == "ambiguous" else

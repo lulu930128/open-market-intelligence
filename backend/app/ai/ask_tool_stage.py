@@ -45,6 +45,7 @@ def execute_tool_stages(
     run_crypto_asset_tool_session: Callable[..., dict[str, Any]] | None = None,
     run_regional_market_tool_session: Callable[..., dict[str, Any]] | None = None,
     run_resource_asset_tool_session: Callable[..., dict[str, Any]] | None = None,
+    execute_index_fill: Callable[..., tuple[list[dict[str, Any]], list[str]]] | None = None,
 ) -> ToolStageState:
     query_plan = query_plan or {}
     tool_plan: dict[str, Any] = {}
@@ -282,12 +283,47 @@ def execute_tool_stages(
                 force_selected_capabilities=continuation_selected,
                 progress_callback=progress_callback,
                 **({"trade_date": str(regional_params["trade_date"])} if regional_params.get("trade_date") else {}),
+                intraday_interval=requested_intraday_interval(regional_params, default="1m") or "1m",
             ),
         )
         tool_plan = tool_session["tool_plan"]
         tool_runs = tool_session["tool_runs"]
         warnings.extend(tool_session.get("warnings") or [])
         current_freshness = tool_session.get("freshness") or current_freshness
+
+    # Index acquisition is an explicit signed fill action. A normal index read
+    # never enqueues or fetches, even when intraday evidence is missing.
+    if (
+        scope_type == "tw_index" and continuation_selected and execute_index_fill is not None
+        and "intraday.bars" in (selected_v4_capabilities or ())
+        and refresh_before_answer_enabled(payload)
+        and payload.allow_external_fetch and policy.get("can_external_fetch") is True
+        and query_plan.get("realtime_policy") != "cache_only"
+    ):
+        from app.ai.agentic_policy import normalize_tool_budget
+        from time import monotonic
+
+        budget = normalize_tool_budget(payload.tool_budget)
+        deadline = policy.get("request_deadline_monotonic")
+        if deadline is not None:
+            budget["max_total_seconds"] = min(budget["max_total_seconds"], max(0.0, deadline - monotonic()))
+        index_plan = {"provider": "capability_registry", "tool_plan": [{
+            "tool": "tw.refresh_index_intraday_bars",
+            "args": {
+                "index_id": require_scope_id(payload, "tw_index"),
+                "trade_date": regional_params.get("trade_date"),
+                "requested_interval": requested_intraday_interval(regional_params, default="1m") or "1m",
+                "requested_capabilities": ["intraday.bars"],
+                "policy": query_plan.get("realtime_policy") or "prefer_live",
+            },
+            "reason": "Explicit selected index intraday fill.",
+        }]}
+        tool_plan = index_plan
+        tool_runs, index_warnings = execute_index_fill(
+            plan=index_plan, budget=budget,
+            can_external_fetch=True, progress_callback=progress_callback,
+        )
+        warnings.extend(index_warnings)
 
     if (
         scope_type == "watchlist"

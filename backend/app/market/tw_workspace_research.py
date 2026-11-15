@@ -36,6 +36,7 @@ class WorkspaceKdRead(BaseModel):
 
 
 class WorkspaceIndicatorSummary(BaseModel):
+    model_config = ConfigDict(extra="allow")
     basis: Literal["daily_indicator", "indicator", "daily_background"] | None = None
     time: date | datetime | str | None = None
     close: float | None = None
@@ -62,6 +63,21 @@ class TaiwanWorkspaceResearchRead(BaseModel):
     cache_only: Literal[True] = True
     max_bytes: Literal[131072] = WORKSPACE_RESEARCH_MAX_BYTES
     technical: WorkspaceTechnicalReportRead
+    technical_summary: WorkspaceIndicatorSummary
+    warnings: list[str] = Field(default_factory=list)
+    limitations: list[str] = Field(default_factory=list)
+
+
+class TaiwanTechnicalResearchRead(BaseModel):
+    """Opt-in numerical read; the existing full/workspace report stays intact."""
+    kind: Literal["omi.tw_stock_research"] = "omi.tw_stock_research"
+    version: Literal["omi.tw_stock_research.technical.v2"] = "omi.tw_stock_research.technical.v2"
+    projection: Literal["technical"] = "technical"
+    stock_id: str
+    timeframe: Literal["daily", "weekly", "monthly"]
+    cache_only: Literal[True] = True
+    max_bytes: int
+    technical: dict[str, Any]
     technical_summary: WorkspaceIndicatorSummary
     warnings: list[str] = Field(default_factory=list)
     limitations: list[str] = Field(default_factory=list)
@@ -179,6 +195,228 @@ def project_technical_input_quality(
     }
 
 
+def project_technical_audit_summary(value: Any) -> Any:
+    """Versioned summary of known large audit lists, preserving all other axes.
+
+    Only source receipts/hashes and successful factor audits move to detail.
+    Unresolved events, reasons, statuses and unknown fields remain inline.
+    """
+    from app.market.technical_read_contract import digest
+
+    if isinstance(value, list):
+        return [project_technical_audit_summary(item) for item in value]
+    if not isinstance(value, dict):
+        return value
+    result = {}
+    for key, item in value.items():
+        if key in {"event_factors", "raw_input_hashes"} and isinstance(item, list):
+            result[f"{key}_summary"] = {
+                "count": len(item), "revision": digest(item), "details_view": "detail",
+                "semantics": "audit_records_not_coverage_or_decision_qualification",
+            }
+        else:
+            result[key] = project_technical_audit_summary(item)
+    return result
+
+
+def project_technical_snapshot(value: dict[str, Any]) -> dict[str, Any]:
+    """Market-owned bounded snapshot; exact audit detail remains pageable."""
+    if value.get("projection_version") == "tw.technical.read.v2":
+        return dict(value)
+    def node(item):
+        if isinstance(item, list):
+            return [node(row) for row in item]
+        if not isinstance(item, dict):
+            return item
+        result = dict(item)
+        quality = result.get("input_quality")
+        if isinstance(quality, dict):
+            result["input_quality"] = project_technical_input_quality(
+                quality, details_projection="technical.indicators.view=detail",
+            )
+        lineage = result.get("lineage")
+        if isinstance(lineage, dict) and isinstance(lineage.get("limitations"), list):
+            grouped = project_technical_input_quality({"canonical_limitations": lineage["limitations"]},
+                details_projection="technical.indicators.view=detail")
+            if "canonical_limitations_summary" in grouped:
+                result["lineage"] = {**lineage, "limitations": grouped["canonical_limitations"],
+                    "limitations_summary": {**grouped["canonical_limitations_summary"],
+                                            "details_field": "lineage.limitations"}}
+        for key in result.keys() - {"input_quality", "read_page"}:
+            if isinstance(result[key], (dict, list)):
+                result[key] = node(result[key])
+        return project_technical_audit_summary(result)
+
+    result = node(value)
+    from app.market.technical_read_contract import digest, json_bytes
+    shared = {}
+    shareable = {"analysis_basis", "day_state_summary", "day_state_blocker_summary", "canonical_limitations_summary"}
+    occurrences: Counter[str] = Counter()
+
+    def count_shareable(item):
+        if isinstance(item, dict):
+            for key, content in item.items():
+                if key in shareable and isinstance(content, dict):
+                    occurrences[digest(content)] += 1
+                else:
+                    count_shareable(content)
+        elif isinstance(item, list):
+            for row in item:
+                count_shareable(row)
+
+    count_shareable({key: item for key, item in result.items() if key != "read_page"})
+
+    def intern(item):
+        if isinstance(item, list):
+            return [intern(row) for row in item]
+        if not isinstance(item, dict):
+            return item
+        output = {}
+        for key, content in item.items():
+            if key in shareable and isinstance(content, dict):
+                reference = digest(content)
+                # Period-specific eligibility/counts remain inline. The exact
+                # semantic groups and audits are shared only by content hash.
+                stub = {**{name: row for name, row in content.items()
+                                  if not isinstance(row, (list, dict))
+                                  and (key != "analysis_basis" or name in {"status", "coverage_status", "price_view"})
+                                  # These descriptions/routes are already in
+                                  # the exact shared object. Keep counts and
+                                  # admission axes inline, not repeated prose.
+                                  and name not in {"scope", "details_projection", "details_field"}},
+                               "shared_ref": reference}
+                count = occurrences[reference]
+                if count * len(json_bytes(content)) > count * len(json_bytes(stub)) + len(json_bytes({reference: content})):
+                    shared.setdefault(reference, content)
+                    output[key] = stub
+                else:
+                    output[key] = content
+            else:
+                output[key] = intern(content)
+        return output
+
+    page = result.pop("read_page", None)
+    result = intern(result)
+    result["shared_evidence"] = shared
+    if page is not None:
+        result["read_page"] = page  # Page records are exact, never summarized.
+    result["projection_version"] = "tw.technical.read.v2"
+    return _share_technical_quality(result)
+
+
+def _share_technical_quality(value: dict[str, Any]) -> dict[str, Any]:
+    """Losslessly intern repeated quality metadata, including v5 method scopes.
+
+    Numerical points, calculation identity and page records stay inline. Only
+    exact equal objects share storage in this response; no persistent cache.
+    Readers resolve shared_ref recursively from the same shared_evidence map.
+    """
+    from app.market.technical_read_contract import digest, json_bytes
+
+    protected = {"completed", "current_partial", "read_page", "read_scope", "detail_read", "methods", "parameter_contract"}
+    counts: Counter[str] = Counter()
+
+    def count(item, key="", in_quality=False):
+        if key in protected and not in_quality or key == "shared_evidence":
+            return
+        in_quality = in_quality or key in {"input_quality", "corporate_action", "corporate_action_coverage_by_timeframe", "warmup", "lineage"}
+        if isinstance(item, dict):
+            if in_quality:
+                counts[digest(item)] += 1
+            for name, row in item.items():
+                count(row, name, in_quality)
+        elif isinstance(item, list):
+            for row in item:
+                count(row, in_quality=in_quality)
+
+    count(value)
+    shared = dict(value["shared_evidence"])
+
+    def intern(item, key="", in_quality=False):
+        if key in protected and not in_quality or key == "shared_evidence":
+            return item
+        in_quality = in_quality or key in {"input_quality", "corporate_action", "corporate_action_coverage_by_timeframe", "warmup", "lineage"}
+        if isinstance(item, list):
+            return [intern(row, in_quality=in_quality) for row in item]
+        if not isinstance(item, dict):
+            return item
+        result = {name: intern(row, name, in_quality) for name, row in item.items()}
+        occurrences = counts[digest(item)] if in_quality else 0
+        if in_quality and "shared_ref" not in item and occurrences > 1:
+            reference = digest(result)
+            # Keep admission axes readable even for a consumer that has not
+            # expanded the exact metadata yet. Absence never implies healthy.
+            stub = {**{name: row for name, row in result.items() if name in {
+                "status", "decision_usable", "research_usable", "coverage_status", "numeric_status", "analysis_basis",
+            }}, "shared_ref": reference}
+            # Child objects may already be shared. Comparing the original
+            # object against a fixed threshold can make small parents larger.
+            # Account for the table entry and every retained admission stub.
+            inline_bytes = occurrences * len(json_bytes(result))
+            shared_bytes = occurrences * len(json_bytes(stub)) + len(json_bytes({reference: result}))
+            if shared_bytes < inline_bytes:
+                shared.setdefault(reference, result)
+                result = stub
+        return result
+
+    result = intern(value)
+    result["shared_evidence"] = shared
+    result["shared_evidence_version"] = "tw.technical.shared.v1"
+    return _inline_single_use_quality(result)
+
+
+def _inline_single_use_quality(value: dict[str, Any]) -> dict[str, Any]:
+    """Collapse refs made single-use by parent sharing; keep content hashes valid.
+
+    The producer creates an acyclic graph. This operates only on its response
+    table, never on another snapshot/cache. Unknown references stay verbatim.
+    """
+    from app.market.technical_read_contract import digest
+
+    result = value
+    while True:
+        shared = result["shared_evidence"]
+        references: Counter[str] = Counter()
+
+        def count(item):
+            if isinstance(item, dict):
+                reference = item.get("shared_ref")
+                if isinstance(reference, str) and reference in shared:
+                    references[reference] += 1
+                for row in item.values():
+                    count(row)
+            elif isinstance(item, list):
+                for row in item:
+                    count(row)
+
+        count(result)
+        if not any(references[key] <= 1 for key in shared):
+            return result
+        rewritten = {}
+        memo = {}
+
+        def rewrite(item):
+            if isinstance(item, list):
+                return [rewrite(row) for row in item]
+            if not isinstance(item, dict):
+                return item
+            reference = item.get("shared_ref")
+            if isinstance(reference, str) and reference in shared:
+                if reference not in memo:
+                    memo[reference] = rewrite(shared[reference])
+                target = memo[reference]
+                if references[reference] == 1:
+                    return target
+                new_reference = digest(target)
+                rewritten.setdefault(new_reference, target)
+                return {**{key: rewrite(row) for key, row in item.items() if key != "shared_ref"},
+                        "shared_ref": new_reference}
+            return {key: rewrite(row) for key, row in item.items()}
+
+        result = rewrite({key: row for key, row in result.items() if key != "shared_evidence"})
+        result["shared_evidence"] = rewritten
+
+
 def project_tw_workspace_research(full: dict[str, Any]) -> dict[str, Any]:
     report = full["technical"]
     data = dict(report.get("data") or {})
@@ -222,6 +460,6 @@ def project_tw_workspace_research(full: dict[str, Any]) -> dict[str, Any]:
     size = len(json.dumps(payload, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8"))
     if size > WORKSPACE_RESEARCH_MAX_BYTES:
         raise TaiwanResearchProjectionTooLarge(
-            f"Workspace research exceeds {WORKSPACE_RESEARCH_MAX_BYTES} UTF-8 JSON bytes; use projection=full."
+            f"Workspace research exceeds {WORKSPACE_RESEARCH_MAX_BYTES} UTF-8 JSON bytes; read projection=technical and revision-pinned detail pages."
         )
     return payload

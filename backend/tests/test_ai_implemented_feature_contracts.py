@@ -148,13 +148,19 @@ def test_f2_public_quote_budget_preserves_amount_evidence(value, method, freshne
 
 
 def test_f3_generated_intent_public_mcp_command_and_cache_only_resume(db, monkeypatch):
-    from app.ai import ask as ask_module, agentic_common
+    from app.ai import ask as ask_module, agentic_common, tools
+    from app.market import tw_disposition, tw_corporate_events
+    from app.market.calendar_status import build_taiwan_calendar_status
     from app.jobs import taiwan_intraday_demand as demand
     from app.jobs import service as jobs
     from app.db.models import JobRun
     monkeypatch.setattr(ask_module.portfolio_service, "get_position_context_for_scope", lambda *a, **kw: None)
     monkeypatch.setattr(demand, "_now", lambda: NOW)
     monkeypatch.setattr(agentic_common, "_now", lambda: NOW)
+    monkeypatch.setattr(tools, "build_taiwan_calendar_status", lambda: build_taiwan_calendar_status(now=NOW))
+    # Every reader keeps using the canonical owners, with isolated cache inputs.
+    monkeypatch.setattr(tw_disposition, "read_taiwan_disposition_cache", lambda **kw: tw_disposition._empty_cache())
+    monkeypatch.setattr(tw_corporate_events, "read_taiwan_corporate_event_cache", lambda **kw: tw_corporate_events._empty_cache())
     class FrozenDateTime(datetime):
         @classmethod
         def now(cls, tz=None):
@@ -167,7 +173,7 @@ def test_f3_generated_intent_public_mcp_command_and_cache_only_resume(db, monkey
         target={"type": "tw_stock", "id": "6488", "market": "TW"}, mode="data_only", output="evidence_only",
         selection={"include": ["intraday.bars"], "max_response_bytes": 350000}, payload_level="full",
         realtime_policy="cache_only", allow_external_fetch=False, allow_write=False, allow_llm=False,
-        market_data_params={"trade_date": NOW.date().isoformat()},
+        market_data_params={"trade_date": NOW.date().isoformat(), "intraday_interval": "5m"},
         refresh_policy={"before_answer": False})
     initial = ask_module.ask(db, request)
     invoke = initial["continuation"]["fill_plan"]["actions"][0]["invoke"]["arguments"]
@@ -186,11 +192,16 @@ def test_f3_generated_intent_public_mcp_command_and_cache_only_resume(db, monkey
     result = ask_module.ask(db, AiAskRequest(**forwarded), server_policy=trusted)
     assert len(submitted) == 1
     assert result["request_valid"] is True and result["execution_completed"] is False
-    job_id = result["continuation"]["fill_plan"]["jobs"][0]["job_id"]
+    caller_job = result["continuation"]["fill_plan"]["jobs"][0]
+    job_id = caller_job["job_id"]
     jobs.complete_job(db, job_id, result={"status": "completed"})
-    resume = refresh_status.read_refresh_status(db=db, job_id=job_id)["resume"]["arguments"]
+    status = refresh_status.read_refresh_status(db=db, job_id=job_id)
+    assert status["resume"] is None
+    assert status["resume_requirements"]["reason_code"] == "ORIGINAL_REQUEST_CONTEXT_REQUIRED"
+    resume = caller_job["resume"]["arguments"]
     assert resume["analysis_horizon"] == "intraday"
     assert resume["market_data_params"]["trade_date"] == NOW.date().isoformat()
+    assert resume["market_data_params"]["intraday_interval"] == "5m"
     assert resume["realtime_policy"] == "cache_only" and resume["allow_external_fetch"] is False
     resumed = ask_module.ask(db, AiAskRequest(**server._ask_payload({k: v for k, v in resume.items()
         if k not in {"allow_external_fetch", "allow_llm", "allow_write"}})), server_policy=trusted)

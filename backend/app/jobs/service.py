@@ -125,6 +125,7 @@ _materialization_slots = {
     "market_interactive": BoundedSemaphore(8),
     "market_background": BoundedSemaphore(MARKET_BACKGROUND_MAX_IN_FLIGHT),
     "market_completed": BoundedSemaphore(settings.taiwan_completed_materialization_concurrency),
+    "research": BoundedSemaphore(2),  # One worker plus one waiting cache-only analysis.
 }
 _enqueue_lock = RLock()
 
@@ -765,7 +766,9 @@ def _persist_job_pause(job_id, task, task_args, lane, checkpoint, *, reason="res
                            "Waiting for admitted child outcomes; durable continuation pending."
                            if reason == "children_pending" else
                            "Waiting for default executor capacity; durable continuation pending."
-                           if reason == "default_capacity" else "Restart paused; durable continuation pending.")
+                           if reason == "default_capacity" else
+                           "Waiting for research executor capacity; durable continuation pending."
+                           if reason == "research_capacity" else "Restart paused; durable continuation pending.")
             job.error_message = None
             job.ended_at = None
             job.updated_at = utc_now()
@@ -782,13 +785,26 @@ def _persist_job_pause(job_id, task, task_args, lane, checkpoint, *, reason="res
         raise JobQuiescenceUnknown("JOB_PAUSE_PERSISTENCE_UNKNOWN") from exc
 
 
+def _task_execution_lane(task, requested="default"):
+    # Research computation must not wait behind long provider backfills.
+    # The owner routing also applies to durable, not-yet-started claims.
+    if (getattr(task, "__module__", None), getattr(task, "__name__", None)) in {
+            ("app.jobs.tw_program_nomination", "run_analysis"),
+            ("app.jobs.us_program_nomination", "run_analysis")}:
+        return "research"
+    if (getattr(task, "__module__", None), getattr(task, "__name__", None)) == (
+            "app.jobs.us_watchlist_research", "run_scan"):
+        return "market_background"
+    return requested
+
+
 def _restore_paused_job(job_id, task, task_args, lane):
     with SessionLocal() as db:
         job = get_job(db, job_id)
         result = _from_json(job.result_json)
         descriptor = result[RESUME_KEY]
         restored_task, restored_args = validate(descriptor)
-        if restored_task is not task or restored_args != task_args or descriptor["lane"] != lane:
+        if restored_task is not task or restored_args != task_args or _task_execution_lane(restored_task, descriptor["lane"]) != lane:
             raise JobQuiescenceUnknown("JOB_RESUME_DESCRIPTOR_CHANGED")
         if job.status != "paused":
             raise JobQuiescenceUnknown("JOB_RESUME_STATE_CHANGED")
@@ -1005,6 +1021,7 @@ def recover_paused_jobs(db: Session) -> int:
 
 def submit_job_task(task: JobTask, job_id: int, *task_args: Any,
                     execution_lane: str = "default", _resuming: bool = False) -> None:
+    execution_lane = _task_execution_lane(task, execution_lane)
     # Submit and register under the same fence. Immediate callbacks may re-enter.
     with _executor_lock:
         require_job_admission()
@@ -1214,16 +1231,19 @@ def _enqueue_job(
     try:
         submit_job_task(task, job.id, *task_args)
     except JobExecutionCapacityFull as exc:
-        if str(exc) != "TW_HISTORICAL_REPAIR_DEFERRED":
+        lane = _task_execution_lane(task)
+        if str(exc) != "TW_HISTORICAL_REPAIR_DEFERRED" and not (
+                (lane == "research" or (getattr(task, "__module__", None), getattr(task, "__name__", None)) ==
+                 ("app.jobs.us_watchlist_research", "run_scan")) and str(exc) == "MARKET_MATERIALIZATION_QUEUE_FULL"):
             raise
-        _persist_job_pause(job.id, task, task_args, "default", {"safe_point": "not_started"},
-                           reason="default_capacity")
+        _persist_job_pause(job.id, task, task_args, lane, {"safe_point": "not_started"},
+                           reason="research_capacity" if lane == "research" else "default_capacity")
         db.refresh(job)
         _resume_ready_tasks()  # Retain a completion racing pause persistence.
     except JobAdmissionClosed:
         # The enqueue was admitted before PREPARE, but committed after its fence.
         # It has never executed provider IO and needs a durable continuation.
-        _persist_job_pause(job.id, task, task_args, "default", {"safe_point": "not_started"})
+        _persist_job_pause(job.id, task, task_args, _task_execution_lane(task), {"safe_point": "not_started"})
         db.refresh(job)
     except Exception as exc:
         fail_job(db, job.id, error_message=f"Failed to submit job: {exc}")

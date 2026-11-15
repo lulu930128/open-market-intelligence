@@ -12,6 +12,8 @@ MCP model 使用固定 `/ai` routes；正式 submit/cancel/protection 透過標�
 
 # 研究提案的清單生命週期
 
+2026-11-14 source：台股 [三類篩選](MultiStrategyScreening.md) 使用同一 Journal，`tw.research.observation.v2` 可保存方向未明事件。分類篩選在分頁前執行；每個交易日保留獨立凍結觀察並以 event ID 關聯，不能當成獨立事件績效樣本。詳細分析的 `watching`（尚無結構／R 不足）不是 `rejected`，不觸發翌日清理；整理事件失效或到期仍保留當日證據。新三類完整方案繼續遵守 PROGRAM_NOMINATION 的既有清理政策，且同一事件／參數版去重不因新一日觀察而重建已刪除方案。
+
 台股與美股共用 `trade_journal` 作為 proposal version 的唯一保存 owner。清理候選清單不覆寫或刪除歷史證據，也不取消已採用到 Candidate 的條件候選。
 
 ## 刪除指令
@@ -37,4 +39,21 @@ AI `/ai` 清單預設 summary，以避免每頁重送所有 frozen snapshot；MC
 
 發布時先載入支援 deleted_at 的 backend，再開放 UI 刪除。首筆刪除寫入後，不得直接回退到無法解析該欄位的舊 backend；如需回退，須保留此 reader／terminal visibility 能力，不改寫已保存的歷史。
 
-研究頁不呈現美股排程面板、狀態輪詢或手動補掃。背景排程維持原設定；提案旁提供明確刪除確認，成功才更新清單，失敗／未知先重新讀取，不自動重送。清單／監控等 GET 不寫入或觸發 scan。
+研究頁的美股自選股面板顯示 backend-owned 排程與同一工作進度，明確 POST 可啟動掃描與補值；GET 輪詢不做補值。提案旁提供明確刪除確認，成功才更新清單，失敗／未知先重新讀取，不自動重送。清單／監控等 GET 不寫入或觸發 scan。
+
+## 台美股自動研究的保留期限
+
+使用者於 2026-11-13 確認以下清理政策，由 `research.proposal_retention` 擁有，2026-11-14 擴充到美股相同工作分類：
+
+- `OMI_SCREEN` 的 `research.observation.v1`：只有其對應詳細分析 Job 已完成，且 domain 為 `rejected`，才從駁回完成時間計算下一次交易日開盤到期。Job error、data_blocked、尚未分析及來源不一致均保留。完成時間而非 evidence basis 或 enqueue 時間作為基準。
+- `PROGRAM_NOMINATION`：以原提名建立時間為準，完整保留往後兩個交易日，第三個交易日開盤到期。週五盤後產生、週一週二開市時，週三開盤移除。建立於盤前則當天尚未到來的開盤可作第一個完整交易日；開盤當下或盤中建立，從下一個開盤起算。
+- 具有 v2 `strategy.management` 的台股分類方案例外：保留到原始 frozen calendar 最後觀察日之後的下一個已驗證開盤，政策為 `tw.research.program.observation_window.v2`。到期只影響清單可見性，不代表退出成交；AI 保留及手動刪除規則相同。未知 calendar 不刪。舊 v1 完整保留原兩日政策。
+- 工作分類移至 `AI_NOMINATION` 即不受這兩條自動清理政策影響；沿用 move API 和兩種候選詳情的「移至 AI 提名」。工作分類移動不改寫策略、evidence/hash 或交易資格。
+
+日期與開盤時間取自各市場 trading calendar owner，台股為台北 09:00，美股為紐約 09:30（含 DST），採 verified year／假日／臨時休市／補交易日；不以單純 weekday 猜測未知年度。掃描時計算有效期限，日曆不明時保留並記錄 blocked。往後開盤計算有 62 個曆日上限，不發出 provider IO。
+
+`jobs.research_retention` 掛在正式 OwnedScheduler，每分鐘整分執行（含 09:00），開盤前不刪；主程式當時離線，恢復後在後續分鐘補處理已到期項目。清理與 provider JobService 佇列分離，每輪最多檢查 500 筆／10 秒，keyset cursor 避免刪除造成 offset 跳項，待辦在後續輪次接續。整個 Scheduler 關閉時不執行。
+
+每筆 mutation 重新讀 current head、分類與證據來源，沿既有 revision/supersedes CAS 和 transaction 追加 tombstone；手動移動或刪除先完成時，不用舊 intent 覆蓋新 head。既有 history／evidence、JobRun、行情與交易帳務不刪除；刪除原因保存政策版本與實際到期日，重跑不重複新增 tombstone。GET 不作清理。
+
+`GET /api/research/trade-proposals/retention-status` 只讀目前程序內最後一輪狀態、時間、檢查／刪除／blocked／conflict／error 數與耗時；不查 DB、不觸發維護，也不宣稱未來開盤已驗收。剛重啟尚未執行時明示 `not_started`。

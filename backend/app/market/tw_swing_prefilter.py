@@ -218,6 +218,19 @@ def swing_preparation_candidate(row) -> bool:
             SwingReason.SOURCE_TIME_UNKNOWN.value, SwingReason.SOURCE_AFTER_CUTOFF.value})
 
 
+def observation_preparation_candidate(row, minimum_turnover_twd=5_000_000) -> bool:
+    """Stage one is liquidity and completed daily evidence, independent of Price Map."""
+    if row is None or row.status == "excluded" or not row.allowed_directions:
+        return False
+    if (row.reference_close is None or row.turnover_twd is None
+            or row.turnover_twd < minimum_turnover_twd or not row.receipt_cutoff_verified):
+        return False
+    return not set(row.reason_codes) & {
+        SwingReason.DAILY_NOT_COMPLETED, SwingReason.SOURCE_IDENTITY_MISMATCH,
+        SwingReason.SOURCE_AFTER_CUTOFF, SwingReason.CALENDAR_COVERAGE_UNKNOWN, SwingReason.LIQUIDITY_UNKNOWN,
+    }
+
+
 def _prefilter_row(request, stock, sessions, bars, snapshot, generation, params, external, rejections, calendar_known):
     reasons = []
     analysis_basis = None

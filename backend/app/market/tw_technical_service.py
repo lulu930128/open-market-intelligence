@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 from enum import Enum
 from hashlib import sha256
 import json
+from math import isfinite
 from typing import Any, Literal
 
 from pydantic import Field, model_validator
@@ -33,6 +34,7 @@ from app.market.technical_parameters import (
     get_technical_analysis_parameters,
 )
 from app.market.tw_bar_contracts import TaiwanBarSeriesRead, TaiwanDerivedBucketCoverage
+from app.market.tw_bar_service import reuse_taiwan_technical_calculation
 from app.market.trading_calendar import TAIWAN_TZ
 from app.market_data.contracts import (
     AuthorityClass,
@@ -42,7 +44,7 @@ from app.market_data.contracts import (
 )
 
 
-INPUT_QUALITY_VERSION = "tw.technical.input_quality.v4"
+INPUT_QUALITY_VERSION = "tw.technical.input_quality.v6"
 
 
 class TaiwanTechnicalStatus(str, Enum):
@@ -80,6 +82,34 @@ class TaiwanTechnicalCurrentPartial(CanonicalModel):
     limitations: tuple[str, ...] = ()
 
 
+class TaiwanTechnicalInputScope(CanonicalModel):
+    from_time: str | None = None
+    to_time: str | None = None
+    bar_count: int = Field(default=0, ge=0)
+
+
+class TaiwanTechnicalMethodAvailability(CanonicalModel):
+    result_scope: Literal["latest_completed"] = "latest_completed"
+    numeric_status: Literal["available", "warming_up", "unavailable"]
+    dependency: Literal["rolling_window", "full_seed"]
+    requires_price_basis: bool
+    input_scope: TaiwanTechnicalInputScope
+    research_usable: bool
+    reason_codes: tuple[str, ...] = ()
+
+
+class TaiwanTechnicalAvailability(CanonicalModel):
+    contract_version: str = "tw.technical.availability.v1"
+    numeric_status: Literal["available", "partial", "warming_up", "unavailable"]
+    requested_price_view: Literal["raw", "analysis"]
+    effective_price_basis: str
+    basis_status: Literal["ready", "unresolved", "not_requested"]
+    # Scopes describe existing inputs; they never shorten the calculation seed.
+    scopes: dict[str, TaiwanTechnicalInputScope]
+    methods: dict[str, TaiwanTechnicalMethodAvailability]
+    messages: tuple[str, ...] = ()
+
+
 class TaiwanTechnicalSeriesRead(CanonicalModel):
     contract_version: str = "tw.technical.series.v2"
     instrument: InstrumentKey
@@ -101,6 +131,7 @@ class TaiwanTechnicalSeriesRead(CanonicalModel):
     status: TaiwanTechnicalStatus
     warmup: dict[str, dict[str, Any]] = Field(default_factory=dict)
     input_quality: dict[str, Any] = Field(default_factory=dict)
+    availability: TaiwanTechnicalAvailability | None = None
     decision_usable: bool = False
     points: tuple[dict[str, Any], ...] = ()
     current_partial: TaiwanTechnicalCurrentPartial | None = None
@@ -218,7 +249,7 @@ def _terminal_current_partial_index(series: TaiwanBarSeriesRead, *, allow_early_
 
 
 _VOLUME_BASED_INDICATORS = frozenset(
-    {"volume_ma", "pvo", "mfi", "vwap", "obv"}
+    {"volume_ma", "pvo", "mfi", "cmf", "vwap", "obv"}
 )
 
 
@@ -228,10 +259,12 @@ def _current_partial_observation(
     bar_time: Any,
     observation_revision: str,
     parameters: TechnicalAnalysisParameters,
+    method_ids: frozenset[str] | None = None,
 ) -> TaiwanTechnicalCurrentPartial:
     sanitized = dict(point)
     for key in _VOLUME_BASED_INDICATORS:
-        sanitized[key] = None
+        if key in sanitized:
+            sanitized[key] = None
     for key in ("breakout", "divergence"):
         if key in sanitized:
             sanitized[key] = None
@@ -250,6 +283,7 @@ def _current_partial_observation(
             else "provisional_observation"
         )
         for name in indicator_method_catalog(parameters).keys()
+        if method_ids is None or name in method_ids
     }
     return TaiwanTechnicalCurrentPartial(
         bar_time=bar_time,
@@ -294,6 +328,7 @@ def _warmup(
     *,
     available_bars: int,
     interval: str,
+    method_ids: frozenset[str] | None = None,
 ) -> dict[str, dict[str, Any]]:
     output = {
         key: {
@@ -306,6 +341,7 @@ def _warmup(
             ),
         }
         for key, item in indicator_method_catalog(parameters).items()
+        if method_ids is None or key in method_ids
     }
     if interval in {"1d", "1w", "1mo"} and "vwap" in output:
         output["vwap"] = {
@@ -323,6 +359,7 @@ def _input_quality(
     warmup: dict[str, dict[str, Any]],
     eligible: bool,
     allow_early_regular: bool = False,
+    include_details: bool = True,
 ) -> dict[str, Any]:
     """Qualify recent completed inputs; report wider history separately."""
     required = max(
@@ -341,6 +378,22 @@ def _input_quality(
     window_states = bars.bar_states[window_start:decision_bar_count]
     interval = bars.requested_interval
     expected_session_dates = frozenset(bars.expected_sessions)
+    unknown_dates = frozenset(item.trade_date for item in bars.day_states if item.market_open is None)
+
+    def unknown_count(items):
+        if not items:
+            return 0
+        first = items[0].start_at.astimezone(TAIWAN_TZ).date()
+        last = items[-1].end_at.astimezone(TAIWAN_TZ).date()
+        # Midnight is an exclusive bound; daily bars may also end at 13:30.
+        if items[-1].end_at.astimezone(TAIWAN_TZ).time() == datetime.min.time():
+            last -= timedelta(days=1)
+        return sum(first <= day <= last for day in unknown_dates)
+
+    history_unknown = unknown_count(completed) if completed else len(unknown_dates)
+    window_unknown = unknown_count(window)
+    if window_unknown:
+        reasons.append("TW_TECHNICAL_CALENDAR_COVERAGE_UNKNOWN")
 
     def continuity(items):
         missing = 0
@@ -369,6 +422,8 @@ def _input_quality(
     if interval in {"1d", "1w", "1mo"} and not bars.expected_sessions:
         reasons.append("TW_TECHNICAL_EXPECTED_SESSIONS_UNKNOWN")
     history_missing, history_ordered = continuity(completed)
+    if not completed and bars.history.confirmed_missing_session_count is not None:
+        history_missing = bars.history.confirmed_missing_session_count
     window_missing, window_ordered = continuity(window)
     component_known = True
     if interval in {"1w", "1mo"}:
@@ -399,6 +454,8 @@ def _input_quality(
     if interval not in {"1d", "1w", "1mo"} and not bars.history.requested_coverage_satisfied:
         reasons.append("TW_TECHNICAL_HISTORY_INCOMPLETE")
     history_warnings = []
+    if history_unknown:
+        history_warnings.append("TW_TECHNICAL_HISTORY_CALENDAR_COVERAGE_UNKNOWN")
     if not bars.history.requested_coverage_satisfied:
         history_warnings.append("TW_TECHNICAL_HISTORY_INCOMPLETE")
     if history_missing > window_missing:
@@ -417,9 +474,9 @@ def _input_quality(
         "contract_version": INPUT_QUALITY_VERSION,
         "research_usable": research_usable,
         "canonical_limitations": list(bars.limitations),
-        "day_states": [item.model_dump(mode="json") for item in bars.day_states],
+        "day_states": [item.model_dump(mode="json") for item in bars.day_states] if include_details else [],
         "day_state_blockers": [{"trade_date": item.trade_date.isoformat(), "state": item.state.value,
-                                "reasons": list(item.blockers)} for item in bars.day_states if item.blockers],
+                                "reasons": list(item.blockers)} for item in bars.day_states if item.blockers] if include_details else [],
         "status": "partial" if reasons else "ready",
         "decision_usable": not reasons,
         "required_bars": required,
@@ -430,11 +487,16 @@ def _input_quality(
             "available_bars": len(window),
             "from_time": window[0].start_at.isoformat() if window else None,
             "to_time": window[-1].end_at.isoformat() if window else None,
-            "continuous": window_ordered and not window_missing and component_known,
+            "continuous": window_ordered and not window_missing and component_known and not window_unknown,
+            "calendar_unknown_day_count": window_unknown,
             "missing_trading_day_count": window_missing,
             "eligible": window_eligible and eligible,
         },
         "history_coverage": {
+            "calendar_unknown_day_count": history_unknown,
+            "calendar_unknown_years": sorted({day.year for day in unknown_dates}),
+            "calendar_unknown_from": min(unknown_dates).isoformat() if unknown_dates else None,
+            "calendar_unknown_to": max(unknown_dates).isoformat() if unknown_dates else None,
             "requested_complete": bars.history.requested_coverage_satisfied,
             "missing_trading_day_count": history_missing,
             "status": "partial" if history_warnings or history_missing else "ready",
@@ -443,6 +505,92 @@ def _input_quality(
         "warnings": history_warnings,
         "reason_codes": list(dict.fromkeys(reasons)),
     }
+
+
+def _availability(
+    bars: TaiwanBarSeriesRead, *, points, response_points, decision_bar_count: int,
+    parameters: TechnicalAnalysisParameters, warmup, allow_early_regular: bool,
+) -> TaiwanTechnicalAvailability:
+    """Describe exact numeric inputs without recomputing or changing their seed."""
+    completed = bars.bars[:decision_bar_count]
+    latest = points[decision_bar_count - 1] if points and decision_bar_count else {}
+    basis = bars.analysis_basis
+
+    def scope(items):
+        return TaiwanTechnicalInputScope(
+            from_time=items[0].start_at.isoformat() if items else None,
+            to_time=items[-1].end_at.isoformat() if items else None, bar_count=len(items))
+
+    def numeric(value):
+        if isinstance(value, dict):
+            return bool(value) and all(numeric(item) for item in value.values())
+        return isinstance(value, (int, float)) and not isinstance(value, bool) and isfinite(value)
+
+    methods = {}
+    catalog = indicator_method_catalog(parameters)
+    for name, warm in warmup.items():
+        method = catalog[name]
+        available = all(numeric(latest.get(field)) for field in method["output_fields"])
+        if name == "squeeze":
+            value = latest.get("squeeze") or {}
+            available = (value.get("state") in {"on", "off", "neutral"}
+                         and isinstance(value.get("released"), bool)
+                         and all(numeric(value.get(key)) for key in (
+                             "momentum", "momentum_change", "bb_upper", "bb_lower", "kc_upper", "kc_lower")))
+        numeric_status = ("unavailable" if warm["status"] == "unavailable" else
+                          "available" if available else
+                          "warming_up" if warm["status"] == "warming_up" else "unavailable")
+        quality = _input_quality(bars, decision_bar_count=decision_bar_count,
+            warmup={name: warm}, eligible=bool(points), allow_early_regular=allow_early_regular, include_details=False)
+        reasons = list(quality["reason_codes"])
+        if name == "cmf" and len(completed) >= parameters.cmf_period:
+            volumes = [bar.volume.value if bar.volume is not None else None
+                       for bar in completed[-parameters.cmf_period:]]
+            if any(value is None for value in volumes):
+                reasons.append("TW_CMF_VOLUME_MISSING")
+            elif all(value == 0 for value in volumes):
+                reasons.append("TW_CMF_ZERO_TOTAL_VOLUME")
+        full_seed = method["input_dependency"] == "full_seed"
+        if full_seed:
+            historical = quality["history_coverage"]
+            if historical["calendar_unknown_day_count"] or "TW_TECHNICAL_HISTORY_COMPONENT_COVERAGE_UNKNOWN" in historical["reason_codes"]:
+                reasons.append("TW_TECHNICAL_SEED_COVERAGE_UNKNOWN")
+            if historical["missing_trading_day_count"]:
+                reasons.append("TW_TECHNICAL_SEED_GAP")
+            if "TW_TECHNICAL_HISTORY_ORDER_INVALID" in historical["reason_codes"]:
+                reasons.append("TW_TECHNICAL_BAR_ORDER_INVALID")
+            if any(not _calculation_eligible(state, allow_early_regular=allow_early_regular)
+                   for state in bars.bar_states[:decision_bar_count]):
+                reasons.append("TW_TECHNICAL_BAR_STATE_NOT_ELIGIBLE")
+        if numeric_status != "available":
+            reasons.append("TW_TECHNICAL_SELECTED_VALUE_UNAVAILABLE")
+        if method["requires_price_basis"] and basis is not None and basis.get("status") != "ready":
+            reasons.append("TW_ANALYSIS_PRICE_BASIS_UNRESOLVED")
+        methods[name] = TaiwanTechnicalMethodAvailability(
+            numeric_status=numeric_status, dependency=method["input_dependency"],
+            requires_price_basis=method["requires_price_basis"],
+            input_scope=scope(completed if full_seed else completed[-warm["required_bars"]:]),
+            research_usable=not [reason for reason in reasons if reason != "OFFICIAL_FINAL_PENDING"],
+            reason_codes=tuple(dict.fromkeys(reasons)))
+    applicable = [method for name, method in methods.items() if warmup[name]["status"] != "unavailable"]
+    statuses = {method.numeric_status for method in applicable}
+    numeric_status = ("available" if statuses == {"available"} else "partial" if "available" in statuses
+                      else "warming_up" if "warming_up" in statuses else "unavailable")
+    display = TaiwanTechnicalInputScope(
+        from_time=str(response_points[0]["time"]) if response_points else None,
+        to_time=str(response_points[-1]["time"]) if response_points else None,
+        bar_count=len(response_points))
+    required = max((warm["required_bars"] for warm in warmup.values() if warm["status"] != "unavailable"), default=1)
+    return TaiwanTechnicalAvailability(
+        numeric_status=numeric_status, requested_price_view="analysis" if basis is not None else "raw",
+        effective_price_basis=str(basis.get("price_basis", "unknown")) if basis is not None else "raw_unadjusted",
+        basis_status="not_requested" if basis is None else "ready" if basis.get("status") == "ready" else "unresolved",
+        scopes={"display": display, "calculation": scope(bars.bars), "decision": scope(completed[-required:]),
+                "corporate_action": TaiwanTechnicalInputScope(
+                    from_time=basis.get("required_from") or (completed[0].start_at.date().isoformat() if completed else None),
+                    to_time=basis.get("required_to") or basis.get("anchor_trade_date"),
+                    bar_count=len(completed)) if basis is not None else TaiwanTechnicalInputScope()},
+        methods=methods)
 
 
 def build_taiwan_technical_capability_contract() -> dict[str, Any]:
@@ -460,6 +608,12 @@ def build_taiwan_technical_capability_contract() -> dict[str, Any]:
         "dmi",
         "roc",
         "mfi",
+        "cmf",
+        "cci",
+        "keltner",
+        "supertrend",
+        "williams_r",
+        "squeeze",
         "vwap",
         "obv",
         "donchian",
@@ -481,10 +635,7 @@ def build_taiwan_technical_capability_contract() -> dict[str, Any]:
         "hma",
         "vwma",
         "psar",
-        "supertrend",
         "ichimoku",
-        "keltner",
-        "cmf",
         "ad",
         "pvt",
         "pivot_points",
@@ -540,6 +691,29 @@ class TaiwanTechnicalService:
 
     @exchange_calendar_read_scope()
     def calculate(
+        self, bars: TaiwanBarSeriesRead, *, parameters: TechnicalAnalysisParameters | None = None,
+        expected_series_revision: str | None = None, expected_snapshot_revision: str | None = None,
+        response_limit: int | None = None, allow_early_regular: bool = False,
+        method_ids: frozenset[str] | None = None,
+        strict_method_selection: bool = True,
+    ) -> TaiwanTechnicalSeriesRead:
+        if expected_series_revision is not None and expected_snapshot_revision is not None:
+            raise ValueError("expected_series_revision and expected_snapshot_revision are mutually exclusive")
+        if expected_series_revision is not None and expected_series_revision != bars.identity.series_revision:
+            raise BarSeriesRevisionConflict(expected=expected_series_revision, current=bars.identity.series_revision)
+        snapshot_revision = bars.current_session_coverage.snapshot_revision if bars.current_session_coverage is not None else None
+        if expected_snapshot_revision is not None:
+            if snapshot_revision is None:
+                raise ValueError("expected_snapshot_revision requires current-session coverage")
+            if expected_snapshot_revision != snapshot_revision:
+                raise BarSnapshotRevisionConflict(expected=expected_snapshot_revision, current=snapshot_revision)
+        return self._calculate(bars, parameters=parameters or get_technical_analysis_parameters(),
+            expected_series_revision=None, expected_snapshot_revision=None,
+            response_limit=response_limit, allow_early_regular=allow_early_regular, method_ids=method_ids,
+            strict_method_selection=strict_method_selection)
+
+    @reuse_taiwan_technical_calculation
+    def _calculate(
         self,
         bars: TaiwanBarSeriesRead,
         *,
@@ -548,6 +722,8 @@ class TaiwanTechnicalService:
         expected_snapshot_revision: str | None = None,
         response_limit: int | None = None,
         allow_early_regular: bool = False,
+        method_ids: frozenset[str] | None = None,
+        strict_method_selection: bool = True,
     ) -> TaiwanTechnicalSeriesRead:
         if expected_series_revision is not None and expected_snapshot_revision is not None:
             raise ValueError(
@@ -583,6 +759,8 @@ class TaiwanTechnicalService:
             "schema_version": "tw.technical.parameters.v1",
             "parameter_revision": resolved.revision,
             **asdict(resolved),
+            **({"method_ids": sorted(method_ids)} if method_ids is not None else {}),
+            **({"selection_mode": "implicit"} if method_ids is not None and not strict_method_selection else {}),
         }
         partial_index = _terminal_current_partial_index(bars, allow_early_regular=allow_early_regular)
         period_partial = bool(
@@ -605,6 +783,7 @@ class TaiwanTechnicalService:
             resolved,
             available_bars=decision_bar_count,
             interval=bars.requested_interval,
+            method_ids=method_ids,
         )
         current_partial: TaiwanTechnicalCurrentPartial | None = None
         if not bars.bars:
@@ -625,6 +804,7 @@ class TaiwanTechnicalService:
                 decision_points,
                 parameters=resolved,
                 interval=bars.requested_interval,
+                method_ids=method_ids,
             )
             points = tuple(
                 {**point, "volume_unit": decision_points[index]["volume_unit"]}
@@ -635,6 +815,7 @@ class TaiwanTechnicalService:
                     raw_points,
                     parameters=resolved,
                     interval=bars.requested_interval,
+                    method_ids=method_ids,
                 )
                 if observation_calculated:
                     current_partial = _current_partial_observation(
@@ -644,6 +825,7 @@ class TaiwanTechnicalService:
                             snapshot_revision or bars.identity.series_revision
                         ),
                         parameters=resolved,
+                        method_ids=method_ids,
                     )
             warming = any(item["status"] == "warming_up" for item in warmup.values())
             if not points and current_partial is not None:
@@ -672,12 +854,6 @@ class TaiwanTechnicalService:
         )
         if bars.analysis_basis is not None:
             input_quality["analysis_basis"] = bars.analysis_basis
-            if bars.analysis_basis.get("status") != "ready":
-                input_quality["decision_usable"] = False
-                input_quality["research_usable"] = False
-                input_quality["reason_codes"].append("TW_ANALYSIS_PRICE_BASIS_UNRESOLVED")
-        if status is TaiwanTechnicalStatus.AVAILABLE and not input_quality["decision_usable"]:
-            status = TaiwanTechnicalStatus.PARTIAL
         latest = points[decision_bar_count - 1] if points and decision_bar_count else {}
         structures = {
             key: latest.get(key)
@@ -694,6 +870,40 @@ class TaiwanTechnicalService:
             if response_limit is not None
             else points
         )
+        availability = _availability(bars, points=points, response_points=response_points,
+            decision_bar_count=decision_bar_count, parameters=resolved, warmup=warmup,
+            allow_early_regular=allow_early_regular)
+        selected_methods = {name: item for name, item in availability.methods.items()
+                            if (method_ids is not None and strict_method_selection)
+                            or warmup[name]["status"] != "unavailable"}
+        method_reasons = [reason for item in selected_methods.values() for reason in item.reason_codes]
+        reasons = list(dict.fromkeys((*input_quality["reason_codes"], *method_reasons)))
+        research_usable = input_quality["research_usable"] and all(item.research_usable for item in selected_methods.values())
+        input_quality.update(status="partial" if reasons else "ready", decision_usable=not reasons,
+            research_usable=research_usable, reason_codes=reasons,
+            availability=availability.model_dump(mode="json"))
+        messages = []
+        if availability.numeric_status in {"available", "partial"}:
+            messages.append("原始價指標數值可讀。" if availability.effective_price_basis == "raw_unadjusted"
+                            else "指定價格基準的指標數值可讀。")
+        missing_count = input_quality["missing_trading_day_count"]
+        if missing_count:
+            messages.append(f"計算歷史中有 {missing_count} 個已確認交易日缺少行情。")
+        unknown_count = input_quality["history_coverage"]["calendar_unknown_day_count"]
+        if unknown_count:
+            messages.append(f"計算歷史中有 {unknown_count} 個日期的交易日曆尚未確認；未計入已確認缺價。")
+        if availability.basis_status == "unresolved":
+            factor_scope = availability.scopes["corporate_action"]
+            messages.append(f"{factor_scope.from_time or '指定起日'} 至 {factor_scope.to_time or '基準日'} 的還原價基準尚未確認。")
+        if reasons:
+            messages.append("研究訊號仍受資料資格限制。")
+        availability = availability.model_copy(update={"messages": tuple(messages)})
+        input_quality["availability"] = availability.model_dump(mode="json")
+        unavailable_methods = sorted(name for name, item in selected_methods.items() if item.numeric_status == "unavailable")
+        if unavailable_methods:
+            input_quality["unavailable_methods"] = unavailable_methods
+        if status is TaiwanTechnicalStatus.AVAILABLE and not input_quality["decision_usable"]:
+            status = TaiwanTechnicalStatus.PARTIAL
         technical_input_revision = (
             _bar_subset_revision(bars, stop=decision_bar_count)
             if current_partial is not None or period_partial
@@ -715,6 +925,7 @@ class TaiwanTechnicalService:
             status=status,
             warmup=warmup,
             input_quality=input_quality,
+            availability=availability,
             decision_usable=input_quality["decision_usable"],
             points=response_points,
             current_partial=current_partial,

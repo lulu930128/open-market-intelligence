@@ -13,12 +13,13 @@ from app.market.providers.twse_mis_current_breadth import read_twse_mis_current_
 from app.market.providers.twse_mis_current_index import read_twse_mis_current_index
 from app.market.providers.yahoo_current_index import read_yahoo_current_index
 from app.market.providers.fugle_http import read_fugle_current_index
-from app.market.trading_calendar import TAIWAN_TZ, taiwan_presentation_session
+from app.market.trading_calendar import TAIWAN_TZ
 from app.market.tw_bar_materialization_transaction import (
     TaiwanBarMaterializationTransaction,
 )
 from app.market.tw_bar_materializer import materialize_index_minute_candidates
-from app.market.tw_bar_service import read_taiwan_index_intraday_bars
+from app.market.tw_bar_service import read_taiwan_index_intraday_bars, taiwan_requested_bar_scope
+from app.market.tw_bar_contracts import normalize_taiwan_bar_interval, TAIWAN_INTRADAY_INTERVALS
 from app.market.tw_current_market_acquisition import (
     TaiwanCurrentBreadthAcquisitionExecutor,
     TaiwanCurrentIndexAcquisitionExecutor,
@@ -121,6 +122,7 @@ def refresh_taiwan_current_index_operation(
     *,
     index_id: str,
     requested_at: datetime | None = None,
+    policy: RealtimePolicy = RealtimePolicy.PREFER_LIVE,
 ):
     now = requested_at or datetime.now(TAIWAN_TZ)
     index, _breadth = build_current_market_executors(
@@ -131,7 +133,7 @@ def refresh_taiwan_current_index_operation(
         db,
         index_id=index_id,
         requested_at=now,
-        policy=RealtimePolicy.PREFER_LIVE,
+        policy=policy,
         acquisition=index,
         require_trade_value=True,
         completion_clock=lambda: datetime.now(TAIWAN_TZ),
@@ -163,34 +165,49 @@ def refresh_taiwan_index_intraday_bars_operation(
     db: Session,
     *,
     index_id: str,
+    interval: str = "1m",
+    trade_date: date | None = None,
     requested_at: datetime | None = None,
+    policy: RealtimePolicy = RealtimePolicy.PREFER_LIVE,
 ):
     """Acquire current index evidence, materialize Base-1m, then reread it."""
 
     now = requested_at or datetime.now(TAIWAN_TZ)
-    refresh_taiwan_current_index_operation(
+    interval = normalize_taiwan_bar_interval(interval)
+    if interval not in TAIWAN_INTRADAY_INTERVALS:
+        raise ValueError("Taiwan index refresh requires an intraday interval")
+    scope, target_date, _ = taiwan_requested_bar_scope(trade_date, requested_at=now)
+    if scope.value != "current_session":
+        raise ValueError("TW_INDEX_INTRADAY_HISTORY_REFRESH_UNAVAILABLE")
+    acquisition = refresh_taiwan_current_index_operation(
         db,
         index_id=index_id,
         requested_at=now,
+        policy=policy,
     )
-    trade_date = taiwan_presentation_session(now)["trade_date"]
-    if not isinstance(trade_date, date):
-        raise RuntimeError("Taiwan presentation session returned invalid trade date")
     batch = materialize_index_minute_candidates(
         db,
         index_id=index_id,
-        trade_date=trade_date,
+        trade_date=target_date,
         as_of=now,
     )
     if batch.candidates:
         TaiwanBarMaterializationTransaction(db).persist_materialized_bars(
             batch.candidates
         )
-    return read_taiwan_index_intraday_bars(
+    series = read_taiwan_index_intraday_bars(
         db,
         index_id=index_id,
+        interval=interval,
+        trade_date=target_date,
         requested_at=now,
     )
+    limitations = [*series.limitations, *batch.limitations]
+    if acquisition.acquisition.status.value not in {"completed", "not_attempted"}:
+        limitations.append("TW_INDEX_INTRADAY_ACQUISITION_INCOMPLETE")
+    if acquisition.persistence.attempted and not acquisition.persistence.committed:
+        limitations.append("TW_INDEX_INTRADAY_PERSISTENCE_INCOMPLETE")
+    return series.model_copy(update={"limitations": tuple(dict.fromkeys(limitations))})
 
 
 __all__ = [

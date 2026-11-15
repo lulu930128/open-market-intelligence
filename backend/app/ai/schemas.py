@@ -41,6 +41,7 @@ class AiRefreshStatusRead(BaseModel):
     updated_at: datetime
     poll_url: str
     resume: dict[str, Any] | None = None
+    resume_requirements: dict[str, Any] | None = None
     requested_trade_date: str | None = None
     reason_code: str | None = None
     next_retry_at: datetime | None = None

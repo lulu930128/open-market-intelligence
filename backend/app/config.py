@@ -108,6 +108,16 @@ class Settings(BaseSettings):
     technical_adx_period: int = 14
     technical_roc_period: int = 12
     technical_mfi_period: int = 14
+    technical_cmf_period: int = 20
+    technical_cci_period: int = 20
+    technical_keltner_period: int = 20
+    technical_keltner_atr_period: int = 10
+    technical_keltner_multiplier: float = 2.0
+    technical_supertrend_atr_period: int = 10
+    technical_supertrend_multiplier: float = 3.0
+    technical_williams_r_period: int = 14
+    technical_squeeze_kc_multiplier: float = 1.5
+    technical_squeeze_momentum_period: int = 20
     technical_donchian_period: int = 20
     technical_bollinger_period: int = 20
     technical_bollinger_std_dev: float = 2.0
@@ -230,6 +240,8 @@ class Settings(BaseSettings):
     # Retired Daily automatic nomination switch; manual Daily research remains.
     enable_taiwan_swing_research_scheduler: bool = False
     enable_taiwan_mid_swing_research_scheduler: bool = True
+    # Continue the same released-session checkpoint on verified market closures.
+    taiwan_mid_swing_closed_day_continuation: bool = True
     taiwan_mid_swing_research_horizon_sessions: Annotated[Literal[20, 40], BeforeValidator(
         lambda value: int(value) if isinstance(value, str) else value)] = 20
     # Hypothetical paper sizing only, never a user's risk tolerance or an order.
@@ -245,7 +257,10 @@ class Settings(BaseSettings):
     taiwan_swing_research_interval_minutes: Annotated[Literal[5, 10], BeforeValidator(
         lambda value: int(value) if isinstance(value, str) else value)] = 5
     taiwan_swing_research_detail_symbols: int = Field(default=2, ge=1, le=5)
-    taiwan_swing_research_external_calls: int = Field(default=2, ge=0, le=2)
+    taiwan_swing_research_external_calls: int = Field(default=4, ge=0, le=4)
+    # Reserve one stock's complete preparation in the existing history lane.
+    taiwan_mid_swing_history_external_calls: int = Field(default=64, ge=1, le=64)
+    taiwan_history_completion_time_budget_seconds: int = Field(default=600, ge=30, le=900)
     taiwan_swing_research_time_budget_seconds: int = Field(default=60, ge=15, le=120)
     taiwan_price_map_snapshot_stock_ids: str = ""
     taiwan_price_map_snapshot_timeframes: str = "daily"

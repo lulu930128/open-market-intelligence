@@ -58,7 +58,15 @@ def _load_snapshot() -> dict[str, Any]:
         parameters = operation.get("parameters", [])
         workspace_tools.append({
             "name": "omi." + route.name,
-            "description": "Cache-only Taiwan workspace read. Preserve backend evidence status and warnings.",
+            "description": (
+                "Direct cache-only GET to the canonical Taiwan technical read owner, not an omi.ask shortcut. "
+                "Use projection=technical for bounded snapshot/series/detail; timeframe selects the interval. "
+                "Pin calculation range, price_view, analysis_anchor and revision when comparing values or continuing pages. "
+                "Resolve shared_ref recursively in the same response's shared_evidence. "
+                "Full/workspace retain their existing report semantics. No refresh or provider IO."
+                if route.name == "read_tw_stock_research" else
+                "Direct cache-only Taiwan workspace GET, not an omi.ask shortcut. Preserve backend evidence status and warnings."
+            ),
             "method": "GET", "path": prefix + route.path,
             "path_parameters": [p["name"] for p in parameters if p["in"] == "path"],
             "inputSchema": {
@@ -66,7 +74,9 @@ def _load_snapshot() -> dict[str, Any]:
                 "properties": {p["name"]: p["schema"] for p in parameters},
                 "required": [p["name"] for p in parameters if p.get("required")],
             },
-            "outputSchema": route.response_model.model_json_schema(),
+            # All workspace routes return object envelopes. Pydantic RootModel
+            # unions omit the root type; MCP structured output requires it.
+            "outputSchema": {**route.response_model.model_json_schema(), "type": "object"},
             "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
         })
 

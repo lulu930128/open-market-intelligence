@@ -49,11 +49,14 @@ def post_proposal(request: ProposalCreate, db: Session = Depends(get_db)):
 @router.get("", response_model=ProposalListRead | ProposalSummaryListRead)
 def get_proposals(limit: int = Query(default=20, ge=1, le=100), offset: int = Query(default=0, ge=0),
                   market: Literal["TW", "US"] | None = None,
-                  origin: Literal["USER_NOMINATION", "AI_NOMINATION", "OMI_SCREEN"] | None = None,
-                  direction: Literal["long", "short"] | None = None,
+                  origin: Literal["USER_NOMINATION", "AI_NOMINATION", "PROGRAM_NOMINATION", "OMI_SCREEN"] | None = None,
+                  direction: Literal["long", "short", "neutral"] | None = None,
+                  screening_family: Literal["reversal", "volume", "range"] | None = None,
+                  latest_events: bool = False,
                   view: Literal["full", "summary"] = "full",
                   db: Session = Depends(get_db)):
-    return _call(service.read_list, db, limit, offset, market=market, origin=origin, direction=direction, view=view)
+    return _call(service.read_list, db, limit, offset, market=market, origin=origin, direction=direction, view=view,
+                 screening_family=screening_family, latest_events=latest_events)
 
 
 @router.post("/nominations", status_code=201)
@@ -74,6 +77,12 @@ def post_us_scan(request: ScanRequest, db: Session = Depends(get_db)):
 @router.get("/us-watchlist-scan")
 def get_us_scan(db: Session = Depends(get_db)):
     return _call(read_latest, db)
+
+
+@router.get("/retention-status")
+def get_retention_status():
+    from app.jobs.research_retention import retention_status
+    return retention_status()
 
 
 class AiNomination(StockNomination):
@@ -111,10 +120,13 @@ def ai_stage_revision(creation_id: str, request: ResearchStageChange, db: Sessio
 @router.get("/ai", response_model=ProposalListRead | ProposalSummaryListRead)
 def ai_list(limit: int = Query(20, ge=1, le=100), offset: int = Query(0, ge=0),
             market: Literal["TW", "US"] | None = None,
-            origin: Literal["AI_NOMINATION", "OMI_SCREEN"] | None = None,
-            direction: Literal["long", "short"] | None = None,
+            origin: Literal["AI_NOMINATION", "PROGRAM_NOMINATION", "OMI_SCREEN"] | None = None,
+            direction: Literal["long", "short", "neutral"] | None = None,
+            screening_family: Literal["reversal", "volume", "range"] | None = None,
+            latest_events: bool = False,
             view: Literal["full", "summary"] = "summary", db: Session = Depends(get_db)):
-    return _call(service.read_list, db, limit, offset, market=market, origin=origin, direction=direction, ai_scope=True, view=view)
+    return _call(service.read_list, db, limit, offset, market=market, origin=origin, direction=direction,
+                 screening_family=screening_family, latest_events=latest_events, ai_scope=True, view=view)
 
 
 @router.post("/ai", response_model=ProposalRead, status_code=201)
@@ -158,6 +170,22 @@ def ai_delete(creation_id: str, request: ProposalDelete, db: Session = Depends(g
 @router.post("/{creation_id}/move", response_model=ProposalRead)
 def move_proposal(creation_id: str, request: ProposalMove, db: Session = Depends(get_db)):
     return _call(service.move, db, creation_id, request)
+
+
+@router.get("/{creation_id}/program-analysis")
+def get_program_analysis(creation_id: str, db: Session = Depends(get_db)):
+    from app.jobs import tw_program_nomination, us_program_nomination
+    market = _call(service.read_at, db, creation_id).proposal.market
+    owner = us_program_nomination if market == "US" else tw_program_nomination
+    return _call(owner.read_analysis, db, creation_id)
+
+
+@router.post("/{creation_id}/program-analysis", status_code=202)
+def post_program_analysis(creation_id: str, request: ProposalDelete, db: Session = Depends(get_db)):
+    from app.jobs import tw_program_nomination, us_program_nomination
+    market = _call(service.read_at, db, creation_id).proposal.market
+    owner = us_program_nomination if market == "US" else tw_program_nomination
+    return _call(owner.enqueue_analysis, db, creation_id, request.expected_revision_id)
 
 
 @router.post("/ai/{creation_id}/stage", status_code=201)

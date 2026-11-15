@@ -1,5 +1,20 @@
 # 台股技術研究與 Price Map
 
+## R2 B/C 指標的原 owner 接線
+
+Keltner、SuperTrend、Williams %R 與 Squeeze 的公式放在原 shared technical series；TW 由
+TaiwanTechnicalService 使用相同 bars／參數／price basis 計算，US shared engine 使用市場 profile。
+Keltner 為 close EMA（SMA seed）加減 Wilder ATR；SuperTrend 用前一方向與當前 final bands 判斷，
+初始方向為 -1、上行為 +1。Williams %R 是同窗未平滑 RSV - 100，零區間為 null，不能算獨立確認票。
+Squeeze v1 明示 BB population stddev、EMA/Wilder KC、strict inside/outside/neutral、解除與線性回歸動能；
+不宣稱與 TTM／LazyBear 完全相同。數值輸出四位小數，遞迴 state 保留原精度。
+
+Keltner／SuperTrend／Squeeze 依賴 full seed，Williams 依賴 rolling window。無效輸入可使數值重新暖機，
+但不能因此解除 seed 缺口或價格基準限制。US 仍保留 market profile 的 corporate-action／facts gate。
+Snapshot／series／detail 使用同一 catalog；新方法在 evidence caller 為 opt-in，舊 implicit 集合不擴張。
+Chart service 的全方法計算可回傳新序列；Frontend 只呈現匹配參數的 Backend 值，缺值不重算、跨缺口不連線。
+Squeeze evidence 尚未接專用圖表／scanner；此項 source 能力不能代表正式產品路徑已驗收。
+
 <!-- phase4-current-start -->
 ## 原JobService的history容量與公平性
 
@@ -8,6 +23,24 @@ Fresh admission與paused continuation共用既有JobService的單一history Futu
 <!-- phase4-current-end -->
 
 ## 責任與參數
+
+按需讀取使用 `TechnicalReadScope` 與原 indicator method catalog。日線 ATR／ADX／DI 共用
+`atr_dmi_adx` method，OBV 為 `obv`；明示 `intervals=["1d"]` 不讀週／月，不建 Price Map／
+benchmark。未指定週期的舊 indicators caller 仍回日／週／月；advanced-only caller 只讀真正
+依賴的日線及 methods。`technical.structure` 的既有 daily-derived shadow 保留必要日線依賴，
+report 只建所選週期，不改策略或評分。不同能力的 scope 不互相偷偷擴張。
+
+`TaiwanTechnicalService.calculate` 在原 `taiwan_bar_read_scope` 內重用完全匹配的 detached 結果；
+revision、參數、methods、basis、eligibility 都參與 identity，response limit 在重用後切片。
+固定計算範圍仍使用原 seed，暖機不當成遞迴起點。Snapshot／series／detail 共用原數值 owner，
+series 頁面及 detail 葉節點序列可由 MCP `technical.indicators` 讀取；每頁保留全範圍 revision。
+跨 request 沒有免重算保證；原 owner 重新驗證選定資料，版本變更明確 conflict。
+
+Workspace 可明示 `projection=technical` 取得 `omi.tw_stock_research.technical.v2`，跳過完整 report
+計算；原 full／workspace v1 route 保留。Widget 的日／週／月先讀此數值投影，完整研究由明確
+按鈕讀取；today 沿原觀測／daily background 路徑。Backend 的零值、負 OBV、null、partial 與
+公司行動限制原樣保留，Frontend 不重新計算或提升資格。HTTP／MCP 的 typed scopes 與 snapshot
+由 Backend 生成；來源測試及 benchmark 不是 loaded Runtime／Host acceptance。
 
 技術序列由 TaiwanTechnicalService 計算。設定以 TechnicalAnalysisParameters 的內容雜湊 revision 識別；一次 Price Map 計算把同一參數物件傳給 Report 與 Evidence。Frontend 設定儲存事件只使畫面重新讀取；參數與計算語意仍由 Backend 擁有。舊設定的指標、報告或 Price Map 不會在新設定下繼續顯示。
 
@@ -73,6 +106,18 @@ Calendar dependency 同樣由原 owner 投影 TW verified years、holidays 與�
 metadata；內建假日、臨時休市、方法／算法與 input-quality 版本依賴保持有效。切換 projection 後既有
 Snapshot 需由原 bounded Producer 重建一次，後續相同證據刷新不反覆使全市場 stale。
 
+歷史台股 Calendar 由原 `exchange_calendar_refresh.initialize_taiwan_calendar_history` 明示初始化，
+逐完成年度取得官方年度表及完整年度新聞清單，再交原 `write_exchange_calendar_refresh` 保存。
+2019／2020 的官方圖檔／舊 Word 附件由原 TWSE adapter 依已核對原始檔 hash 解碼；RWD 年度表
+核對 request year、response year、title、schema、列數、交易日與交割不交易日。錯年、空表、
+未辨識的全市場休市公告不取得完整資格。逐年 receipt 與內容 revision 證明初始化完成，成功年
+重跑不重抓；取得鎖避免多股併發初始化重抓同一共用日曆。臨時休市保存在同一 cache 的獨立
+`emergency_holidays`，年度刷新不刪除，並重投影至既有 `holidays` 供已載入的 schema-v1
+reader 透過 mtime 熱讀；其語意變化使舊 Price Map snapshot 失效。
+目前這個初始化入口僅支援 2019 起已完成年度；2012–2018 尚需週六補班交易的 special-open
+證據及原 Calendar owner 相容性，不因加上假日年度就宣稱週／月完整。這是 Source 能力，
+正式資料初始化、runtime 採用與各 scope 的進階研究資格仍須分別驗證。
+
 `jobs.tw_technical_input_readiness` 是共用 write-side owner，按 canonical blocker 分派
 既有 bounded daily backfill、instrument/corporate-event refresh 或 alternate official price
 resolution，最後 canonical/technical reread。尚無 qualified alternate official price acquisition
@@ -88,7 +133,7 @@ Worker success只表示該步正常結束；domain partial、可續作／冷卻�
 原 Price Map Producer 在同一趟 header 走訪與 partial publish commit 後，以每輪最多兩次、
 三秒 admission 預算接納單股歷史修補；不另設全市場缺值掃描。Older blocker 日期未出現在
 近期 day-state projection 時，共用 readiness 以明確日期範圍向原 Bar owner 重讀 eligibility；
-blocker 本身不能證明 market open 或 tradable。歷史 UNKNOWN 先詢問原 instrument-event owner，
+blocker 本身不能證明 market open 或 tradable。歷史 UNKNOWN 在來源具備能力時先詢問原 instrument-event owner，
 再允許真實官方成交資料交由 Canonical 判定，不能以空回應推導無停牌或製造價格。
 
 全市場排程每分鐘使用最多 50 次本機 snapshot build、45 秒時間預算；單一 scheduler instance、
@@ -105,13 +150,16 @@ JobService 最多容許一個 queued／running 歷史修補 Future，其他仍�
 並具有 Raw lineage 的來源不重抓。取得日期僅用於排程去重，不改寫公司資料的 report date，
 也不從缺列推定下市、停牌或刪除既有持股／研究資料。
 
-單股 JobRun 固定缺口身份與 basis，沿原 JobService 每次執行一個單月官方操作（HTTP timeout
-八秒），只由下一次原 Producer 走訪續接；完成 callback 不連鎖補月。MA60 最近窗口優先，
-同一 Job 可續補至最近九十根所需歷史；已 ready header 只續接既有待辦，不建立新修補。
+單股 JobRun 固定缺口身份與 basis，Producer／Mid-Swing 一次預留完整有限月份批次，HTTP timeout 仍至多八秒，細節見 MidSwingResearch。Worker 在同一 JobRun 內完成所需月份；有剩餘工作才等原 Producer 續接，完成 callback 不另建工作。
+`TW_TECHNICAL_SEED_GAP` 屬可修補缺口，已觀測計算 seed 中的缺日不裁成最近九十個 sessions；只使用 canonical day-state 明示日期，上限 5000 日並保留上市邊界。已 ready header 只續接既有待辦，不建立新修補。
 月份／操作 attempt 在外部 IO 前提交，無資料變化保留 partial，每操作最多三次、失敗冷卻六小時；
 Owner PermissionError 停止後續操作。JobRun 只存精簡品質、缺日、revision、官方 receipt ID
 與進度，完整 Raw／Canonical 留在原 owner。有效 revision 變動後由原 Snapshot claim/publish
 自然重建，同版 ready／empty／partial 不重算；GET／HTTP／MCP 不入列或補資料。
+
+Instrument-event acquisition 由原 corporate-event owner 在有界鎖等待內共用已保存的官方公告 receipt，30 分鐘重用期限僅控制重新取得頻率，不代表完整歷史 coverage。
+重解析驗證 hash、來源 URL 與取得時間，保留原 lineage／knowledge cutoff；空頁維持 unresolved，不新增負面 coverage，不延長 freshness 或清除後來的 provider failure。來源明確不支援的操作不占排程步驟，canonical unknown 與其他 blocker 不變。
+Readiness 在一次本機計算內固定 cutoff 並使用既有 Bar／calendar scope；只有完整所需交易日 day states 已包含於已讀 Canonical 時才省略額外歷史讀取。已有 active Daily／Mid-Swing Job 時回傳 pending 收據，完成後仍須重讀當前 canonical 資格。
 
 派報 preparation 只固定本次八檔 selection → common readiness → receipt，同時 reread chart coverage 與 technical
 `input_quality.decision_usable`。Coverage complete 且 technical partial 仍列 unresolved，
@@ -230,8 +278,49 @@ Price Map producer 與 Scanner 的 `expected_basis_date` 共用 Taiwan daily res
 
 週／月 component continuity 只使用已知年度日曆。若某年既無 verified cache 也無內建年度表，component missing count 保留 null；近期視窗以 coverage unknown 阻擋，不把平日 fallback 當成已確認的歷史交易日缺口。
 
+`tw.technical.input_quality.v6` 將確定缺價與日曆未知分開，並保留官方上市前的 component 邊界。Day-state 的相容欄位
+`expected_session` 保留；Bar 的 `expected_sessions` 只收 `market_open is True` 且預期交易的日期。
+History 的 `confirmed_missing_session_count` 與 `calendar_unknown_day_count` 分別回報，未知不會因為
+confirmed missing 為 0 而變成完整。既有日線 repair 不因 calendar-only partial 派發價格 backfill。
+
+Technical 增加 `tw.technical.availability.v1`，明示 numeric status、requested／effective basis、
+display／calculation／decision／corporate-action 範圍及個別方法資格。Method input scope 指的是
+`latest_completed` 結果；展示中較早的點仍使用完整原種子計算。有限窗口與遞迴／累積依賴由原 method
+catalog 宣告，後者保留全種子缺口／日曆限制。相同 OHLCV、排序與參數的數值不變，不縮短 1,800-bar 預設。
+Availability 不授予交易資格；Price Map／Scanner／Mid-Swing 原本的策略門檻繼續成立。
+
+只有量的方法不要求價格調整因子；它的明示選取可有可用研究數值，同時保留 corporate-action partial。
+價格相關方法仍在 analysis basis unresolved 時受限，不混合部分調整的價格。原 raw API 語意與
+analysis 預設不變。HTTP、MCP、report 與 Web 從同一份 availability／input_quality 呈現數值及限制。
+Quality version 已進入 Technical／Price Map 依賴 revision，舊分頁 pin 必須 conflict，既有持久快照
+沿原 bounded producer 自然失效；不在 read path 修補或重新入列。
+
+上述是 source 契約；正式歷史日曆、公司行動取得及 runtime／產品驗收另記於
+`docs/exec-plans/active/technical-evidence-quality-20261111/`，不代表歷史覆蓋已補齊。
+
 2025/1/23–1/24 依 [TWSE 春節公告](https://eshop.twse.com.tw/zh/news/detail/8a82e9e69471d3e8019495d573f70017) 屬只交割、不交易日，已列入內建日曆。Snapshot 依賴 digest 同時納入內建年度日曆、臨時休市與 verified cache，避免日曆修正後沿用舊品質判定。
 
 `ENABLE_TAIWAN_PRICE_MAP_SNAPSHOT_SCHEDULER` 預設 false。正式採用順序為備份與 migration、同批更新 Backend / Frontend / MCP、啟用 bounded producer，再驗收實際 coverage 與延遲。每輪成功不等於全市場完成；吞吐、盤前及盤中行為必須在正式資料與交易時段確認。切換前可保留原本日線 read path，但不宣稱 Scanner 已有正式 snapshot。
 
 Source / fixture tests、Runtime adoption、Live/provider 與 Product acceptance 是分開的 gate。當次證據與尚未通過項目記錄於 active exec plan，不由本文件宣告正式市場可用。
+
+CMF／CCI source 方法接入同一 numerical series primitives、TW method catalog／read scope，
+以及既有 US daily profile。TW aggregate algorithm 為 `tw.technical.indicators.v5`，shared engine
+為 `omi.research.technical.shared.v2`；逐方法 revision 由 executable catalog 擁有。
+兩者使用完整 N 根 rolling window，預設 20，不改其他方法的遞迴 seed。CMF 使用同基準 HLC
+與原成交股數加權，不代表可觀測的資金淨流入；缺量、非法 HLC 或總量為零回 null，H=L
+的合法 bar 乘數為零。CCI 使用 typical price、SMA 與平均絕對偏差，常價完整窗口為零。
+Centered／scaled 算法避免常價浮點誤差造成假訊號，不以 epsilon 吞掉小變動。
+調整基準由原 Bar owner 提供；未解公司行動保持原限制，partial volume 不產生可用 CMF。
+US index 的 volume 不適用時 CMF 為 not_applicable，CCI 獨立判定；US `method_quality`
+保留到 public summary。TW 的 schema、可用性選單及兩條圖表投影依 Backend 的參數和值，
+不在正式研究頁以 frontend formula 補缺值。新增設定欄位由原 settings owner 管理，舊 client
+省略它們時保留既有設定；本批不修改策略門檻或排程。
+
+歷史週六補行交易由同一 Calendar owner 的官方 `special_opens` 與年度來源收據表達；一般行政補班不能成為交易證據。舊 writer 保留的年度收據仍保存有效事實及來源，metadata age 不撤銷年度 coverage。支援新日期語意的 reader 尚未載入前，不把較早年度直接加入正式 verified cache。
+
+週／月首期的 component expectation 只可依具有完整官方 lineage、且 fetched_at 不晚於 receipt cutoff 的 company-profile 上市日排除上市前日期；來源不完整、未來 receipt 或上市後缺價繼續阻擋。原 profile parse owner 與 StockMaster 更新在同一交易內，沿既有 StockMaster technical-revision trigger 失效；品質版本亦進入原 Price Map external revision。不改指標公式、full seed 或暖機，不新增上市前行情、休市或 no-trade 日期。
+
+Canonical structure_v2 使用其自身完成日線 lineage 與輸入資格投影 freshness。Legacy technical_reports 的讀節點失敗繼續保留在 diagnostics，不能單獨覆蓋成功的 v2 observation；真正 technical_evidence 失敗仍阻擋。相同正規化 scope 的 indicators／structure 共用一次原 evidence owner 計算；不同 scope、revision 或錯誤維持各自結果，既有節點 deadline 不延長。
+
+明示 missing-only range API 沿既有 Raw／Canonical writer 與月份 checkpoint，單次取得上限為 64 個月；已完成月份不重抓，完整官方空價仍保留 blocker。原 HTTP Job 的每月 cooperative yield／restart continuation 保留，不需要人工重送每個月份。

@@ -1,7 +1,7 @@
 import json
 import time
 from calendar import monthrange
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time as day_time, timedelta, timezone
 
 from sqlalchemy.orm import Session
 
@@ -37,6 +37,7 @@ from app.utils.hash import sha256_text
 
 TWSE_STOCK_DAY_URL = "https://www.twse.com.tw/exchangeReport/STOCK_DAY"
 TPEX_TRADING_STOCK_URL = "https://www.tpex.org.tw/www/zh-tw/afterTrading/tradingStock"
+MAX_MISSING_ONLY_FETCH_MONTHS = 64
 
 
 def _official_daily_backfill_window(
@@ -385,6 +386,142 @@ def _save_market_rows(
     return len(rows)
 
 
+def _validate_repair_dates(repair_dates, *, start_date, end_date, skip_existing_months, missing_only=False):
+    """Retain legacy single-month scope; range mode accepts bounded exact groups."""
+    if missing_only:
+        if ((end_date - start_date).days > 5000 or (repair_dates is not None and (
+                not isinstance(repair_dates, tuple) or not 1 <= len(repair_dates) <= 5000
+                or any(type(day) is not date or not start_date <= day <= end_date for day in repair_dates)
+                or len(set(repair_dates)) != len(repair_dates)))):
+            raise ValueError("missing_only requires a bounded date range and unique in-range repair_dates")
+        return
+    if repair_dates is None:
+        return
+    if (not isinstance(repair_dates, tuple) or not 1 <= len(repair_dates) <= 31
+            or any(type(day) is not date for day in repair_dates)
+            or len(set(repair_dates)) != len(repair_dates)
+            or len({(day.year, day.month) for day in repair_dates}) != 1
+            or min(repair_dates) != start_date or max(repair_dates) != end_date
+            or skip_existing_months):
+        raise ValueError("repair_dates requires an exact single-month gap scope")
+
+
+def _historical_listing_boundary(db, *, instrument, cutoff):
+    """Use the original profile owner with the canonical receipt visibility."""
+    from app.market.tw_company_profile import read_taiwan_company_profile
+    profile = read_taiwan_company_profile(db, instrument.symbol)
+    fetched = profile.fetched_at if profile else None
+    if fetched is not None and fetched.tzinfo is None:
+        fetched = fetched.replace(tzinfo=timezone.utc)
+    if (profile is None or not profile.lineage_complete or not profile.listed_date
+            or profile.market != instrument.venue or fetched is None or fetched > cutoff):
+        return None
+    return {"listed_date": profile.listed_date.isoformat(), "raw_result_id": profile.raw_result_id,
+            "fetched_at": fetched.isoformat(), "source_name": profile.source_name}
+
+
+def _missing_price_plan(db, stock_id, start, end, repair_dates=None):
+    """Plan from the existing canonical day-state owner, never from row counts."""
+    from app.market.tw_bar_service import TaiwanBarService
+    from app.market.tw_instrument import resolve_taiwan_instrument
+    from app.market.trading_calendar import TAIWAN_TZ
+
+    cutoff = datetime.now(timezone.utc)
+    instrument = resolve_taiwan_instrument(db, stock_id)
+    listing = _historical_listing_boundary(db, instrument=instrument, cutoff=cutoff)
+    lower = max(start, date.fromisoformat(listing["listed_date"])) if listing else start
+    requested = sorted(day for day in (repair_dates if repair_dates is not None else
+        (start + timedelta(days=i) for i in range((end - start).days + 1))) if start <= day <= end)
+    blocked = [{"trade_date": day.isoformat(), "reasons": ["REPAIR_BEFORE_VERIFIED_LISTING"]}
+               for day in requested if day < lower]
+    dates, qualified = [], 0
+    if lower <= end:
+        series = TaiwanBarService(db).read_bars(instrument_id=stock_id, interval="1d",
+            from_time=datetime.combine(lower, day_time.min, TAIWAN_TZ),
+            to_time=datetime.combine(end, day_time.max, TAIWAN_TZ),
+            requested_at=cutoff, include_partial=False, limit=min(5000, (end - lower).days + 1))
+        requested_set = set(requested)
+        for item in series.day_states:
+            if item.trade_date not in requested_set:
+                continue
+            if (item.confirmed_expected_session and item.state.value == "MISSING_EVIDENCE"
+                    and "OFFICIAL_DAILY_EVIDENCE_REQUIRED" in item.blockers):
+                dates.append(item.trade_date)
+            elif item.blockers:
+                blocked.append({"trade_date": item.trade_date.isoformat(), "reasons": list(item.blockers)})
+            elif item.state.value == "TRADED_WITH_PRICE":
+                qualified += 1
+    return {"dates": sorted(dates), "requested_dates": [day.isoformat() for day in requested],
+            "blocked": blocked, "qualified_count": qualified,
+            "listing_boundary": listing}
+
+
+def _range_identity(repair_dates, missing_only):
+    dates = [day.isoformat() for day in sorted(repair_dates)] if repair_dates is not None else None
+    return ([{"missing_only": True, "repair_dates": dates}] if missing_only else
+            [dates] if dates is not None else [])
+
+
+def _missing_month_receipt(plan, *, month, url):
+    return {"month": month, "url": url, "fetch_log_id": None, "raw_result_id": None,
+        "http_status_code": None, "status": "blocked" if plan["blocked"] else "skipped_existing",
+        "parsed_count": 0, "inserted_count": 0, "skipped_count": 0,
+        "requested_dates": plan["requested_dates"], "repair_dates": [], "actual_missing_dates": [], "remaining_dates": [],
+        "preserved_count": plan["qualified_count"], "out_of_scope_count": 0,
+        "blocked": plan["blocked"], "listing_boundary": plan["listing_boundary"],
+        "canonical_qualified": not plan["blocked"], "next_action": "REVIEW_CANONICAL_BLOCKERS"
+            if plan["blocked"] else "COMPLETE"}
+
+
+def _range_result(state, pending_plan):
+    pending = state.items[state.completed:]
+    remaining = sorted({day for row in state.results for day in row.get("remaining_dates", [])}
+                       | {day.isoformat() for day in pending_plan["dates"]})
+    blocked = [item for row in state.results for item in row.get("blocked", [])] + pending_plan["blocked"]
+    return {"missing_only": True, "remaining_months": [value[:7] for value in pending],
+        "remaining_dates": remaining, "blocked": blocked, "resume_state": state.state,
+        "next_action": "CONTINUE_SAME_JOB" if pending else "REVIEW_CANONICAL_BLOCKERS"
+            if remaining or blocked else "WAIT_ORIGINAL_PRICE_MAP_PRODUCER"}
+
+
+def _pending_range_plan(db, state, stock_id, start, end, repair_dates):
+    """Report exact pending dates, including a bounded dispatch's unvisited months."""
+    pending = {value[:7] for value in state.items[state.completed:]}
+    if not pending:
+        return {"dates": [], "blocked": []}
+    plan = _missing_price_plan(db, stock_id, start, end, repair_dates)
+    db.rollback()
+    return {"dates": [day for day in plan["dates"] if day.isoformat()[:7] in pending],
+            "blocked": [item for item in plan["blocked"] if item["trade_date"][:7] in pending]}
+
+
+def _repair_rows_to_write(db, rows, repair_dates):
+    if repair_dates is None:
+        return rows, {}
+    from app.market.daily_price_repository import TaiwanOfficialDailyBarRepository
+    from app.market.tw_instrument import resolve_taiwan_instrument
+
+    scoped = [row for row in rows if row["trade_date"] in repair_dates]
+    preserved_dates = set()
+    if scoped:
+        instrument = resolve_taiwan_instrument(db, scoped[0]["stock_id"])
+        reader = TaiwanOfficialDailyBarRepository(db)
+        existing = db.query(MarketDailyPrice).filter(
+            MarketDailyPrice.stock_id == scoped[0]["stock_id"],
+            MarketDailyPrice.source_id == scoped[0]["source_id"],
+            MarketDailyPrice.trade_date.in_(repair_dates),
+        ).all()
+        # Raw has already been flushed in the original write transaction. A
+        # queued/replayed gap may now be filled: preserve qualified row identity,
+        # lineage and technical generation using the canonical reader's gate.
+        preserved_dates = {row.trade_date for row in existing
+                           if reader.has_qualified_final_row(row=row, instrument=instrument)}
+    selected = [row for row in scoped if row["trade_date"] not in preserved_dates]
+    return selected, {"repair_dates": [day.isoformat() for day in sorted(repair_dates)],
+        "out_of_scope_count": len(rows) - len(scoped),
+        "preserved_count": len(scoped) - len(selected)}
+
+
 def backfill_twse_stock_day(
     db: Session,
     stock_id: str,
@@ -394,11 +531,18 @@ def backfill_twse_stock_day(
     sleep_seconds: float = 0.8,
     skip_existing_months: bool = False,
     *, checkpoint=None, resume_state: dict | None = None, timeout_seconds: float = 30,
+    repair_dates: tuple[date, ...] | None = None,
+    missing_only: bool = False, max_fetch_months: int = MAX_MISSING_ONLY_FETCH_MONTHS,
+    before_month=None, after_month=None,
 ) -> dict:
     if end_date < start_date:
         raise ValueError("end_date must be greater than or equal to start_date.")
+    _validate_repair_dates(repair_dates, start_date=start_date, end_date=end_date,
+                          skip_existing_months=skip_existing_months, missing_only=missing_only)
+    if missing_only and (type(max_fetch_months) is not int or not 1 <= max_fetch_months <= MAX_MISSING_ONLY_FETCH_MONTHS):
+        raise ValueError("missing_only monthly fetch budget exceeds supported bounds")
 
-    if checkpoint is not None and (db.new or db.dirty or db.deleted):
+    if (checkpoint is not None or missing_only) and (db.new or db.dirty or db.deleted):
         raise RuntimeError("JOB_CHECKPOINT_UNEXPECTED_WRITES")
     requested_end_date = end_date
     effective_end_date, release_limited = _official_daily_backfill_window(
@@ -421,16 +565,26 @@ def backfill_twse_stock_day(
         fallback_source_name=TWSE_DAILY_TRADING_SOURCE_NAME,
     )
     stock_name = _get_stock_name(db, stock_id)
+    if missing_only:
+        from app.market.tw_instrument import resolve_taiwan_instrument
+        if (resolve_taiwan_instrument(db, stock_id).venue != "TWSE"
+                or source.source_name != TWSE_DAILY_TRADING_SOURCE_NAME):
+            raise ValueError("missing_only requires the instrument's original official owner")
 
     month_starts = _month_starts(start_date, end_date)
+    if missing_only and repair_dates is not None:
+        priority = list(dict.fromkeys(day.replace(day=1) for day in repair_dates))
+        month_starts.sort(key=lambda month: priority.index(month) if month in priority else len(priority))
 
     state = BackfillProgress(
-        owner='twse_price_month', identity=[stock_id, source.id, start_date.isoformat(), requested_end_date.isoformat(), end_date.isoformat()],
+        owner='twse_price_month', identity=[stock_id, source.id, start_date.isoformat(), requested_end_date.isoformat(), end_date.isoformat()]
+            + _range_identity(repair_dates, missing_only),
         items=[value.isoformat() for value in month_starts],
         counters=('total_parsed_count', 'total_inserted_count', 'total_skipped_count', 'skipped_existing_month_count', 'fetched_month_count'),
         checkpoint=checkpoint, resume_state=resume_state,
     )
     month_results = state.results
+    fetched_this_dispatch = 0
 
     headers = {
         "User-Agent": "OpenMarketIntelligence/1.1 (+local development)",
@@ -449,7 +603,30 @@ def backfill_twse_stock_day(
         effective_start = max(start_date, month_start)
         effective_end = min(end_date, month_end)
 
-        if skip_existing_months:
+        month_repair_dates = repair_dates
+        month_timeout_seconds = timeout_seconds
+        if missing_only:
+            plan = _missing_price_plan(db, stock_id, effective_start, effective_end, repair_dates)
+            month_repair_dates = tuple(plan["dates"])
+            db.rollback()  # End canonical read before admission or provider IO.
+            if not month_repair_dates:
+                row = _missing_month_receipt(plan, month=month_label, url=url)
+                month_results.append(row)
+                if row["status"] == "skipped_existing":
+                    state.totals['skipped_existing_month_count'] += 1
+                state.advance()
+                continue
+            if fetched_this_dispatch >= max_fetch_months:
+                break
+            if before_month is not None:
+                admission = before_month(month_label, month_repair_dates)
+                if not admission:
+                    break
+                if type(admission) in (int, float):
+                    month_timeout_seconds = min(timeout_seconds, admission)
+            fetched_this_dispatch += 1
+
+        if skip_existing_months and not missing_only:
             existing_count, latest_existing_date = _existing_market_row_stats(
                 db=db,
                 stock_id=stock_id,
@@ -504,7 +681,7 @@ def backfill_twse_stock_day(
         totals_before = state.totals.copy()
 
         try:
-            response = http_get(url, headers=headers, timeout=timeout_seconds)
+            response = http_get(url, headers=headers, timeout=month_timeout_seconds)
             raw_text = response.text
             content_hash = sha256_text(raw_text)
             content_type = response.headers.get("content-type")
@@ -564,6 +741,7 @@ def backfill_twse_stock_day(
             parsed_count = 0
             skipped_count = 0
             inserted_count = 0
+            repair_counts = {}
 
             if response.ok and quality_status in {"valid", "warning"}:
                 parsed_rows, skipped_count = parse_twse_stock_day_raw(
@@ -577,7 +755,8 @@ def backfill_twse_stock_day(
                 )
 
                 parsed_count = len(parsed_rows)
-                inserted_count = _save_market_rows(db, parsed_rows)
+                write_rows, repair_counts = _repair_rows_to_write(db, parsed_rows, month_repair_dates)
+                inserted_count = _save_market_rows(db, write_rows)
 
                 state.totals['total_parsed_count'] += parsed_count
                 state.totals['total_inserted_count'] += inserted_count
@@ -625,6 +804,7 @@ def backfill_twse_stock_day(
                     "parsed_count": parsed_count,
                     "inserted_count": inserted_count,
                     "skipped_count": skipped_count,
+                    **repair_counts,
                     "status": effective_status,
                     "error_message": fetch_error,
                 }
@@ -662,6 +842,7 @@ def backfill_twse_stock_day(
                     "http_status_code": None,
                     "data_quality_status": "error",
                     "data_quality_message": str(exc),
+                    "error_type": type(exc).__name__,
                     "row_count": None,
                     "parsed_count": 0,
                     "inserted_count": 0,
@@ -671,12 +852,27 @@ def backfill_twse_stock_day(
                 }
             )
 
+        if missing_only:
+            month_results[-1]["requested_dates"] = plan["requested_dates"]
+            if after_month is not None:
+                after_month(month_results[-1])
+            post = _missing_price_plan(db, stock_id, effective_start, effective_end, repair_dates)
+            row = month_results[-1]
+            row.update(actual_missing_dates=[day.isoformat() for day in month_repair_dates],
+                remaining_dates=[day.isoformat() for day in post["dates"]],
+                blocked=post["blocked"], listing_boundary=post["listing_boundary"],
+                canonical_qualified=not post["dates"] and not post["blocked"],
+                next_action="REVIEW_CANONICAL_BLOCKERS" if post["dates"] or post["blocked"] else "COMPLETE")
+            db.rollback()
         state.advance()
 
         if index < len(state.items) - 1 and sleep_seconds > 0:
             time.sleep(sleep_seconds)
 
     overall_status = "success"
+    if missing_only and (state.completed < len(state.items)
+            or any(not row.get("canonical_qualified") for row in month_results)):
+        overall_status = "partial"
 
     if any(item["status"] == "error" for item in month_results):
         overall_status = "partial_success" if state.totals['total_inserted_count'] > 0 else "error"
@@ -698,6 +894,8 @@ def backfill_twse_stock_day(
         "status": overall_status,
         "message": "TWSE stock day backfill completed.",
         "months": month_results,
+        **(_range_result(state, _pending_range_plan(db, state, stock_id, start_date, end_date, repair_dates))
+           if missing_only else {}),
     }
 
 
@@ -710,11 +908,18 @@ def backfill_tpex_trading_stock(
     sleep_seconds: float = 0.8,
     skip_existing_months: bool = False,
     *, checkpoint=None, resume_state: dict | None = None, timeout_seconds: float = 30,
+    repair_dates: tuple[date, ...] | None = None,
+    missing_only: bool = False, max_fetch_months: int = MAX_MISSING_ONLY_FETCH_MONTHS,
+    before_month=None, after_month=None,
 ) -> dict:
     if end_date < start_date:
         raise ValueError("end_date must be greater than or equal to start_date.")
+    _validate_repair_dates(repair_dates, start_date=start_date, end_date=end_date,
+                          skip_existing_months=skip_existing_months, missing_only=missing_only)
+    if missing_only and (type(max_fetch_months) is not int or not 1 <= max_fetch_months <= MAX_MISSING_ONLY_FETCH_MONTHS):
+        raise ValueError("missing_only monthly fetch budget exceeds supported bounds")
 
-    if checkpoint is not None and (db.new or db.dirty or db.deleted):
+    if (checkpoint is not None or missing_only) and (db.new or db.dirty or db.deleted):
         raise RuntimeError("JOB_CHECKPOINT_UNEXPECTED_WRITES")
     requested_end_date = end_date
     effective_end_date, release_limited = _official_daily_backfill_window(
@@ -737,15 +942,25 @@ def backfill_tpex_trading_stock(
         fallback_source_name=TPEX_DAILY_QUOTES_SOURCE_NAME,
     )
     stock_name = _get_stock_name(db, stock_id)
+    if missing_only:
+        from app.market.tw_instrument import resolve_taiwan_instrument
+        if (resolve_taiwan_instrument(db, stock_id).venue != "TPEX"
+                or source.source_name != TPEX_DAILY_QUOTES_SOURCE_NAME):
+            raise ValueError("missing_only requires the instrument's original official owner")
     month_starts = _month_starts(start_date, end_date)
+    if missing_only and repair_dates is not None:
+        priority = list(dict.fromkeys(day.replace(day=1) for day in repair_dates))
+        month_starts.sort(key=lambda month: priority.index(month) if month in priority else len(priority))
 
     state = BackfillProgress(
-        owner='tpex_price_month', identity=[stock_id, source.id, start_date.isoformat(), requested_end_date.isoformat(), end_date.isoformat()],
+        owner='tpex_price_month', identity=[stock_id, source.id, start_date.isoformat(), requested_end_date.isoformat(), end_date.isoformat()]
+            + _range_identity(repair_dates, missing_only),
         items=[value.isoformat() for value in month_starts],
         counters=('total_parsed_count', 'total_inserted_count', 'total_skipped_count', 'skipped_existing_month_count', 'fetched_month_count'),
         checkpoint=checkpoint, resume_state=resume_state,
     )
     month_results = state.results
+    fetched_this_dispatch = 0
 
     headers = {
         "User-Agent": "OpenMarketIntelligence/1.1 (+local development)",
@@ -763,7 +978,30 @@ def backfill_tpex_trading_stock(
         effective_start = max(start_date, month_start)
         effective_end = min(end_date, month_end)
 
-        if skip_existing_months:
+        month_repair_dates = repair_dates
+        month_timeout_seconds = timeout_seconds
+        if missing_only:
+            plan = _missing_price_plan(db, stock_id, effective_start, effective_end, repair_dates)
+            month_repair_dates = tuple(plan["dates"])
+            db.rollback()  # End canonical read before admission or provider IO.
+            if not month_repair_dates:
+                row = _missing_month_receipt(plan, month=month_label, url=url)
+                month_results.append(row)
+                if row["status"] == "skipped_existing":
+                    state.totals['skipped_existing_month_count'] += 1
+                state.advance()
+                continue
+            if fetched_this_dispatch >= max_fetch_months:
+                break
+            if before_month is not None:
+                admission = before_month(month_label, month_repair_dates)
+                if not admission:
+                    break
+                if type(admission) in (int, float):
+                    month_timeout_seconds = min(timeout_seconds, admission)
+            fetched_this_dispatch += 1
+
+        if skip_existing_months and not missing_only:
             existing_count, latest_existing_date = _existing_market_row_stats(
                 db=db,
                 stock_id=stock_id,
@@ -828,7 +1066,7 @@ def backfill_tpex_trading_stock(
                     "response": "json",
                 },
                 headers=headers,
-                timeout=timeout_seconds,
+                timeout=month_timeout_seconds,
             )
             raw_text = response.text
             content_hash = sha256_text(raw_text)
@@ -903,6 +1141,7 @@ def backfill_tpex_trading_stock(
             parsed_count = 0
             skipped_count = 0
             inserted_count = 0
+            repair_counts = {}
 
             if response.ok and quality_status in {"valid", "warning"}:
                 parsed_rows, skipped_count = _parse_tpex_trading_stock_raw(
@@ -916,7 +1155,8 @@ def backfill_tpex_trading_stock(
                 )
 
                 parsed_count = len(parsed_rows)
-                inserted_count = _save_market_rows(db, parsed_rows)
+                write_rows, repair_counts = _repair_rows_to_write(db, parsed_rows, month_repair_dates)
+                inserted_count = _save_market_rows(db, write_rows)
 
                 state.totals['total_parsed_count'] += parsed_count
                 state.totals['total_inserted_count'] += inserted_count
@@ -963,6 +1203,7 @@ def backfill_tpex_trading_stock(
                     "parsed_count": parsed_count,
                     "inserted_count": inserted_count,
                     "skipped_count": skipped_count,
+                    **repair_counts,
                     "status": effective_status,
                     "error_message": fetch_error,
                 }
@@ -999,6 +1240,7 @@ def backfill_tpex_trading_stock(
                     "http_status_code": None,
                     "data_quality_status": "error",
                     "data_quality_message": str(exc),
+                    "error_type": type(exc).__name__,
                     "row_count": None,
                     "parsed_count": 0,
                     "inserted_count": 0,
@@ -1008,12 +1250,27 @@ def backfill_tpex_trading_stock(
                 }
             )
 
+        if missing_only:
+            month_results[-1]["requested_dates"] = plan["requested_dates"]
+            if after_month is not None:
+                after_month(month_results[-1])
+            post = _missing_price_plan(db, stock_id, effective_start, effective_end, repair_dates)
+            row = month_results[-1]
+            row.update(actual_missing_dates=[day.isoformat() for day in month_repair_dates],
+                remaining_dates=[day.isoformat() for day in post["dates"]],
+                blocked=post["blocked"], listing_boundary=post["listing_boundary"],
+                canonical_qualified=not post["dates"] and not post["blocked"],
+                next_action="REVIEW_CANONICAL_BLOCKERS" if post["dates"] or post["blocked"] else "COMPLETE")
+            db.rollback()
         state.advance()
 
         if index < len(state.items) - 1 and sleep_seconds > 0:
             time.sleep(sleep_seconds)
 
     overall_status = "success"
+    if missing_only and (state.completed < len(state.items)
+            or any(not row.get("canonical_qualified") for row in month_results)):
+        overall_status = "partial"
 
     if any(item["status"] == "error" for item in month_results):
         overall_status = "partial_success" if state.totals['total_inserted_count'] > 0 else "error"
@@ -1035,4 +1292,6 @@ def backfill_tpex_trading_stock(
         "status": overall_status,
         "message": "TPEx trading stock backfill completed.",
         "months": month_results,
+        **(_range_result(state, _pending_range_plan(db, state, stock_id, start_date, end_date, repair_dates))
+           if missing_only else {}),
     }

@@ -5,6 +5,7 @@ from typing import Any, Literal
 
 from pydantic import AwareDatetime, Field
 from app.research.market_policy import ResearchMarket
+from app.research.screening_contract import ScreeningSignal
 
 from app.research.trade_proposal import (
     FrozenInput, PaperBar, PaperCosts, PaperStrategy, ProposalEvidence, ProposalVersion, ResearchHorizon,
@@ -59,7 +60,7 @@ class ProposalDeleteRead(FrozenInput):
 
 
 class ProposalRead(FrozenInput):
-    workflow_origin: Literal["USER_NOMINATION", "AI_NOMINATION", "OMI_SCREEN"] | None = None
+    workflow_origin: Literal["USER_NOMINATION", "AI_NOMINATION", "PROGRAM_NOMINATION", "OMI_SCREEN"] | None = None
     currency: Literal["TWD", "USD"] = "TWD"
     promotion_supported: bool = True
     status: Literal["proposed", "scheduled"]
@@ -91,9 +92,10 @@ class ProposalSummaryRead(FrozenInput):
     market: ResearchMarket
     symbol: str
     stock_name: str | None
-    direction: Literal["long", "short"]
+    direction: Literal["long", "short", "neutral"]
+    screening: ScreeningSignal | None = None
     status: Literal["proposed", "scheduled"]
-    workflow_origin: Literal["USER_NOMINATION", "AI_NOMINATION", "OMI_SCREEN"] | None
+    workflow_origin: Literal["USER_NOMINATION", "AI_NOMINATION", "PROGRAM_NOMINATION", "OMI_SCREEN"] | None
     as_of_trade_date: str
     cutoff: AwareDatetime
     recorded_at: AwareDatetime

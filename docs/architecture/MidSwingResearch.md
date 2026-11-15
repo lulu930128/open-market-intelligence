@@ -1,5 +1,19 @@
 # Mid-Swing 研究契約
 
+## 2026-11-14：自動入口改採三類，舊策略預留
+
+Source 的自動觀察依 [三類篩選契約](MultiStrategyScreening.md) 產生左側反轉、異常爆量、區間整理出方向。舊 `mid_swing` 手動 API、凍結提案與監看仍保留；以下週線方向、週／月結構規則只適用舊策略。新三類沿用排程註冊名稱、checkpoint lane、bounded repair 與 `MidSwingWindow` 的持有時計，不代表沿用舊策略判斷。正式 runtime 尚未採用，實際載入行為須另驗證。
+
+## 2026-11-11：週期研究輸入與進度計數修正
+
+Price Map methodology 3.2.0 的週／月方向分數與結構，統一使用 technical_evidence.period_research_input_requirement：從既有 method catalog 推導必要暖機，加既有 5 根計算緩衝並保留 1000 根上限，只讀完成週期；價格調整 anchor 同一 completed reference 日。一般 technical report 的 180 週／120 月顯示範圍維持原契約。範圍內 analysis basis、連續性或暖機不足仍拒絕決策；方向分數缺失時整張週／月圖不得 ready。0 分與負分可用。沒有改動方向門檻、部位預算或提案規則。
+
+進度 outcome_count_semantics=last_research_result_with_current_qualification.v2：valid_completed／valid_no_setup 保留最後有效研究結果，另列 valid_completed_current、valid_no_setup_current 與 valid_completed_pending_recheck；後者含資料版本變更或目前資格尚未重驗（含每日次數已滿）。data_blocked／data_unknown 僅計已完成研究的結果；尚未研究的準備阻擋計 preparation_blocked，detail_not_attempted 與 detail_attempted_without_result 分列。各欄為不同觀測軸，不能全數相加。
+
+Job 摘要明示 repair_scope。repair_repaired 僅計當 checkpoint basis 日觀察到、domain receipt 已觀察且 scope=mid_swing 的 repaired 摘要；缺 scope、舊觀察或 Daily 的舊 repaired 改計 repair_repaired_unverified。這是 checkpoint 最近觀察，仍不等同即時 canonical 就緒。既有 checkpoint／Job／Journal 不由讀取路徑改寫；新計數由下一個合格自然 tick 保存。新 methodology 透過原 snapshot_matches 失效舊快照，由原 bounded producer 重建；凍結提案歷史不改寫。
+
+
+
 <!-- phase4-current-start -->
 ## Lifecycle復原與repair交接
 
@@ -62,115 +76,52 @@ POST /api/research/trade-proposals/discovery
 
 原 `coverage` 與 snapshot 只描述 daily prefilter／timing；`mid_swing_coverage` 另列 detailed scenarios 的 qualified、data_unknown、blocked 與原因。Top-N／sample-only 不代表全市場中線 coverage；零筆 detailed scenarios 不可宣稱中線 coverage complete。週線缺漏時 daily detail 可以通過，中線仍不可標示 decision usable。GET discovery 不保存提案。
 
-## 盤後自動排程與配置
+## 盤後自動與程式提名
 
-`start_scheduler` 只註冊 `taiwan_mid_swing_research` → `run_taiwan_mid_swing_research`。
-舊 `ENABLE_TAIWAN_SWING_RESEARCH_SCHEDULER` 預設 false 且不再控制註冊，即使舊環境設 true 也不啟動 Daily 自動提名。
-Daily 的 `run_taiwan_swing_research`、手動 nominations／discovery API 仍可明示使用。
-這項切換不改行情、quote、bar、EOD 或獨立 Price Map producer 排程。
+自動流程由使用者於 2026-11-13 確認為：流動性初篩 → 技術評分 → 盤後自動觀察 → Price Map 進出場分析 → 程式提名。
+本節取代舊自動流程的「完整交易結構才准進盤後自動」門檻。上方手動 Mid-Swing 的完整交易結構、風險股數與 paper 限制仍適用於詳細分析。
 
-| 設定 | Source 預設與範圍 |
-| --- | --- |
-| `ENABLE_TAIWAN_MID_SWING_RESEARCH_SCHEDULER` | true；false 停止自動中線提名 |
-| `TAIWAN_MID_SWING_RESEARCH_HORIZON_SESSIONS` | 20；可設 40 交易日 |
-| `TAIWAN_MID_SWING_RESEARCH_RISK_BUDGET_TWD` | 12000；正數、有限值，只是假設性紙上毛停損預算 |
-| `TAIWAN_MID_SWING_RESEARCH_LOT_SIZE` | 1000；可設 1 股 |
-| `TAIWAN_MID_SWING_RESEARCH_ATR_MULTIPLE` | 1；0.5–3 |
-| `TAIWAN_MID_SWING_RESEARCH_ENTRY_VALIDITY_SESSIONS` | 5；1–20 交易日 |
-| `TAIWAN_MID_SWING_RESEARCH_MAX_NOTIONAL_TWD` | 未設定；可設正數紙上名目金額上限 |
+- 第一關沿用 `observation_preparation_candidate` 的官方完成日線與成交金額判定，排除成交過少、未知流動性或全部方向被排除的股票。歷史缺口與未建立 Price Map 不當作流動性不合格。
+- 所有 history repair 接納（含既有 due job 優先機會）都在第一關之後。初篩排除的股票不補歷史、不跑評分、不產生 Price Map。
+- 第二關由 `research.observation_screening` 消費既有 Canonical Bar / TaiwanTechnicalService 完成日線與週線，提供日／週比重及均線、MACD、RSI、ADX、MFI 因子權重。未知、NaN、非有限值及不可用 technical quality 不計為零或合格。
+- 設定由原 AppSetting store 保存，GET／PUT `/api/settings/observation-screening` 讀寫；`ObservationSettings` 是參數與預設的 source owner。權重為零停用因子，至少啟用一項。分數為 −100～100，多／空依相反門檻判定；short 原價格限制保留。
+- 權重版本改變時，僅重新評估已通過初篩的股票；已凍結觀察保留當時版本與證據。全域指標週期仍由原 technical parameter owner 管理。
+- 達標立即保存 `research.observation.v1` 到原 append-only Journal，來源 `OMI_SCREEN`（盤後自動）。不需要 Price Map，不補造 entry／stop／targets／shares／風險金額／交易日期。原 Journal 的查詢、移動、刪除與證據完整性繼續適用。
+- 觀察不能 stage、promote、修訂成假交易或 paper evaluate；HTTP 與純計算 owner 均拒絕。AI 可讀取完整證據另作研究，不因此取得交易權限。
+- 詳細分析由 `tw.program_nomination` JobService 工作處理；使用原 JobService admission／pause／resume／drain 管理的 research 通道，一個 worker、最多兩個 in-flight，不等待 provider backfill 的 default 通道。執行通道由 task owner 決定，已持久化且尚未開始的 claim 亦依同一規則續作。排程將當批已保存觀察逐筆建立 durable 工作（單輪上限沿用既有 research batch），超過兩個 in-flight 時由 JobService 保存 paused claim，完成後自動續作，無每五分鐘只處理兩檔的額外限制；可於觀察詳情明示啟動。`automatic_analysis` 控制自動接納，不改變技術評分。
+- 每筆觀察只建立一個詳細分析 job；讀取與重複命令回傳既有收據。NO_SETUP、data blocked、error 都不是無限重試指令。Job 在開始前重驗觀察及當下技術條件，再以原 producer 建立 daily／weekly map，單股、最多兩張、45 秒、`allow_historical_repair=False`；不掃全市場或另抓歷史。
+- 詳細分析重用原 `stock_nomination` / `mid_swing` 的真實進場帶、結構停損、兩個目標及研究資格。完整且合格才新增 `PROGRAM_NOMINATION`（程式提名）；缺價位不硬湊。明確無 setup 為 `rejected`，資料不足為 `data_blocked`，原因與原觀察均保存。原觀察不因詳細分析而改寫或刪除。
+- 程式提名凍結 observation ID／evidence hash、技術重驗與既有 Price Map 證據，使用不同於舊自動提名的 deterministic identity。重播不重複建立提案。完整 Mid-Swing 提案仍是 research-only，不允許下單或 legacy promotion。
+- UI 來源順序為人工提名、AI 提名、程式提名、盤後自動。API／MCP 的 Journal read owner 接受程式提名；public create／move 不提供直接冒充程式判定的入口。
+- 使用者確認的保留政策：駁回觀察下一交易日開盤移除，程式提名完整保留兩個交易日、第三個開盤移除；手動移至 AI 提名後不自動到期。沿原 Journal 軟刪除與交易日曆，詳細規則見 `ResearchProposalLifecycle.md`。
 
-上述值經既有 `SwingRiskBudget`／`SwingDiscoveryRequest` 驗證，只計算研究／紙上股數；
-不是使用者真實承受風險、資金授權、下單量或 execution-ready 訊號。
+## 排程、歷史修補與退役
 
-沿用 `TAIWAN_SWING_RESEARCH_*` 的 bounded budget：batch 50（可選 100）、interval 5（可選 10）分鐘、
-external calls 2（0–2）、time budget 60 秒（15–120）。Mid-Swing 分開準備資格與最終eligible，在當批可準備候選內持續工作到deadline，
-不再使用 Daily 的 detail symbols 2（1–5）抽樣上限；不增加外部 IO 或 executor 併發。
-Asia/Taipei 週一至週五 15:45 開始；5 分鐘模式末班 23:55，10 分鐘模式為 15:45、15:55、16:05…23:55。
-沒有 startup catch-up；執行時另檢查 verified trading day、官方 release 與 latest completed session 必須為當日。
-`coalesce=True`、`max_instances=1` 加同程序非阻塞研究鎖防止排程／明示呼叫重疊；鎖不是多程序租約，仍須由正式 Launcher 維持單一 Backend owner。
+`start_scheduler` 仍只註冊原 `taiwan_mid_swing_research` 自動入口；舊 Daily flag 不會重新啟動 Daily 自動提名。手動 Daily／Mid-Swing API 保留。
+既有 batch、interval、tick deadline、release、verified calendar、coalesce、單程序研究鎖與 JobService admission／drain 繼續適用。
+交易日 15:45 起，每 5 或 10 分鐘輪轉，跨夜至 07:30；交易日 07:30 後至 15:45 前不開始研究。`TAIWAN_MID_SWING_CLOSED_DAY_CONTINUATION=true`（預設）使休市日全天接續最近已完成 session，同一 cron job 在候選時點喚醒，再由 market calendar／release gate 決定可否工作。週一凌晨可沿用週五 basis；交易日 08:00 起回到當日 release gate，當日 15:45 才進入新輪。日曆涵蓋不足即跳過，跨年同時驗證當前年與 basis 年。設為 false 可回到原週一至週五盤後／週二至週六 07:30 的排程。沒有 startup catch-up，也不偽造 requested_at；休市日保留真實執行時間及原 basis checkpoint。
 
-`swing_preparation_candidate`容許因missing／stale snapshot而limited的股票取得準備機會，不把limited改eligible；真實流動性／所請求方向全排除仍排除。
-先以 `prepare_taiwan_mid_swing_history` 接納既有repair，再由原producer優先daily／weekly，最多2個snapshot、45秒且不超出tick剩餘時間。
-發布後以新真實cutoff重讀cheap與原discovery，必要證據不足保持blocked／pending，不消耗虛假的有效分析。
-Optional monthly在finally、所有本批必要工作獲機會後，用剩餘時間交同一producer；無selected的tick亦可處理原checkpoint deferred狀態，
-不等待、不補optional歷史、不另建queue。新monthly revision可觸發既有每日最多2次重評，不冒認早先分析已含後來月線。
-中線 repair scope 保留 F01 的 `DAILY_RESEARCH_INPUT_BARS` 輸入，另由現有 indicator method catalog 的最大 warmup
-推導必要 daily sessions 與完整 weekly 數量，再透過原 Bar owner 明示讀取該範圍的 canonical day states。
-範圍可早於 first-known bar，不把首筆本機資料當作上市日；monthly 仍為 optional。
-Planner 與 executor 使用同一 requirement 下界；Daily 原 366 天限制不變，中線以必要範圍取代該限制，
-仍為單股、單月且有界。未知年度日曆或超出 Canonical 本機讀取上限保留明確 blocker，不採 weekday fallback 或盲抓多年。
-Daily usable 不等於 weekly usable；原 TaiwanTechnicalService 完整週線暖機、component continuity 與策略 gate 不放寬。
-UNKNOWN 先由既有 instrument-event owner 釐清，再交官方日線 owner；官方仍缺證據就維持阻擋。
-JobRun 保存 `repair_scope=mid_swing`、原日期集合及各月份 attempt，每步只做一股／一月／一個既有官方操作，timeout 8 秒。
-同一 operation／缺日至多 3 次、cooldown 6 小時；逐日期 claim 位於同一 JobRun attempt，舊月份收據可投影成原日期 claim。
-跨日新日期與已耗盡舊日期即使同月也分開計算；舊收據、prior Job ID 與 exhausted 限制保留，completion 不自行串接。
-每次以 canonical 剩餘缺日規劃，成功月份／rows durable reuse；官方無歷史、狀態未知、停牌、verified no-trade、
-alternate price 與 corporate-action blocker 保持不同原因，不將空回應當 ready，也不永久重試同一缺日。
-接納／續作預先保留同一 tick 的 `external_calls` 預算（0–2），deadline 後不 enqueue；0 預算仍可使用已有完整證據。
-中線 producer 呼叫維持 `allow_historical_repair=False`，避免同 tick 再從 producer 入口接納額外修補；一般 producer 的既有修補行為不變。
-沒有新增 provider、背景掃描器或全市場刷新；修補和 Daily producer 共用原單股 JobRun dedupe／attempt owner。
-中線 scope 的同一缺口只由中線 tick 續作；一般 producer 不續送該 JobRun，也不接納重疊缺口來繞過預算。獨立的新 Daily 缺口仍沿原入口處理。
-原JobRun有界continuation頁最多50筆；原checkpoint保存repair_cursor_stock，整頁cooldown也推進游標，不讓51st due被永久遮住。
-同tick原IO預算先給一筆due既有Job機會，再供一般due／fresh使用；active／未到期／無可執行step讓出。跨日保留輪轉，無新executor。
-Bounded latest_job投影帶observed_at、job_updated_at、domain／continuation、remaining／blocked counts與最近3個operation receipts；
-raw Job error、current operation error、unresolved及歷史outcomes分開。Repaired不因舊unresolved標failed；cached舊投影不冒稱目前worker狀態。
-Paused Job的domain沿JobService對已持有JobRun的pure read adapter讀取；依原RESUME_KEY／validate／provenance規則辨識durable previous_result，
-不掃全paused或呼叫restore／submit。Lifecycle仍paused並保留pause_reason／receipt_source，沒有合法可觀測domain時counts／after／attempt資訊是null／unknown，
-不能拿outer lifecycle partial的缺欄當0或ready；repair_observation_missing也納入有觀測時間但domain unknown。
-Blocked source重查只在真正仍blocked時消費revision；eligible待重評的deadline尾端保留，新source不被提前當已研究。
-獨立 `ENABLE_TAIWAN_PRICE_MAP_SNAPSHOT_SCHEDULER=false` 不妨礙這個單股準備階段，也不會因本設定被打開。
-所有 map 發布後才取得新的同日 evidence cutoff；跨日即停止舊 basis 的提名。
-Deadline 為 cooperative budget，在 operation 邊界檢查，不中斷已開始的 DB／既有 bounded IO。
+歷史修補沿原 `prepare_taiwan_mid_swing_history` owner：
 
-Producer 的 `pending_timeframes` 表示 lease、retry-not-due、未完成預算、失敗／superseded，並非資料品質。
-daily／weekly pending 先等待續作，不消耗研究次數；monthly pending 可由原中線合約保留限制。
-修補 queued／active／continued 回 `MID_SWING_HISTORY_REPAIR_PENDING`，也不消耗研究次數；cooldown 保留原 next_retry_at，不每個 tick 重送。
-owner denied／exhausted／不可修狀態不無限重送，仍由研究 gate 如實回報資料不足。
-已發布 partial／empty 仍交給原 evidence gate，週線不合格就 DATA_BLOCKED，絕不以 Daily 替代。
-Daily timing coverage 不可覆蓋中線 quality，research-only 與 sample-only 一律保留。
+- Daily requirement 包含 `DAILY_INDICATOR_INPUT_BARS`（report 的 400 根），weekly 涵蓋 method owner 的 read_limit。與最終消費者使用相同 analysis price view、暖機及完整週期判斷；不縮短暖機換取合格。
+- Planner / executor 使用同一日期下界與上市證據。未知日曆不以 weekday 代替；本機最早 bar 不冒充上市日。上市時間不足或官方沒有歷史保留限制。
+- 單股一次預留完整歷史批次，預設最多 64 個有界官方操作、600 秒，在同一 JobRun 處理必要範圍；完成即停。每次只寫明示缺日，重查 Canonical qualification，保留已有有效列與原 Raw lineage。
+- 原公告 receipt 可在 30 分鐘內重解析；只有明確 acquisition reuse / zero request 才退還操作計數，本機重用步驟仍有上限。attempt／cooldown／quota 不因退役或跨日被清空。
+- 同一 operation / 缺日至多 3 次，6 小時 cooldown；source unsupported、no-trade、停牌、corporate blocker、空回應與 unknown 分別保留。Job success 不等於研究 ready。
+- 活躍原 Job 回傳帶時間的 pending receipt，明示 canonical 未重讀；terminal 後再讀 canonical。沒有接納預算時不持有 SQLite writer；writer contention 在 mutation 前 bounded defer。
+- Drain 保存已完成步驟與 remaining；一般 Price Map producer 不接管或重複建立同股中線缺口。獨立 producer 的既有入口不改成全市場報告生成。
+- 使用者明示汰舊後，`retire_legacy_history_jobs` 只接受指定、terminal、1–2 操作的舊 history Job IDs。保留資料、attempt receipts 及歷史狀態，將 continuation 標記 retired；新 admission 跳過舊工作但仍繼承其缺日消耗限制。active 或新 64 操作 Job 不可被此 maintenance 變更。
 
-## Checkpoint 與回滾
+自動觀察不發布 optional monthly map，也不因 monthly revision 重評。詳細分析可使用已存在且有效的月線結構，缺少時保留原限制。
 
-Daily 保留 `data/tw_swing_discovery_checkpoint/<date>.json`；Mid-Swing 使用其
-`mid_swing/<date>.json` 子目錄與 `tw.mid_swing.rotation.v1`，凍結研究策略版本、profile、
-horizon、risk、entry validity。當日檔案 basis 或研究設定不相容即回
-`BLOCKED / CHECKPOINT_CONTRACT_MISMATCH`，不覆蓋、清空或重跑；可恢復原設定，或等待下一交易日。
-跨日沿用同 profile／設定的待分析輪轉順序，優先保留未詳查與 pending 股票，再處理已完成股票的新日研究。
-新日重新取得已完成 basis、official qualification 與研究證據；同日 attempt counter 重新計算，原日 counter、提案 refs、
-repair／Job ID 保留在舊 checkpoint 與新紀錄的 prior_basis，不沿用舊分析結論。
+## Checkpoint 與驗收
 
-Cheap cursor／checked_symbols 與 detail_cursor／detail_pending 分開。舊 `RESEARCH_SAMPLE_ONLY` 以 additive 欄位恢復待詳查，
-不清空 checkpoint。Claim 在 IO 前保存；deadline 尾端、repair pending 與 snapshot pending 維持待辦並公平輪轉，
-不占用其他股票的固定抽樣名額。Cheap scan complete 仍不表示 detail complete。
+原 `mid_swing/<basis>.json` 改用 `tw.observation.rotation.v1`。同 basis 的已知舊 `tw.mid_swing.rotation.v1` 明確移到 `mid_swing/retired/` 再建立新流程；未知版本、錯誤 profile 或 basis 仍阻擋，不任意覆蓋。
+新流程不續跑舊 checkpoint 義務。跨日只承接同一新契約的公平輪轉；新日重新驗證初篩與證據，不沿用舊結論。
 
-Cursor／unfinished claim 在 IO 前保存；同日每檔最多兩次詳細研究，來源未改不重算。
-bounded version probe 每輪最多 10 檔，含 daily／weekly／monthly headers、generation、參數與外部 revision；
-週線稍晚發布也能觸發有限重評。已發布但不合格結果保持穩定限制，不無界 rebuild。
-中線 source token 含 `MID_SWING_READINESS_POLICY`；政策變更只重設 version-probe 位置，透過原 bounded probe 重評舊結果，保留主 cursor、舊收據與同日兩次研究上限，不重設 checkpoint。
+Cheap cursor、detail pending、history repair 與 program-analysis admission 分開。初篩、技術評分及詳細交易分析各有結果；官方 EOD qualified 不是初篩通過數，初篩通過不是程式提名數。
+Progress 列出 prefilter passed / excluded / not evaluated、實際 technical attempts、資料不足、合格觀察與提案數。每輪 performance 記錄階段 calls、elapsed、實際修補接納，不以 queued 或函式回傳冒稱資料完整。
+同一新來源版本的技術研究保留每日 bounded attempt，設定版本變更是明示重新判定。Checkpoint 替換沿原 Windows 有限重試，不重送整輪 IO。
 
-每日 progress 分開 unique_detail_attempted、valid_completed（包含真正 valid_no_setup）、data_blocked、data_unknown、
-detail_pending、repair_pending／repaired／failed 與 proposals_created／deduplicated。Repair 統計是最近已觀測 JobRun 的股票數，
-不是以 HTTP job success 推論資料已 ready；未觀測到的新結果要等 owning tick reread。
-`mid_swing_coverage.considered` 仍是方向 scenario 數；新增 stock_* 與 stock_outcomes 使用 distinct stock 分母。
-同股只有全部 requested directions 都為合格結果或確定無 setup 才計 valid completed；long 合格而 short unknown 仍為 data blocked。
-
-中線 prepare 若讀到同股仍為 queued／running／paused 的 Mid-Swing JobRun，先回傳原 Job 的 pending 收據，
-不重建完整日／週線、不消耗外部 IO 預算，且明示 `canonical_read_observed=false`。這不是 readiness cache；
-Job terminal 後仍須重新讀取當日 canonical inputs。Daily scope 保留原 admission 路徑。
-無外部 IO 接納預算／deadline 已過時，gap 分類不保留 SQLite writer。中線帶 deadline 的接納使用原
-JobService transaction owner，對 enqueue lock＋SQLite writer 的取得最多等待1秒（且不超過當輪剩餘預算）；
-僅取得鎖之前的明確 contention 可回 `capacity_deferred`，保留待辦並退還未使用的 IO reservation。
-已取得 writer 後保留原交易／去重／attempt／提交語意；完成前不搶斷，非 contention 錯誤不偽裝排隊。
-連線的原 busy_timeout 在進入業務 mutation 前恢復，其他 caller 不提供等待上限時維持原行為。
-單次歷史需求／readiness 計算共用既有 exchange-calendar read scope，下次呼叫重新觀察更新，不新增跨 tick TTL。
-每輪 `last_result.performance` 記錄階段 calls／elapsed_seconds、pending reuse 與實際接納的外部步驟數。
-時間範圍從版本檢查前到最後 checkpoint 寫入前，不含最末寫入，也不是 provider 執行時間或完整 worker 排隊時間。
-沒有 detail rows 不可推為 NO_SETUP。Monthly limitation 不封鎖已完成的必要研究；weekly 未達 gate 不可計為有效無 setup。
-
-本次盤中沒有可安全用假日期執行完整 scheduler 的 HTTP 入口；日期防護保留。後續以正式 repair owner integration 與
-loaded backend discovery API 分別驗證真實補值／研究接回；真正 cron 與完整每日吞吐需於完整盤後時窗觀測，不能由短測外推。
-
-安全回滾為 `ENABLE_TAIWAN_MID_SWING_RESEARCH_SCHEDULER=false`，保留 Daily 手動功能及所有新舊 checkpoint／Journal。
-舊 Daily flag 不會重新啟動排程。不得整份退回不支援 Mid-Swing 的舊 reader，也不得刪改資料來回滾。
-2026-11-09 使用者已授權此次修補後重啟後端並直接驗證；只透過正式 Launcher 與原市場資料 writer 執行。
-不改私人 `.env`、不直接操作 DB、不刪改 checkpoint。最新 source／Runtime／Live 驗收記錄見 CurrentImplementationState 與對應 exec plan；來源測試通過不代表官方歷史已補齊。
+關閉自動排程可停止新掃描；既有 JobService 工作由正式 Launcher 的 admission / drain 管理。不得回退成不認識觀察 variant 的 reader、刪除 Journal 或市場資料來回滾。
+Source 測試、loaded runtime、官方資料與 UI acceptance 分開記錄；本次驗證見 `docs/exec-plans/completed/tw-observation-screening-20261113/`。

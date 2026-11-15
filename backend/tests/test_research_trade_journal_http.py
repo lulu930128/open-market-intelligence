@@ -331,6 +331,7 @@ def test_swing_cron_starts_1545_and_keeps_evening_weekday_window(monkeypatch, in
     from app.jobs import scheduler
     from app.market.trading_calendar import TAIWAN_TZ
 
+    monkeypatch.setattr(scheduler.settings, "taiwan_mid_swing_closed_day_continuation", False)
     monkeypatch.setattr(scheduler.settings, "enable_taiwan_mid_swing_research_scheduler", True)
     monkeypatch.setattr(scheduler.settings, "taiwan_swing_research_interval_minutes", interval)
     jobs = BackgroundScheduler(timezone="UTC")
@@ -349,7 +350,7 @@ def test_swing_cron_starts_1545_and_keeps_evening_weekday_window(monkeypatch, in
         (16, 45 % interval)]
     last = datetime(2026, 11, 6, 23, 60 - interval + 45 % interval, tzinfo=TAIWAN_TZ)
     assert trigger.get_next_fire_time(last, last + timedelta(seconds=1)) == datetime(
-        2026, 11, 9, 15, 45, tzinfo=TAIWAN_TZ)
+        2026, 11, 7, 0, 45 % interval, tzinfo=TAIWAN_TZ)
     assert trigger.get_next_fire_time(None, datetime(2026, 11, 7, 12, tzinfo=TAIWAN_TZ)) == datetime(
         2026, 11, 9, 15, 45, tzinfo=TAIWAN_TZ)
 
@@ -425,6 +426,7 @@ def test_rolling_released_batches_cursor_retry_rollover_and_cron(tmp_path, monke
     from app.market.trading_calendar import TAIWAN_TZ
     from app.research import stock_nomination
 
+    monkeypatch.setattr(scheduler.settings, "taiwan_mid_swing_closed_day_continuation", False)
     active = {"clock": None, "qualified": False, "versions": {}, "published_at": None}
     released_owner = scheduler._read_taiwan_swing_released
     class Clock(datetime):

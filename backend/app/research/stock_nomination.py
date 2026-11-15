@@ -41,7 +41,7 @@ class StockNomination(FrozenInput):
     stock_ids: tuple[str, ...] = Field(min_length=1, max_length=5)
     direction: Literal["long", "short", "both"] = "both"
     horizon_sessions: Literal[10, 15, 20, 40] = 10
-    strategy_profile: Literal["daily", "mid_swing"] = Field(default="daily", exclude_if=lambda value: value == "daily")
+    strategy_profile: Literal["daily", "mid_swing", "multi_strategy"] = Field(default="daily", exclude_if=lambda value: value == "daily")
     risk: mid_swing.MidSwingRisk | None = Field(default=None, exclude_if=lambda value: value is None)
     entry_validity_sessions: int = Field(default=5, ge=1, le=20, strict=True, exclude_if=lambda value: value == 5)
     as_of_trade_date: date
@@ -52,7 +52,7 @@ class StockNomination(FrozenInput):
 
     @model_validator(mode="after")
     def profile_scope(self):
-        if self.strategy_profile == "mid_swing":
+        if self.strategy_profile in {"mid_swing", "multi_strategy"}:
             if self.market != "TW" or self.horizon_sessions not in {20, 40} or self.risk is None:
                 raise ValueError("MID_SWING_REQUIRES_TW_20_OR_40_AND_RISK_BUDGET")
             if "quantity" in self.model_fields_set:
@@ -91,14 +91,20 @@ def _levels(item, direction):
 
 def create_nominations(db: Session, request: StockNomination, *, automatic: bool = False,
                        discovery_context: dict | None = None,
-                       screen_request: SwingScreenRequest | None = None) -> dict:
+                       screen_request: SwingScreenRequest | None = None,
+                       observation_source: dict | None = None) -> dict:
+    if observation_source is not None and (request.market != "TW" or not automatic):
+        raise ValueError("PROGRAM_NOMINATION_REQUIRES_AUTOMATIC_TW_ANALYSIS")
     if request.market == "US":
         from app.us_market.watchlist_research import create_nominations as create_us_nominations
         if "quantity" not in request.model_fields_set:
             request = request.model_copy(update={"quantity": 1})
         return create_us_nominations(db, request, automatic=automatic, discovery_context=discovery_context)
     now = utc_now()
-    is_mid = request.strategy_profile == "mid_swing"
+    is_multi = request.strategy_profile == "multi_strategy"
+    is_mid = request.strategy_profile in {"mid_swing", "multi_strategy"}
+    if is_multi and observation_source is None:
+        raise JournalHttpError(422, "MULTI_STRATEGY_REQUIRES_FROZEN_OBSERVATION", "Select a frozen screening observation for program analysis.")
     if request.requested_at > now:
         raise JournalHttpError(422, "FUTURE_KNOWLEDGE_TIME", "Knowledge time cannot be in the future.")
     try:
@@ -109,8 +115,39 @@ def create_nominations(db: Session, request: StockNomination, *, automatic: bool
         raise JournalHttpError(422, "INVALID_NOMINATION", str(exc)) from exc
     rows = []
     with db.begin():
+        if observation_source is not None:
+            versions = trade_journal.list_versions(db, creation_id=observation_source["creation_id"], as_of=now)
+            source = versions[-1] if versions else None
+            if (source is None or source.deleted_at is not None or source.contract_version != "research.observation.v1"
+                    or source.evidence_hash != observation_source["evidence_hash"]
+                    or request.stock_ids != (source.symbol,)
+                    or request.direction != ("long" if source.strategy.direction == 1 else "short")):
+                raise ValueError("PROGRAM_NOMINATION_OBSERVATION_CHANGED")
+            if is_multi:
+                from app.research.screening_contract import MultiStrategySettings
+                import json
+                screening_signal = source.strategy.screening
+                if screening_signal is None or not screening_signal.plan_ready:
+                    raise ValueError("SCREENING_SIGNAL_NOT_PLAN_READY")
+                frozen = json.loads(source.evidence.items[0].snapshot_json)
+                from app.market.price_map_snapshot_repository import read_input_revisions, read_price_map_external_revision
+                if (read_input_revisions(db, [source.symbol]).get(source.symbol, 0) != frozen["observation"]["input_revision"]
+                        or read_price_map_external_revision() != frozen["observation"]["external_revision"]):
+                    raise ValueError("SCREENING_INPUT_CHANGED_BEFORE_PLAN")
+                screening_settings = MultiStrategySettings.model_validate(frozen["observation"]["settings"]["screening"])
+                if (request.as_of_trade_date != source.evidence.as_of_trade_date
+                        or screening_settings.revision != screening_signal.settings_revision):
+                    raise ValueError("SCREENING_SOURCE_PROVENANCE_MISMATCH")
+                plan = screening_settings.plan
+                if (request.horizon_sessions != plan.holding_sessions
+                        or request.entry_validity_sessions != plan.entry_validity_sessions
+                        or request.risk.risk_budget_twd != Decimal(str(plan.risk_budget_twd))
+                        or request.risk.lot_size != plan.lot_size
+                        or request.risk.max_notional_twd != Decimal(str(plan.max_notional_twd))):
+                    raise ValueError("SCREENING_FROZEN_PLAN_SETTINGS_MISMATCH")
+                selection = selection.model_copy(update={"minimum_turnover_twd": screening_settings.minimum_turnover_twd})
         inputs = read_tw_swing_evidence(db, request=selection)
-        period_maps = mid_swing.read_period_maps(db, request, inputs) if is_mid else {}
+        period_maps = mid_swing.read_period_maps(db, request, inputs) if is_mid and not is_multi else {}
         screen = screen_tw_swing_candidates(selection, inputs)
         by_id = {item.stock_id: item for item in inputs}
         for assessment in screen.assessments:
@@ -122,18 +159,28 @@ def create_nominations(db: Session, request: StockNomination, *, automatic: bool
                 row = {"stock_id": assessment.stock_id, "direction": direction,
                        "status": "DATA_BLOCKED", "reason_codes": reasons, "proposal": None}
                 if is_mid:
-                    row.update(strategy_profile="mid_swing", horizon_sessions=request.horizon_sessions,
+                    row.update(strategy_profile=request.strategy_profile, horizon_sessions=request.horizon_sessions,
                                decision_usable=False, research_only=True, promotion_supported=False)
                 rows.append(row)
                 creation_id = None
+                existing_read = None
                 if automatic:
                     creation_id = str(uuid5(NAMESPACE_URL, canonical_json([
-                        "omi.research.swing", assessment.stock_id, direction,
+                        ["omi.research.program", observation_source] if observation_source else "omi.research.swing", assessment.stock_id, direction,
                         "support_rebound" if direction == "long" else "resistance_rejection",
                         request.as_of_trade_date.isoformat(),
                         [mid_swing.STRATEGY_VERSION, request.horizon_sessions, request.risk.model_dump(mode="json"),
                          request.entry_validity_sessions] if is_mid else STRATEGY_VERSION,
                     ])))
+                    if is_multi:
+                        # One plan per event and parameter version, even when
+                        # subsequent daily observations re-confirm the event.
+                        creation_id = str(uuid5(NAMESPACE_URL, canonical_json([
+                            "tw.screening.plan.v1", assessment.stock_id, direction,
+                            screening_signal.family, screening_signal.event_id,
+                            screening_signal.settings_revision,
+                            frozen["observation"]["technical_parameter_revision"],
+                        ])))
                     versions = trade_journal.list_versions(db, creation_id=creation_id, as_of=now)
                     if versions:
                         if versions[-1].deleted_at is not None:
@@ -142,16 +189,13 @@ def create_nominations(db: Session, request: StockNomination, *, automatic: bool
                         read = _proposal_read(versions[-1], now).model_dump(mode="json")
                         row.update(status="WAITING_PRICE" if (read["eligibility"] or {}).get("research_eligible") is True
                                    else "WAITING_RESEARCH", proposal=read, deduplicated=True)
-                        if is_mid:
-                            weekly = period_maps.get(assessment.stock_id, {}).get("weekly")
-                            problems = (mid_swing.map_limitations(item, weekly, "weekly", request.as_of_trade_date,
-                                request.requested_at) if item and item.technical else ["WEEKLY_INPUT_UNKNOWN"])
-                            row["decision_usable"] = (not problems and assessment.status == "qualified"
-                                and (read["eligibility"] or {}).get("research_eligible") is True)
-                            row["reason_codes"] = [*reasons, *problems]
-                            if not row["decision_usable"]:
-                                row["status"] = "WAITING_RESEARCH"
-                        continue
+                        if not is_mid:
+                            continue
+                        # Reuse the immutable Journal head, but qualify this
+                        # scan through the same current-evidence gates as a new
+                        # nomination. Deduplication is not current eligibility.
+                        existing_read = read
+                        row["status"] = "WAITING_RESEARCH"
                 # Missing Price Map, daily/corporate/receipt/technical evidence
                 # stays blocked. Optional flow/liquidity limitations remain visible.
                 optional = {"NO_SETUP", "LIQUIDITY_UNKNOWN", "INSTITUTIONAL_UNKNOWN",
@@ -160,7 +204,10 @@ def create_nominations(db: Session, request: StockNomination, *, automatic: bool
                     optional |= {"SHORT_PRICE_CAP", "LIQUIDITY_BELOW_MINIMUM"}
                 if item is None or any(r not in optional for r in reasons):
                     continue
-                if is_mid:
+                if is_multi and set(reasons) & {"SHORT_PRICE_CAP", "LIQUIDITY_BELOW_MINIMUM"}:
+                    row["research_outcome"] = "valid_no_setup"
+                    continue
+                if is_mid and not is_multi:
                     weekly = period_maps.get(item.stock_id, {}).get("weekly")
                     problems = mid_swing.map_limitations(item, weekly, "weekly",
                         request.as_of_trade_date, request.requested_at)
@@ -173,7 +220,7 @@ def create_nominations(db: Session, request: StockNomination, *, automatic: bool
                     if set(reasons) & {"SHORT_PRICE_CAP", "LIQUIDITY_BELOW_MINIMUM"}:
                         row["research_outcome"] = "valid_no_setup"
                         continue
-                if automatic and not any(c.stock_id == item.stock_id and c.direction == direction
+                if automatic and not is_multi and not any(c.stock_id == item.stock_id and c.direction == direction
                                          and c.stage == "research_qualified" for c in screen.candidates):
                     row["reason_codes"] = [*reasons, "NO_QUALIFIED_DIRECTION_SETUP"]
                     if is_mid:
@@ -181,7 +228,7 @@ def create_nominations(db: Session, request: StockNomination, *, automatic: bool
                     continue
                 candidate = next((c for c in screen.candidates
                     if c.stock_id == item.stock_id and c.direction == direction), None)
-                if is_mid and candidate is None:
+                if is_mid and not is_multi and candidate is None:
                     row["reason_codes"] = [*reasons, "COMPLETED_DAILY_TIMING_SETUP_MISSING"]
                     row["research_outcome"] = "valid_no_setup"
                     continue
@@ -192,8 +239,13 @@ def create_nominations(db: Session, request: StockNomination, *, automatic: bool
                     row["reason_codes"] = [*reasons, "SOURCE_TIME_UNKNOWN"]
                     continue
                 try:
-                    mid_setup = (mid_swing.build_setup(item, direction, period_maps.get(item.stock_id, {}),
-                        request.risk, request.as_of_trade_date, request.requested_at) if is_mid else None)
+                    if is_multi:
+                        from app.research.screening_setup import build_setup
+                        mid_setup = build_setup(item, screening_signal, screening_settings.plan, request.risk,
+                            quality=screening_settings.quality)
+                    else:
+                        mid_setup = (mid_swing.build_setup(item, direction, period_maps.get(item.stock_id, {}),
+                            request.risk, request.as_of_trade_date, request.requested_at) if is_mid else None)
                     if mid_setup:
                         entry, stop, tp1, tp2 = mid_setup["prices"]
                         zones, quantity = mid_setup["selected_zones"], mid_setup["shares"]
@@ -204,14 +256,20 @@ def create_nominations(db: Session, request: StockNomination, *, automatic: bool
                     if direction == "short" and max(entry, float(item.bars.bars[-1].close_price)) >= 200:
                         raise ValueError("SHORT_PRICE_CAP")
                     strategy = PaperStrategy(version=mid_swing.STRATEGY_VERSION if is_mid else STRATEGY_VERSION, direction=1 if direction == "long" else -1,
-                        mode=candidate.mode if candidate else "aggressive",
-                        entry_rule="at_or_below" if direction == "long" else "at_or_above",
+                        mode="aggressive" if is_multi else candidate.mode if candidate else "aggressive",
+                        entry_rule=mid_setup["entry_rule"] if is_multi else "at_or_below" if direction == "long" else "at_or_above",
                         entry_price=entry, stop_price=stop, targets=(PaperTarget(price=tp1, fraction=fractions[0]),
                             PaperTarget(price=tp2, fraction=fractions[1])), shares=quantity,
                         thesis=("等待回測支撐帶；觸價後仍待回升確認" if direction == "long"
                                 else "等待反彈壓力帶；觸價後仍待受阻確認"),
                         counter_evidence=(f"{'週線結構與 ATR 緩衝停損' if is_mid else '完成日線結構失效'}：{stop}",
-                            *reasons, *(mid_setup["limitations"] if mid_setup else ())))
+                            *reasons, *(mid_setup["limitations"] if mid_setup else ())),
+                        **({"screening": screening_signal,
+                            **({"management": mid_setup["management"]} if "management" in mid_setup else {})} if is_multi else {}))
+                    if is_multi:
+                        strategy = strategy.model_copy(update={"version": f"tw.screening.{screening_signal.family}.v{2 if screening_settings.quality else 1}",
+                            "mode": "confirmed" if screening_settings.quality and screening_signal.metrics.get("entry_mode") != "structure_probe" else "aggressive",
+                            "thesis": screening_signal.label, "counter_evidence": (*screening_signal.counter_evidence, *mid_setup["limitations"])})
                     math = evaluate_strategy(item.stock_id, request.as_of_trade_date, strategy, request.costs,
                                              request.horizon_sessions)
                     eligibility_request = EligibilityRequest(stock_id=item.stock_id, market=item.market,
@@ -231,29 +289,47 @@ def create_nominations(db: Session, request: StockNomination, *, automatic: bool
                             "qualification_refs": ("research.stock_nomination.v1",)})
                 except ValueError as exc:
                     row["reason_codes"] = [*reasons, str(exc)]
+                    if is_multi and str(exc) == "SCREENING_LIQUIDITY_HISTORY_UNKNOWN":
+                        row["research_outcome"] = "data_blocked"
+                    elif is_multi and str(exc).startswith("SCREENING_"):
+                        row["research_outcome"] = "valid_no_setup"
                     if is_mid and str(exc) in {
                         "WEEKLY_STRUCTURAL_STOP_MISSING", "TWO_DISTINCT_HIGHER_TIMEFRAME_TARGETS_MISSING",
                         "SHORT_PRICE_CAP", "STRUCTURAL_STOP_NOT_POSITIVE", "RISK_BUDGET_BELOW_TWO_EXIT_SHARES",
                     }:
                         row["research_outcome"] = "valid_no_setup"
-                    if (is_mid and str(exc) == "WEEKLY_DIRECTION_NOT_CONFIRMED"
+                    if (is_mid and not is_multi and str(exc) == "WEEKLY_DIRECTION_NOT_CONFIRMED"
                             and mid_swing._signed_score((weekly.payload.get("technical") or {}).get("score")) is not None):
                         row["research_outcome"] = "valid_no_setup"
+                    continue
+                if existing_read is not None:
+                    usable = (assessment.status == "qualified" and eligibility.research_eligible is True
+                        and (existing_read["eligibility"] or {}).get("research_eligible") is True)
+                    row.update(decision_usable=usable,
+                        status="WAITING_PRICE" if usable else "WAITING_RESEARCH",
+                        reason_codes=[*reasons, *mid_setup["limitations"]])
+                    continue
+                if observation_source is not None and (assessment.status != "qualified" or eligibility.research_eligible is not True):
+                    row["reason_codes"] = [*reasons, "PROGRAM_RESEARCH_ELIGIBILITY_NOT_CONFIRMED"]
                     continue
                 snapshot = {"request": request.model_dump(mode="json", exclude={"quantity"} if is_mid else set()), "assessment": assessment.model_dump(mode="json"),
                             "candidate": candidate.model_dump(mode="json") if candidate else None,
                             "selected_zones": zones, "price_map": item.price_map.model_dump(mode="json"),
                             "setup_evaluation": math, "eligibility": eligibility.model_dump(mode="json")}
                 if mid_setup:
-                    snapshot["mid_swing"] = mid_setup
+                    snapshot["screening_setup" if is_multi else "mid_swing"] = mid_setup
+                if is_multi:
+                    snapshot["screening_settings"] = screening_settings.model_dump(mode="json")
                 if discovery_context is not None:
                     snapshot["discovery"] = discovery_context
+                if observation_source is not None:
+                    snapshot["observation_source"] = observation_source
                 evidence = ProposalEvidence(as_of_trade_date=request.as_of_trade_date, cutoff=request.requested_at,
                     price_basis=item.bars.bars[-1].price_basis or "unadjusted",
                     items=(EvidenceItem(source_ref="research.stock_nomination.v1",
                         source_available_at=max(basis.source_event_at, published,
                             *(period_maps[item.stock_id][f].published_at for f in ("weekly", "monthly")
-                              if is_mid and f in period_maps[item.stock_id] and
+                               if is_mid and not is_multi and f in period_maps[item.stock_id] and
                               not mid_swing.map_limitations(item, period_maps[item.stock_id][f], f,
                                                            request.as_of_trade_date, request.requested_at))),
                         received_at=max(*receipts, published),
@@ -261,6 +337,7 @@ def create_nominations(db: Session, request: StockNomination, *, automatic: bool
                 version = trade_journal.create_proposal(db, symbol=item.stock_id, evidence=evidence,
                     strategy=strategy, costs=request.costs, effective_at=now, now=now,
                     change_reason=request.nomination_origin, creation_id=creation_id,
+                    workflow_origin="PROGRAM_NOMINATION" if observation_source else None,
                     **({"horizon_sessions": request.horizon_sessions, "mid_swing": MidSwingWindow(
                         holding_sessions=request.horizon_sessions, entry_validity_sessions=request.entry_validity_sessions)} if is_mid else {}))
                 row.update(status="WAITING_PRICE" if eligibility.research_eligible is True else "WAITING_RESEARCH",

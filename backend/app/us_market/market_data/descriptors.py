@@ -298,6 +298,32 @@ MASSIVE_GROUPED_DAILY_DESCRIPTOR = ProviderCapabilityDescriptorV2(
 )
 
 
+US_WATCHLIST_HISTORY_DATASET = "us.daily.ohlcv.watchlist_history"
+US_CORPORATE_ACTION_DATASET = "us.corporate_actions.history"
+ALPACA_BATCH_DAILY_RESOURCE_ID = "alpaca.sip.stock_bars.batch.1d"
+ALPACA_ACTIONS_RESOURCE_ID = "alpaca.corporate_actions.history"
+
+ALPACA_BATCH_DAILY_DESCRIPTOR = ProviderCapabilityDescriptorV2(
+    provider_key="alpaca", market=Market.US, capability_id="daily.ohlcv",
+    resource_id=ALPACA_BATCH_DAILY_RESOURCE_ID, authority=AuthorityClass.VENDOR,
+    target_kinds=(DescriptorTargetKind.DATASET,), dataset_ids=(US_WATCHLIST_HISTORY_DATASET,),
+    instrument_types=(InstrumentType.STOCK, InstrumentType.ETF), intervals=("1d",),
+    supported_sessions=(MarketSession.CLOSED,), acquisition_modes=(AcquisitionMode.FETCH,),
+    priority=100, can_produce_final=True, max_timeout_seconds=120,
+    max_external_calls_per_attempt=20, max_symbols_per_call=50, max_range_days=3650,
+    allow_unknown_health=True, limitations=("DELAYED_SIP_EVIDENCE", "RAW_PRICE_BASIS"),
+)
+ALPACA_ACTIONS_DESCRIPTOR = ProviderCapabilityDescriptorV2(
+    provider_key="alpaca", market=Market.US, capability_id="corporate.actions",
+    resource_id=ALPACA_ACTIONS_RESOURCE_ID, authority=AuthorityClass.VENDOR,
+    target_kinds=(DescriptorTargetKind.DATASET,), dataset_ids=(US_CORPORATE_ACTION_DATASET,),
+    instrument_types=(InstrumentType.STOCK, InstrumentType.ETF),
+    supported_sessions=(MarketSession.CLOSED,), acquisition_modes=(AcquisitionMode.FETCH,),
+    priority=100, can_produce_final=False, max_timeout_seconds=120,
+    max_external_calls_per_attempt=20, max_symbols_per_call=50, max_range_days=3650,
+    allow_unknown_health=True, limitations=("PROVIDER_EVENT_PUBLICATION_MAY_BE_DELAYED",),
+)
+
 US_DAILY_PROVIDER_DESCRIPTORS = (
     YAHOO_DAILY_DESCRIPTOR,
     ALPACA_SIP_DAILY_DESCRIPTOR,
@@ -323,6 +349,7 @@ US_DAILY_CANDIDATE_DESCRIPTORS = (
 # can participate in normal resolution.
 US_DAILY_REGISTERED_DESCRIPTORS = (
     MASSIVE_INDEX_DAILY_DESCRIPTOR,
+    ALPACA_BATCH_DAILY_DESCRIPTOR,
     *US_DAILY_CANDIDATE_DESCRIPTORS,
 )
 

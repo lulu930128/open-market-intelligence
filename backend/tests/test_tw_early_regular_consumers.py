@@ -122,8 +122,11 @@ def test_http_daily_today_and_raw_mcp_bars_preserve_research_scope(consumer):
         "points": [{"time": f"{old_date}T13:30:00+08:00", "open": 2330, "high": 2330, "low": 2330, "close": 2330, "volume": 1000}]}):
         old = client.get("/api/market/tw-dashboard/stocks/2330/chart", params={"timeframe": "today", "bars": 20})
     assert old.status_code == 200, old.text
-    assert old.json()["intraday_chart"]["trade_date"] == old_date.isoformat()
-    assert old.json()["intraday_chart"]["session_relation"] == "previous_session"
+    assert old.json()["intraday_chart"]["trade_date"] == DAY.isoformat()
+    assert old.json()["intraday_chart"]["session_relation"] == "current_session"
+    assert old.json()["intraday_chart"]["status"] == "missing"
+    assert not old.json()["intraday_chart"]["points"]
+    assert old.json()["intraday_chart"]["previous_session"]["trade_date"] == old_date.isoformat()
     assert old.json()["chart"]["latest_data_date"] == DAY.isoformat()
     server = mcp_server()
     def get(path, params):

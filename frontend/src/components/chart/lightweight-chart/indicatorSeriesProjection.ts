@@ -158,6 +158,27 @@ export function pushLine(target: LineData<Time>[], time: Time, value: number | n
   target.push({ time, value });
 }
 
+// Whitespace alone is excluded from Lightweight Charts line rows. Hide the
+// outgoing segment of the last observed value so gaps cannot be bridged.
+function breakLine(target: PlotLineData[]) {
+  const previous = target.at(-1);
+  if (previous && "value" in previous) previous.color = "transparent";
+}
+
+function pushGapAwareLine(target: LineData<Time>[], time: Time, value: number | null | undefined) {
+  if (!finiteNumber(value)) {
+    breakLine(target);
+    return;
+  }
+  target.push({ time, value });
+}
+
+function breakNewIndicatorLines(lines: LineSeriesData) {
+  for (const key of ["keltnerUpper", "keltnerMiddle", "keltnerLower", "williamsR", "supertrendUp", "supertrendDown"] as const) {
+    breakLine(lines[key]);
+  }
+}
+
 export function pushSupertrendLine(
   upTarget: PlotLineData[],
   downTarget: PlotLineData[],
@@ -166,6 +187,8 @@ export function pushSupertrendLine(
   direction: 1 | -1 | null
 ) {
   if (!finiteNumber(value) || direction === null) {
+    breakLine(upTarget);
+    breakLine(downTarget);
     upTarget.push({ time });
     downTarget.push({ time });
     return;
@@ -173,11 +196,13 @@ export function pushSupertrendLine(
 
   if (direction === 1) {
     upTarget.push({ time, value });
+    breakLine(downTarget);
     downTarget.push({ time });
     return;
   }
 
   downTarget.push({ time, value });
+  breakLine(upTarget);
   upTarget.push({ time });
 }
 
@@ -208,6 +233,7 @@ function buildBackendSeriesData(
       !finiteNumber(point.low) ||
       !finiteNumber(point.close)
     ) {
+      breakNewIndicatorLines(lines);
       return;
     }
     const time = chartTime(point.time, timeMode);
@@ -296,6 +322,34 @@ function buildBackendSeriesData(
     }
     if (backendIndicatorParametersMatch(indicator, { mfi_period: params.mfiPeriod })) {
       pushLine(lines.mfi, time, backendIndicatorValue(indicator?.mfi, `mfi${params.mfiPeriod}`));
+    }
+    if (backendIndicatorParametersMatch(indicator, { cmf_period: params.cmfPeriod })) {
+      pushLine(lines.cmf, time, backendIndicatorValue(indicator?.cmf, `cmf${params.cmfPeriod}`));
+    }
+    if (backendIndicatorParametersMatch(indicator, { cci_period: params.cciPeriod })) {
+      pushLine(lines.cci, time, backendIndicatorValue(indicator?.cci, `cci${params.cciPeriod}`));
+    }
+    if (backendIndicatorParametersMatch(indicator, { williams_r_period: params.williamsRPeriod })) {
+      pushGapAwareLine(lines.williamsR, time, backendIndicatorValue(indicator?.williams_r, `williams_r${params.williamsRPeriod}`));
+    } else {
+      breakLine(lines.williamsR);
+    }
+    if (backendIndicatorParametersMatch(indicator, { keltner_period: params.keltnerPeriod, keltner_atr_period: params.keltnerAtrPeriod, keltner_multiplier: params.keltnerMultiplier })) {
+      pushGapAwareLine(lines.keltnerUpper, time, backendIndicatorValue(indicator?.keltner, "upper"));
+      pushGapAwareLine(lines.keltnerMiddle, time, backendIndicatorValue(indicator?.keltner, "middle"));
+      pushGapAwareLine(lines.keltnerLower, time, backendIndicatorValue(indicator?.keltner, "lower"));
+    } else {
+      breakLine(lines.keltnerUpper);
+      breakLine(lines.keltnerMiddle);
+      breakLine(lines.keltnerLower);
+    }
+    if (backendIndicatorParametersMatch(indicator, { supertrend_atr_period: params.supertrendAtrPeriod, supertrend_multiplier: params.supertrendMultiplier })) {
+      const direction = backendIndicatorValue(indicator?.supertrend, "direction");
+      pushSupertrendLine(lines.supertrendUp, lines.supertrendDown, time,
+        backendIndicatorValue(indicator?.supertrend, "value"), direction === 1 || direction === -1 ? direction : null);
+    } else {
+      breakLine(lines.supertrendUp);
+      breakLine(lines.supertrendDown);
     }
     if (backendIndicatorParametersMatch(indicator, { roc_period: params.rocPeriod })) {
       pushLine(lines.roc, time, backendIndicatorValue(indicator?.roc, `roc${params.rocPeriod}`));
@@ -430,6 +484,7 @@ export function buildSeriesData(
       !finiteNumber(point.low) ||
       !finiteNumber(point.close)
     ) {
+      breakNewIndicatorLines(lines);
       return;
     }
 
@@ -463,6 +518,11 @@ export function buildSeriesData(
     const backendMfi = backendIndicatorParametersMatch(indicator, {
       mfi_period: params.mfiPeriod,
     });
+    const backendCmf = backendIndicatorParametersMatch(indicator, { cmf_period: params.cmfPeriod });
+    const backendCci = backendIndicatorParametersMatch(indicator, { cci_period: params.cciPeriod });
+    const backendWilliamsR = backendIndicatorParametersMatch(indicator, { williams_r_period: params.williamsRPeriod });
+    const backendKeltner = backendIndicatorParametersMatch(indicator, { keltner_period: params.keltnerPeriod, keltner_atr_period: params.keltnerAtrPeriod, keltner_multiplier: params.keltnerMultiplier });
+    const backendSupertrend = backendIndicatorParametersMatch(indicator, { supertrend_atr_period: params.supertrendAtrPeriod, supertrend_multiplier: params.supertrendMultiplier });
     const backendRoc = backendIndicatorParametersMatch(indicator, {
       roc_period: params.rocPeriod,
     });
@@ -569,16 +629,13 @@ export function buildSeriesData(
     pushLine(lines.ichimokuSpanA, time, ichimoku.spanA[index]);
     pushLine(lines.ichimokuSpanB, time, ichimoku.spanB[index]);
     pushLine(lines.ichimokuLagging, time, ichimoku.lagging[index]);
-    pushSupertrendLine(
-      lines.supertrendUp,
-      lines.supertrendDown,
-      time,
-      supertrend[index].value,
-      supertrend[index].direction
-    );
-    pushLine(lines.keltnerUpper, time, keltner[index].upper);
-    pushLine(lines.keltnerMiddle, time, keltner[index].middle);
-    pushLine(lines.keltnerLower, time, keltner[index].lower);
+    const trendDirection = backendSupertrend ? backendIndicatorValue(indicator?.supertrend, "direction") : supertrend[index].direction;
+    pushSupertrendLine(lines.supertrendUp, lines.supertrendDown, time,
+      backendSupertrend ? backendIndicatorValue(indicator?.supertrend, "value") : presentationFallback(supertrend[index].value),
+      trendDirection === 1 || trendDirection === -1 ? trendDirection : null);
+    pushGapAwareLine(lines.keltnerUpper, time, backendKeltner ? backendIndicatorValue(indicator?.keltner, "upper") : presentationFallback(keltner[index].upper));
+    pushGapAwareLine(lines.keltnerMiddle, time, backendKeltner ? backendIndicatorValue(indicator?.keltner, "middle") : presentationFallback(keltner[index].middle));
+    pushGapAwareLine(lines.keltnerLower, time, backendKeltner ? backendIndicatorValue(indicator?.keltner, "lower") : presentationFallback(keltner[index].lower));
     pushLine(
       lines.rsi,
       time,
@@ -653,8 +710,10 @@ export function buildSeriesData(
         ? backendIndicatorValue(indicator?.mfi, `mfi${params.mfiPeriod}`)
         : presentationFallback(mfi[index])
     );
-    pushLine(lines.cci, time, cci[index]);
-    pushLine(lines.williamsR, time, williamsR[index]);
+    pushLine(lines.cci, time, backendCci
+      ? backendIndicatorValue(indicator?.cci, `cci${params.cciPeriod}`) : presentationFallback(cci[index]));
+    pushGapAwareLine(lines.williamsR, time, backendWilliamsR
+      ? backendIndicatorValue(indicator?.williams_r, `williams_r${params.williamsRPeriod}`) : presentationFallback(williamsR[index]));
     pushLine(
       lines.roc,
       time,
@@ -700,7 +759,8 @@ export function buildSeriesData(
     pushLine(lines.tsiSignal, time, tsi.signal[index]);
     pushLine(lines.awesomeOscillator, time, awesomeOscillator[index]);
     pushLine(lines.ultimateOscillator, time, ultimateOscillator[index]);
-    pushLine(lines.cmf, time, cmf[index]);
+    pushLine(lines.cmf, time, backendCmf
+      ? backendIndicatorValue(indicator?.cmf, `cmf${params.cmfPeriod}`) : presentationFallback(cmf[index]));
     pushLine(lines.adLine, time, adLine[index]);
     pushLine(lines.pvt, time, pvt[index]);
     pushLine(lines.relativeStrength, time, relativeMetrics.relativeStrength[index]);

@@ -34,7 +34,8 @@ from app.ai.market_context.taiwan_projection import (
     _with_evidence_passport,
 )
 from app.ai.market_context.taiwan_bar_projection import project_taiwan_bar_series
-from app.market.tw_bar_service import TaiwanBarService
+from app.market.tw_bar_service import TaiwanBarService, taiwan_bar_read_scope
+from app.market.technical_read_contract import TechnicalReadError, TechnicalReadScope
 from app.ai.market_payload_contract import (
     intraday_point_limit as _intraday_point_limit,
     payload_level as _payload_level,
@@ -2228,6 +2229,7 @@ def read_stock_technical_context(
     )
 
 
+@taiwan_bar_read_scope()
 def read_stock_context(
     db: Session,
     stock_id: str,
@@ -2259,6 +2261,9 @@ def read_stock_context(
     missing: list[str] = []
     warnings: list[str] = []
     limits = params.get("capability_limits") or {}
+    capability_parameters = params.get("capability_parameters") or {}
+    technical_scope = capability_parameters.get("technical.indicators") or capability_parameters.get("technical.structure")
+    structure_scope = TechnicalReadScope.model_validate(capability_parameters.get("technical.structure") or {})
     bars = max(int(limits.get("daily.ohlcv", limits.get("daily.points", bars))), 1)
     revenue_months = max(int(limits.get("fundamentals.revenue", revenue_months)), 1)
     financial_quarters = max(int(limits.get("fundamentals.financials", financial_quarters)), 1)
@@ -2315,7 +2320,8 @@ def read_stock_context(
         return {timeframe: dependencies.build_stock_technical_report(
             db=read_db, stock_id=normalized_stock_id, timeframe=timeframe,
             include_intraday=False, to_date=requested_trade_date,
-        ) for timeframe in ("daily", "weekly", "monthly")}
+        ) for timeframe in ("daily", "weekly", "monthly")
+          if {"daily": "1d", "weekly": "1w", "monthly": "1mo"}[timeframe] in structure_scope.intervals}
 
     technical_reports = read("technical_reports", read_technical_reports, {})
     technical_analysis: dict[str, Any] = {}
@@ -2489,13 +2495,38 @@ def read_stock_context(
         normalized_stock_id, market=getattr(stock, "market", None), years=10, max_results=200,
         event_types={"ex_dividend"}, now=dependencies.now(),
     ), {})
-    technical_evidence = read("technical_evidence", lambda read_db: dependencies.build_tw_stock_technical_evidence(
-        db=read_db, stock_id=normalized_stock_id, corporate_event_history=corporate_event_history,
-        current_quote=quote if quote_requested else None,
-        intraday_points=list((intraday_series.get("1m") or {}).get("points") or []),
-        market_calendar_status=market_calendar_status, to_date=requested_trade_date,
-        requested_capabilities=set(capability_dependency_closure(requested_capabilities)),
-    ) if dependencies.build_tw_stock_technical_evidence is not None else {}, {})
+    def read_technical_evidence(read_db):
+        if dependencies.build_tw_stock_technical_evidence is None:
+            return {}
+        def build(selected, scope):
+            try:
+                result = dependencies.build_tw_stock_technical_evidence(
+                db=read_db, stock_id=normalized_stock_id, corporate_event_history=corporate_event_history,
+                current_quote=quote if quote_requested else None,
+                intraday_points=list((intraday_series.get("1m") or {}).get("points") or []),
+                market_calendar_status=market_calendar_status, to_date=requested_trade_date,
+                requested_capabilities=set(capability_dependency_closure(selected)),
+                technical_scope=scope, max_response_bytes=params.get("technical_response_bytes") or 65536,
+                legacy_full=params.get("payload_level") == "full" and not technical_scope,
+                )
+            except TechnicalReadError as exc:
+                result = {"status": "unavailable", "indicators": {"status": "unavailable", "decision_usable": False,
+                    "read_error": exc.as_dict()}, "missing": [exc.code], "warnings": []}
+            if "technical.structure" in selected:
+                result = {**result, "structure_indicators": result.get("indicators")}
+            return result
+        same_technical_scope = (TechnicalReadScope.model_validate(capability_parameters.get("technical.indicators") or {})
+                                == TechnicalReadScope.model_validate(capability_parameters.get("technical.structure") or {}))
+        if ({"technical.indicators", "technical.structure"} <= requested_capabilities
+                and technical_scope and not same_technical_scope):
+            # Keep each capability's revision/error with its own intent, while
+            # exact Bar/Technical computations reuse the request read scope.
+            indicator_result = build({"technical.indicators"}, capability_parameters.get("technical.indicators"))
+            structure_result = build(requested_capabilities - {"technical.indicators"}, capability_parameters.get("technical.structure"))
+            return {**structure_result, "indicators": indicator_result.get("indicators")}
+        return build(requested_capabilities, technical_scope)
+
+    technical_evidence = read("technical_evidence", read_technical_evidence, {})
     if any(run["node"] == "technical_evidence" and run["status"] != "completed"
            for run in execution.runs):
         # A failed planned read is not a successful empty/legacy input. Retain
@@ -2795,8 +2826,27 @@ def read_stock_context(
         key: value for key, value in compact_payload["freshness_by_capability"].items()
         if key in requested_capabilities
     }
+    structure = technical_evidence.get("structure_v2")
+    structure = structure if isinstance(structure, dict) else {}
+    lineage = structure.get("lineage")
+    lineage = lineage if isinstance(lineage, dict) else {}
+    latest_component = lineage.get("latest_component")
+    latest_component = latest_component if isinstance(latest_component, dict) else {}
+    # The canonical v2 structure is produced by technical_evidence, with its
+    # own completed-daily lineage and quality. Legacy report/score diagnostics
+    # cannot replace that observation's freshness; their failure stays visible.
+    independent_structure = bool(
+        structure.get("kind") == "tw_technical_current_state_v2"
+        and isinstance(structure.get("decision_usable"), bool)
+        and lineage.get("dataset_id") == "tw.daily.ohlcv" and lineage.get("series_revision")
+        and latest_component.get("event_at")
+        and any(run["node"] == "technical_evidence" and run["status"] == "completed"
+                for run in execution.runs)
+    )
     failed_capabilities = {capability for capability in requested_capabilities
                           if any(run["status"] != "completed" and run["node"] in compile_tw_stock_read_plan([capability])
+                                 and not (capability == "technical.structure" and independent_structure
+                                          and run["node"] == "technical_reports")
                                  for run in execution.runs)}
     for capability in failed_capabilities:
         compact_payload["freshness_by_capability"][capability] = {

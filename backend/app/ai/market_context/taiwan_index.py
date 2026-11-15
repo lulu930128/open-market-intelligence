@@ -20,7 +20,12 @@ from app.ai.market_context.taiwan_projection import (
     _latest_intraday_point,
     _with_evidence_passport,
 )
-from app.ai.market_payload_contract import bounded_int_param as _bounded_int_param
+from app.ai.market_payload_contract import (
+    bounded_int_param as _bounded_int_param,
+    requested_intraday_interval,
+)
+from app.ai.market_date_request import parse_market_trade_date
+from app.market.tw_bar_service import taiwan_requested_bar_scope
 from app.market.calendar_status import build_taiwan_calendar_status
 from app.market.market_chips import market_chip_daily_to_dict
 
@@ -114,15 +119,23 @@ def read_tw_index_context(
     intraday: dict[str, Any] | None = None
     normalized_horizon = normalize_analysis_horizon(analysis_horizon)
     if include_intraday or normalized_horizon == "intraday":
+        requested_interval = requested_intraday_interval(market_data_params, default="1m")
+        requested_trade_date = parse_market_trade_date((market_data_params or {}).get("trade_date"))
+        session_scope, expected_trade_date, _ = taiwan_requested_bar_scope(
+            requested_trade_date, requested_at=dependencies.now(),
+        )
         try:
             intraday_series = dependencies.read_taiwan_index_intraday_bars(
                 db=db,
                 index_id=normalized_index_id,
+                interval=requested_interval,
+                trade_date=requested_trade_date,
                 requested_at=dependencies.now(),
             )
             intraday = project_taiwan_bar_series(
                 intraday_series,
-                session_scope="current_session",
+                session_scope=session_scope.value,
+                expected_trade_date=expected_trade_date,
             )
             intraday_technical = dependencies.calculate_taiwan_technical(
                 intraday_series

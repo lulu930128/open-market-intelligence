@@ -73,7 +73,7 @@ def parse_twse_instrument_announcements(*, text, url, instrument, fetched_at, re
 
 def fetch_taiwan_instrument_events(*, instrument, start_date, end_date, timeout_seconds=20):
     """One verified official page, bounded positive evidence, no guessed endpoint."""
-    if instrument.venue != "TWSE":
+    if not instrument_event_history_supported(instrument.venue):
         return {"status": "unresolved", "reason": "OFFICIAL_INSTRUMENT_HISTORY_ACQUISITION_UNAVAILABLE",
                 "entries": [], "raw_receipts": [], "evidence_windows": [], "request_count": 0}
     from app.market.providers._http import get
@@ -85,15 +85,34 @@ def fetch_taiwan_instrument_events(*, instrument, start_date, end_date, timeout_
     fetched_at = datetime.now(timezone.utc)
     digest = sha256(raw_text.encode("utf-8")).hexdigest()
     receipt_id = f"tw.instrument_event:{digest}"
-    entries, limitations = parse_twse_instrument_announcements(text=raw_text, url=response.url,
-        instrument=instrument, fetched_at=fetched_at, receipt_id=receipt_id)
+    return parse_taiwan_instrument_event_receipt(instrument=instrument, start_date=start_date,
+        end_date=end_date, receipt={"receipt_id": receipt_id, "url": response.url,
+            "raw_text": raw_text, "content_hash": digest, "fetched_at": fetched_at.isoformat()}, request_count=1)
+
+
+def instrument_event_history_supported(venue):
+    """Acquisition capability, never evidence about historical trading status."""
+    return venue == "TWSE"
+
+
+def parse_taiwan_instrument_event_receipt(*, instrument, start_date, end_date, receipt, request_count=0):
+    """Reparse one owner-selected receipt without acquiring or refreshing its time."""
+    raw_text, url = receipt["raw_text"], receipt["url"]
+    if not all(isinstance(receipt.get(key), str) for key in (
+            "raw_text", "url", "fetched_at", "content_hash", "receipt_id")):
+        raise ValueError("HISTORICAL_STATUS_INVALID_RECEIPT")
+    fetched_at = datetime.fromisoformat(receipt["fetched_at"])
+    if (instrument.venue != "TWSE" or fetched_at.tzinfo is None
+            or sha256(raw_text.encode("utf-8")).hexdigest() != receipt["content_hash"]):
+        raise ValueError("HISTORICAL_STATUS_INVALID_RECEIPT")
+    entries, limitations = parse_twse_instrument_announcements(text=raw_text, url=url,
+        instrument=instrument, fetched_at=fetched_at, receipt_id=receipt["receipt_id"])
     entries = [item for item in entries if item["start_date"] <= end_date.isoformat()
                and item["end_date"] >= start_date.isoformat()]
     return {"status": "success" if entries else "unresolved", "entries": entries,
         "reason": None if entries else "OFFICIAL_INSTRUMENT_HISTORY_NOT_IN_RESPONSE",
-        "limitations": limitations, "request_count": 1, "evidence_windows": [],
-        "raw_receipts": [{"receipt_id": receipt_id, "url": response.url, "raw_text": raw_text,
-            "content_hash": digest, "fetched_at": fetched_at.isoformat()}]}
+        "limitations": limitations, "request_count": request_count, "evidence_windows": [],
+        "raw_receipts": [dict(receipt)]}
 
 
 def parse_twse_suspension_notice(*, text, url, instrument, fetched_at, receipt_id):

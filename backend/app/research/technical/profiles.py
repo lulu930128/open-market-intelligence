@@ -33,6 +33,18 @@ class MarketAnalysisProfile:
     breakout_window: int
     facts_minimum_bars: int
     decision_minimum_bars: int
+    cmf_period: int = 20
+    cci_period: int = 20
+    keltner_period: int = 20
+    keltner_atr_period: int = 10
+    keltner_multiplier: float = 2.0
+    supertrend_atr_period: int = 10
+    supertrend_multiplier: float = 3.0
+    williams_r_period: int = 14
+    squeeze_kc_multiplier: float = 1.5
+    squeeze_momentum_period: int = 20
+    bollinger_period: int = 20
+    bollinger_std_dev: float = 2.0
 
     def as_dict(self) -> dict[str, object]:
         payload = asdict(self)
@@ -46,7 +58,7 @@ class MarketAnalysisProfile:
 
 US_DAILY_PROFILE = MarketAnalysisProfile(
     profile_id="us.equity.daily",
-    profile_version="us.equity.daily.v1",
+    profile_version="us.equity.daily.v2",
     market="US",
     timeframe="1d",
     price_basis="raw_unadjusted",
@@ -77,7 +89,7 @@ US_DAILY_PROFILE = MarketAnalysisProfile(
 US_INDEX_DAILY_PROFILE = replace(
     US_DAILY_PROFILE,
     profile_id="us.index.daily",
-    profile_version="us.index.daily.v1",
+    profile_version="us.index.daily.v2",
     volume_unit=None,
     session_profile_id="us.index.regular.v1",
     corporate_action_policy="not_applicable",
@@ -86,7 +98,7 @@ US_INDEX_DAILY_PROFILE = replace(
 
 TW_DAILY_PROFILE = MarketAnalysisProfile(
     profile_id="tw.equity.daily",
-    profile_version="tw.equity.daily.v1",
+    profile_version="tw.equity.daily.v2",
     market="TW",
     timeframe="1d",
     price_basis="raw_unadjusted",

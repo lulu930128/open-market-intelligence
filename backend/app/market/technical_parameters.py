@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from dataclasses import asdict
 import hashlib
 import json
+from math import isfinite
 from typing import Any
 
 from app.config import settings
@@ -59,6 +60,16 @@ class TechnicalAnalysisParameters:
     atr_expansion_multiplier: float
     atr_expansion_min_pct: float
     bollinger_squeeze_bandwidth_pct: float
+    cmf_period: int = 20
+    cci_period: int = 20
+    keltner_period: int = 20
+    keltner_atr_period: int = 10
+    keltner_multiplier: float = 2.0
+    supertrend_atr_period: int = 10
+    supertrend_multiplier: float = 3.0
+    williams_r_period: int = 14
+    squeeze_kc_multiplier: float = 1.5
+    squeeze_momentum_period: int = 20
 
     @property
     def revision(self) -> str:
@@ -343,6 +354,46 @@ def get_technical_analysis_parameters(
             _setting_value(persisted_settings, "mfi_period", settings.technical_mfi_period),
             "TECHNICAL_MFI_PERIOD",
             max_value=MAX_WINDOW,
+        ),
+        cmf_period=_positive_int(
+            _setting_value(persisted_settings, "cmf_period", settings.technical_cmf_period),
+            "TECHNICAL_CMF_PERIOD", max_value=MAX_WINDOW,
+        ),
+        cci_period=_positive_int(
+            _setting_value(persisted_settings, "cci_period", settings.technical_cci_period),
+            "TECHNICAL_CCI_PERIOD", max_value=MAX_WINDOW,
+        ),
+        keltner_period=_positive_int(
+            _setting_value(persisted_settings, "keltner_period", settings.technical_keltner_period),
+            "TECHNICAL_KELTNER_PERIOD", max_value=MAX_WINDOW,
+        ),
+        keltner_atr_period=_positive_int(
+            _setting_value(persisted_settings, "keltner_atr_period", settings.technical_keltner_atr_period),
+            "TECHNICAL_KELTNER_ATR_PERIOD", max_value=MAX_WINDOW,
+        ),
+        keltner_multiplier=_positive_float(
+            _setting_value(persisted_settings, "keltner_multiplier", settings.technical_keltner_multiplier),
+            "TECHNICAL_KELTNER_MULTIPLIER",
+        ),
+        supertrend_atr_period=_positive_int(
+            _setting_value(persisted_settings, "supertrend_atr_period", settings.technical_supertrend_atr_period),
+            "TECHNICAL_SUPERTREND_ATR_PERIOD", max_value=MAX_WINDOW,
+        ),
+        supertrend_multiplier=_positive_float(
+            _setting_value(persisted_settings, "supertrend_multiplier", settings.technical_supertrend_multiplier),
+            "TECHNICAL_SUPERTREND_MULTIPLIER",
+        ),
+        williams_r_period=_positive_int(
+            _setting_value(persisted_settings, "williams_r_period", settings.technical_williams_r_period),
+            "TECHNICAL_WILLIAMS_R_PERIOD", max_value=MAX_WINDOW,
+        ),
+        squeeze_kc_multiplier=_positive_float(
+            _setting_value(persisted_settings, "squeeze_kc_multiplier", settings.technical_squeeze_kc_multiplier),
+            "TECHNICAL_SQUEEZE_KC_MULTIPLIER",
+        ),
+        squeeze_momentum_period=_positive_int(
+            _setting_value(persisted_settings, "squeeze_momentum_period", settings.technical_squeeze_momentum_period),
+            "TECHNICAL_SQUEEZE_MOMENTUM_PERIOD", max_value=MAX_WINDOW,
         ),
         donchian_period=_positive_int(
             _setting_value(
@@ -636,6 +687,6 @@ def _positive_float(value: float, setting_name: str) -> float:
         parsed = float(value)
     except (TypeError, ValueError) as exc:
         raise ValueError(f"{setting_name} must be a number.") from exc
-    if parsed <= 0:
-        raise ValueError(f"{setting_name} must be greater than 0.")
+    if not isfinite(parsed) or parsed <= 0:
+        raise ValueError(f"{setting_name} must be finite and greater than 0.")
     return parsed

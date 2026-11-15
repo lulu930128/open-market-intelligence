@@ -37,8 +37,14 @@ export type MergedPoint = ChartPoint & {
   obv: number | null;
   obvMa10: number | null;
   mfi14: number | null;
+  cmf20: number | null;
   cci20: number | null;
   williamsR14: number | null;
+  keltnerUpper: number | null;
+  keltnerMiddle: number | null;
+  keltnerLower: number | null;
+  supertrendUp: number | null;
+  supertrendDown: number | null;
   roc12: number | null;
   stochRsiK: number | null;
   stochRsiD: number | null;
@@ -46,6 +52,25 @@ export type MergedPoint = ChartPoint & {
   beta: number | null;
   correlation: number | null;
 };
+
+function backendTrendChannels(indicator: StockIndicatorPoint | undefined, params: IndicatorParameters) {
+  const keltner = backendIndicatorParametersMatch(indicator, {
+    keltner_period: params.keltnerPeriod, keltner_atr_period: params.keltnerAtrPeriod,
+    keltner_multiplier: params.keltnerMultiplier,
+  });
+  const trend = backendIndicatorParametersMatch(indicator, {
+    supertrend_atr_period: params.supertrendAtrPeriod, supertrend_multiplier: params.supertrendMultiplier,
+  });
+  const direction = trend ? backendIndicatorValue(indicator?.supertrend, "direction") : null;
+  const value = trend ? backendIndicatorValue(indicator?.supertrend, "value") : null;
+  return {
+    keltnerUpper: keltner ? backendIndicatorValue(indicator?.keltner, "upper") : null,
+    keltnerMiddle: keltner ? backendIndicatorValue(indicator?.keltner, "middle") : null,
+    keltnerLower: keltner ? backendIndicatorValue(indicator?.keltner, "lower") : null,
+    supertrendUp: direction === 1 ? value : null,
+    supertrendDown: direction === -1 ? value : null,
+  };
+}
 
 export function clamp(value: number, min: number, max: number) {
   return Math.max(min, Math.min(max, value));
@@ -900,8 +925,13 @@ function projectBackendStockKLineData(
         `mfi${params.mfiPeriod}`,
         backendIndicatorParametersMatch(indicator, { mfi_period: params.mfiPeriod })
       ),
-      cci20: null,
-      williamsR14: null,
+      cmf20: value(indicator?.cmf, `cmf${params.cmfPeriod}`,
+        backendIndicatorParametersMatch(indicator, { cmf_period: params.cmfPeriod })),
+      cci20: value(indicator?.cci, `cci${params.cciPeriod}`,
+        backendIndicatorParametersMatch(indicator, { cci_period: params.cciPeriod })),
+      ...backendTrendChannels(indicator, params),
+      williamsR14: value(indicator?.williams_r, `williams_r${params.williamsRPeriod}`,
+        backendIndicatorParametersMatch(indicator, { williams_r_period: params.williamsRPeriod })),
       roc12: value(
         indicator?.roc,
         `roc${params.rocPeriod}`,
@@ -1094,8 +1124,13 @@ export function projectStockKLineData({
       mfi14: backendMfi
         ? backendIndicatorValue(indicator?.mfi, `mfi${params.mfiPeriod}`)
         : presentationFallback(mfi[index]),
-      cci20: cci[index],
-      williamsR14: williamsR[index],
+      cmf20: backendIndicatorParametersMatch(indicator, { cmf_period: params.cmfPeriod })
+        ? backendIndicatorValue(indicator?.cmf, `cmf${params.cmfPeriod}`) : null,
+      cci20: backendIndicatorParametersMatch(indicator, { cci_period: params.cciPeriod })
+        ? backendIndicatorValue(indicator?.cci, `cci${params.cciPeriod}`) : presentationFallback(cci[index]),
+      ...backendTrendChannels(indicator, params),
+      williamsR14: backendIndicatorParametersMatch(indicator, { williams_r_period: params.williamsRPeriod })
+        ? backendIndicatorValue(indicator?.williams_r, `williams_r${params.williamsRPeriod}`) : presentationFallback(williamsR[index]),
       roc12: backendRoc
         ? backendIndicatorValue(indicator?.roc, `roc${params.rocPeriod}`)
         : presentationFallback(roc[index]),

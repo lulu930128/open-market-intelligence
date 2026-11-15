@@ -10,6 +10,7 @@ class OwnerOutcomeUnknown(BaseException):
 
 
 COUNTERS = {
+    "us_observation_batches": ("checked", "created", "nominated", "rejected", "blocked", "calls"),
     "us_eod_symbols": ("attempted", "succeeded", "failed", "calls"),
     "us_priority_symbols": ("checked", "satisfied", "repaired", "calls", "rotated"),
     "tw_bootstrap_children": ("admitted", "calls"),
@@ -117,6 +118,9 @@ def _validate_context(owner, context, identity, items):
                 or type(context["remaining"]) is not int or not 0 <= context["remaining"] <= len(context["rotatable"])
                 or (context["cursor"] is not None and type(context["cursor"]) is not str)
                 or type(context["stopped_reason"]) is not str):
+            raise ValueError("context")
+    elif owner == "us_observation_batches":
+        if set(context) != {"membership_hash"} or type(context["membership_hash"]) is not str:
             raise ValueError("context")
     else:
         if (set(context) != {"requested_at", "target_plan"} or type(context["target_plan"]) is not dict

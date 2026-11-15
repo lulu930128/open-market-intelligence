@@ -60,6 +60,12 @@ ALLOWED_TOOLS: dict[str, ToolDefinition] = {
         external_fetch=True,
         writes_cache=True,
     ),
+    "tw.refresh_index_intraday_bars": ToolDefinition(
+        name="tw.refresh_index_intraday_bars",
+        description="Acquire and materialize one Taiwan index session through the registered index Bar owner, then reread the requested interval.",
+        external_fetch=True,
+        writes_cache=True,
+    ),
     "tw.refresh_daily_price": ToolDefinition(
         name="tw.refresh_daily_price",
         description="Refresh daily OHLCV cache for one Taiwan stock.",

@@ -271,7 +271,7 @@ TW_STOCK_READ_NODES = {
         # Full TW history, forming-day qualification and the 61-session sector
         # comparison exceeded 15s in measured intraday reads after duplicate
         # work was removed. Retain the request's total deadline in ReadExecution.
-        CapabilityReadNode("technical_evidence", ("daily", "corporate_history", "calendar"), 25.0),
+        CapabilityReadNode("technical_evidence", ("corporate_history", "calendar"), 25.0),
         CapabilityReadNode("price_map", ("identity",), 15.0),
     )
 }

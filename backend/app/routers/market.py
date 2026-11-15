@@ -697,8 +697,11 @@ def backfill_twse_stock_daily_prices(
     source_id: int | None = None,
     sleep_seconds: float = 0.8,
     skip_existing_months: bool = False,
+    missing_only: bool = True,
     db: Session = Depends(get_db),
 ):
+    if end_date < start_date or missing_only and (end_date - start_date).days > 5000:
+        raise HTTPException(status_code=422, detail="Invalid or unbounded backfill range")
     return _queue_backfill_job(
         db=db,
         background_tasks=background_tasks,
@@ -711,6 +714,7 @@ def backfill_twse_stock_daily_prices(
             "source_id": source_id,
             "sleep_seconds": sleep_seconds,
             "skip_existing_months": skip_existing_months,
+            "missing_only": missing_only,
         },
         task=backfill_tasks.run_twse_daily_price_job,
         task_args=(
@@ -720,6 +724,7 @@ def backfill_twse_stock_daily_prices(
             source_id,
             sleep_seconds,
             skip_existing_months,
+            missing_only,
         ),
     )
 
@@ -737,8 +742,11 @@ def backfill_tpex_stock_daily_prices(
     source_id: int | None = None,
     sleep_seconds: float = 0.8,
     skip_existing_months: bool = False,
+    missing_only: bool = True,
     db: Session = Depends(get_db),
 ):
+    if end_date < start_date or missing_only and (end_date - start_date).days > 5000:
+        raise HTTPException(status_code=422, detail="Invalid or unbounded backfill range")
     return _queue_backfill_job(
         db=db,
         background_tasks=background_tasks,
@@ -751,6 +759,7 @@ def backfill_tpex_stock_daily_prices(
             "source_id": source_id,
             "sleep_seconds": sleep_seconds,
             "skip_existing_months": skip_existing_months,
+            "missing_only": missing_only,
         },
         task=backfill_tasks.run_tpex_daily_price_job,
         task_args=(
@@ -760,6 +769,7 @@ def backfill_tpex_stock_daily_prices(
             source_id,
             sleep_seconds,
             skip_existing_months,
+            missing_only,
         ),
     )
 

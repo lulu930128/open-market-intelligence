@@ -1,6 +1,34 @@
 # OMI 統一決策出口
 
+R2 B/C 以原 `technical.indicators` catalog additive 暴露 `keltner`、`supertrend`、`williams_r`、
+`squeeze`；`omi.decision.v4` envelope、adapter trust flags 與 65,536 bytes 預設不變。
+四方法的 `default_read=false` 保留 legacy implicit evidence 集合；明選 scope 才加入其方法／品質與參數。
+Squeeze 的 state／released／momentum／direction 各自有語意，false、0、null 不互換。
+超額保留 `RESPONSE_BUDGET_TOO_SMALL`；consumer 可改用窄週期／方法／bounded read，不能丟品質冒充成功。
+US shared engine 的新增數值不表示 US 支援 TW 專用 scope。新增 evidence 不改研究評分、early probe 或交易 gate。
+
 狀態：`omi.decision.v4` 是唯一 public request/response contract。
+
+TW technical 的 additive `input_quality.availability` 保留數值可用性、價格基準、實際輸入範圍及
+逐方法依賴／資格。`coverage_status` 由原 Technical evidence owner 投影，shared quality／budget
+不能退回以無關的 corporate-action coverage 覆蓋量指標選取的品質。價格方法及策略的原 gate 不變，
+未知 metadata 仍保守降級。既有 `omi.decision.v4` envelope 與 read-only request schema 不變。
+TW stock 的按需技術讀取沿用 `selection.parameters`：`technical.indicators` 接受原 method catalog
+key、精確 `intervals`、`view=snapshot|series|detail`、計算範圍及頁面選取；`analysis_horizon`
+仍是分析期限。Schema 由原 CapabilitySpec／generator 發布，其他市場不因新參數假裝獲得 TW 能力。
+新 bounded projection 明示 `projection_version=tw.technical.read.v2`；完整 audit 不再每週期重複 inline，
+相同品質群組以 `shared_evidence[shared_ref]` 在同一回應內解析，各週期的值、資格與缺口仍獨立。
+共享品質摘要的 occurrence counts 與非連續日期聲明維持 inline；`scope`、`details_projection`、
+`details_field` 的完整說明只保存在 reference 指向的物件，consumer 需先解析 reference 再讀詳細路徑。
+`detail_read` 指向同一 capability 的可呼叫參數，`read_page` 是資料續讀，與 `continuation.fill_plan`
+的 acquisition 語意分開。舊 caller 明示 full 且未選新 scope 時保留 legacy full evidence 形態。
+
+Cursor 綁定 instrument、全部選取、計算範圍、receipt cutoff、價格基準／anchor、參數與全範圍
+revision。每頁從相同計算起點算完所選週期才切頁，不重設 EMA／RSI seed；沒有匹配舊資料時回
+`TECHNICAL_VERSION_CONFLICT`，不跨版合併。沒有新增持久 cache／snapshot／executor。Adapter
+保留 text 與 structuredContent；HTTP business error 的 code／stage／request_id／status 可供
+consumer 呈現，transport timeout 與資料 partial 分開且不自動重送。
+
 V4 的 raw `result.data` 僅供 readiness／capability projection 唯讀；先完成選取與既有品質摘要，
 再隔離投影結果。未選取的完整歷史不為輸出重複複製。Metadata、selected evidence 與 provider
 acquisition contract 仍保持 caller isolation；HTTP／SSE／MCP 的值、限制與 budget 語意不變。
@@ -61,6 +89,18 @@ market.breadth 預設要求混入；明示廣度與 caller selection 仍維持�
 共用 response budget 的 technical point 摘要仍保留 completed／partial 標籤、
 decision denial、price／volume applicability、observation revision 與限制；
 不能只留下形成中數字而刪除其不可用於決策的資格。
+
+按需技術 snapshot 的 `shared_evidence_version=tw.technical.shared.v1` 允許品質物件內的
+`shared_ref` 遞迴指向同一回應的 `shared_evidence`。Reference 是該儲存物件 canonical JSON 的
+SHA-256；展開後保留完整逐方法資格、範圍、原因及未知值。直接可讀的 status／decision_usable
+不替代完整品質。數值 completed／current_partial、read_scope、parameter_contract、catalog
+與 read_page 保持原值，shared map 不跨回應快取。Legacy full 無 bounded read_scope 時維持原形態。
+共享只在計入 table entry 與 admission stub 後能減少 UTF-8 bytes 時採用。父物件共享後僅剩
+一次引用的品質物件會無損放回 inline；受影響的祖先 reference 重新計算 content hash。
+這是同一回應內的序列化選擇，並不刪除品質、改變資料 revision 或增加持久 cache。
+專用 Workspace research GET 的 technical 投影接受同一計算範圍、basis、anchor、partial 與
+detail sections；timeframe 決定週期。省略參數不覆寫 cursor 已固定的選取。這些新 scope 不適用
+full/workspace report，顯式傳入時回輸入錯誤，避免把不同計算當同輸入 parity。
 
 ## 架構原則
 

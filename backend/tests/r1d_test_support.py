@@ -88,7 +88,7 @@ def isolated_job_lifecycle(monkeypatch):
         "_admission_closed": False, "_admission_pause": None, "_active_enqueues": 0, "_task_failures": 0,
         "_enqueue_failures": 0,
         "_materialization_slots": {name: BoundedSemaphore(size) for name, size in (
-            ("market_interactive", 8), ("market_background", 2), ("market_completed", 3),
+            ("market_interactive", 8), ("market_background", 2), ("market_completed", 3), ("research", 2),
         )},
     }.items():
         monkeypatch.setattr(service, name, value)

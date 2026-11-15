@@ -383,6 +383,11 @@ def ask(
                 "capability_parameters": dict(
                     execution_plan.selection.get("parameters") or {}
                 ),
+                "technical_response_bytes": (
+                    execution_plan.selection.get("max_response_ceiling_bytes")
+                    if execution_plan.selection.get("requested_max_response_bytes") is None
+                    else execution_plan.selection.get("max_response_bytes")
+                ),
                 "external_fetch_allowed": bool(policy.get("can_external_fetch")),
                 "tool_budget": dict(policy.get("tool_budget") or {}),
             }
@@ -505,6 +510,7 @@ def ask(
             db=db,
             **kwargs,
         ),
+        execute_index_fill=lambda **kwargs: agentic_tools.execute_tool_plan(db=db, **kwargs),
         run_tw_watchlist_tool_session=lambda **kwargs: agentic_tools.run_tw_watchlist_tool_session(
             db=db,
             **kwargs,

@@ -45,6 +45,8 @@ def _operation(
 
 
 def _target_type(operation: str | None) -> str | None:
+    if operation == "tw.refresh_index_intraday_bars":
+        return "tw_index"
     if operation == "tw.refresh_watchlist_evidence":
         return "watchlist"
     if operation == "cross_market.refresh_context" or str(operation).startswith(
@@ -118,6 +120,29 @@ def _evidence_status(public_status: str) -> str:
     }.get(public_status, "unobserved")
 
 
+def taiwan_intraday_resume(
+    *, target: dict[str, Any], trade_date: str, requested_interval: str,
+) -> dict[str, Any]:
+    """Caller-owned read shape, separate from the shared Base-1m job."""
+    return {
+        "tool": "omi.ask",
+        "arguments": {
+            "contract_version": "omi.decision.v4",
+            "question": "Rebuild evidence after the selected background refresh.",
+            "target": target,
+            "selection": {"include": ["intraday.bars"]},
+            "output": "evidence_only",
+            "analysis_horizon": "intraday",
+            "realtime_policy": "cache_only",
+            "allow_llm": False, "allow_write": False, "allow_external_fetch": False,
+            "market_data_params": {
+                "trade_date": trade_date, "include_intraday": True,
+                "intraday_interval": requested_interval,
+            },
+        },
+    }
+
+
 def read_refresh_status(
     *,
     db: Session,
@@ -166,6 +191,7 @@ def read_refresh_status(
     }
     evidence_rebuild_required = public_status in {"completed", "partial"}
     resume = None
+    resume_requirements = None
     if evidence_rebuild_required and target_type and target_id and capabilities:
         resume = {
             "tool": "omi.ask",
@@ -182,11 +208,33 @@ def read_refresh_status(
             },
         }
         if demand is not None:
-            resume["arguments"]["analysis_horizon"] = "intraday"
-            resume["arguments"]["market_data_params"] = {
-                "trade_date": demand["trade_date"], "include_intraday": True,
-                "intraday_interval": "1m",
+            # A coalesced job can serve callers requesting different intervals.
+            # Its stored interval=1m describes acquisition, not any caller's read.
+            resume = None
+            resume_requirements = {
+                "reason_code": "ORIGINAL_REQUEST_CONTEXT_REQUIRED",
+                "target": target, "trade_date": demand["trade_date"],
+                "required_fields": ["market_data_params.intraday_interval"],
+                "instruction": (
+                    "Use the originating action's job.resume, or reissue its "
+                    "omi.ask with this exact target/date and the original requested "
+                    "interval under cache_only with external fetch disabled. "
+                    "The materialization interval cannot restore the caller interval."
+                ),
             }
+        elif operation == "tw.refresh_index_intraday_bars":
+            params = request.get("market_data_params") if isinstance(request.get("market_data_params"), dict) else {}
+            if params.get("trade_date") and params.get("intraday_interval"):
+                resume = taiwan_intraday_resume(
+                    target=target, trade_date=params["trade_date"],
+                    requested_interval=params["intraday_interval"],
+                )
+            else:
+                resume = None
+                resume_requirements = {
+                    "reason_code": "ORIGINAL_REQUEST_CONTEXT_REQUIRED",
+                    "required_fields": ["market_data_params.trade_date", "market_data_params.intraday_interval"],
+                }
 
     error = None
     demand_failure = safe_demand_failure(result.get("last_failure")) if demand else None
@@ -270,4 +318,5 @@ def read_refresh_status(
         "updated_at": serialized.get("updated_at"),
         "poll_url": f"/api/ai/refresh-status/{job.id}",
         "resume": resume,
+        "resume_requirements": resume_requirements,
     }

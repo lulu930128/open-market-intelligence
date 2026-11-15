@@ -63,6 +63,35 @@ def step(sessions, job_id, *, now=NOW):
     return result
 
 
+def mock_price_range_from_step(monkeypatch):
+    """Adapt ledger-only fixtures to the range owner's monthly boundary contract.
+
+    Real range parsing, canonical reads and crash checkpoints are covered in
+    test_tw_missing_only_range; these fixtures intentionally contain no Bars.
+    """
+    def execute_range(db, **kw):
+        groups, receipts = {}, []
+        for day in kw["days"]:
+            groups.setdefault(day[:7], []).append(day)
+        for month, days in groups.items():
+            db.rollback()
+            if not kw["before_month"](month, tuple(date.fromisoformat(day) for day in days)):
+                break
+            try:
+                receipt = readiness.execute_taiwan_historical_input_step(db, stock_id=kw["stock_id"],
+                    basis=kw["basis"], operation="daily_backfill", days=days, timeout_seconds=8,
+                    repair_scope="mid_swing")
+                row = {"status": receipt["status"], **next(iter(receipt.get("months", [])), {})}
+            except Exception as exc:
+                row = {"status": "error", "error_type": type(exc).__name__}
+            row.update(month=month, repair_dates=days)
+            receipts.append(row)
+            kw["after_month"](row)
+        return {"status": "partial" if any(row["status"] == "error" for row in receipts) else "success",
+                "months": receipts}
+    monkeypatch.setattr(readiness, "execute_taiwan_historical_price_range", execute_range)
+
+
 def test_cross_month_unknown_job_is_durable_and_only_continues_on_admission(sessions, monkeypatch):
     pending = ["2026-07-20", "2026-08-20"]
     calls = []
@@ -97,6 +126,7 @@ def test_cross_month_unknown_job_is_durable_and_only_continues_on_admission(sess
 
 
 def test_mid_scope_preserves_older_gap_and_continues_same_job(sessions, monkeypatch):
+    mock_price_range_from_step(monkeypatch)
     basis, now = date(2026, 11, 9), NOW.replace(month=11, day=9)
     pending = ["2026-05-13", "2026-06-17"]
     scopes, calls = [], []
@@ -381,7 +411,8 @@ def test_1102_recent_state_projection_and_older_40_blockers_enqueue_only_1102(se
         execute.assert_not_called()
 
 
-def test_real_official_backfill_canonical_ma60_revision_and_original_snapshot_rebuild(sessions, monkeypatch, tmp_path, offline_owners):
+@pytest.mark.parametrize("analysis_history_complete", [True, False])
+def test_real_official_backfill_canonical_ma60_revision_and_original_snapshot_rebuild(sessions, monkeypatch, tmp_path, offline_owners, analysis_history_complete):
     from app.db.models import RawFetchResult, SourceRegistry, DataQualityCheck
     from app.market import backfill
     from app.market.price_map_snapshot_repository import read_input_revisions
@@ -399,6 +430,13 @@ def test_real_official_backfill_canonical_ma60_revision_and_original_snapshot_re
     exchange_calendar_cache.invalidate_exchange_calendar_cache()
     basis = date(2026, 10, 30)
     now = datetime(2026, 11, 1, 12, tzinfo=TAIWAN_TZ)
+    # OHLC backfill does not establish corporate-action coverage. Supply that
+    # independent owner input explicitly; exercise both known and missing cases.
+    monkeypatch.setattr(tw_corporate_events, "taiwan_analysis_event_history", lambda **kw: {
+        "cache_status": "current" if analysis_history_complete else "missing",
+        "coverage_evidence_status": "current" if analysis_history_complete else "missing",
+        "coverage_start": "2026-01-01", "coverage_end": str(basis),
+        "result_complete": analysis_history_complete, "results": []})
     dates = []
     day = basis
     while len(dates) < 46:
@@ -467,21 +505,28 @@ def test_real_official_backfill_canonical_ma60_revision_and_original_snapshot_re
             result = step(sessions, job_id, now=now)
             counts.append(result["after"]["available_bar_count"])
             assert read_price_map_external_revision() == neighbor_revision
-            assert len(requests) <= 3
+            assert len(requests) <= 4  # Retain May seed gaps, not only the last 90 sessions.
             report = producer.produce_taiwan_price_map_snapshots(session_factory=sessions, builder=build, clock=lambda: now)
             if result["status"] == "repaired":
                 break
+            if not analysis_history_complete and result["after"]["available_bar_count"] >= 90:
+                assert result["status"] == "partial"
+                assert result["next_action"] == "REVIEW_CANONICAL_BLOCKERS"
+                assert result["after"]["technical_reasons"] == ["TW_ANALYSIS_PRICE_BASIS_UNRESOLVED"]
+                assert report["repair_submitted"] == 0
+                break
             assert report["repair_submitted"] == 1
-        assert result["status"] == "repaired" and result["after"]["available_bar_count"] >= 90
-        assert result["after"]["technical_decision_usable"]
-        assert any(60 <= count < 90 for count in counts)
+        assert result["status"] == ("repaired" if analysis_history_complete else "partial")
+        assert result["after"]["available_bar_count"] >= 90
+        assert result["after"]["technical_decision_usable"] is analysis_history_complete
+        assert len(counts) == 1  # Producer admission completes the required range.
         assert requests == sorted(set(requests), reverse=True)
         assert builds.count("1101") == 1  # No market-wide churn during real event cache writes.
         with sessions() as db:
             assert db.query(JobRun).count() == 1
             assert read_input_revisions(db, ["1102"])["1102"] > revision
             snapshot = db.get(TaiwanPriceMapSnapshot, ("1102", "daily"))
-            assert snapshot.status == "ready"
+            assert snapshot.status == ("ready" if analysis_history_complete else "partial")
             assert snapshot.input_revision == read_input_revisions(db, ["1102"])["1102"]
             assert db.query(DataQualityCheck).count() == len(requests)
             assert db.query(RawFetchResult).count() == len(requests) + 1
@@ -631,6 +676,7 @@ def test_real_ready_admission_summary_is_strict_checkpoint_json_safe(sessions, m
 
 
 def test_mid_repair_keeps_original_job_across_basis_rollover(sessions, monkeypatch):
+    mock_price_range_from_step(monkeypatch)
     pending = ["2026-08-20", "2026-07-20"]
     monkeypatch.setattr(readiness, "read_taiwan_historical_repair_input", lambda *a, **kw: {
         **quality(pending, unknown=False), "repair_scope": "mid_swing"})
@@ -663,6 +709,11 @@ def test_leading_and_internal_history_real_official_writer_reaches_completed_wee
     from app.market.trading_calendar import is_taiwan_trading_day, TAIWAN_TZ
     from app.sources.defaults import TWSE_DAILY_TRADING_SOURCE_NAME
     basis = date(2026, 11, 9)
+    # OHLC acquisition cannot manufacture the independent analysis-price input.
+    monkeypatch.setattr("app.market.tw_corporate_events.taiwan_analysis_event_history", lambda **kw: {
+        "cache_status": "current", "coverage_evidence_status": "current",
+        "coverage_start": "2024-01-01", "coverage_end": str(basis),
+        "result_complete": True, "results": []})
     first_known, internal_gap = date(2026, 5, 12), date(2026, 6, 17)
     def trading_dates(start, end):
         return [start + timedelta(days=i) for i in range((end-start).days + 1)

@@ -60,7 +60,8 @@ def period_checkpoint_arguments(db, owner: str, *, yield_after_period: bool = Fa
         checkpoint_after_transaction(db, evidence)
         # Use the same durable cursor and completion callback as restart resume.
         # Requeue at the executor tail only after this scope's Session closes.
-        if yield_after_period and evidence["current"] < evidence["total"]:
+        if (yield_after_period and evidence["current"] < evidence["total"]
+                and evidence["current"] > (resume_state["completed"] if resume_state else 0)):
             raise JobPaused(evidence, reason="work_slice")
 
     return {"checkpoint": checkpoint, "resume_state": resume_state}

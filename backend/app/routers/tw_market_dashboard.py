@@ -29,6 +29,7 @@ from app.market.tw_workspace import (
     build_tw_workspace_header, build_tw_workspace_watchlist, build_tw_workspace_hot_groups,
 )
 from app.market.tw_workspace_research import TaiwanResearchProjectionTooLarge
+from app.market.technical_read_contract import TechnicalReadError, TechnicalReadScope
 
 
 router = APIRouter()
@@ -79,13 +80,46 @@ def read_tw_stock_chart(
 @router.get("/stocks/{stock_id}/research", response_model=TaiwanStockResearchResponseRead)
 def read_tw_stock_research(
     stock_id: str, timeframe: str = Query(default="daily", pattern="^(today|daily|weekly|monthly)$"),
-    projection: str = Query(default="full", pattern="^(full|workspace)$"),
+    projection: str = Query(default="full", pattern="^(full|workspace|technical)$"),
+    indicators: str | None = Query(default=None, max_length=500),
+    view: str | None = Query(default=None, pattern="^(snapshot|series|detail)$"),
+    page_size: int | None = Query(default=None, ge=1, le=500),
+    cursor: str | None = Query(default=None, max_length=16384),
+    expected_read_revision: str | None = Query(default=None, pattern="^[0-9a-f]{64}$"),
+    calculation_limit: int | None = Query(default=None, ge=1, le=1800),
+    calculation_from: str | None = Query(default=None, max_length=80),
+    calculation_to: str | None = Query(default=None, max_length=80),
+    analysis_anchor: str | None = Query(default=None, max_length=10),
+    price_view: str | None = Query(default=None, pattern="^(analysis|raw)$"),
+    include_partial: bool | None = Query(default=None),
+    sections: str | None = Query(default=None, max_length=150),
+    max_response_bytes: int = Query(default=65536, ge=4096, le=131072),
     db: Session = Depends(get_db),
 ):
     try:
+        scope = {key: value for key, value in {
+            "view": view, "page_size": page_size, "cursor": cursor,
+            "expected_read_revision": expected_read_revision,
+            "calculation_limit": calculation_limit, "calculation_from": calculation_from,
+            "calculation_to": calculation_to, "analysis_anchor": analysis_anchor,
+            "price_view": price_view, "include_partial": include_partial,
+            "indicators": indicators.split(",") if indicators is not None else None,
+            "sections": sections.split(",") if sections is not None else None,
+        }.items() if value is not None}
+        if projection == "technical":
+            TechnicalReadScope.model_validate(scope)
+            return build_tw_stock_research(db, stock_id=stock_id, timeframe=timeframe, projection=projection,
+                technical_scope=scope, max_response_bytes=max_response_bytes)
+        if scope:
+            raise ValueError("Technical scope parameters require projection=technical.")
         return build_tw_stock_research(db, stock_id=stock_id, timeframe=timeframe, projection=projection)
+    except TechnicalReadError as exc:
+        raise HTTPException(status_code=409 if exc.code == "TECHNICAL_VERSION_CONFLICT" else
+            413 if exc.code == "RESPONSE_BUDGET_TOO_SMALL" else 422, detail=exc.as_dict()) from exc
     except TaiwanResearchProjectionTooLarge as exc:
-        raise HTTPException(status_code=413, detail={"code": "TW_WORKSPACE_RESEARCH_BUDGET_EXCEEDED", "message": str(exc)}) from exc
+        raise HTTPException(status_code=413, detail={"code": "TW_WORKSPACE_RESEARCH_BUDGET_EXCEEDED", "message": str(exc),
+            "stage": "research_projection", "retryable": False,
+            "suggestion": "Read projection=technical snapshot, then technical.indicators view=detail with its expected_read_revision."}) from exc
     except TaiwanDashboardStockNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:

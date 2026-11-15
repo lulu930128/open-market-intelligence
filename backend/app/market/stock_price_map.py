@@ -1039,8 +1039,11 @@ def build_tw_stock_price_map(
             include_intraday=False,
             include_volume_pace=False,
             parameters=resolved_parameters,
-            **({"to_date": as_of_date} if as_of_date is not None else {}),
+            **({"to_date": date.fromisoformat(str(next_plan["as_of_trade_date"])[:10])}
+               if structure_timeframe != "daily" and next_plan.get("as_of_trade_date")
+               else {"to_date": as_of_date} if as_of_date is not None else {}),
             **({"requested_at": local_now} if structure_timeframe == "daily" else {}),
+            **({"period_input_scope": "research"} if structure_timeframe != "daily" else {}),
         )
         evidence = {}
         evidence_error = None
@@ -1119,10 +1122,17 @@ def build_tw_stock_price_map(
         and _dict(evidence.get("indicators")).get("research_usable", _dict(evidence.get("indicators")).get("decision_usable")) is True
     )
     unadjusted_action_window = bool(corporate_action.get("affected_dates")) and corporate_action.get("adjustment_applied") is not True
+    score = report.get("score")
+    score_available = isinstance(score, (int, float)) and not isinstance(score, bool) and math.isfinite(score)
+    direction_usable = bool(score_available and report.get("status") not in {"partial", "missing"}
+                            and _dict(_dict(report.get("data")).get("input_quality")).get("decision_usable") is True)
     decision_usable = bool(
         structure_input_usable and bool(levels) and next_plan.get("official_final", True)
         and not unadjusted_action_window
+        and (structure_timeframe == "daily" or direction_usable)
     )
+    if structure_timeframe != "daily" and not direction_usable:
+        missing.append("PERIOD_DIRECTION_INPUT_NOT_USABLE")
     if unadjusted_action_window:
         missing.append("UNADJUSTED_CORPORATE_ACTION_WINDOW")
         warnings.append("Known corporate actions affect this raw unadjusted window; price levels remain research-only.")
@@ -1220,7 +1230,9 @@ def build_tw_stock_price_map(
         "technical": {
             "headline": str(report.get("title") or "資料不足"),
             "summary": str(report.get("summary") or ""),
-            "score": int(report["score"]) if report.get("score") is not None else None,
+            "score": int(score) if score_available else None,
+            "period_input_scope": _dict(report.get("data")).get("period_input_scope"),
+            "research_input_requirement": _dict(report.get("data")).get("research_input_requirement"),
             "value": report.get("value"),
             "value_label": str(report.get("value_label") or ""),
             "confidence": str(report.get("confidence") or "low"),

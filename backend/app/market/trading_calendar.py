@@ -3,7 +3,7 @@ from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 from app.config import settings
-from app.market.exchange_calendar_cache import cached_market_holiday
+from app.market.exchange_calendar_cache import cached_market_holiday, cached_market_special_open
 from app.market_data.contracts import MarketSession
 
 
@@ -127,7 +127,7 @@ def is_taiwan_market_holiday(value: date) -> bool:
 
 
 def is_taiwan_trading_day(value: date) -> bool:
-    return value.weekday() < 5 and not is_taiwan_market_holiday(value)
+    return (value.weekday() < 5 or cached_market_special_open("tw", value)) and not is_taiwan_market_holiday(value)
 
 
 def has_taiwan_calendar_year(year: int) -> bool:

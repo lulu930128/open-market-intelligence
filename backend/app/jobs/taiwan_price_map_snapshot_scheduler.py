@@ -121,7 +121,8 @@ def produce_taiwan_price_map_snapshots(*, session_factory: Callable = SessionLoc
             if historical_repair_candidate(payload):
                 with session_factory() as db:
                     result = admit_taiwan_historical_input_repair(db, stock_id=stock_id,
-                        basis=basis, input_revision=revisions.get(stock_id, 0), now=clock())
+                        basis=basis, input_revision=revisions.get(stock_id, 0), now=clock(),
+                        operation_budget=settings.taiwan_mid_swing_history_external_calls)
                 report["repair_submitted"] += int(result["submitted"])
         except Exception:
             report["repair_admission_errors"] += 1

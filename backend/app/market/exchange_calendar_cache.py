@@ -61,6 +61,9 @@ class CalendarCacheUpdate:
     fetched_at: datetime
     holidays: Mapping[date, str]
     verified_years: frozenset[int]
+    receipt_detail: Mapping[str, Any] | None = None
+    emergency_holidays: Mapping[date, str] | None = None
+    special_opens: Mapping[date, str] | None = None
 
 
 def _empty_cache() -> dict[str, Any]:
@@ -180,7 +183,39 @@ def exchange_calendar_semantic_revision(market: str, *, path: Path | None = None
     facts = {name: entry.get(name) for name in ("provider", "source", "source_url")}
     facts.update(verified_years=sorted({int(year) for year in entry.get("verified_years") or []
                                      if str(year).isdigit()}), holidays=entry.get("holidays") or {})
+    if special_opens := _effective_special_opens(entry):
+        facts["special_opens"] = special_opens
     return sha256(json.dumps(facts, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def calendar_year_content_revision(entry: Mapping[str, Any], year: int) -> str:
+    """Detect incomplete/corrupted persisted year facts before bootstrap reuse."""
+    from hashlib import sha256
+    # holidays is the effective schema-v1 projection used by both loaded old
+    # readers and current readers. Auxiliary provenance may be dropped by an
+    # old scheduled writer without changing any date facts.
+    facts = {"holidays": {day: name for day, name in (entry.get("holidays") or {}).items()
+                          if day.startswith(f"{year}-")}}
+    if special_opens := {day: name for day, name in _effective_special_opens(entry).items()
+                        if day.startswith(f"{year}-")}:
+        facts["special_opens"] = special_opens
+    return sha256(json.dumps(facts, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def _effective_special_opens(entry: Mapping[str, Any]) -> dict[str, str]:
+    # The old scheduled writer retains year_receipts, even though it omits new
+    # auxiliary top-level fields. Read the same durable facts after that write.
+    result = {}
+    receipts = entry.get("year_receipts")
+    for receipt in (receipts if isinstance(receipts, dict) else {}).values():
+        if isinstance(receipt, dict) and receipt.get("special_open_complete") is True:
+            opens = receipt.get("special_opens")
+            if isinstance(opens, dict):
+                result.update(opens)
+    opens = entry.get("special_opens")
+    if isinstance(opens, dict):
+        result.update(opens)
+    return result
 
 
 def write_exchange_calendar_refresh(
@@ -237,6 +272,48 @@ def write_exchange_calendar_refresh(
                     for year in previous_year_values
                     if str(year).isdigit()
                 }
+                # Keep the original receipt for untouched years. Refreshing the
+                # current schedule must not make an older year's evidence new.
+                previous_entry = previous if isinstance(previous, dict) else {}
+                previous_receipts = previous_entry.get("year_receipts")
+                year_receipts = dict(previous_receipts) if isinstance(previous_receipts, dict) else {}
+                for year in previous_years:
+                    year_receipts.setdefault(str(year), {
+                        key: previous_entry.get(key) for key in ("provider", "source", "source_url", "fetched_at")}
+                        if "year_receipts" not in previous_entry else {})
+                receipt = {"provider": update.provider, "source": update.source,
+                           "source_url": update.source_url,
+                           "fetched_at": update.fetched_at.astimezone(timezone.utc).isoformat()}
+                if update.receipt_detail:
+                    receipt.update(update.receipt_detail)
+                # Scheduled annual refresh cannot erase independently acquired
+                # emergency closures. Absence from a schedule is not revocation.
+                emergency_holidays = dict(previous_entry.get("emergency_holidays") or {})
+                for old_receipt in year_receipts.values():
+                    if isinstance(old_receipt, dict):
+                        emergency_holidays.update(old_receipt.get("emergency_holidays") or {})
+                for day, name in (update.emergency_holidays or {}).items():
+                    if day.year not in years:
+                        raise ValueError("Emergency closure outside calendar update years")
+                    emergency_holidays[day.isoformat()] = str(name)
+                # Keep the schema-v1 holiday projection usable by an already
+                # loaded reader. Independent emergency evidence is retained
+                # above, and re-applied after any annual schedule replacement.
+                previous_holidays.update(emergency_holidays)
+                special_opens = {day: name for day, name in _effective_special_opens(previous_entry).items()
+                                 if int(day[:4]) not in years}
+                for day, name in (update.special_opens or {}).items():
+                    if day.year not in years or day.weekday() != 5 or day.isoformat() in previous_holidays:
+                        raise ValueError("Special-open session outside year, non-Saturday, or closed")
+                    special_opens[day.isoformat()] = str(name)
+                for year in years:
+                    year_receipts[str(year)] = {**receipt,
+                        "emergency_holidays": {day: name for day, name in emergency_holidays.items()
+                                               if day.startswith(f"{year}-")},
+                        "special_opens": {day: name for day, name in special_opens.items()
+                                          if day.startswith(f"{year}-")},
+                        "calendar_content_revision": calendar_year_content_revision(
+                        {"holidays": previous_holidays, "special_opens": special_opens}, year)}
                 markets[market] = {
                     "provider": update.provider,
                     "source": update.source,
@@ -245,6 +322,9 @@ def write_exchange_calendar_refresh(
                     "last_attempt_at": attempted_at.astimezone(timezone.utc).isoformat(),
                     "last_error": None,
                     "verified_years": sorted(previous_years | set(years)),
+                    "year_receipts": year_receipts,
+                    "emergency_holidays": dict(sorted(emergency_holidays.items())),
+                    "special_opens": dict(sorted(special_opens.items())),
                     "holidays": dict(sorted(previous_holidays.items())),
                 }
 
@@ -301,6 +381,16 @@ def cached_market_holiday(
     )
 
 
+def cached_market_special_open(market: str, value: date, *, path: Path | None = None) -> bool:
+    snapshot = _LOOKUP_SNAPSHOT.get() if path is None else None
+    payload = snapshot if snapshot is not None else read_exchange_calendar_cache(path=path)
+    entry = (payload.get("markets") or {}).get(str(market).strip().lower())
+    if not isinstance(entry,dict):
+        return False
+    return bool(value.weekday()==5 and value.year in (entry.get("verified_years") or [])
+                and value.isoformat() in _effective_special_opens(entry))
+
+
 def _parse_datetime(value: Any) -> datetime | None:
     if not isinstance(value, str) or not value.strip():
         return None
@@ -339,7 +429,12 @@ def market_calendar_cache_metadata(
             if str(value).isdigit()
         }
     )
-    fetched_at = _parse_datetime(entry.get("fetched_at"))
+    year_receipts = entry.get("year_receipts")
+    # Legacy schema-v1 entries remain readable. Once per-year receipts exist,
+    # a missing year receipt is unknown, never borrowed from the latest year.
+    receipt = year_receipts.get(str(year), {}) if isinstance(year_receipts, dict) else entry
+    receipt = receipt if isinstance(receipt, dict) else {}
+    fetched_at = _parse_datetime(receipt.get("fetched_at"))
     current = now or datetime.now(timezone.utc)
     if current.tzinfo is None:
         current = current.replace(tzinfo=timezone.utc)
@@ -370,10 +465,10 @@ def market_calendar_cache_metadata(
     return {
         "calendar_cache_status": status,
         "calendar_last_refreshed_at": fetched_at.isoformat() if fetched_at else None,
-        "calendar_source_url": entry.get("source_url"),
+        "calendar_source_url": receipt.get("source_url"),
         "calendar_warning": warning,
         "cached_verified_years": verified_years,
-        "cached_calendar_source": entry.get("source"),
+        "cached_calendar_source": receipt.get("source"),
     }
 
 
@@ -381,6 +476,7 @@ __all__ = [
     "CalendarCacheUpdate",
     "CachedHolidayLookup",
     "cached_market_holiday",
+    "cached_market_special_open",
     "exchange_calendar_read_scope",
     "invalidate_exchange_calendar_cache",
     "market_calendar_cache_metadata",

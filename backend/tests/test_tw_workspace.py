@@ -41,7 +41,10 @@ def at(hour, minute=0, day=25):
 
 
 @pytest.fixture
-def db(monkeypatch):
+def db(monkeypatch, tmp_path):
+    from app.market import tw_corporate_events, tw_disposition
+    monkeypatch.setattr(tw_corporate_events, "_resolved_path", lambda path: path or tmp_path / "events.json")
+    monkeypatch.setattr(tw_disposition, "_resolved_path", lambda path: path or tmp_path / "disposition.json")
     def forbidden_io(*_args, **_kwargs):
         raise AssertionError("workspace attempted external I/O")
     monkeypatch.setattr("socket.create_connection", forbidden_io)
@@ -407,7 +410,7 @@ def test_generated_snapshot_and_adapter_are_mechanical_relays():
                 server._call_tool(tool["name"], arguments)
         schema = tool["outputSchema"]
         route = next(route for route in router.routes if "omi." + route.name == tool["name"])
-        assert schema == route.response_model.model_json_schema()
+        assert schema == {**route.response_model.model_json_schema(), "type": "object"}
         for variant in schema.get("anyOf", [schema]):
             if "$ref" in variant:
                 assert variant["$ref"].startswith("#/$defs/")

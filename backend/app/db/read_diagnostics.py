@@ -13,13 +13,13 @@ from sqlalchemy.orm import Session
 
 PHASE_TRACE_KEY = "omi_read_phase_trace"
 _TECHNICAL_PHASES = frozenset({
-    "parameters", "daily_bars", "weekly_bars", "monthly_bars", "current_bars",
+    "parameters", "daily_bars", "weekly_bars", "monthly_bars", "current_bars", "intraday_bars",
     "indicators", "benchmark", "sector", "advanced", "assemble",
 })
 
 
 @contextmanager
-def technical_read_phase(db: Session, label: str, *, active: bool = True) -> Iterator[None]:
+def technical_read_phase(db: Session, label: str, *, active: bool = True, interval: str | None = None) -> Iterator[None]:
     """Only an explicitly instrumented Session records the fixed phase labels."""
     info = getattr(db, "info", None)
     records = info.get(PHASE_TRACE_KEY) if isinstance(info, dict) else None
@@ -30,6 +30,8 @@ def technical_read_phase(db: Session, label: str, *, active: bool = True) -> Ite
         raise ValueError("Unknown technical read phase")
     wall, cpu = monotonic(), thread_time()
     row = {"phase": label, "status": "completed" if active else "skipped"}
+    if interval is not None:
+        row["interval"] = interval
     try:
         yield
     except BaseException:

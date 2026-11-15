@@ -1,6 +1,22 @@
 schema_version = 1
 
 [[rules]]
+id = "tw_screening_pure_evaluators"
+kind = "python_forbidden_import"
+description = "Screening classification and geometry accept owner evidence; no persistence, provider, scheduler or execution authority."
+roots = ["backend/app/research/screening_contract.py", "backend/app/research/multi_strategy.py", "backend/app/research/screening_setup.py", "backend/app/research/screening_events_v2.py", "backend/app/research/screening_management.py"]
+extensions = [".py"]
+forbidden_prefixes = ["requests", "httpx", "urllib", "sqlite3", "sqlalchemy", "app.db", "app.jobs", "app.routers", "app.ai", "app.market.providers", "app.research.candidate_service", "app.research.research_order_service"]
+
+[[rules]]
+id = "tw_screening_no_acquisition_or_execution"
+kind = "python_forbidden_call"
+description = "Screening observations reuse canonical cache; read evaluation cannot fetch, refresh, enqueue or create orders."
+roots = ["backend/app/research/observation_screening.py", "backend/app/research/multi_strategy.py", "backend/app/research/screening_setup.py", "backend/app/research/screening_events_v2.py", "backend/app/research/screening_management.py"]
+extensions = [".py"]
+forbidden_call_names = ["refresh", "fetch", "enqueue_job", "create_all", "create_candidate", "submit_order"]
+
+[[rules]]
 id = "us_watchlist_research_uses_canonical_read_owners"
 kind = "python_forbidden_import"
 description = "US watchlist research cannot acquire providers, choose execution, schedule work or implement consumer-owned data policy."

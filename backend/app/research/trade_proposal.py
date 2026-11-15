@@ -8,6 +8,7 @@ from typing import Annotated, Literal
 
 from pydantic import AfterValidator, AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 from app.research.market_policy import ResearchMarket, market_timezone, session_close
+from app.research.screening_contract import ScreeningSignal, ScreeningManagement, QUALITY_POLICY
 
 
 def _research_horizon(value: int) -> int:
@@ -105,9 +106,15 @@ class PaperStrategy(FrozenInput):
     # This is an input from the qualification owner, never inferred from OHLC.
     paper_eligibility: Literal["eligible", "unknown", "ineligible"] = "unknown"
     qualification_refs: tuple[str, ...] = ()
+    screening: ScreeningSignal | None = Field(default=None, exclude_if=lambda value: value is None)
+    management: ScreeningManagement | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @model_validator(mode="after")
     def valid_levels(self):
+        if self.management is not None and (self.screening is None or self.screening.policy != QUALITY_POLICY):
+            raise ValueError("SCREENING_MANAGEMENT_REQUIRES_V2_SIGNAL")
+        if self.screening is not None and (self.screening.direction != self.direction or not self.screening.plan_ready):
+            raise ValueError("SCREENING_PLAN_REQUIRES_DIRECTIONAL_SETUP")
         if self.direction * (self.entry_price - self.stop_price) <= 0:
             raise ValueError("Stop must be on the adverse side of entry.")
         moves = [self.direction * (target.price - self.entry_price) for target in self.targets]
@@ -120,8 +127,26 @@ class PaperStrategy(FrozenInput):
         return self
 
 
+class ObservationStrategy(FrozenInput):
+    version: Literal["tw.research.observation.v1", "us.research.observation.v1", "tw.research.observation.v2"] = "tw.research.observation.v1"
+    direction: Literal[1, -1, 0]
+    thesis: str = Field(min_length=1)
+    paper_eligibility: Literal["ineligible"] = "ineligible"
+    qualification_refs: tuple[str, ...] = ()
+    screening: ScreeningSignal | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    @model_validator(mode="after")
+    def screening_direction(self):
+        if self.version == "tw.research.observation.v2":
+            if self.screening is None or self.screening.direction != self.direction:
+                raise ValueError("SCREENING_SIGNAL_DIRECTION_REQUIRED")
+        elif self.direction == 0 or self.screening is not None:
+            raise ValueError("LEGACY_OBSERVATION_REQUIRES_DIRECTION")
+        return self
+
+
 class ProposalVersion(FrozenInput):
-    contract_version: Literal["research.trade_proposal.v1"] = "research.trade_proposal.v1"
+    contract_version: Literal["research.trade_proposal.v1", "research.observation.v1"] = "research.trade_proposal.v1"
     creation_id: str
     revision_id: str
     revision: int = Field(ge=1)
@@ -130,16 +155,16 @@ class ProposalVersion(FrozenInput):
     market: ResearchMarket = "TW"
     evidence: ProposalEvidence
     evidence_hash: str
-    strategy: PaperStrategy
+    strategy: PaperStrategy | ObservationStrategy
     costs: PaperCosts
     recorded_at: AwareDatetime
     effective_at: AwareDatetime
     change_reason: str = Field(min_length=1)
-    initial_stop_distance: float = Field(gt=0)
-    initial_risk_amount: float = Field(gt=0)
+    initial_stop_distance: float | None = Field(gt=0)
+    initial_risk_amount: float | None = Field(gt=0)
     # Freeze the calendar too: later closure announcements must not silently
     # shift a previously journaled outcome window during historical replay.
-    planned_trade_dates: tuple[date, ...] = Field(min_length=15, max_length=59)
+    planned_trade_dates: tuple[date, ...] = Field(max_length=59)
     calendar_verified: bool
     # Excluding an absent additive field preserves legacy payload/evidence hashes.
     outcome_horizon_sessions: ResearchHorizon | None = Field(default=None, exclude_if=lambda value: value is None)
@@ -147,11 +172,41 @@ class ProposalVersion(FrozenInput):
     # A terminal visibility event retains the original strategy and calendar.
     # Old payloads omit this field so their immutable hashes remain valid.
     deleted_at: AwareDatetime | None = Field(default=None, exclude_if=lambda value: value is None)
-    workflow_origin: Literal["USER_NOMINATION", "AI_NOMINATION", "OMI_SCREEN"] | None = Field(
+    workflow_origin: Literal["USER_NOMINATION", "AI_NOMINATION", "PROGRAM_NOMINATION", "OMI_SCREEN"] | None = Field(
         default=None, exclude_if=lambda value: value is None)
 
     @model_validator(mode="after")
     def valid_window(self):
+        signal = self.strategy.screening
+        if signal is not None and (self.market != "TW" or signal.basis_date != self.evidence.as_of_trade_date):
+            raise ValueError("SCREENING_EVIDENCE_BASIS_MISMATCH")
+        if signal is not None and isinstance(self.strategy, PaperStrategy) and (
+                self.mid_swing is None or self.strategy.version != f"tw.screening.{signal.family}.v{2 if signal.policy == QUALITY_POLICY else 1}"
+                or (signal.policy == QUALITY_POLICY) != (self.strategy.management is not None)):
+            raise ValueError("SCREENING_PLAN_REQUIRES_RESEARCH_HOLDING_WINDOW")
+        if (isinstance(self.strategy, PaperStrategy) and self.strategy.management is not None
+                and self.strategy.management.time_exit_sessions is not None
+                and self.strategy.management.time_exit_sessions > self.mid_swing.holding_sessions):
+            raise ValueError("SCREENING_TIME_EXIT_EXCEEDS_OBSERVATION_WINDOW")
+        if isinstance(self.strategy, ObservationStrategy):
+            if (self.contract_version != "research.observation.v1"
+                    or self.strategy.version not in ({"tw.research.observation.v1", "tw.research.observation.v2"}
+                        if self.market == "TW" else {"us.research.observation.v1"})
+                    or self.market != self.evidence.market or self.planned_trade_dates
+                    or self.initial_stop_distance is not None or self.initial_risk_amount is not None
+                    or self.mid_swing is not None or self.outcome_horizon_sessions is not None
+                    or self.calendar_verified):
+                raise ValueError("OBSERVATION_CANNOT_IMPLY_TRADE_PLAN")
+            if self.deleted_at is not None and (
+                self.deleted_at != self.recorded_at or self.revision < 2 or self.supersedes is None
+            ):
+                raise ValueError("Deletion must be a timestamped successor of an existing observation.")
+            if not set(self.strategy.qualification_refs).issubset(item.source_ref for item in self.evidence.items):
+                raise ValueError("Observation qualification references must be frozen evidence.")
+            return self
+        if (self.contract_version != "research.trade_proposal.v1" or len(self.planned_trade_dates) < 15
+                or self.initial_stop_distance is None or self.initial_risk_amount is None):
+            raise ValueError("TRADE_PROPOSAL_REQUIRES_COMPLETE_PLAN")
         if self.mid_swing is None:
             if len(self.planned_trade_dates) > 20 or self.outcome_horizon_sessions == 40:
                 raise ValueError("Legacy outcomes support at most 20 frozen sessions.")

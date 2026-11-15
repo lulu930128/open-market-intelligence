@@ -92,7 +92,7 @@ def test_selected_technical_node_runs_once_and_keeps_deadline(
 
     dependencies.build_tw_stock_technical_evidence.assert_called_once()
     dependencies.get_taiwan_stock_event_history.assert_called_once()
-    dependencies.market_service.list_stock_ohlc_chart_data.assert_called_once()
+    assert dependencies.market_service.list_stock_ohlc_chart_data.call_count == (1 if "technical.structure" in selected else 0)
     dependencies.acquire_taiwan_quote_evidence.assert_not_called()
     # Daily, weekly, monthly and optional current observation are built once
     # by the existing evidence owner, regardless of capability/field count.

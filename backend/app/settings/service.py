@@ -12,6 +12,9 @@ from app.settings.schemas import (
     TechnicalAnalysisMacdPeriodsRead,
     TechnicalAnalysisMfiThresholdsRead,
     TechnicalAnalysisPeriodsRead,
+    TechnicalAnalysisKeltnerRead,
+    TechnicalAnalysisSupertrendRead,
+    TechnicalAnalysisSqueezeRead,
     TechnicalAnalysisPvoPeriodsRead,
     TechnicalAnalysisQueryDefaultsRead,
     TechnicalAnalysisRsiThresholdsRead,
@@ -36,6 +39,23 @@ def update_technical_analysis_settings(
     payload: TechnicalAnalysisSettingsWrite,
 ) -> TechnicalAnalysisSettingsRead:
     settings_payload = _technical_analysis_payload(payload)
+    # Old clients do not know these additive fields. Preserve their resolved
+    # values when such a client saves the rest of the settings.
+    if not {"cmf", "cci", "williams_r", "keltner", "supertrend", "squeeze"} <= payload.periods.model_fields_set or any(
+        set(type(getattr(payload.periods, name)).model_fields) - getattr(payload.periods, name).model_fields_set
+        for name in ("keltner", "supertrend", "squeeze")
+    ):
+        current = get_technical_analysis_parameters(persisted_settings=get_technical_analysis_setting_payload(db=db))
+        for name in ("cmf", "cci", "williams_r"):
+            if name not in payload.periods.model_fields_set:
+                settings_payload[f"{name}_period"] = getattr(current, f"{name}_period")
+
+        for name in ("keltner", "supertrend", "squeeze"):
+            nested = getattr(payload.periods, name)
+            for field in type(nested).model_fields:
+                if name not in payload.periods.model_fields_set or field not in nested.model_fields_set:
+                    key = f"{name}_{field}"
+                    settings_payload[key] = getattr(current, key)
 
     # Validate through the same resolver used by calculations before persisting.
     parameters = get_technical_analysis_parameters(persisted_settings=settings_payload)
@@ -75,6 +95,15 @@ def _technical_analysis_settings_response(
             adx=parameters.adx_period,
             roc=parameters.roc_period,
             mfi=parameters.mfi_period,
+            cmf=parameters.cmf_period,
+            cci=parameters.cci_period,
+            williams_r=parameters.williams_r_period,
+            keltner=TechnicalAnalysisKeltnerRead(period=parameters.keltner_period,
+                atr_period=parameters.keltner_atr_period, multiplier=parameters.keltner_multiplier),
+            supertrend=TechnicalAnalysisSupertrendRead(atr_period=parameters.supertrend_atr_period,
+                multiplier=parameters.supertrend_multiplier),
+            squeeze=TechnicalAnalysisSqueezeRead(kc_multiplier=parameters.squeeze_kc_multiplier,
+                momentum_period=parameters.squeeze_momentum_period),
             donchian=parameters.donchian_period,
             bollinger=TechnicalAnalysisBollingerPeriodsRead(
                 period=parameters.bollinger_period,
@@ -166,6 +195,16 @@ def _technical_analysis_payload(payload: TechnicalAnalysisSettingsWrite) -> dict
         "adx_period": payload.periods.adx,
         "roc_period": payload.periods.roc,
         "mfi_period": payload.periods.mfi,
+        "cmf_period": payload.periods.cmf,
+        "cci_period": payload.periods.cci,
+        "williams_r_period": payload.periods.williams_r,
+        "keltner_period": payload.periods.keltner.period,
+        "keltner_atr_period": payload.periods.keltner.atr_period,
+        "keltner_multiplier": payload.periods.keltner.multiplier,
+        "supertrend_atr_period": payload.periods.supertrend.atr_period,
+        "supertrend_multiplier": payload.periods.supertrend.multiplier,
+        "squeeze_kc_multiplier": payload.periods.squeeze.kc_multiplier,
+        "squeeze_momentum_period": payload.periods.squeeze.momentum_period,
         "donchian_period": payload.periods.donchian,
         "bollinger_period": payload.periods.bollinger.period,
         "bollinger_std_dev": payload.periods.bollinger.std_dev,

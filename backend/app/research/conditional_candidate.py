@@ -185,10 +185,11 @@ class ManualStageOrder(Model):
             raise ValueError("QUANTITY_UNIT_MISMATCH")
         if self.condition != "CASH" and self.lot != "Common":
             raise ValueError("UNSUPPORTED_CREDIT_LOT")
-        if self.condition == "MARGIN" and self.action != "Buy":
-            raise ValueError("UNQUALIFIED_MARGIN_SIDE")
-        if self.condition in {"CASH_SELLING", "SHORT_SELLING"} and self.action != "Sell":
+        if self.condition == "CASH_SELLING" and self.action != "Sell":
             raise ValueError("UNQUALIFIED_SHORT_SIDE")
+        if ((self.condition, self.action) in {("MARGIN", "Sell"), ("SHORT_SELLING", "Buy")}
+                and self.protection is not None and self.protection.enabled):
+            raise ValueError("CREDIT_CLOSE_PROTECTION_UNSUPPORTED")
         return self
 
     def canonical(self):

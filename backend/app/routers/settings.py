@@ -1,4 +1,5 @@
 import logging
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.exc import SQLAlchemyError
@@ -31,6 +32,29 @@ from app.settings.service import (
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
+
+from app.research.observation_screening import ObservationSettings, USObservationSettings, TaiwanObservationSettings, read_settings as read_observation_settings, update_settings as update_observation_settings
+
+
+@router.get("/observation-screening")
+def get_observation_screening(market: Literal["TW", "US"] = "TW", db: Session = Depends(get_db)):
+    policy = read_observation_settings(db, market=market)
+    from app.research.screening_contract import ScreeningQualitySettings
+    return {"revision": policy.revision, "settings": policy.model_dump(mode="json"),
+        **({"quality_defaults": ScreeningQualitySettings().model_dump(mode="json")} if market == "TW" else {})}
+
+
+@router.put("/observation-screening")
+def put_observation_screening(payload: ObservationSettings | USObservationSettings | TaiwanObservationSettings, market: Literal["TW", "US"] = "TW", db: Session = Depends(get_db)):
+    model = USObservationSettings if market == "US" else TaiwanObservationSettings
+    try:
+        values = payload.model_dump()
+        if market == "TW" and "screening" not in values:
+            values["screening"] = read_observation_settings(db).screening.model_dump()
+        parsed = model.model_validate(values)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="Invalid observation policy for this market.") from exc
+    return update_observation_settings(db, parsed, market=market)
 
 
 @router.get("/technical-analysis", response_model=TechnicalAnalysisSettingsRead)

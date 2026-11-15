@@ -119,6 +119,16 @@ def test_unresolved_never_claims_adjusted_prices(raw_template,events,reason):
     assert reason in {item["reason"] for item in basis["unresolved"]}
 
 
+def test_required_factor_range_reports_the_uncovered_difference(raw_template):
+    bars = (bar(raw_template, date(2024, 12, 30)), bar(raw_template, date(2025, 1, 2)))
+    values, basis = corporate.adjust_taiwan_daily_analysis_prices(
+        bars, history=history(), anchor=date(2025, 1, 2))
+    assert values == bars and basis["status"] == "partial"
+    assert basis["required_from"] == "2024-12-30"
+    assert basis["coverage_gaps"] == [{"from_date": "2024-12-30", "to_date": "2024-12-31"}]
+    assert basis["coverage_start"] == "2025-01-01"
+
+
 def test_semantic_event_match_does_not_borrow_old_lineage(monkeypatch,raw_template):
     cutoff = datetime(2026,7,24,12,tzinfo=TAIWAN_TZ)
     old = {**cash(value="1"),"lineage":raw_template.lineage}
@@ -146,13 +156,37 @@ def test_empty_archive_coverage_receipt_must_be_visible(monkeypatch,raw_template
 
 
 @pytest.fixture
-def daily_db(monkeypatch):
+def daily_db(monkeypatch, tmp_path):
     from test_next_session_plan import make_session,add_stock,add_daily_history
     db=make_session(); add_stock(db,stock_id="1309")
     add_daily_history(db,stock_id="1309",end=date(2026,11,10),count=300)
+    monkeypatch.setattr(corporate, "_resolved_path", lambda path: path or tmp_path / "corporate-events.json")
     monkeypatch.setattr(corporate,"taiwan_analysis_event_history",lambda **k:history(cash("2026-11-10","2")))
     try: yield db
     finally: db.close(); db.bind.dispose()
+
+
+@pytest.mark.parametrize("evidence", ["qualified","missing","unqualified","future","older_listing"])
+def test_ipo_month_uses_only_verified_listing_boundary_without_dropping_post_listing_gaps(daily_db,monkeypatch,evidence):
+    from app.market import tw_company_profile
+    now=datetime(2026,11,10,18,tzinfo=TAIWAN_TZ)
+    service=TaiwanBarService(daily_db)
+    kwargs=dict(instrument_id="1309",interval="1mo",limit=100,to_time=now,requested_at=now,include_partial=False)
+    before=service.read_bars(**kwargs)
+    first=before.bars[0].start_at.date()
+    missing=before.bar_states[0].component_missing_trading_day_count
+    assert missing>0
+    profile=SimpleNamespace(lineage_complete=evidence!="unqualified",listed_date=(first-timedelta(days=90) if evidence=="older_listing" else first),
+        fetched_at=now+timedelta(seconds=1) if evidence=="future" else now-timedelta(seconds=1),raw_result_id=42)
+    monkeypatch.setattr(tw_company_profile,"read_taiwan_company_profile",lambda *a:None if evidence=="missing" else profile)
+    after=service.read_bars(**kwargs)
+    assert after.bars==before.bars
+    assert after.bar_states[0].component_missing_trading_day_count==(0 if evidence=="qualified" else missing)
+    if evidence=="qualified":
+        assert any("VERIFIED_LISTING" in reason for reason in after.limitations)
+        assert after.identity.series_revision!=before.identity.series_revision
+        from app.market.tw_technical_service import TaiwanTechnicalService
+        assert not TaiwanTechnicalService().calculate(after).decision_usable  # Natural <60-month history remains insufficient.
 
 
 def test_exclusive_midnight_bound_does_not_apply_next_day_event(daily_db):

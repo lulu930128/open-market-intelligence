@@ -10,6 +10,7 @@ from app.jobs import taiwan_historical_input_repair as repair, scheduler
 from app.jobs.taiwan_price_map_snapshot_scheduler import produce_taiwan_price_map_snapshots as ORIGINAL_PRODUCE
 from app.market import tw_swing_prefilter as prefilter
 from app.market.tw_swing_screening import SwingReason
+from app.market.stock_price_map_schemas import METHODOLOGY_VERSION
 from test_taiwan_mid_swing_scheduler import harness, valid_result
 from test_tw_price_map_screening import sessions, NOW
 
@@ -496,7 +497,7 @@ def test_same_stock_real_job_raw_canonical_snapshot_to_discovery(harness, sessio
         assert db.get(JobRun, job_ids[0]).status == "success"
         for frame in ("daily", "weekly"):
             snapshot = db.get(TaiwanPriceMapSnapshot, ("2330", frame))
-            assert snapshot.status == "ready" and snapshot.methodology_version == "3.1.0"
+            assert snapshot.status == "ready" and snapshot.methodology_version == METHODOLOGY_VERSION
         assert db.query(RawFetchResult).count() == 2
     harness.now += timedelta(minutes=5)
     harness.run()

@@ -31,6 +31,22 @@ class TechnicalAnalysisBollingerPeriodsRead(BaseModel):
     std_dev: float
 
 
+class TechnicalAnalysisKeltnerRead(BaseModel):
+    period: int = Field(default=20, ge=1, le=1000)
+    atr_period: int = Field(default=10, ge=1, le=1000)
+    multiplier: float = Field(default=2.0, gt=0, allow_inf_nan=False)
+
+
+class TechnicalAnalysisSupertrendRead(BaseModel):
+    atr_period: int = Field(default=10, ge=1, le=1000)
+    multiplier: float = Field(default=3.0, gt=0, allow_inf_nan=False)
+
+
+class TechnicalAnalysisSqueezeRead(BaseModel):
+    kc_multiplier: float = Field(default=1.5, gt=0, allow_inf_nan=False)
+    momentum_period: int = Field(default=20, ge=1, le=1000)
+
+
 class TechnicalAnalysisPeriodsRead(BaseModel):
     macd: TechnicalAnalysisMacdPeriodsRead
     pvo: TechnicalAnalysisPvoPeriodsRead = Field(
@@ -41,6 +57,12 @@ class TechnicalAnalysisPeriodsRead(BaseModel):
     adx: int
     roc: int
     mfi: int
+    cmf: int = Field(default=20, ge=1, le=1000)
+    cci: int = Field(default=20, ge=1, le=1000)
+    williams_r: int = Field(default=14, ge=1, le=1000)
+    keltner: TechnicalAnalysisKeltnerRead = Field(default_factory=TechnicalAnalysisKeltnerRead)
+    supertrend: TechnicalAnalysisSupertrendRead = Field(default_factory=TechnicalAnalysisSupertrendRead)
+    squeeze: TechnicalAnalysisSqueezeRead = Field(default_factory=TechnicalAnalysisSqueezeRead)
     donchian: int
     bollinger: TechnicalAnalysisBollingerPeriodsRead
     kd: TechnicalAnalysisKdPeriodsRead

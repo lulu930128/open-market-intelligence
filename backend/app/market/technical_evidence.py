@@ -19,6 +19,12 @@ from app.market.trading_calendar import TAIWAN_TZ
 from app.market.trading_calendar import taiwan_presentation_session
 from app.market.tw_bar_service import TaiwanBarService, taiwan_bar_read_scope
 from app.research.technical.series import (
+    chaikin_money_flow,
+    commodity_channel_index,
+    keltner_channel,
+    supertrend,
+    williams_percent_r,
+    squeeze_momentum,
     ema_sma_seed,
     macd_sma_seed,
     number,
@@ -29,7 +35,7 @@ from app.research.technical.series import (
 )
 
 
-INDICATOR_ALGORITHM_VERSION = "tw.technical.indicators.v4"
+INDICATOR_ALGORITHM_VERSION = "tw.technical.indicators.v5"
 ADVANCED_ALGORITHM_VERSION = "tw.technical.advanced.v2"
 PRICE_BASIS = "raw_unadjusted"
 MAX_DAILY_BARS = 1800
@@ -271,18 +277,21 @@ def indicator_method_catalog(
 ) -> dict[str, dict[str, Any]]:
     return {
         "ma": {
+            "input_dependency": "rolling_window", "requires_price_basis": True, "output_fields": ["ma"],
             "method": "simple_moving_average",
             "algorithm_version": INDICATOR_ALGORITHM_VERSION,
             "parameters": {"windows": list(parameters.ma_windows)},
             "warmup_bars": max(parameters.ma_windows),
         },
         "volume_ma": {
+            "input_dependency": "rolling_window", "requires_price_basis": False, "output_fields": ["volume_ma"],
             "method": "simple_moving_average",
             "algorithm_version": INDICATOR_ALGORITHM_VERSION,
             "parameters": {"windows": list(parameters.volume_ma_windows)},
             "warmup_bars": max(parameters.volume_ma_windows),
         },
         "ema_macd": {
+            "input_dependency": "full_seed", "requires_price_basis": True, "output_fields": ["ema", "macd"],
             "method": "ema_sma_seed",
             "algorithm_version": INDICATOR_ALGORITHM_VERSION,
             "parameters": {
@@ -293,12 +302,14 @@ def indicator_method_catalog(
             "warmup_bars": parameters.macd_slow_period + parameters.macd_signal_period - 1,
         },
         "rsi": {
+            "input_dependency": "full_seed", "requires_price_basis": True, "output_fields": ["rsi"],
             "method": "wilder_smoothed_gain_loss",
             "algorithm_version": INDICATOR_ALGORITHM_VERSION,
             "parameters": {"period": parameters.rsi_period},
             "warmup_bars": parameters.rsi_period + 1,
         },
         "atr_dmi_adx": {
+            "input_dependency": "full_seed", "requires_price_basis": True, "output_fields": ["atr", "adx"],
             "method": "wilder_smoothed_true_range_directional_movement",
             "algorithm_version": "tw.technical.indicators.v1-compatible",
             "parameters": {
@@ -308,18 +319,71 @@ def indicator_method_catalog(
             "warmup_bars": parameters.adx_period * 2,
         },
         "roc": {
+            "input_dependency": "rolling_window", "requires_price_basis": True, "output_fields": ["roc"],
             "method": "close_rate_of_change",
             "algorithm_version": "tw.technical.indicators.v1-compatible",
             "parameters": {"period": parameters.roc_period},
             "warmup_bars": parameters.roc_period + 1,
         },
         "mfi": {
+            "input_dependency": "rolling_window", "requires_price_basis": True, "output_fields": ["mfi"],
             "method": "typical_price_raw_money_flow",
             "algorithm_version": "tw.technical.indicators.v1-compatible",
             "parameters": {"period": parameters.mfi_period},
             "warmup_bars": parameters.mfi_period + 1,
         },
+        "cmf": {
+            "input_dependency": "rolling_window", "requires_price_basis": True, "output_fields": ["cmf"],
+            "method": "close_location_volume_ratio", "algorithm_version": "omi.research.technical.cmf.v1",
+            "parameters": {"period": parameters.cmf_period}, "warmup_bars": parameters.cmf_period,
+            "semantics": "raw_share_volume_weighted; not observed capital flow; zero_range=0; zero_total_volume=null",
+        },
+        "cci": {
+            "input_dependency": "rolling_window", "requires_price_basis": True, "output_fields": ["cci"],
+            "method": "typical_price_sma_mean_absolute_deviation", "algorithm_version": "omi.research.technical.cci.v1",
+            "parameters": {"period": parameters.cci_period, "constant": 0.015}, "warmup_bars": parameters.cci_period,
+            "semantics": "complete_window; zero_mean_deviation=0; invalid_input=null",
+        },
+        "keltner": {
+            "default_read": False,
+            "input_dependency": "full_seed", "requires_price_basis": True, "output_fields": ["keltner"],
+            "method": "close_ema_sma_seed_plus_minus_wilder_atr",
+            "algorithm_version": "omi.research.technical.keltner.v1",
+            "parameters": {"period": parameters.keltner_period, "atr_period": parameters.keltner_atr_period,
+                           "multiplier": parameters.keltner_multiplier},
+            "warmup_bars": max(parameters.keltner_period, parameters.keltner_atr_period),
+        },
+        "supertrend": {
+            "default_read": False,
+            "input_dependency": "full_seed", "requires_price_basis": True, "output_fields": ["supertrend"],
+            "method": "hl2_wilder_atr_final_bands_previous_direction",
+            "algorithm_version": "omi.research.technical.supertrend.v1",
+            "parameters": {"atr_period": parameters.supertrend_atr_period, "multiplier": parameters.supertrend_multiplier},
+            "warmup_bars": parameters.supertrend_atr_period,
+            "semantics": "initial_down=-1; up=1; equality_holds; update_bands_before_direction; invalid_resets",
+        },
+        "williams_r": {
+            "default_read": False,
+            "input_dependency": "rolling_window", "requires_price_basis": True, "output_fields": ["williams_r"],
+            "method": "unsmoothed_close_range_position",
+            "algorithm_version": "omi.research.technical.williams_r.v1",
+            "parameters": {"period": parameters.williams_r_period}, "warmup_bars": parameters.williams_r_period,
+            "semantics": "range=-100..0; zero_range=null; equivalent_to_same_window_RSV_minus_100; not_an_independent_vote",
+        },
+        "squeeze": {
+            "default_read": False,
+            "input_dependency": "full_seed", "requires_price_basis": True, "output_fields": ["squeeze"],
+            "method": "bb_population_stddev_vs_ema_wilder_kc_with_linreg_endpoint",
+            "algorithm_version": "omi.research.technical.squeeze.v1",
+            "parameters": {"bb_period": parameters.bollinger_period, "bb_multiplier": parameters.bollinger_std_dev,
+                           "kc_period": parameters.keltner_period, "kc_atr_period": parameters.keltner_atr_period,
+                           "kc_multiplier": parameters.squeeze_kc_multiplier, "momentum_period": parameters.squeeze_momentum_period},
+            "warmup_bars": max(parameters.bollinger_period, parameters.keltner_period,
+                               parameters.keltner_atr_period, 2 * parameters.squeeze_momentum_period - 1) + 1,
+            "semantics": "strict_inside=on; strict_outside=off; equality_or_mixed=neutral; on_to_non_on=release; direction_separate; not_exact_TTM",
+        },
         "donchian_bollinger": {
+            "input_dependency": "rolling_window", "requires_price_basis": True, "output_fields": ["donchian", "bollinger"],
             "method": "rolling_extrema_and_population_stddev",
             "algorithm_version": "tw.technical.indicators.v1-compatible",
             "parameters": {
@@ -330,6 +394,7 @@ def indicator_method_catalog(
             "warmup_bars": max(parameters.donchian_period, parameters.bollinger_period),
         },
         "kd": {
+            "input_dependency": "full_seed", "requires_price_basis": True, "output_fields": ["kd"],
             "method": "rsv_recursive_alpha_seed_50",
             "algorithm_version": INDICATOR_ALGORITHM_VERSION,
             "parameters": {
@@ -342,12 +407,14 @@ def indicator_method_catalog(
             "warmup_bars": parameters.kd_period,
         },
         "support_resistance": {
+            "input_dependency": "rolling_window", "requires_price_basis": True, "output_fields": ["support_resistance"],
             "method": "prior_window_extrema_excluding_current_bar",
             "algorithm_version": "tw.technical.indicators.v1-compatible",
             "parameters": {"period": parameters.support_resistance_period},
             "warmup_bars": parameters.support_resistance_period + 1,
         },
         "pvo": {
+            "input_dependency": "full_seed", "requires_price_basis": False, "output_fields": ["pvo"],
             "method": "percentage_volume_oscillator_ema_sma_seed",
             "algorithm_version": INDICATOR_ALGORITHM_VERSION,
             "parameters": {
@@ -358,6 +425,9 @@ def indicator_method_catalog(
             "warmup_bars": parameters.pvo_slow_period + parameters.pvo_signal_period - 1,
         },
         "vwap": {
+            # Session reset is implemented, but keep conservative dependency until
+            # a per-session scope is qualified by the Bar owner.
+            "input_dependency": "full_seed", "requires_price_basis": True, "output_fields": ["vwap"],
             "method": "intraday_session_reset_typical_price_volume",
             "algorithm_version": INDICATOR_ALGORITHM_VERSION,
             "parameters": {},
@@ -365,6 +435,7 @@ def indicator_method_catalog(
             "applicable_intervals": ["1m", "5m", "15m", "30m", "1h", "4h"],
         },
         "obv": {
+            "input_dependency": "full_seed", "requires_price_basis": True, "output_fields": ["obv"],
             "method": "on_balance_volume_no_missing_carry",
             "algorithm_version": INDICATOR_ALGORITHM_VERSION,
             "parameters": {},
@@ -375,8 +446,9 @@ def indicator_method_catalog(
 
 def _indicator_parameter_contract(
     parameters: TechnicalAnalysisParameters,
+    method_ids: frozenset[str] | None = None,
 ) -> dict[str, Any]:
-    return {
+    result = {
         "ma_windows": list(parameters.ma_windows),
         "volume_ma_windows": list(parameters.volume_ma_windows),
         "ema_fast": parameters.macd_fast_period,
@@ -389,6 +461,8 @@ def _indicator_parameter_contract(
         "adx_period": parameters.adx_period,
         "roc_period": parameters.roc_period,
         "mfi_period": parameters.mfi_period,
+        "cmf_period": parameters.cmf_period,
+        "cci_period": parameters.cci_period,
         "donchian_period": parameters.donchian_period,
         "bollinger_period": parameters.bollinger_period,
         "bollinger_std_dev": parameters.bollinger_std_dev,
@@ -396,6 +470,17 @@ def _indicator_parameter_contract(
         "kd_smooth_period": parameters.kd_smooth_period,
         "support_resistance_period": parameters.support_resistance_period,
     }
+    # New opt-in methods must not expand legacy calculation metadata. These
+    # parameter names are the existing renderer contract, not method inventory.
+    for method, keys in {
+        "keltner": ("keltner_period", "keltner_atr_period", "keltner_multiplier"),
+        "supertrend": ("supertrend_atr_period", "supertrend_multiplier"),
+        "williams_r": ("williams_r_period",),
+        "squeeze": ("keltner_period", "keltner_atr_period", "squeeze_kc_multiplier", "squeeze_momentum_period"),
+    }.items():
+        if method_ids is None or method in method_ids:
+            result.update({key: getattr(parameters, key) for key in keys})
+    return result
 
 
 def calculate_canonical_indicator_points(
@@ -403,42 +488,62 @@ def calculate_canonical_indicator_points(
     *,
     parameters: TechnicalAnalysisParameters | None = None,
     interval: str | None = None,
+    method_ids: frozenset[str] | None = None,
 ) -> list[dict[str, Any]]:
     resolved = parameters or get_technical_analysis_parameters()
+    selected = frozenset(indicator_method_catalog(resolved)) if method_ids is None else method_ids
+    unknown = selected - indicator_method_catalog(resolved).keys()
+    if unknown:
+        raise ValueError(f"Unknown technical methods: {sorted(unknown)}")
     base_points = indicator_service.calculate_indicator_points_from_ohlc_points(
         points,
         max_gap_days=None,
         parameters=resolved,
+        # These canonical methods below replace the older report formulas.
+        # Never calculate the discarded EMA/RSI/KD arrays a second time.
+        method_ids=selected - {"ema_macd", "rsi", "kd", "cmf", "cci", "keltner", "supertrend", "williams_r", "squeeze"},
     )
     closes = [_number(point.get("close")) for point in points]
     highs = [_number(point.get("high")) for point in points]
     lows = [_number(point.get("low")) for point in points]
     volumes = [_number(point.get("volume")) for point in points]
+    empty = [None] * len(points)
     fast, slow, macd, signal, histogram = _macd_sma_seed(
         closes,
         fast_period=resolved.macd_fast_period,
         slow_period=resolved.macd_slow_period,
         signal_period=resolved.macd_signal_period,
-    )
-    rsi = _wilder_rsi(closes, resolved.rsi_period)
+    ) if "ema_macd" in selected else (empty,) * 5
+    rsi = _wilder_rsi(closes, resolved.rsi_period) if "rsi" in selected else empty
     rsv, kd_k, kd_d, kd_j = _recursive_kd(
         highs,
         lows,
         closes,
         period=resolved.kd_period,
         smooth_period=resolved.kd_smooth_period,
-    )
+    ) if "kd" in selected else (empty,) * 4
     pvo, pvo_signal, pvo_histogram = _pvo(
         volumes,
         fast_period=resolved.pvo_fast_period,
         slow_period=resolved.pvo_slow_period,
         signal_period=resolved.pvo_signal_period,
-    )
-    vwap = _vwap(points, interval=interval)
-    twap = _twap(points)
-    obv = _obv(closes, volumes)
+    ) if "pvo" in selected else (empty,) * 3
+    vwap = _vwap(points, interval=interval) if "vwap" in selected else empty
+    twap = _twap(points) if method_ids is None else empty
+    obv = _obv(closes, volumes) if "obv" in selected else empty
+    cmf = chaikin_money_flow(highs, lows, closes, volumes, resolved.cmf_period) if "cmf" in selected else empty
+    cci = commodity_channel_index(highs, lows, closes, resolved.cci_period) if "cci" in selected else empty
+    keltner = keltner_channel(highs, lows, closes, period=resolved.keltner_period,
+        atr_period=resolved.keltner_atr_period, multiplier=resolved.keltner_multiplier) if "keltner" in selected else empty
+    trend = supertrend(highs, lows, closes, atr_period=resolved.supertrend_atr_period,
+        multiplier=resolved.supertrend_multiplier) if "supertrend" in selected else empty
+    williams = williams_percent_r(highs, lows, closes, resolved.williams_r_period) if "williams_r" in selected else empty
+    squeeze = squeeze_momentum(highs, lows, closes, bb_period=resolved.bollinger_period,
+        bb_multiplier=resolved.bollinger_std_dev, kc_period=resolved.keltner_period,
+        kc_atr_period=resolved.keltner_atr_period, kc_multiplier=resolved.squeeze_kc_multiplier,
+        momentum_period=resolved.squeeze_momentum_period) if "squeeze" in selected else empty
     output: list[dict[str, Any]] = []
-    parameter_contract = _indicator_parameter_contract(resolved)
+    parameter_contract = _indicator_parameter_contract(resolved, method_ids)
     for index, base_point in enumerate(base_points):
         output.append(
             {
@@ -457,6 +562,11 @@ def calculate_canonical_indicator_points(
                     "histogram": histogram[index],
                 },
                 "rsi": {f"rsi{resolved.rsi_period}": rsi[index]},
+                "cmf": {f"cmf{resolved.cmf_period}": cmf[index]},
+                "cci": {f"cci{resolved.cci_period}": cci[index]},
+                "keltner": keltner[index], "supertrend": trend[index],
+                "williams_r": {f"williams_r{resolved.williams_r_period}": williams[index]},
+                "squeeze": squeeze[index],
                 "kd": {
                     "rsv": rsv[index],
                     f"k{resolved.kd_period}": kd_k[index],
@@ -473,6 +583,13 @@ def calculate_canonical_indicator_points(
                 "obv": obv[index],
             }
         )
+    if method_ids is not None:
+        fields = {"time", "close", "volume", "change", "change_pct", "algorithm_version",
+                  "price_basis", "calculation_role", "parameter_contract"}
+        for method in selected:
+            fields.update({"ema_macd": ("ema", "macd"), "atr_dmi_adx": ("atr", "adx"),
+                           "donchian_bollinger": ("donchian", "bollinger")}.get(method, (method,)))
+        output = [{key: value for key, value in point.items() if key in fields} for point in output]
     return output
 
 
@@ -1759,6 +1876,10 @@ def _daily_points(
     limit: int = MAX_DAILY_BARS,
     requested_at: datetime | None = None,
     allow_early_regular: bool = False,
+    from_time: datetime | None = None,
+    to_time_override: datetime | None = None,
+    price_view: str = "analysis",
+    analysis_anchor: date | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any], Any]:
     to_time = (
         datetime.combine(to_date + timedelta(days=1), datetime.min.time(), TAIWAN_TZ)
@@ -1768,12 +1889,13 @@ def _daily_points(
     series = TaiwanBarService(db).read_bars(
         instrument_id=stock_id,
         interval="1d",
-        to_time=to_time,
+        from_time=from_time,
+        to_time=to_time_override or to_time,
         limit=max(1, min(int(limit), MAX_DAILY_BARS)),
         include_partial=False,
         requested_at=requested_at,
         allow_early_regular=allow_early_regular,
-        price_view="analysis", analysis_anchor=to_date,
+        price_view=price_view, analysis_anchor=analysis_anchor or to_date,
     )
     bars = series.bars
     points = [
@@ -1867,16 +1989,25 @@ def _series_points(series: Any) -> list[dict[str, Any]]:
     ]
 
 
-def _technical_points(series: Any, parameters: TechnicalAnalysisParameters, *, allow_early_regular: bool = False):
+def _technical_points(series: Any, parameters: TechnicalAnalysisParameters, *, allow_early_regular: bool = False,
+                      method_ids: frozenset[str] | None = None, strict_method_selection: bool = True):
     from app.market.tw_technical_service import TaiwanTechnicalService
 
-    result = TaiwanTechnicalService().calculate(series, parameters=parameters, allow_early_regular=allow_early_regular)
+    result = TaiwanTechnicalService().calculate(series, parameters=parameters, allow_early_regular=allow_early_regular,
+                                                method_ids=method_ids, strict_method_selection=strict_method_selection)
     points = []
     for point in result.points:
         normalized = dict(point)
-        normalized["time"] = point_date(normalized.get("time"))
+        normalized["time"] = (point_date(normalized.get("time")) if series.requested_interval in {"1d", "1w", "1mo"} else normalized.get("time"))
         points.append(normalized)
     return points, result
+
+
+def daily_price_map_input_bars(parameters: TechnicalAnalysisParameters) -> int:
+    """Calculation seed shared by Price Map and its write-side preparation."""
+    return max(SWING_LOOKBACK, PROFILE_LOOKBACK,
+        max(int(method.get("warmup_bars") or 1) for method in indicator_method_catalog(parameters).values()),
+        parameters.support_resistance_period + BREAKOUT_LIFECYCLE_BARS) + 5
 
 
 def build_tw_stock_price_map_evidence(
@@ -1901,12 +2032,7 @@ def build_tw_stock_price_map_evidence(
         int(method.get("warmup_bars") or 1)
         for method in methods.values()
     )
-    price_map_bar_limit = max(
-        SWING_LOOKBACK,
-        PROFILE_LOOKBACK,
-        maximum_indicator_warmup,
-        parameters.support_resistance_period + BREAKOUT_LIFECYCLE_BARS,
-    ) + 5
+    price_map_bar_limit = daily_price_map_input_bars(parameters)
     daily, daily_lineage, daily_series = _daily_points(
         db,
         stock_id,
@@ -2085,6 +2211,13 @@ def build_tw_stock_price_map_evidence(
     }
 
 
+def period_research_input_requirement(parameters: TechnicalAnalysisParameters) -> dict[str, int]:
+    """One completed-period calculation window for research score and structure."""
+    required = max(int(method.get("warmup_bars") or 1)
+                   for method in indicator_method_catalog(parameters).values())
+    return {"required_bars": required, "read_limit": min(required + 5, 1000)}
+
+
 def build_tw_stock_period_price_map_evidence(
     *, db: Session, stock_id: str, timeframe: str,
     corporate_event_history: Mapping[str, Any] | None = None,
@@ -2096,11 +2229,12 @@ def build_tw_stock_period_price_map_evidence(
         raise ValueError("Period Price Map requires weekly or monthly")
     parameters = parameters or get_technical_analysis_parameters()
     methods = indicator_method_catalog(parameters)
-    required = max(int(method.get("warmup_bars") or 1) for method in methods.values())
+    requirement = period_research_input_requirement(parameters)
+    required = requirement["required_bars"]
     series = TaiwanBarService(db).read_bars(
         instrument_id=stock_id, interval={"weekly": "1w", "monthly": "1mo"}[timeframe],
         to_time=datetime.combine(to_date + timedelta(days=1), datetime.min.time(), TAIWAN_TZ) if to_date else None,
-        limit=min(required + 5, 1000), include_partial=False,
+        limit=requirement["read_limit"], include_partial=False,
         price_view="analysis", analysis_anchor=to_date,
     )
     points = _series_points(series)
@@ -2137,6 +2271,75 @@ def build_tw_stock_period_price_map_evidence(
     }
 
 
+def _attach_technical_read(indicators, *, scope, instrument_id, cutoff, cursor_state,
+                           technical_by_interval, corporate_contracts, current_partials, max_response_bytes):
+    from app.market.technical_read_contract import (
+        PROJECTION_VERSION, TechnicalReadError, iter_detail_records, digest, json_bytes, page_records,
+    )
+    from app.market.tw_workspace_research import project_technical_snapshot
+
+    revision = digest({"scope": scope.model_dump(mode="json", exclude={"cursor", "view", "sections", "page_size", "expected_read_revision", "intervals", "indicators"}),
+                       "technical": {key: value.technical_revision for key, value in technical_by_interval.items()},
+                       "quality": {key: value.input_quality for key, value in technical_by_interval.items()},
+                       "corporate": corporate_contracts,
+                       "current_partial": current_partials,
+                       "methods": indicators["methods"],
+                       "parameters": indicators["parameter_contract"]})
+    expected = cursor_state.get("revision") if cursor_state else scope.expected_read_revision
+    if expected and expected != revision:
+        raise TechnicalReadError("TECHNICAL_VERSION_CONFLICT", expected_revision=expected,
+                                 current_revision=revision)
+    indicators["read_scope"] = {
+        "version": PROJECTION_VERSION, "requested": scope.model_dump(mode="json", exclude={"cursor"}),
+        "effective_intervals": list(technical_by_interval), "effective_methods": list(indicators["methods"]),
+        "dependency_intervals": [interval for interval in technical_by_interval if interval not in scope.intervals],
+        "receipt_cutoff": cutoff.isoformat(), "revision": revision,
+        "calculation_ranges": {key: {"calculation_bar_count": value.calculation_bar_count,
+            "decision_bar_count": value.decision_bar_count,
+            "from": value.points[0].get("time") if value.points else None,
+            "to": value.points[-1].get("time") if value.points else None,
+            "bar_series_revision": value.bar_series_revision, "technical_revision": value.technical_revision,
+            "parameter_revision": value.parameter_contract["parameter_revision"]}
+            for key, value in technical_by_interval.items()},
+        "recomputation": "matching_request_local_reuse_only; each new page revalidates the fixed full calculation",
+    }
+    detail_parameters = scope.model_dump(mode="json", exclude={"cursor", "indicators"}, exclude_none=True)
+    actual_methods = next(iter(technical_by_interval.values())).parameter_contract.get("method_ids")
+    if actual_methods and scope.indicators is not None:
+        detail_parameters["indicators"] = actual_methods
+    indicators["detail_read"] = {"capability": "technical.indicators", "parameters": {
+        **detail_parameters, "intervals": list(technical_by_interval), "view": "detail",
+        "expected_read_revision": revision,
+    }, "expected_read_revision": revision}
+    if scope.view == "snapshot":
+        return
+    if scope.view == "series":
+        records = [{"interval": interval, "point": point, "state": "completed"}
+                   for interval in scope.intervals
+                   for point in technical_by_interval[interval].points[:technical_by_interval[interval].decision_bar_count]]
+    else:
+        def records():
+            if "methods" in scope.sections:
+                yield from iter_detail_records(indicators["methods"], path="/methods")
+            for interval in scope.intervals:
+                technical = technical_by_interval[interval]
+                name = {"1d": "daily", "1w": "weekly", "1mo": "monthly"}.get(interval, interval)
+                for section in scope.sections:
+                    if section == "methods":
+                        continue
+                    value = (technical.input_quality if section == "input_quality" else
+                             technical.limitations if section == "limitations" else
+                             indicators.get("lineage") if section == "lineage" else corporate_contracts[name])
+                    yield from iter_detail_records(value, path=f"/timeframes/{name}/{section}")
+    shell_bytes = len(json_bytes(project_technical_snapshot(indicators)))
+    # A page shares the v4 budget with identity, quality and final framing.
+    # page_size is a maximum; reserve space instead of failing an otherwise
+    # useful bounded read because the first candidate page used every byte.
+    page_budget = max(1, min(max_response_bytes // 3, max_response_bytes - shell_bytes - 8192))
+    indicators["read_page"] = page_records(records, scope=scope, instrument_id=instrument_id, cutoff=cutoff,
+                                          revision=revision, state=cursor_state, max_bytes=page_budget)
+
+
 @taiwan_bar_read_scope()
 def build_tw_stock_technical_evidence(
     *,
@@ -2148,197 +2351,206 @@ def build_tw_stock_technical_evidence(
     market_calendar_status: Mapping[str, Any] | None = None,
     to_date: date | None = None,
     requested_capabilities: set[str] | None = None,
+    technical_scope: dict[str, Any] | None = None,
+    max_response_bytes: int = 65536,
+    legacy_full: bool = False,
 ) -> dict[str, Any]:
+    from app.market.technical_read_contract import resolve_scope
+    from app.market.tw_technical_service import TaiwanTechnicalService
+
+    raw_scope = dict(technical_scope or {})
+    if not raw_scope and requested_capabilities is not None and not requested_capabilities & {"technical.indicators", "technical.structure"}:
+        raw_scope["intervals"] = ["1d"]
+    scope, requested_at, cursor_state = resolve_scope(
+        raw_scope, instrument_id=stock_id, now=datetime.now(TAIWAN_TZ),
+    )
+    if to_date is not None:
+        from app.market.technical_read_contract import TechnicalReadError
+        dated_end = datetime.combine(to_date + timedelta(days=1), datetime.min.time(), TAIWAN_TZ)
+        if cursor_state and (scope.calculation_to != dated_end or scope.analysis_anchor != to_date):
+            raise TechnicalReadError("TECHNICAL_CURSOR_INVALID")
+        if scope.calculation_to not in (None, dated_end) or scope.analysis_anchor not in (None, to_date):
+            raise TechnicalReadError("TECHNICAL_RANGE_INVALID")
+        scope = scope.model_copy(update={"calculation_to": dated_end, "analysis_anchor": to_date})
     include_relative = requested_capabilities is None or bool(
         requested_capabilities & {"technical.structure", "technical.relative_strength"}
     )
     with technical_read_phase(db, "parameters"):
         parameters = get_technical_analysis_parameters()
-    requested_at = datetime.now(TAIWAN_TZ)
-    with technical_read_phase(db, "daily_bars"):
-        daily, daily_lineage, daily_series = _daily_points(
-            db,
-            stock_id,
-            to_date=to_date,
-            requested_at=requested_at,
-        )
-    if not daily:
-        return {
-            "kind": "tw_stock_technical_evidence",
-            "version": "tw.stock.technical.evidence.v1",
-            "status": "missing",
-            "missing": ["tw.daily.ohlcv"],
-            "warnings": [],
-            "source_refs": [{"type": "resolved_market_data", "name": "tw.daily.ohlcv"}],
-        }
-    to_time = (
+    catalog = indicator_method_catalog(parameters)
+    # Preserve the published implicit method set when adding opt-in methods.
+    # Explicit selection, chart reads and the catalog still expose all methods.
+    method_ids = (frozenset(scope.indicators) if scope.indicators is not None else
+                  frozenset(key for key, value in catalog.items() if value.get("default_read", True)))
+    # Structure/advanced callers keep their existing required canonical math.
+    advanced_requested = requested_capabilities is None or any(
+        item.startswith("technical.") and item != "technical.indicators" for item in requested_capabilities
+    )
+    if requested_capabilities is None or "technical.structure" in requested_capabilities:
+        method_ids = method_ids | frozenset(key for key, value in catalog.items() if value.get("default_read", True))
+    elif "technical.indicators" not in requested_capabilities:
+        dependencies = set()
+        if "technical.divergence" in requested_capabilities:
+            dependencies.add("rsi")
+        if "technical.breakout" in requested_capabilities:
+            dependencies.update(("support_resistance", "volume_ma", "pvo"))
+        method_ids = frozenset(dependencies)
+    methods = {key: value for key, value in catalog.items() if method_ids is None or key in method_ids}
+    intervals = tuple(dict.fromkeys((*scope.intervals, *(("1d",) if advanced_requested else ()))))
+    to_time = scope.calculation_to or (
         datetime.combine(to_date + timedelta(days=1), datetime.min.time(), TAIWAN_TZ)
-        if to_date is not None
-        else None
+        if to_date is not None else None
     )
     bar_service = TaiwanBarService(db)
-    with technical_read_phase(db, "weekly_bars"):
-        weekly_series = bar_service.read_bars(
-            instrument_id=stock_id,
-            interval="1w",
-            price_view="analysis", analysis_anchor=point_date(daily[-1].get("time")),
-            to_time=to_time,
-            limit=MAX_DAILY_BARS,
-            include_partial=False,
-            requested_at=requested_at,
-        )
-    with technical_read_phase(db, "monthly_bars"):
-        monthly_series = bar_service.read_bars(
-            instrument_id=stock_id,
-            interval="1mo",
-            price_view="analysis", analysis_anchor=point_date(daily[-1].get("time")),
-            to_time=to_time,
-            limit=MAX_DAILY_BARS,
-            include_partial=False,
-            requested_at=requested_at,
-        )
-    with technical_read_phase(db, "current_bars"):
-        weekly = _series_points(weekly_series)
-        monthly = _series_points(monthly_series)
-        methods = indicator_method_catalog(parameters)
-        end_date = point_date(daily[-1].get("time"))
-        current_partial_daily = None
-        current_partial_calculated = None
-        # A finalized daily bar already covering the owner's presentation
-        # session cannot gain another forming bar for that same session.
-        # Keep the current read when that session is absent (including gaps).
-        presentation_date = taiwan_presentation_session(requested_at)["trade_date"]
-        if (
-            to_date is None
-            and end_date != presentation_date
-            # The Bar owner has already resolved the exchange phase. There
-            # cannot be a forming regular-session bar before the opening;
-            # keep the read for intraday and unresolved completed sessions.
-            and daily_series.market_phase not in {"preopen_pending", "preopen"}
-        ):
+    technical_service = TaiwanTechnicalService()
+    series_by_interval = {}
+    calculated_by_interval = {}
+    technical_by_interval = {}
+    points_by_interval = {}
+    selected_daily_lineage = None
+    for interval in intervals:
+        phase = {"1d": "daily_bars", "1w": "weekly_bars", "1mo": "monthly_bars"}.get(interval, "intraday_bars")
+        with technical_read_phase(db, phase):
+            if interval == "1d":
+                _, selected_daily_lineage, series = _daily_points(
+                    db, stock_id, to_date=to_date, limit=scope.calculation_limit,
+                    from_time=scope.calculation_from, to_time_override=to_time,
+                    requested_at=requested_at, price_view=scope.price_view,
+                    analysis_anchor=scope.analysis_anchor,
+                )
+            else:
+                anchor = (series_by_interval["1d"].bars[-1].end_at.astimezone(TAIWAN_TZ).date()
+                          if "1d" in series_by_interval and series_by_interval["1d"].bars else to_date)
+                series = bar_service.read_bars(
+                    instrument_id=stock_id, interval=interval,
+                    from_time=scope.calculation_from, to_time=to_time,
+                    limit=scope.calculation_limit,
+                    include_partial=scope.include_partial if interval not in {"1d", "1w", "1mo"} else False,
+                    requested_at=requested_at, price_view=scope.price_view, analysis_anchor=scope.analysis_anchor or anchor,
+                )
+        series_by_interval[interval] = series
+        points_by_interval[interval] = _series_points(series)
+        with technical_read_phase(db, "indicators", interval=interval):
+            calculated, technical = _technical_points(series, parameters, method_ids=method_ids,
+                                                      strict_method_selection=scope.indicators is not None)
+        calculated_by_interval[interval] = calculated
+        technical_by_interval[interval] = technical
+    primary_interval = "1d" if "1d" in intervals else intervals[0]
+    primary_is_daily_based = primary_interval in {"1d", "1w", "1mo"}
+    source_capability = "daily.ohlcv" if primary_is_daily_based else "intraday.bars"
+    daily_series = series_by_interval[primary_interval]
+    daily = points_by_interval[primary_interval]
+    daily_technical = technical_by_interval[primary_interval]
+    canonical_daily = calculated_by_interval[primary_interval]
+    if not daily and technical_scope is None:
+        return {"kind": "tw_stock_technical_evidence", "version": "tw.stock.technical.evidence.v1",
+                "status": "missing", "missing": ["tw.daily.ohlcv"], "warnings": [],
+                "source_refs": [{"type": "resolved_market_data", "name": "tw.daily.ohlcv"}]}
+    end_date = daily_series.bars[-1].end_at.astimezone(TAIWAN_TZ).date() if daily_series.bars else None
+    daily_lineage = {
+        "dataset_id": "tw.daily.ohlcv" if primary_is_daily_based else "tw.intraday.1m", "component_count": len(daily_series.bars),
+        "series_fingerprint": daily_series.identity.series_fingerprint,
+        "lineage_digest": daily_series.identity.lineage_digest,
+        "state_digest": daily_series.identity.state_digest,
+        "series_revision": daily_series.identity.series_revision,
+        "limitations": [*daily_series.limitations, *daily_series.warnings],
+    }
+    if selected_daily_lineage is not None:
+        daily_lineage = selected_daily_lineage
+    current_partial_daily = current_partial_calculated = None
+    presentation_date = taiwan_presentation_session(requested_at)["trade_date"]
+    with technical_read_phase(db, "current_bars", active=scope.include_partial and "1d" in intervals):
+        if (scope.include_partial and "1d" in intervals and to_date is None
+                and scope.calculation_to is None and end_date != presentation_date
+                and daily_series.market_phase not in {"preopen_pending", "preopen"}):
             current_series = bar_service.read_bars(
-                instrument_id=stock_id,
-                interval="1d",
-                limit=MAX_DAILY_BARS,
-                include_partial=True,
-                requested_at=requested_at,
+                instrument_id=stock_id, interval="1d", limit=scope.calculation_limit,
+                from_time=scope.calculation_from, include_partial=True, requested_at=requested_at,
+                price_view=scope.price_view, analysis_anchor=scope.analysis_anchor,
             )
-            if current_series.bars and (
-                current_series.bars[-1].start_at > daily_series.bars[-1].start_at
-            ):
+            if current_series.bars and (not daily_series.bars or current_series.bars[-1].start_at > daily_series.bars[-1].start_at):
                 current_partial_daily = _series_points(current_series)[-1]
-                _, current_technical = _technical_points(current_series, parameters)
+                _, current_technical = _technical_points(current_series, parameters, method_ids=method_ids,
+                                                          strict_method_selection=scope.indicators is not None)
                 observation = current_technical.current_partial
                 if observation is not None:
                     current_partial_calculated = {
-                        **observation.point,
-                        "time": observation.bar_time.date(),
+                        **observation.point, "time": observation.bar_time.date(),
                         "volume_based_observation_usable": observation.volume_based_observation_usable,
                         "indicator_applicability": dict(observation.indicator_applicability),
                         "observation_revision": observation.observation_revision,
                         "limitations": list(observation.limitations),
                     }
+    corporate_event_history = {**(corporate_event_history or {}), "analysis_basis": daily_series.analysis_basis}
+    timeframes = {}
+    timeframe_corporate_actions = {}
+    maximum_indicator_warmup = max((int(method.get("warmup_bars") or 1) for method in methods.values()), default=1)
     with technical_read_phase(db, "indicators"):
-        canonical_daily, daily_technical = _technical_points(daily_series, parameters)
-        canonical_weekly, weekly_technical = _technical_points(weekly_series, parameters)
-        canonical_monthly, monthly_technical = _technical_points(monthly_series, parameters)
-        corporate_event_history = {**(corporate_event_history or {}), "analysis_basis": daily_series.analysis_basis}
-        timeframes = {
-            "daily": _snapshot_for_timeframe(
-                daily,
-                timeframe="daily",
-                parameters=parameters,
-                method_catalog=methods,
-                latest_observation_date=end_date,
-                current_partial_point=current_partial_daily,
-                calculated_points=canonical_daily,
-                current_partial_calculated=current_partial_calculated,
+        for interval in intervals:
+            name = {"1d": "daily", "1w": "weekly", "1mo": "monthly"}.get(interval, interval)
+            series = series_by_interval[interval]
+            technical = technical_by_interval[interval]
+            points = points_by_interval[interval]
+            snapshot = _snapshot_for_timeframe(
+                points, timeframe=name if interval in {"1d", "1w", "1mo"} else "daily",
+                parameters=parameters, method_catalog=methods,
+                latest_observation_date=series.bars[-1].end_at.astimezone(TAIWAN_TZ).date() if series.bars else None,
+                current_partial_point=current_partial_daily if interval == "1d" else None,
+                calculated_points=calculated_by_interval[interval],
+                current_partial_calculated=current_partial_calculated if interval == "1d" else None,
                 allow_internal_calculation=False,
-            ),
-            "weekly": _snapshot_for_timeframe(
-                weekly,
-                timeframe="weekly",
-                parameters=parameters,
-                method_catalog=methods,
-                latest_observation_date=end_date,
-                calculated_points=canonical_weekly,
-                allow_internal_calculation=False,
-            ),
-            "monthly": _snapshot_for_timeframe(
-                monthly,
-                timeframe="monthly",
-                parameters=parameters,
-                method_catalog=methods,
-                latest_observation_date=end_date,
-                calculated_points=canonical_monthly,
-                allow_internal_calculation=False,
-            ),
-        }
-        maximum_indicator_warmup = max(
-            int(method.get("warmup_bars") or 1)
-            for method in methods.values()
-        )
-        # A forming observation has its own coverage window. It must not shift
-        # the completed indicator window or revoke qualified historical facts.
-        timeframe_corporate_actions = {
-            "daily": _corporate_contract_for_points(
-                corporate_event_history,
-                daily,
-                lookback_bars=maximum_indicator_warmup,
-            ),
-            "weekly": _corporate_contract_for_points(
-                {**corporate_event_history, "analysis_basis": weekly_series.analysis_basis},
-                weekly,
-                lookback_bars=maximum_indicator_warmup,
-            ),
-            "monthly": _corporate_contract_for_points(
-                {**corporate_event_history, "analysis_basis": monthly_series.analysis_basis},
-                monthly,
-                lookback_bars=maximum_indicator_warmup,
-            ),
-        }
-        for timeframe_name, snapshot in timeframes.items():
-            timeframe_contract = timeframe_corporate_actions[timeframe_name]
-            technical_series = {
-                "daily": daily_technical,
-                "weekly": weekly_technical,
-                "monthly": monthly_technical,
-            }[timeframe_name]
-            snapshot["input_quality"] = technical_series.input_quality
-            snapshot["warmup"] = technical_series.warmup
-            snapshot["corporate_action"] = _corporate_summary(timeframe_contract)
-            snapshot["decision_usable"] = bool(
-                timeframe_contract.get("coverage_status") == "complete"
-                and snapshot.get("completed")
-                and technical_series.decision_usable
             )
-
-        if current_partial_daily is not None and timeframes["daily"].get("current_partial") is not None:
-            partial_contract = _corporate_contract_for_points(
-                corporate_event_history, [*daily, current_partial_daily],
+            if interval not in {"1d", "1w", "1mo"}:
+                # Intraday finalization comes from the existing Technical owner,
+                # never from the daily/weekly presentation classifier.
+                completed = calculated_by_interval[interval][-1] if calculated_by_interval[interval] else None
+                observation = technical.current_partial if scope.include_partial else None
+                partial = ({**observation.point, "bar_status": "current_partial",
+                            "observation_revision": observation.observation_revision,
+                            "indicator_applicability": dict(observation.indicator_applicability),
+                            "limitations": list(observation.limitations),
+                            "source_capability": "intraday.bars"} if observation else None)
+                snapshot = {
+                    "timeframe": name,
+                    "period": {"status": "current_partial" if partial else "completed" if completed else "missing",
+                               "latest_period_start": observation.bar_time.isoformat() if observation else
+                                   completed.get("time") if completed else None},
+                    "completed": {**completed, "bar_status": "completed", "source_capability": "intraday.bars"} if completed else None,
+                    "current_partial": partial, "decision_snapshot": "completed",
+                    "available_bars": technical.calculation_bar_count,
+                    "completed_bars": technical.decision_bar_count,
+                }
+            contract = _corporate_contract_for_points(
+                {**corporate_event_history, "analysis_basis": series.analysis_basis}, points,
                 lookback_bars=maximum_indicator_warmup,
+            )
+            timeframe_corporate_actions[name] = contract
+            # The Technical owner declares method dependencies. A volume-only
+            # selection keeps corporate evidence visible without requiring an
+            # unrelated price adjustment; strategy/Price Map gates stay separate.
+            price_basis_required = technical.availability is None or any(
+                method.requires_price_basis for method in technical.availability.methods.values())
+            snapshot.update(interval=interval, timeframe=name, input_quality=technical.input_quality,
+                            warmup=technical.warmup, corporate_action=_corporate_summary(contract),
+                            decision_usable=bool((not price_basis_required or contract.get("coverage_status") == "complete")
+                                                 and snapshot.get("completed") and technical.decision_usable))
+            if not scope.include_partial:
+                snapshot["current_partial"] = None
+            timeframes[name] = snapshot
+        if current_partial_daily is not None and timeframes.get("daily", {}).get("current_partial") is not None:
+            partial_contract = _corporate_contract_for_points(
+                corporate_event_history, [*daily, current_partial_daily], lookback_bars=maximum_indicator_warmup,
             )
             partial_snapshot = timeframes["daily"]["current_partial"]
             partial_snapshot["corporate_action"] = _corporate_summary(partial_contract)
             partial_snapshot["warnings"] = list(dict.fromkeys([
                 *(partial_snapshot.get("warnings") or []), *partial_contract.get("warnings", []),
             ]))
-
         swing_daily = daily[-SWING_LOOKBACK:]
-        swing_corporate_actions = _corporate_contract_for_points(
-            corporate_event_history,
-            swing_daily,
-        )
+        swing_corporate_actions = _corporate_contract_for_points(corporate_event_history, swing_daily)
         breakout_corporate_actions = _corporate_contract_for_points(
-            corporate_event_history,
-            daily,
-            lookback_bars=(
-                parameters.support_resistance_period + BREAKOUT_LIFECYCLE_BARS
-            ),
+            corporate_event_history, daily, lookback_bars=parameters.support_resistance_period + BREAKOUT_LIFECYCLE_BARS,
         )
-        from app.market.tw_technical_service import TaiwanTechnicalService
-
-        technical_service = TaiwanTechnicalService()
     with technical_read_phase(db, "benchmark", active=include_relative):
         benchmark_points = _benchmark_points(db, to_date=to_date, requested_at=requested_at) if include_relative else []
     with technical_read_phase(db, "sector", active=include_relative):
@@ -2388,7 +2600,7 @@ def build_tw_stock_technical_evidence(
             analysis_end=end_date,
         )
         indicator_source_refs = [
-            {"type": "resolved_market_data", "name": "tw.daily.ohlcv"},
+            {"type": "resolved_market_data", "name": daily_lineage["dataset_id"]},
             {"type": "derived", "name": "app.market.technical_evidence"},
             {"type": "external_or_cache", "name": "taiwan_corporate_event_history"},
         ]
@@ -2441,7 +2653,7 @@ def build_tw_stock_technical_evidence(
                 for warning in contract.get("warnings") or []
             )
         )
-        daily_corporate_actions = timeframe_corporate_actions["daily"]
+        daily_corporate_actions = timeframe_corporate_actions.get("daily") or next(iter(timeframe_corporate_actions.values()))
         status = (
             "partial"
             if any(
@@ -2459,22 +2671,24 @@ def build_tw_stock_technical_evidence(
             "bar_series_revision": daily_technical.bar_series_revision,
             "technical_revision": daily_technical.technical_revision,
             "calculation_role": "backend_authoritative",
-            "parameter_contract": _indicator_parameter_contract(parameters),
-            "status": "ready" if timeframes["daily"]["decision_usable"] else "partial",
-            "decision_usable": timeframes["daily"]["decision_usable"],
+            "parameter_contract": _indicator_parameter_contract(parameters, method_ids),
+            "status": "ready" if all(tf["decision_usable"] for tf in timeframes.values()) else "partial",
+            "decision_usable": next(iter(timeframes.values()))["decision_usable"],
+            "coverage_status": "complete" if next(iter(timeframes.values()))["decision_usable"] else "partial",
             "input_quality": daily_technical.input_quality,
             "stock_id": stock_id,
-            "as_of": _json_date(end_date),
+            "as_of": _json_date(end_date) if primary_is_daily_based else (
+                daily_series.bars[-1].start_at.isoformat() if daily_series.bars else None),
             "price_basis": daily_corporate_actions.get("price_basis", PRICE_BASIS),
             "currency": "TWD",
             "price_unit": "TWD",
             "volume_unit": "shares",
-            "source_capability": "daily.ohlcv",
+            "source_capability": source_capability,
             "measurement_lineage": {
                 "currency": "TWD",
                 "price_unit": "TWD",
                 "volume_unit": "shares",
-                "source_capability": "daily.ohlcv",
+                "source_capability": source_capability,
             },
             "methods": methods,
             "timeframes": timeframes,
@@ -2491,9 +2705,10 @@ def build_tw_stock_technical_evidence(
                 "status": "current",
                 "latest_data_date": _json_date(
                     current_partial_daily.get("time") if current_partial_daily else end_date
-                ),
-                "finalized_daily_date": _json_date(end_date),
-                "period_semantics": "daily/weekly/monthly completed snapshots plus explicit current_partial when observed",
+                ) if primary_is_daily_based else (daily_series.bars[-1].start_at.isoformat() if daily_series.bars else None),
+                "finalized_daily_date": _json_date(end_date) if primary_is_daily_based else None,
+                "period_semantics": ("daily/weekly/monthly completed snapshots plus explicit current_partial when observed"
+                    if primary_is_daily_based else "intraday completed snapshots plus canonical current_partial when observed"),
             },
         }
         structure_v2 = build_technical_structure_v2(
@@ -2507,6 +2722,31 @@ def build_tw_stock_technical_evidence(
             relative_strength=relative_strength,
             parameters=parameters,
         ) if requested_capabilities is None or "technical.structure" in requested_capabilities else None
+        requested_names = [{"1d": "daily", "1w": "weekly", "1mo": "monthly"}.get(item, item) for item in scope.intervals]
+        indicators["timeframes"] = {name: timeframes[name] for name in requested_names}
+        selected_name = requested_names[0]
+        selected_technical = technical_by_interval[scope.intervals[0]]
+        indicators.update(
+            input_quality=selected_technical.input_quality,
+            decision_usable=timeframes[selected_name]["decision_usable"],
+            coverage_status="complete" if timeframes[selected_name]["decision_usable"] else "partial",
+            status=("missing" if not any(technical_by_interval[interval].calculation_bar_count for interval in scope.intervals)
+                    else "ready" if all(timeframes[name]["decision_usable"] for name in requested_names) else "partial"),
+            corporate_action=timeframe_corporate_actions[selected_name],
+            corporate_action_coverage_by_timeframe={name: _corporate_summary(timeframe_corporate_actions[name]) for name in requested_names},
+            bar_series_revision=selected_technical.bar_series_revision,
+            technical_revision=selected_technical.technical_revision,
+            bar_series_fingerprint=selected_technical.bar_series_fingerprint,
+        )
+        if indicators["status"] == "missing":
+            indicators["missing"] = ["tw.daily.ohlcv"]
+            indicators["freshness"]["status"] = "missing"
+        if not legacy_full and (requested_capabilities is None or requested_capabilities & {"technical.indicators", "technical.structure"}):
+            _attach_technical_read(indicators, scope=scope, instrument_id=stock_id, cutoff=requested_at,
+                                   cursor_state=cursor_state, technical_by_interval=technical_by_interval,
+                                   corporate_contracts=timeframe_corporate_actions,
+                                   current_partials={key: value.get("current_partial") for key, value in timeframes.items()},
+                                   max_response_bytes=max_response_bytes)
         return {
             "kind": "tw_stock_technical_evidence",
             "version": "tw.stock.technical.evidence.v1",

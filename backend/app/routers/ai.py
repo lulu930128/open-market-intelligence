@@ -71,6 +71,7 @@ def _ai_server_policy(request: Request) -> ai_ask.AiAskServerPolicy:
         can_write=trusted,
         can_external_fetch=trusted,
         trust_source=trust_source,
+        request_id=getattr(getattr(request, "state", None), "request_id", None),
     )
 
 

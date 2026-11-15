@@ -1572,6 +1572,8 @@ def _brief_technical_indicator_point(value: Any) -> dict[str, Any] | None:
             "adx",
             "roc",
             "mfi",
+            "cmf",
+            "cci",
             "bollinger",
             "kd",
             "pvo",
@@ -2125,6 +2127,7 @@ def _brief_capability_summary(
             **_summary_dict(
                 value,
                 fields=(
+                    "read_scope", "detail_read", "read_error", "projection_version", "shared_evidence",
                     "kind",
                     "schema_version",
                     "algorithm_version",
@@ -2226,6 +2229,10 @@ def _brief_capability_summary(
             "projection_level": "summary",
         }
     if capability_id == "technical.indicators":
+        if value.get("projection_version") == "tw.technical.read.v2" or value.get("read_error"):
+            # This is already a bounded Market-owned numerical projection.
+            # Core page contents and requested method values are indivisible.
+            return deepcopy(value)
         timeframes = _dict(value.get("timeframes"))
         summarized_timeframes: dict[str, Any] = {}
         for timeframe in ("daily", "weekly", "monthly"):
@@ -2282,10 +2289,12 @@ def _brief_capability_summary(
                     "warmup",
                     "period_completeness",
                     "current",
+                    "method_quality",
                     "quality",
                     "input_quality",
                     "lineage",
                     "decision_usable",
+                    "coverage_status",
                     "corporate_action_coverage_by_timeframe",
                     "quality_projection",
                     "bar_series_fingerprint",
@@ -4396,4 +4405,11 @@ def build(
     continuation = _dict(canonical.get("continuation"))
     continuation["fill_plan"] = fill_plan
     canonical["continuation"] = continuation
+    for capability_id in selection.get("required", []):
+        read_error = _dict(_dict(projected_data.get(capability_id)).get("read_error"))
+        if read_error:
+            canonical.update(ok=False, request_status="rejected", execution_completed=False,
+                             error={**read_error, "capability": capability_id,
+                                    "request_id": _dict(projection_response.get("policy")).get("request_id")})
+            break
     return _fit_budget(canonical, selection=selection)

@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
@@ -22,7 +23,7 @@ from app.db.models import (
 from app.market.indicator_service import calculate_indicator_points_from_ohlc_points
 from app.market.signal_service import calculate_latest_stock_signals
 from app.market.schemas import TechnicalReportRead
-from app.market.technical_evidence import build_tw_stock_technical_evidence
+from app.market.technical_evidence import INDICATOR_ALGORITHM_VERSION, build_tw_stock_technical_evidence
 from app.market.technical_indicator_gateway import calculate_active_daily_indicators
 from app.market.technical_report import (
     TAIPEI_TZ,
@@ -34,6 +35,13 @@ from app.market.technical_report import (
 from app.market.tw_bar_contracts import TaiwanBarSessionScope
 from app.market_data.contracts import InstrumentKey, InstrumentType, Market
 from app.sources.defaults import TWSE_DAILY_TRADING_SOURCE_NAME
+
+
+@pytest.fixture(autouse=True)
+def isolated_market_caches(monkeypatch, tmp_path):
+    from app.market import tw_corporate_events, tw_disposition
+    monkeypatch.setattr(tw_corporate_events, "_resolved_path", lambda path: path or tmp_path / "events.json")
+    monkeypatch.setattr(tw_disposition, "_resolved_path", lambda path: path or tmp_path / "disposition.json")
 
 
 def make_session() -> Session:
@@ -321,7 +329,7 @@ class TechnicalReportTests(unittest.TestCase):
         ai_latest = evidence["indicators"]["timeframes"]["daily"]["completed"]
 
         self.assertEqual(api_latest["close"], 179.0)
-        self.assertEqual(api_latest["algorithm_version"], "tw.technical.indicators.v4")
+        self.assertEqual(api_latest["algorithm_version"], INDICATOR_ALGORITHM_VERSION)
         self.assertEqual(api_latest["calculation_role"], "backend_authoritative")
         self.assertEqual(api_latest["rsi"], ai_latest["rsi"])
         self.assertEqual(api_latest["macd"], ai_latest["macd"])
@@ -374,7 +382,7 @@ class TechnicalReportTests(unittest.TestCase):
         report_indicator = report["data"]["daily_indicator"]
         signal_indicator = signal["indicator_snapshot"]
 
-        self.assertEqual(report["algorithm_version"], "tw.technical.indicators.v4")
+        self.assertEqual(report["algorithm_version"], INDICATOR_ALGORITHM_VERSION)
         self.assertEqual(signal["indicator_engine"], report["indicator_engine"])
         self.assertEqual(report_indicator["rsi"], signal_indicator["rsi"])
         self.assertEqual(report_indicator["macd"], signal_indicator["macd"])
@@ -393,7 +401,7 @@ class TechnicalReportTests(unittest.TestCase):
         self.assertFalse(report["indicator_engine"]["legacy_fallback_allowed"])
         self.assertEqual(
             report["algorithm_version"],
-            "tw.technical.indicators.v4",
+            INDICATOR_ALGORITHM_VERSION,
         )
 
     def test_daily_report_separates_finalized_decision_from_provisional_current_state(self) -> None:

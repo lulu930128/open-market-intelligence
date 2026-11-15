@@ -13,7 +13,7 @@ from inspect import signature
 from decimal import Decimal
 from collections import OrderedDict
 from collections.abc import Callable
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, time, timedelta, timezone
 from threading import Lock
 from time import monotonic
 
@@ -63,6 +63,40 @@ def _deduplicate_request_read(read):
         return series.model_copy(update={
             "session_resolution": deepcopy(series.session_resolution),
         })
+
+    return wrapped
+
+
+def reuse_taiwan_technical_calculation(calculate):
+    """Use the existing request scope for matching, detached Technical results.
+
+    No Session/ORM objects are retained. Bar revision pins the entire input,
+    eligibility and price basis; response slicing and method scope are keyed.
+    """
+    call_signature = signature(calculate)
+
+    @wraps(calculate)
+    def wrapped(self, bars, *args, **kwargs):
+        reads = _request_bar_reads.get()
+        if reads is None:
+            return calculate(self, bars, *args, **kwargs)
+        bound = call_signature.bind(self, bars, *args, **kwargs)
+        bound.apply_defaults()
+        response_limit = bound.arguments.get("response_limit")
+        if response_limit is not None and response_limit < 1:
+            raise ValueError("response_limit must be positive")
+        options = {key: (value.revision if key == "parameters" and value is not None else value)
+                   for key, value in bound.arguments.items() if key not in {"self", "bars", "response_limit"}}
+        key = ("technical", bars.instrument, bars.requested_interval, bars.identity.series_revision,
+               (bars.analysis_basis or {}).get("revision"), tuple(sorted(options.items())))
+        if key not in reads:
+            reads[key] = calculate(self, bars, *args, **{**kwargs, "response_limit": None})
+        # Downstream projections may mutate dictionaries inside frozen models.
+        result = reads[key].model_copy(deep=True)
+        if response_limit is not None:
+            points = result.points[-response_limit:]
+            result = result.model_copy(update={"points": points, "response_point_count": len(points)})
+        return result
 
     return wrapped
 
@@ -1577,7 +1611,7 @@ class TaiwanBarService:
         from app.market.tw_daily_day_state import TaiwanDailyState
         nontrading_dates = frozenset(item.trade_date for item in day_states
             if item.state is TaiwanDailyState.INSTRUMENT_SUSPENDED)
-        expected_sessions = tuple(item.trade_date for item in day_states if item.expected_session)
+        expected_sessions = tuple(item.trade_date for item in day_states if item.confirmed_expected_session)
         conflicted_dates = {item.trade_date for item in day_states
                             if item.state is TaiwanDailyState.CONFLICTED_EVIDENCE}
         projection_limitations = [f"TW_DAILY_DAY_STATE:{item.trade_date}:{item.state.value}:{blocker}"
@@ -1746,8 +1780,11 @@ class TaiwanBarService:
                 base.start_at.astimezone(TAIWAN_TZ).date() for base in ordered_base
             }
             period_technical_eligible = _period_technical_eligibility(paired)
+            listing_profile = None
+            listing_profile_read = False
 
             def missing_period_components(item: BarObservation) -> int | None:
+                nonlocal listing_profile, listing_profile_read
                 first = item.start_at.astimezone(TAIWAN_TZ).date()
                 first = (
                     first - timedelta(days=first.weekday())
@@ -1765,7 +1802,28 @@ class TaiwanBarService:
                 if not all(has_taiwan_calendar_year(year) for year in range(first.year, last.year + 1)):
                     # Weekday fallback cannot prove historical holiday gaps.
                     return None
-                return len(set(_trading_dates(first, last)) - nontrading_dates - component_dates)
+                missing = set(_trading_dates(first, last)) - nontrading_dates - component_dates
+                earliest = min(component_dates)
+                if any(day < earliest for day in missing):
+                    if not listing_profile_read:
+                        from app.market.tw_company_profile import read_taiwan_company_profile
+                        listing_profile = read_taiwan_company_profile(self._db,instrument.symbol)
+                        listing_profile_read = True
+                    profile = listing_profile
+                    fetched = profile.fetched_at if profile else None
+                    if fetched is not None:
+                        fetched = _aware_taipei(fetched if fetched.tzinfo else fetched.replace(tzinfo=timezone.utc))
+                    if (profile and profile.lineage_complete and fetched and fetched <= now
+                            and profile.listed_date and profile.listed_date <= earliest):
+                        # A completed IPO month contains only the instrument's
+                        # actual sessions. This never manufactures pre-IPO bars,
+                        # excuses post-listing holes, or changes the full seed.
+                        excluded = {day for day in missing if day < profile.listed_date}
+                        if excluded:
+                            missing -= excluded
+                            projection_limitations.append(
+                                f"TW_COMPONENT_EXPECTATION_FROM_VERIFIED_LISTING:{profile.listed_date}:raw_fetch_result:{profile.raw_result_id}")
+                return len(missing)
 
             outward_states = tuple(
                 TaiwanBarOutwardState(
@@ -1797,18 +1855,18 @@ class TaiwanBarService:
             outward_bars,
             trading_policy_version="tw.trading_policy.daily.v1",
         )
-        requested_dates = _trading_dates(
-            requested_from.date(),
-            min(requested_to.date(), current_date, anchor or current_date),
-        )
-        requested_dates = [day for day in requested_dates if day not in nontrading_dates]
+        last_requested_day = min((requested_to - timedelta(microseconds=1)).date(), current_date, anchor or current_date)
+        requested_dates = [day for day in expected_sessions
+                           if requested_from.date() <= day <= last_requested_day]
+        calendar_unknown = sum(item.market_open is None for item in day_states
+                               if requested_from.date() <= item.trade_date <= last_requested_day)
         covered_dates = {item.start_at.date() for item in ordered_base}
         covered_session_count = len(set(requested_dates) & covered_dates)
         history_status = (
             TaiwanHistoryStatus.MISSING
             if not ordered_base
             else TaiwanHistoryStatus.READY
-            if covered_session_count == len(requested_dates)
+            if requested_dates and covered_session_count == len(requested_dates) and not calendar_unknown
             else TaiwanHistoryStatus.PARTIAL
         )
         history = TaiwanHistoryCoverage(
@@ -1818,15 +1876,17 @@ class TaiwanBarService:
             available_to=(outward_bars[-1].end_at if outward_bars else None),
             requested_session_count=len(requested_dates),
             covered_session_count=covered_session_count,
+            confirmed_missing_session_count=len(requested_dates) - covered_session_count,
+            calendar_unknown_day_count=calendar_unknown,
             history_status=history_status,
             requested_coverage_satisfied=(
                 bool(requested_dates)
+                and not calendar_unknown
                 and covered_session_count == len(requested_dates)
             ),
             limitations=(
-                ()
-                if covered_session_count == len(requested_dates)
-                else ("TW_CANONICAL_1D_HISTORY_INCOMPLETE",)
+                *(("TW_CANONICAL_1D_HISTORY_INCOMPLETE",) if covered_session_count < len(requested_dates) else ()),
+                *(("MARKET_CALENDAR_COVERAGE_UNKNOWN",) if calendar_unknown else ()),
             ),
         )
         identity = build_taiwan_bar_series_identity(
@@ -1885,15 +1945,19 @@ def read_taiwan_index_intraday_bars(
     db: Session,
     *,
     index_id: str,
+    interval: str = "1m",
+    trade_date: date | None = None,
     requested_at: datetime | None = None,
 ) -> TaiwanBarSeriesRead:
-    """Read one Taiwan index 1m series through the unified Bar owner."""
+    """Read one exact index session at the requested interval from Canonical 1m."""
 
-    return TaiwanBarService(db).read_current_session_bars(
+    scope, _, bounds = taiwan_requested_bar_scope(trade_date, requested_at=requested_at)
+    return TaiwanBarService(db).read_scoped_bars(
         instrument_id=index_id,
-        interval="1m",
+        interval=interval,
         limit=500,
-        requested_at=requested_at,
+        session_scope=scope,
+        **bounds,
     )
 
 

@@ -19,6 +19,7 @@ from app.market.tw_trade_eligibility import (
 )
 from app.research.candidate_evidence import read_research_price_evidence
 from app.research.conditional_candidate import Comparison, Metric, Truth, digest, evaluate
+from app.research.screening_management import close_invalidated
 from app.research.trade_journal_http_service import evaluate_strategy, read_at
 
 
@@ -26,6 +27,17 @@ def read_proposal_monitor(db: Session, creation_id: str) -> dict:
     now = utc_now()
     read = read_at(db, creation_id, now)
     version, strategy = read.proposal, read.proposal.strategy
+    if version.contract_version == "research.observation.v1":
+        return {"creation_id": creation_id, "revision_id": version.revision_id,
+            "revision": version.revision, "checked_at": now.isoformat(),
+            "status": "OBSERVATION_QUALIFIED", "reason_codes": ["TRADE_STRUCTURE_PENDING_CONFIRMATION"],
+            "execution_ready": False, "promotion_supported": False,
+            "observation_id": digest({"revision_id": version.revision_id, "kind": "frozen_observation"}),
+            "cache_policy": "cache_only_no_refresh_no_write", "quote": {},
+            "price_condition": "UNKNOWN", "confirmation": "UNKNOWN",
+            "setup_evaluation": None, "eligibility": read.eligibility,
+            "valid_from_date": None, "valid_until_date": None,
+            "limitations": ["Frozen technical observation; trade structure requires separate review."]}
     if version.market == "US":
         from app.us_market.watchlist_research import read_monitor
         return read_monitor(db, version, now)
@@ -75,6 +87,13 @@ def read_proposal_monitor(db: Session, creation_id: str) -> dict:
         from app.research.mid_swing import map_limitations, read_period_maps, _signed_score
         selection = SwingScreenRequest(stock_ids=(version.symbol,), direction="long" if strategy.direction == 1 else "short",
             as_of_trade_date=expected_daily_price_date(now=now), requested_at=now, horizon_sessions=10)
+        if strategy.screening is not None:
+            from app.research.screening_contract import MultiStrategySettings
+            try:
+                policy = MultiStrategySettings.model_validate(snapshot.get("screening_settings"))
+            except ValueError:
+                return finish("DATA_UNKNOWN", "SCREENING_FROZEN_SETTINGS_UNKNOWN")
+            selection = selection.model_copy(update={"minimum_turnover_twd": policy.minimum_turnover_twd})
         inputs = read_tw_swing_evidence(db, request=selection)
         mid_daily = screen_tw_swing_candidates(selection, inputs)
         result.update(research_only=True, promotion_supported=False, holding_clock="simulated_fill_inclusive",
@@ -82,17 +101,22 @@ def read_proposal_monitor(db: Session, creation_id: str) -> dict:
         if not inputs or not mid_daily.coverage.complete:
             return finish("DATA_UNKNOWN", "MID_SWING_COMPLETED_DAILY_QUALITY_UNKNOWN")
         current = inputs[0]
-        weekly = read_period_maps(db, selection, inputs).get(version.symbol, {}).get("weekly")
-        problems = map_limitations(current, weekly, "weekly", selection.as_of_trade_date, now)
         result["confirmation_evidence"] = {"basis_trade_date": selection.as_of_trade_date.isoformat(),
-            "technical_revision": current.technical.technical_revision,
-            "weekly_basis_revision": weekly.payload.get("basis_revision") if weekly else None,
-            "weekly_published_at": weekly.published_at.isoformat() if weekly and weekly.published_at else None}
-        if problems:
-            return finish("DATA_UNKNOWN", *problems)
-        score = _signed_score((weekly.payload.get("technical") or {}).get("score"))
-        if score is None or strategy.direction * score < 3:
-            return finish("WAITING_RESEARCH", "WEEKLY_DIRECTION_NOT_CONFIRMED")
+            "technical_revision": current.technical.technical_revision}
+        if strategy.screening is None:
+            weekly = read_period_maps(db, selection, inputs).get(version.symbol, {}).get("weekly")
+            problems = map_limitations(current, weekly, "weekly", selection.as_of_trade_date, now)
+            result["confirmation_evidence"].update(weekly_basis_revision=weekly.payload.get("basis_revision") if weekly else None,
+                weekly_published_at=weekly.published_at.isoformat() if weekly and weekly.published_at else None)
+            if problems:
+                return finish("DATA_UNKNOWN", *problems)
+            score = _signed_score((weekly.payload.get("technical") or {}).get("score"))
+            if score is None or strategy.direction * score < 3:
+                return finish("WAITING_RESEARCH", "WEEKLY_DIRECTION_NOT_CONFIRMED")
+        else:
+            result["confirmation_basis"] = "frozen_screening_structure_and_current_price"
+            if close_invalidated(strategy, current.bars.bars[-1].close_price):
+                return finish("INVALIDATED", "SCREENING_COMPLETED_CLOSE_BACK_INSIDE")
         completed = current.bars.bars[-1]
         extreme = completed.low_price if strategy.direction == 1 else completed.high_price
         if strategy.direction * (Decimal(str(extreme)) - Decimal(str(strategy.stop_price))) <= 0:
@@ -117,12 +141,24 @@ def read_proposal_monitor(db: Session, creation_id: str) -> dict:
     result["price_condition"] = condition.value
     if condition is Truth.FALSE:
         return finish("WAITING_PRICE", "ENTRY_CONDITION_FALSE")
+    if strategy.management is not None:
+        from app.research.screening_management import entry_quality_failure
+        quality_failure = entry_quality_failure(strategy, price.value, policy)
+        if quality_failure:
+            return finish("WAITING_RESEARCH", quality_failure)
     try:
         # This is the current observed entry scenario, not the frozen entry R/R.
         result["setup_evaluation"] = evaluate_strategy(version.symbol, version.evidence.as_of_trade_date,
             strategy.model_copy(update={"entry_price": float(price.value)}), version.costs, horizon)
     except ValueError as exc:
         return finish("INVALIDATED", "CURRENT_SETUP_INVALID:" + str(exc))
+    if strategy.screening is not None:
+        minimum = snapshot.get("screening_setup", {}).get("minimum_weighted_gross_rr")
+        staged = result["setup_evaluation"].get("staged_target_scenario")
+        if minimum is None or not staged:
+            return finish("DATA_UNKNOWN", "SCREENING_CURRENT_RR_UNKNOWN")
+        if Decimal(str(staged["gross_rr"])) < Decimal(str(minimum)):
+            return finish("WAITING_RESEARCH", "SCREENING_CURRENT_RR_BELOW_MINIMUM")
     stamp = EvidenceStamp(source=price.source, as_of=today, available_at=price.available_at,
                           status="current", source_ref=price.revision)
     try:
@@ -143,7 +179,7 @@ def read_proposal_monitor(db: Session, creation_id: str) -> dict:
         return finish("DATA_UNKNOWN", *(r.code for r in eligibility.ineligibility_reason
                                        if r.axis in {"research", "regulation", "quote", "events"}))
     confirmation = Truth.TRUE
-    if strategy.mode == "confirmed":
+    if strategy.mode == "confirmed" and strategy.screening is None:
         daily = mid_daily or build_tw_swing_screening_snapshot(db, request=SwingScreenRequest(
             stock_ids=(version.symbol,), as_of_trade_date=expected_daily_price_date(now=now), requested_at=now,
             horizon_sessions=horizon, direction=request.direction, mode="confirmed"))

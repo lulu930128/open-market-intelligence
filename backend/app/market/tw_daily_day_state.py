@@ -64,6 +64,11 @@ class TaiwanDailyDayState(CanonicalModel):
     blockers: tuple[str, ...] = ()
     limitations: tuple[str, ...] = ()
 
+    @property
+    def confirmed_expected_session(self) -> bool:
+        """Unknown calendar remains unknown, even when compatibility expects a session."""
+        return self.market_open is True and self.expected_session
+
 
 def resolve_taiwan_daily_day_state(
     *, instrument: InstrumentKey, trade_date: date, market_open: bool | None,

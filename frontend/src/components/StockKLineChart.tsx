@@ -611,6 +611,10 @@ export default function StockKLineChart({
       indicators.donchian ? point.donchianLower : null,
       indicators.bollinger ? point.bbUpper : null,
       indicators.bollinger ? point.bbLower : null,
+      indicators.keltner ? point.keltnerUpper : null,
+      indicators.keltner ? point.keltnerLower : null,
+      indicators.supertrend ? point.supertrendUp : null,
+      indicators.supertrend ? point.supertrendDown : null,
     ])
     .filter(validNumber);
 
@@ -873,6 +877,11 @@ export default function StockKLineChart({
   const ema12Path = buildLinePath(visibleData, (point) => point.ema12, getX, getPriceY);
   const ema26Path = buildLinePath(visibleData, (point) => point.ema26, getX, getPriceY);
   const vwapPath = buildLinePath(visibleData, (point) => point.vwap, getX, getPriceY);
+  const keltnerUpperPath = buildLinePath(visibleData, point => point.keltnerUpper, getX, getPriceY);
+  const keltnerMiddlePath = buildLinePath(visibleData, point => point.keltnerMiddle, getX, getPriceY);
+  const keltnerLowerPath = buildLinePath(visibleData, point => point.keltnerLower, getX, getPriceY);
+  const supertrendUpPath = buildLinePath(visibleData, point => point.supertrendUp, getX, getPriceY);
+  const supertrendDownPath = buildLinePath(visibleData, point => point.supertrendDown, getX, getPriceY);
   const bbUpperPath = buildLinePath(visibleData, (point) => point.bbUpper, getX, getPriceY);
   const bbMiddlePath = buildLinePath(visibleData, (point) => point.bbMiddle, getX, getPriceY);
   const bbLowerPath = buildLinePath(visibleData, (point) => point.bbLower, getX, getPriceY);
@@ -1364,6 +1373,19 @@ export default function StockKLineChart({
             strokeLinecap="round"
             strokeLinejoin="round"
           />
+        ) : null}
+        {indicators.keltner ? (
+          <g data-indicator="keltner" fill="none" strokeWidth="1.4" className="stroke-omi-chart-sky">
+            {keltnerUpperPath ? <path d={keltnerUpperPath} /> : null}
+            {keltnerMiddlePath ? <path d={keltnerMiddlePath} strokeDasharray="4 3" /> : null}
+            {keltnerLowerPath ? <path d={keltnerLowerPath} /> : null}
+          </g>
+        ) : null}
+        {indicators.supertrend ? (
+          <g data-indicator="supertrend" fill="none" strokeWidth="2">
+            {supertrendUpPath ? <path d={supertrendUpPath} className="stroke-omi-market-up" /> : null}
+            {supertrendDownPath ? <path d={supertrendDownPath} className="stroke-omi-market-down" /> : null}
+          </g>
         ) : null}
         {indicators.vwap && vwapPath ? (
           <path

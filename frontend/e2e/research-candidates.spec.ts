@@ -17,7 +17,7 @@ function proposal(symbol = "2330", name = "台積電", direction: 1 | -1 = 1): P
     setup_evaluation: { status: "partial", gross_risk: "1234.56789", net_stop_loss: null,
       target_scenarios: [{ gross_rr: "11.3333333333333333333", net_rr: null }], missing_costs: ["commission_rate"] },
     proposal: {
-      market: "TW", creation_id: `test-${symbol}`, revision_id: `revision-${symbol}`, revision: 1, supersedes: null, symbol,
+      market: "TW", contract_version: "research.trade_proposal.v1", creation_id: `test-${symbol}`, revision_id: `revision-${symbol}`, revision: 1, supersedes: null, symbol,
       strategy: { version: "test", direction, mode: "aggressive", entry_rule: "at_or_below", entry_price: 99.123456,
         stop_price: 95, targets: [{ price: 110, fraction: 1 }], shares: 1000, thesis: "測試研究假設", counter_evidence: ["測試失效條件"],
         paper_eligibility: "test", qualification_refs: [] }, costs: { version: "test" }, recorded_at: asOf, effective_at: asOf,
@@ -39,7 +39,12 @@ async function mockResearch(page: Page, items = [proposal(), proposal("3481", "�
     }
     const path = new URL(request.url()).pathname.replace(/^\/omi-data(?=\/)/, "/api");
     const params = new URL(request.url()).searchParams;
+    if (path === "/api/settings/observation-screening") return route.fulfill({ json: { settings: {
+      automatic_analysis: true, minimum_score: 50, daily_weight: 1, weekly_weight: 1,
+      factors: { trend: 3, momentum: 2, rsi: 1, directional_strength: 1, money_flow: 1 },
+    } } });
     const filtered = items.filter(item => (!params.get("market") || item.proposal.market === params.get("market"))
+      && (!params.get("origin") || (item.workflow_origin ?? "OMI_SCREEN") === params.get("origin"))
       && (!params.get("direction") || (item.proposal.strategy.direction === 1 ? "long" : "short") === params.get("direction")));
     const offset = Number(params.get("offset") ?? 0);
     if (path === api) return route.fulfill(failList
@@ -53,7 +58,8 @@ async function mockResearch(page: Page, items = [proposal(), proposal("3481", "�
             if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) frozen = parsed as NominationSnapshot;
           } catch { /* Malformed detail fixture has no list identity. */ }
           return { creation_id: p.creation_id, revision_id: p.revision_id, revision: p.revision,
-            market: p.market, symbol: p.symbol, stock_name: frozen.price_map?.payload?.stock_id === p.symbol ? frozen.price_map.payload.stock_name ?? null : null,
+            market: p.market, symbol: p.symbol, stock_name: frozen.price_map?.payload?.stock_id === p.symbol ? frozen.price_map.payload.stock_name ?? null
+              : frozen.identity?.stock_id === p.symbol ? frozen.identity.stock_name ?? null : null,
             direction: p.strategy.direction === 1 ? "long" : "short", status: read.status,
             workflow_origin: read.workflow_origin ?? frozen.request?.nomination_origin,
             as_of_trade_date: p.evidence.as_of_trade_date, cutoff: p.evidence.cutoff,
@@ -61,6 +67,7 @@ async function mockResearch(page: Page, items = [proposal(), proposal("3481", "�
             assessment_status: frozen.assessment?.status, reason_codes: frozen.assessment?.reason_codes ?? [] };
         }), limit: 20, offset, has_more: filtered.length > offset + 20 } });
     const item = items.find(row => path.startsWith(`${api}/${row.proposal.creation_id}`));
+    if (item && path.endsWith("/program-analysis")) return route.fulfill({ json: null });
     if (item && path.endsWith("/revisions")) return route.fulfill({ json: { creation_id: item.proposal.creation_id, revisions: [item] } });
     if (item && path.endsWith("/monitor")) return route.fulfill({ json: {
       creation_id: item.proposal.creation_id, revision_id: item.proposal.revision_id, status: "DATA_BLOCKED", checked_at: asOf,
@@ -74,6 +81,39 @@ async function mockResearch(page: Page, items = [proposal(), proposal("3481", "�
   });
   return writes;
 }
+
+for (const width of [1280, 390]) test(`v2 plan shows ATR quality and observation management at ${width}px`, async ({ page }, testInfo) => {
+  await page.setViewportSize({ width, height: 850 });
+  const read = proposal();
+  if (read.proposal.contract_version !== "research.trade_proposal.v1") throw new Error("Expected plan fixture");
+  read.workflow_origin = "PROGRAM_NOMINATION";
+  const p = read.proposal;
+  p.mid_swing = { profile: "mid_swing", holding_sessions: 40, entry_validity_sessions: 5,
+    holding_clock: "simulated_fill_inclusive", stop_policy: "fixed_structural" };
+  p.strategy.management = { version: 2, entry_atr: 2, after_first_target: "breakeven",
+    trailing_atr: 2.5, time_exit_sessions: null, close_invalidation_level: 98 };
+  const snapshot: NominationSnapshot = JSON.parse(p.evidence.items[0].snapshot_json);
+  snapshot.screening_setup = { weighted_gross_rr: "2", limitations: ["NET_RR_UNKNOWN"],
+    risk: { exit_shares: [500, 500], gross_stop_risk_twd: "4000", risk_budget_twd: "10000" },
+    quality: { stop_distance_atr: 2, target_distances_atr: [2.5, 4], target_rr: [1.25, 2],
+      first_target_then_original_stop_gross_pnl: 500, average_turnover_twd: 100000000,
+      intervening_obstacles: [{ lower_bound: 106, upper_bound: 107, labels: ["衍生比例"] }],
+      net_qualification: "unknown", market_context: "unknown", portfolio_exposure: "unknown" } };
+  p.evidence.items[0].snapshot_json = JSON.stringify(snapshot);
+  const writes = await mockResearch(page, [read]);
+  const errors: string[] = [];
+  page.on("pageerror", error => errors.push(error.message));
+  await page.goto("/research");
+  await expect(page.getByText("停損距離（ATR）", { exact: true })).toBeVisible();
+  await expect(page.getByText("觀察到期仍持有時保留未結案", { exact: false })).toBeVisible();
+  await expect(page.getByText("未啟用強制時間退出", { exact: false })).toBeVisible();
+  await expect(page.getByText("目標前的衍生參考區", { exact: false })).toContainText("106～107");
+  await expect(page.getByText("第三個交易日開盤自動移除", { exact: false })).toHaveCount(0);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  expect(errors).toEqual([]);
+  expect(writes).toEqual([]);
+  await page.screenshot({ path: testInfo.outputPath(`quality-plan-${width}.png`), fullPage: true });
+});
 
 test("names, bounded precision, selection and editing retain original evidence", async ({ page }) => {
   const writes = await mockResearch(page);
@@ -337,3 +377,84 @@ test("deleted revision read cannot fall back to a stale current proposal", async
   await expect(page.getByRole("alert").filter({ hasText: "此提案已刪除" })).toBeVisible();
   await expect(page.getByRole("heading", { name: "台積電 2330", exact: true })).toHaveCount(0);
 });
+
+
+test("observation without price map can start separate program analysis", async ({ page }) => {
+  const base = proposal("2330", "台積電");
+  const frozen: NominationSnapshot = {
+    identity: { market: "TW", stock_id: "2330", stock_name: "台積電" },
+    request: { nomination_origin: "OMI_SCREEN", strategy_profile: "observation" },
+    assessment: { status: "observation_qualified", reason_codes: [] },
+    observation: { signed_score: 75, minimum_score: 50, settings_revision: "test", missing: [],
+      decision_usable: true, qualified_directions: ["long"],
+      components: [{ timeframe: "daily", factor: "trend", value: 1, weight: 3, contribution: 3 }] },
+  };
+  const observation: ProposalRead = { ...base, workflow_origin: "OMI_SCREEN", setup_evaluation: null,
+    proposal: { ...base.proposal, contract_version: "research.observation.v1", initial_risk_amount: null,
+      strategy: { version: "tw.research.observation.v1", direction: 1, thesis: "技術評分合格", paper_eligibility: "ineligible", qualification_refs: [] },
+      evidence: { ...base.proposal.evidence, items: [{ ...base.proposal.evidence.items[0], snapshot_json: JSON.stringify(frozen) }] } } };
+  const program = proposal("2317", "鴻海"); program.workflow_origin = "PROGRAM_NOMINATION";
+  await mockResearch(page, [observation, program]);
+  let started = false; let completed = false; let writes = 0;
+  await page.route("**/program-analysis", route => {
+    if (route.request().method() === "POST") { started = true; writes++; }
+    return route.fulfill({ json: started ? completed ? { id: 73, status: "success", result: {
+      status: "nominated", reason_codes: [], proposal_refs: [{ creation_id: program.proposal.creation_id }],
+    } } : { id: 73, status: "paused", result: { status: "partial", reason: "research_capacity" } } : null });
+  });
+  await page.goto("/research");
+  await expect(page.getByRole("combobox", { name: "來源", exact: true }).locator("option")).toHaveText([
+    "全部來源", "人工提名", "AI 提名", "程式提名", "盤後自動",
+  ]);
+  await expect(page.getByRole("heading", { name: "台積電 2330" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "詳細進出場分析" })).toBeVisible();
+  await expect(page.locator("dl[aria-label='已保存研究價位']")).toHaveCount(0);
+  await page.getByRole("button", { name: "做詳細進出場分析", exact: true }).click();
+  await expect(page.getByText("等待工作續行", { exact: true })).toBeVisible();
+  completed = true;
+  await page.getByRole("button", { name: "重新讀取分析狀態", exact: true }).click();
+  await expect(page.getByText("已完成，列入程式提名", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "查看程式提名", exact: true }).click();
+  await expect(page.getByRole("combobox", { name: "來源", exact: true })).toHaveValue("PROGRAM_NOMINATION");
+  await expect(page.getByRole("heading", { name: "鴻海 2317" })).toBeVisible();
+  expect(writes).toBe(1);
+});
+
+for (const kind of ["observation", "program"] as const) {
+  test(`${kind}: manual AI move keeps the candidate across reload`, async ({ page }) => {
+    const base = proposal("2330", "台積電");
+    const item: ProposalRead = kind === "program" ? { ...base, workflow_origin: "PROGRAM_NOMINATION" } : {
+      ...base, workflow_origin: "OMI_SCREEN", setup_evaluation: null,
+      proposal: { ...base.proposal, contract_version: "research.observation.v1", initial_risk_amount: null,
+        strategy: { version: "tw.research.observation.v1", direction: 1, thesis: "觀察 fixture",
+          paper_eligibility: "ineligible", qualification_refs: [] } },
+    };
+    await mockResearch(page, [item]);
+    await page.route("**/program-analysis", route => route.fulfill({ json: {
+      id: 72, status: "success", result: { status: "rejected", reason_codes: ["NO_SETUP"] },
+    } }));
+    let moves = 0;
+    await page.route("**/test-2330/move", route => {
+      expect(route.request().postDataJSON()).toEqual({ expected_revision_id: "revision-2330", origin: "AI_NOMINATION" });
+      moves++;
+      item.workflow_origin = "AI_NOMINATION";
+      item.proposal = { ...item.proposal, revision_id: "moved-revision", revision: 2 };
+      return route.fulfill({ json: item });
+    });
+    await page.goto("/research");
+    await page.getByRole("combobox", { name: "來源", exact: true }).selectOption(kind === "program" ? "PROGRAM_NOMINATION" : "OMI_SCREEN");
+    await expect(page.getByText(kind === "program"
+      ? "程式提名完整保留兩個交易日，第三個交易日開盤自動移除；移至 AI 提名即可保留。"
+      : "詳細分析駁回後，於下一個交易日開盤自動移除；移至 AI 提名即可保留。", { exact: true })).toBeVisible();
+    await page.getByRole("button", { name: "移至 AI 提名", exact: true }).click();
+    await expect(page.getByText("沒有符合條件的已保存提案。", { exact: true })).toBeVisible();
+    await page.getByRole("combobox", { name: "來源", exact: true }).selectOption("AI_NOMINATION");
+    await expect(page.getByRole("heading", { name: /台積電 2330/ })).toBeVisible();
+    await expect(page.getByRole("button", { name: "移回盤後自動", exact: true })).toBeVisible();
+    if (kind === "observation") await expect(page.getByText("已移至 AI 提名，不受自動到期清理。", { exact: true })).toBeVisible();
+    await page.reload();
+    await page.getByRole("combobox", { name: "來源", exact: true }).selectOption("AI_NOMINATION");
+    await expect(page.getByRole("heading", { name: /台積電 2330/ })).toBeVisible();
+    expect(moves).toBe(1);
+  });
+}

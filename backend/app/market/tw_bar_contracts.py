@@ -252,6 +252,9 @@ class TaiwanHistoryCoverage(CanonicalModel):
     covered_session_count: int = Field(ge=0)
     history_status: TaiwanHistoryStatus
     requested_coverage_satisfied: bool
+    # None on older/intraday producers; zero never proves calendar coverage.
+    confirmed_missing_session_count: int | None = Field(default=None, ge=0)
+    calendar_unknown_day_count: int | None = Field(default=None, ge=0)
     limitations: tuple[str, ...] = ()
 
     @field_validator("requested_from", "requested_to", "available_from", "available_to")

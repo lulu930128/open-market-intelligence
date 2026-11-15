@@ -20,6 +20,9 @@ from app.utils.owner_checkpoint import validate_owner_state
 # Exact admission policy; tests compare it with production route/submission reachability.
 # A newly added run_* function does NOT acquire replay authority.
 QUEUED_TASKS = frozenset({
+    ('app.jobs.us_watchlist_research', 'run_scan'),
+    ('app.jobs.us_program_nomination', 'run_analysis'),
+    ('app.jobs.tw_program_nomination', 'run_analysis'),
     ('app.jobs.taiwan_historical_input_repair', 'run_taiwan_historical_input_repair_job'),
     ('app.jobs.backfill_tasks', 'run_twse_daily_price_job'),
     ('app.jobs.backfill_tasks', 'run_tpex_daily_price_job'),
@@ -74,6 +77,7 @@ PERIOD_TASK_OWNERS = {
 }
 RESUME_KEY = "job_service_resume_v1"
 OWNER_TASKS = {
+    ("app.jobs.us_watchlist_research", "run_scan"): "us_observation_batches",
     ("app.jobs.eod_coverage", "run_eod_coverage_reconcile_job"): "us_eod_symbols",
     ("app.jobs.backfill_tasks", "run_us_priority_ohlc_reconcile_job"): "us_priority_symbols",
     ("app.jobs.taiwan_bar_bootstrap", "run_taiwan_intraday_bar_bootstrap_job"): "tw_bootstrap_children",
@@ -148,7 +152,7 @@ def validate(descriptor):
         "module", "name", "args", "lane", "previous_status", "previous_result", "checkpoint",
     }:
         raise ValueError("JOB_RESUME_DESCRIPTOR_INVALID")
-    if descriptor["lane"] not in ("default", "market_interactive", "market_background", "market_completed"):
+    if descriptor["lane"] not in ("default", "market_interactive", "market_background", "market_completed", "research"):
         raise ValueError("JOB_RESUME_LANE_INVALID")
     if descriptor["previous_status"] not in ("queued", "running"):
         raise ValueError("JOB_RESUME_STATE_INVALID")
@@ -235,10 +239,22 @@ def _validate_period_identity(owner, identity):
     dates = []
     if owner in {"twse_price_month", "tpex_price_month", "revenue_month", "financial_quarter", "shareholding_week"}:
         price = owner in {"twse_price_month", "tpex_price_month"}
-        valid = (len(identity) == (5 if price else 2)
+        mode = identity[5] if price and len(identity) == 6 else None
+        gap_range = (type(mode) is dict and set(mode) == {"missing_only", "repair_dates"}
+                     and mode["missing_only"] is True
+                     and (mode["repair_dates"] is None or type(mode["repair_dates"]) is list))
+        valid = (len(identity) == (5 if price else 2) or price and gap_range)
+        valid = (valid
                  and type(identity[0]) is str and bool(identity[0])
                  and type(identity[1]) is int and identity[1] > 0)
-        dates = identity[2:] if price else []
+        dates = identity[2:5] if price else []
+        valid = valid and all(type(day) is str for day in dates)
+        if gap_range and mode["repair_dates"] is not None:
+            repair_dates = mode["repair_dates"]
+            valid = valid and 1 <= len(repair_dates) <= 5000 and all(type(day) is str for day in repair_dates)
+            valid = valid and repair_dates == sorted(set(repair_dates))
+            valid = valid and all(identity[2] <= day <= identity[3] for day in repair_dates)
+            dates += repair_dates
     elif owner == "daily_metric_source_date":
         valid = (len(identity) == 4 and all(type(values) is list and
                  all(type(value) is str for value in values) for values in identity[2:]))

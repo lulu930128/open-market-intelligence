@@ -743,6 +743,10 @@ export function useTaiwanStockChartData({
           state: "success",
         });
         const warnings = [
+          ...(technical.decision_usable === false
+            ? technical.availability?.messages ?? []
+            : []),
+          ...(technical.input_quality?.reason_codes ?? []),
           ...(technical.warnings ?? []),
           ...(technical.limitations ?? []),
         ];

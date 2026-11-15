@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session
 
 from app.research.market_policy import ResearchMarket, frozen_sessions
 from app.research.trade_proposal import (
-    MidSwingWindow, PaperCosts, PaperStrategy, ProposalEvidence, ProposalVersion, content_hash, utc_text,
+    MidSwingWindow, ObservationStrategy, PaperCosts, PaperStrategy, ProposalEvidence, ProposalVersion, content_hash, utc_text,
 )
 
 
@@ -100,6 +100,22 @@ def list_versions(db: Session, *, creation_id: str, as_of: datetime) -> tuple[Pr
     return tuple(_decode(row) for row in rows)
 
 
+def create_observation(db: Session, *, symbol: str, evidence: ProposalEvidence,
+                       strategy: ObservationStrategy, creation_id: str, now: datetime,
+                       market: ResearchMarket = "TW") -> ProposalVersion:
+    """Persist qualified research without inventing entry, risk, targets or shares."""
+    if evidence.cutoff > now:
+        raise ValueError("Observation cannot use future evidence.")
+    return _insert(db, ProposalVersion(
+        contract_version="research.observation.v1", creation_id=creation_id,
+        revision_id=str(uuid4()), revision=1, supersedes=None, symbol=symbol, market=market,
+        evidence=evidence, evidence_hash=content_hash(evidence.model_dump(mode="json")),
+        strategy=strategy, costs=PaperCosts(version="research.observation.no_execution.v1"),
+        recorded_at=now, effective_at=now, change_reason="Technical observation qualified.",
+        initial_stop_distance=None, initial_risk_amount=None, planned_trade_dates=(),
+        calendar_verified=False, workflow_origin="OMI_SCREEN"))
+
+
 def workflow_origin(version: ProposalVersion) -> str | None:
     if version.workflow_origin is not None:
         return version.workflow_origin
@@ -108,13 +124,18 @@ def workflow_origin(version: ProposalVersion) -> str | None:
             snapshot = json.loads(item.snapshot_json)
             request = snapshot.get("request") if isinstance(snapshot, dict) else None
             origin = request.get("nomination_origin") if isinstance(request, dict) else None
-            return origin if isinstance(origin, str) and origin in {"USER_NOMINATION", "AI_NOMINATION", "OMI_SCREEN"} else None
+            return origin if isinstance(origin, str) and origin in {"USER_NOMINATION", "AI_NOMINATION", "PROGRAM_NOMINATION", "OMI_SCREEN"} else None
     return None
 
 
 def list_proposal_heads(db: Session, *, as_of: datetime, limit: int, offset: int,
                         market: ResearchMarket | None = None, origin: str | None = None,
-                        direction: str | None = None, ai_scope: bool = False) -> tuple[ProposalVersion, ...]:
+                        direction: str | None = None, ai_scope: bool = False,
+                        origins: tuple[str, ...] | None = None,
+                        after_creation_id: str | None = None, symbol: str | None = None,
+                        screening_family: str | None = None, before_basis=None,
+                        screening_settings_revision: str | None = None,
+                        observations_only: bool = False, latest_events: bool = False) -> tuple[ProposalVersion, ...]:
     """Bounded latest-known revisions; scheduled heads remain visible."""
     heads = select(proposal_versions.c.creation_id,
                    func.max(proposal_versions.c.revision).label("revision")).where(
@@ -125,12 +146,37 @@ def list_proposal_heads(db: Session, *, as_of: datetime, limit: int, offset: int
     payload = proposal_versions.c.payload_json
     # Filter after choosing the head, before pagination. An older visible
     # revision must never replace its terminal deletion event.
+    if latest_events:
+        # Collapse an event before direction filters and pagination: a newer
+        # neutral/failed state must not expose an older directional trigger.
+        # Non-screening rows remain separate. Observation and plan are distinct.
+        event = func.coalesce(func.json_extract(payload, "$.strategy.screening.event_id"),
+                              proposal_versions.c.creation_id)
+        keys = [func.json_extract(payload, path) for path in (
+            "$.market", "$.symbol", "$.contract_version", "$.workflow_origin",
+            "$.strategy.screening.policy", "$.strategy.screening.family", "$.strategy.screening.settings_revision")]
+        ranked = query.with_only_columns(proposal_versions.c.revision_id,
+            func.row_number().over(partition_by=[*keys, event], order_by=[
+                func.json_extract(payload, "$.evidence.as_of_trade_date").desc(),
+                proposal_versions.c.recorded_at.desc(), proposal_versions.c.creation_id]).label("event_rank")).subquery()
+        query = query.where(proposal_versions.c.revision_id.in_(
+            select(ranked.c.revision_id).where(ranked.c.event_rank == 1)))
     query = query.where(func.json_extract(payload, "$.deleted_at").is_(None))
     if market:
         query = query.where(func.json_extract(payload, "$.market") == market)
     if direction:
-        query = query.where(func.json_extract(payload, "$.strategy.direction") == (1 if direction == "long" else -1))
-    if origin or ai_scope:
+        query = query.where(func.json_extract(payload, "$.strategy.direction") == {"long": 1, "short": -1, "neutral": 0}[direction])
+    if symbol:
+        query = query.where(func.json_extract(payload, "$.symbol") == symbol)
+    if screening_family:
+        query = query.where(func.json_extract(payload, "$.strategy.screening.family") == screening_family)
+    if before_basis:
+        query = query.where(func.json_extract(payload, "$.evidence.as_of_trade_date") < str(before_basis))
+    if screening_settings_revision:
+        query = query.where(func.json_extract(payload, "$.strategy.screening.settings_revision") == screening_settings_revision)
+    if observations_only:
+        query = query.where(func.json_extract(payload, "$.contract_version") == "research.observation.v1")
+    if origin or origins or ai_scope:
         evidence_items = func.json_each(payload, "$.evidence.items").table_valued("key", "value")
         snapshot = func.json_extract(evidence_items.c.value, "$.snapshot_json")
         original = select(func.json_extract(snapshot, "$.request.nomination_origin")).select_from(evidence_items).where(
@@ -139,10 +185,20 @@ def list_proposal_heads(db: Session, *, as_of: datetime, limit: int, offset: int
         category = func.coalesce(func.json_extract(payload, "$.workflow_origin"), original)
         if origin:
             query = query.where(category == origin)
+        if origins:
+            query = query.where(category.in_(origins))
         if ai_scope:
-            query = query.where(category.in_(("AI_NOMINATION", "OMI_SCREEN")))
-    rows = db.execute(query.order_by(proposal_versions.c.recorded_at.desc(),
-        proposal_versions.c.creation_id).limit(limit).offset(offset)).all()
+            query = query.where(category.in_(("AI_NOMINATION", "PROGRAM_NOMINATION", "OMI_SCREEN")))
+    if after_creation_id is not None:
+        # Maintenance uses a stable key, so deletion cannot shift an offset
+        # past unseen heads. Public list ordering remains unchanged.
+        query = query.where(proposal_versions.c.creation_id > after_creation_id).order_by(proposal_versions.c.creation_id)
+    elif before_basis:
+        query = query.order_by(func.json_extract(payload, "$.evidence.as_of_trade_date").desc(),
+                               proposal_versions.c.recorded_at.desc(), proposal_versions.c.creation_id)
+    else:
+        query = query.order_by(proposal_versions.c.recorded_at.desc(), proposal_versions.c.creation_id)
+    rows = db.execute(query.limit(limit).offset(offset)).all()
     return tuple(_decode(row) for row in rows)
 
 
@@ -170,6 +226,8 @@ def revise_proposal(
         raise ProposalDeletedError("The research proposal was deleted.")
     if previous.mid_swing is not None:
         raise ValueError("MID_SWING_RENOMINATION_REQUIRED: frozen cross-timeframe setup cannot be manually revised.")
+    if previous.contract_version == "research.observation.v1":
+        raise ValueError("OBSERVATION_REQUIRES_SEPARATE_TRADE_PLAN")
     utc_text(effective_at)
     if previous.revision_id != expected_revision_id:
         raise ValueError("Revision conflict: expected_revision_id is no longer the journal head.")
@@ -194,7 +252,7 @@ def move_proposal(db: Session, *, creation_id: str, expected_revision_id: str,
     if not versions:
         raise LookupError("Unknown proposal.")
     previous = versions[-1]
-    if ai_scope and workflow_origin(previous) not in {"AI_NOMINATION", "OMI_SCREEN"}:
+    if ai_scope and workflow_origin(previous) not in {"AI_NOMINATION", "PROGRAM_NOMINATION", "OMI_SCREEN"}:
         raise PermissionError("RESEARCH_OUTSIDE_AI_SCOPE")
     if previous.deleted_at is not None:
         raise ProposalDeletedError("The research proposal was deleted.")
@@ -210,7 +268,7 @@ def move_proposal(db: Session, *, creation_id: str, expected_revision_id: str,
 
 
 def delete_proposal(db: Session, *, creation_id: str, expected_revision_id: str,
-                    now: datetime) -> ProposalVersion:
+                    now: datetime, change_reason: str = "User deleted research proposal") -> ProposalVersion:
     """Append a terminal deletion marker; no historical row is changed.
 
     The existing unique supersedes/revision constraints arbitrate revise/delete
@@ -228,5 +286,5 @@ def delete_proposal(db: Session, *, creation_id: str, expected_revision_id: str,
     values = previous.model_dump()
     values.update(revision_id=str(uuid4()), revision=previous.revision + 1,
                   supersedes=previous.revision_id, recorded_at=now, deleted_at=now,
-                  change_reason="User deleted research proposal")
+                  change_reason=change_reason)
     return _insert(db, ProposalVersion.model_validate(values))

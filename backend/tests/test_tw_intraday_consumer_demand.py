@@ -386,12 +386,20 @@ def test_status_redacts_and_pins_cache_only_resume(env, monkeypatch):
         assert result["date_range"] == {"from": "2026-09-16", "to": "2026-09-16"}
         serialized = json.dumps(result, default=str)
         assert all(secret not in serialized for secret in ("SECRET", "PRIVATE", "INTERNAL", "tw-demand:"))
-        resume = result["resume"]["arguments"]
+        assert result["resume"] is None
+        assert result["resume_requirements"]["required_fields"] == ["market_data_params.intraday_interval"]
+        # The shared job owns Base-1m, while each originating caller owns its
+        # read interval. Restore the caller context rather than guessing 1m.
+        resume = refresh_status.taiwan_intraday_resume(
+            target=result["target"], trade_date=result["resume_requirements"]["trade_date"],
+            requested_interval="5m",
+        )["arguments"]
         assert resume["realtime_policy"] == "cache_only"
         assert resume["allow_external_fetch"] is False
         params = ask_execution._tw_market_data_params(AiAskRequest.model_validate(resume))
         assert params["trade_date"] == "2026-09-16"
         assert params["include_intraday"] is True
+        assert params["intraday_interval"] == "5m"
     assert len(calls) == 1
 
 
@@ -627,6 +635,7 @@ def test_real_canonical_persistence_and_reread_keep_partial_truth(env, monkeypat
 @pytest.mark.parametrize("stock_id", ["2409", "3481"])
 @pytest.mark.parametrize("complete", [True, False])
 def test_explicit_non_tier_a_demand_converges_only_with_real_provider_minutes(env, monkeypatch, stock_id, complete):
+    from app.config import settings
     from app.db.models import MarketIntradayBar, MarketIntradayBarLineage
     from app.market.providers.tw_intraday_bars import IntradayProviderPayload, NStockIntradayAdapter
     from app.market.tw_intraday_acquisition import TaiwanIntradayAcquisitionExecutor
@@ -640,6 +649,7 @@ def test_explicit_non_tier_a_demand_converges_only_with_real_provider_minutes(en
         return IntradayProviderPayload(raw_text=json.dumps({"data": [{"股票代號": symbol, "分K": points}]}),
             status="available", url="https://fixture.invalid/nstock", status_code=200)
     nstock = NStockIntradayAdapter(reader, clock=lambda: NOW)
+    monkeypatch.setattr(settings, "fugle_api_key", None)
     monkeypatch.setattr(subject, "TaiwanIntradayAcquisitionExecutor", lambda **kw:
         TaiwanIntradayAcquisitionExecutor(nstock=nstock, **kw))
     with env.factory() as db:
@@ -650,10 +660,10 @@ def test_explicit_non_tier_a_demand_converges_only_with_real_provider_minutes(en
         job_id = job.id
         assert not calls  # Admission/coverage reads do not fetch.
     subject.run_consumer_demand(job_id)
-    assert calls == [stock_id]
     with env.factory() as db:
         job = db.get(JobRun, job_id)
         result = json.loads(job.result_json)
+        assert calls == [stock_id], result
         assert job.status == ("success" if complete else "error")
         assert result["reread_ready"] is complete
         assert result["target_expected_bucket_count"] == 60

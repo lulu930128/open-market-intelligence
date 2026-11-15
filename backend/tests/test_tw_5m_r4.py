@@ -5,6 +5,15 @@ import pytest
 NOW=datetime(2026,9,1,9,5,30,tzinfo=ZoneInfo('Asia/Taipei'))
 
 
+@pytest.fixture(autouse=True)
+def isolated_disposition_cache(monkeypatch):
+    from app.market import tw_disposition
+    # Cover both Bar and quote/auction readers without touching private data.
+    monkeypatch.setattr(tw_disposition, 'read_taiwan_disposition_cache',
+        lambda **kw: {**tw_disposition._empty_cache(), 'providers': {'twse': {
+            'fetched_at': NOW.replace(hour=8, minute=0).isoformat(), 'entries': [], 'last_error': None}}})
+
+
 @pytest.mark.parametrize('case',['hole','opening_no_trade','forming'])
 def test_derived_point_quality_and_live_fill_use_base_coverage(case):
     from test_tw_bar_service import _db,_seed_session

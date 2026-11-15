@@ -149,6 +149,7 @@ def _retry_config(job: Any) -> tuple[Any, tuple[Any, ...], dict[str, Any]]:
                 request.get("source_id"),
                 float(request.get("sleep_seconds", 0.8)),
                 bool(request.get("skip_existing_months", False)),
+                bool(request.get("missing_only", False)),
             ),
             request,
         )
@@ -163,6 +164,7 @@ def _retry_config(job: Any) -> tuple[Any, tuple[Any, ...], dict[str, Any]]:
                 request.get("source_id"),
                 float(request.get("sleep_seconds", 0.8)),
                 bool(request.get("skip_existing_months", False)),
+                bool(request.get("missing_only", False)),
             ),
             request,
         )

@@ -7,13 +7,14 @@ from decimal import Decimal, InvalidOperation
 from typing import Any, Mapping, Sequence
 
 from app.research.technical.profiles import MarketAnalysisProfile
-from app.research.technical.series import ema_sma_seed, macd_sma_seed, wilder_rsi
+from app.research.technical.series import chaikin_money_flow, commodity_channel_index, ema_sma_seed, macd_sma_seed, wilder_rsi
+from app.research.technical.series import keltner_channel, supertrend, williams_percent_r, squeeze_momentum, number
 from app.research.technical.usability import evaluate_technical_usability
 
 
 TECHNICAL_INDICATOR_SCHEMA_VERSION = "omi.research.technical.indicators.v1"
 TECHNICAL_STRUCTURE_SCHEMA_VERSION = "omi.research.technical.structure.v1"
-TECHNICAL_ALGORITHM_VERSION = "omi.research.technical.shared.v1"
+TECHNICAL_ALGORITHM_VERSION = "omi.research.technical.shared.v2"
 
 
 def _number(value: Any) -> float | None:
@@ -192,6 +193,53 @@ def build_technical_indicators(
     highs = [bar["high"] for bar in normalized]
     lows = [bar["low"] for bar in normalized]
     volumes = [bar["volume"] for bar in normalized]
+    # Keep invalid dated inputs in the new rolling windows. The legacy
+    # normalization may omit them for older methods; do not bridge that gap
+    # into a seemingly complete rolling window or recursive seed.
+    rolling_inputs = {}
+    undated_input = False
+    for bar in bars:
+        time_value = _time_value(bar)
+        if time_value is None:
+            undated_input = True
+            continue
+        valid = bool(_normalize_bars([bar]))
+        rolling_inputs[time_value] = {
+            key: bar.get(key + "_price", bar.get(key)) if valid else None
+            for key in ("high", "low", "close")
+        }
+        rolling_inputs[time_value]["volume"] = bar.get("volume") if valid and profile.volume_unit else None
+    rolling_times = sorted(rolling_inputs)
+    inputs = [rolling_inputs[time] for time in rolling_times]
+    cmf_values = chaikin_money_flow(*[[row[key] for row in inputs] for key in ("high", "low", "close", "volume")], profile.cmf_period)
+    cci_values = commodity_channel_index(*[[row[key] for row in inputs] for key in ("high", "low", "close")], profile.cci_period)
+    cmf_by_time = dict(zip(rolling_times, cmf_values))
+    cci_by_time = dict(zip(rolling_times, cci_values))
+    cmf = [None if undated_input else cmf_by_time[bar["time"]] for bar in normalized]
+    cci = [None if undated_input else cci_by_time[bar["time"]] for bar in normalized]
+    hlc_inputs = [[row[key] for row in inputs] for key in ("high", "low", "close")]
+    channels = keltner_channel(*hlc_inputs, period=profile.keltner_period,
+        atr_period=profile.keltner_atr_period, multiplier=profile.keltner_multiplier)
+    trends = supertrend(*hlc_inputs, atr_period=profile.supertrend_atr_period, multiplier=profile.supertrend_multiplier)
+    williams = williams_percent_r(*hlc_inputs, profile.williams_r_period)
+    squeezes = squeeze_momentum(*hlc_inputs, bb_period=profile.bollinger_period, bb_multiplier=profile.bollinger_std_dev,
+        kc_period=profile.keltner_period, kc_atr_period=profile.keltner_atr_period,
+        kc_multiplier=profile.squeeze_kc_multiplier, momentum_period=profile.squeeze_momentum_period)
+    new_series = {}
+    for name, values in (("keltner", channels), ("supertrend", trends),
+                         ("williams_r", [{f"williams_r{profile.williams_r_period}": value} for value in williams]),
+                         ("squeeze", squeezes)):
+        by_time = dict(zip(rolling_times, values))
+        new_series[name] = [({key: None for key in by_time[bar["time"]]} if undated_input else by_time[bar["time"]])
+                            for bar in normalized]
+    seed_invalid = undated_input or any(row["close"] is None for row in inputs) or input_bar_count != normalized_bar_count
+    new_warmups = {
+        "keltner": max(profile.keltner_period, profile.keltner_atr_period),
+        "supertrend": profile.supertrend_atr_period,
+        "williams_r": profile.williams_r_period,
+        "squeeze": max(profile.bollinger_period, profile.keltner_period, profile.keltner_atr_period,
+                       2 * profile.squeeze_momentum_period - 1) + 1,
+    }
     moving_averages = {
         f"ma{period}": _sma(closes, period)
         for period in profile.moving_average_periods
@@ -210,6 +258,7 @@ def build_technical_indicators(
         profile.macd_signal_period,
     )
     latest = normalized[-1]
+    trailing_input_invalid = bool(rolling_times and rolling_times[-1] != latest["time"])
     previous_close = closes[-2] if len(closes) > 1 else None
     ma_values = {key: _latest(values) for key, values in moving_averages.items()}
     ema_values = {
@@ -230,6 +279,9 @@ def build_technical_indicators(
         "exponential_moving_averages": ema_values,
         "volume_ma": {f"volume_ma{profile.volume_average_period}": volume_ma},
         "rsi": {f"rsi{profile.rsi_period}": _latest(rsi)},
+        "cmf": {f"cmf{profile.cmf_period}": _latest(cmf)},
+        "cci": {f"cci{profile.cci_period}": _latest(cci)},
+        **{name: values[-1] for name, values in new_series.items()},
         "macd": {
             "line": _latest(macd_line),
             "signal": _latest(macd_signal),
@@ -249,6 +301,18 @@ def build_technical_indicators(
         "macd_signal": profile.macd_signal_period,
         "rsi_period": profile.rsi_period,
         "atr_period": profile.atr_period,
+        "cmf_period": profile.cmf_period,
+        "cci_period": profile.cci_period,
+        "keltner_period": profile.keltner_period,
+        "keltner_atr_period": profile.keltner_atr_period,
+        "keltner_multiplier": profile.keltner_multiplier,
+        "supertrend_atr_period": profile.supertrend_atr_period,
+        "supertrend_multiplier": profile.supertrend_multiplier,
+        "williams_r_period": profile.williams_r_period,
+        "squeeze_kc_multiplier": profile.squeeze_kc_multiplier,
+        "squeeze_momentum_period": profile.squeeze_momentum_period,
+        "bollinger_period": profile.bollinger_period,
+        "bollinger_std_dev": profile.bollinger_std_dev,
     }
     series = [
         {
@@ -294,10 +358,32 @@ def build_technical_indicators(
                 "histogram": macd_histogram[index],
             },
             "rsi": {f"rsi{profile.rsi_period}": rsi[index]},
+            "cmf": {f"cmf{profile.cmf_period}": cmf[index]},
+            "cci": {f"cci{profile.cci_period}": cci[index]},
+            **{name: values[index] for name, values in new_series.items()},
             "atr": {f"atr{profile.atr_period}": atr[index]},
         }
         for index, bar in enumerate(normalized)
     ]
+    method_quality = {}
+    for name, values in new_series.items():
+        latest_value = values[-1]
+        numeric_keys = ("momentum", "momentum_change", "bb_upper", "bb_lower", "kc_upper", "kc_lower") if name == "squeeze" else tuple(latest_value)
+        available = all(number(latest_value[key]) is not None for key in numeric_keys)
+        if name == "squeeze":
+            available = available and latest_value["state"] in {"on", "off", "neutral"} and isinstance(latest_value["released"], bool)
+        seed_blocked = name != "williams_r" and seed_invalid
+        reasons = [*usability.get("reason_codes", []),
+                   *(["LATEST_INPUT_BAR_INVALID"] if trailing_input_invalid else []),
+                   *(["TECHNICAL_SEED_INPUT_INVALID"] if seed_blocked else []),
+                   *(["TECHNICAL_VALUE_UNAVAILABLE"] if not available else [])]
+        method_quality[name] = {
+            "numeric_status": "available" if available else "warming_up" if len(rolling_times) < new_warmups[name] else "unavailable",
+            "research_usable": bool(available and usability["decision_usable"] and not trailing_input_invalid and not seed_blocked),
+            "reason_codes": reasons, "price_basis": profile.price_basis,
+            "input_dependency": "rolling_window" if name == "williams_r" else "full_seed",
+            "input_window_bars": new_warmups[name] if name == "williams_r" else len(rolling_times),
+        }
     return {
         "kind": "technical_indicators",
         "schema_version": TECHNICAL_INDICATOR_SCHEMA_VERSION,
@@ -316,8 +402,35 @@ def build_technical_indicators(
             "rsi": "wilder_smoothed",
             "atr": "wilder_smoothed_true_range",
             "macd": "sma_seed_recursive_ema",
+            "cmf": "close_location_raw_share_volume_ratio.v1",
+            "cci": "typical_price_sma_mean_absolute_deviation_0.015.v1",
+            "keltner": "close_ema_sma_seed_plus_minus_wilder_atr.v1",
+            "supertrend": "hl2_wilder_atr_final_bands_previous_direction.v1",
+            "williams_r": "unsmoothed_close_range_position.v1",
+            "squeeze": "bb_population_vs_ema_wilder_kc_linreg_endpoint.v1",
         },
+        "method_quality": {
+            name: {
+                "numeric_status": "not_applicable" if name == "cmf" and not profile.volume_unit
+                    else "available" if _latest(values) is not None
+                    else "warming_up" if len(rolling_times) < period else "unavailable",
+                "research_usable": bool(_latest(values) is not None and usability["decision_usable"]
+                                        and not trailing_input_invalid),
+                "reason_codes": [*usability.get("reason_codes", []),
+                    *(["LATEST_INPUT_BAR_INVALID"] if trailing_input_invalid else []),
+                    *(["VOLUME_NOT_APPLICABLE"] if name == "cmf" and not profile.volume_unit else []),
+                    *(["ROLLING_INPUT_UNAVAILABLE"] if _latest(values) is None else [])],
+                "input_window_bars": period, "price_basis": profile.price_basis,
+            }
+            for name, values, period in (("cmf", cmf, profile.cmf_period), ("cci", cci, profile.cci_period))
+        } | method_quality,
         "warmup": {
+            **{name: {"required_bars": period, "available_bars": len(rolling_times),
+                      "ready": method_quality[name]["numeric_status"] == "available"}
+               for name, period in new_warmups.items()},
+            **{f"{name}{period}": {"required_bars": period, "available_bars": len(rolling_times),
+                                   "ready": _latest(values) is not None}
+               for name, values, period in (("cmf", cmf, profile.cmf_period), ("cci", cci, profile.cci_period))},
             **{
                 f"ma{period}": {
                     "required_bars": period,

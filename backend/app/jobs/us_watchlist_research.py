@@ -1,4 +1,4 @@
-"""Bounded cache-only US research commands and read-only job receipts."""
+"""One bounded, resumable US watchlist acquisition and observation workflow."""
 from datetime import date, datetime
 import json
 from time import monotonic
@@ -9,27 +9,40 @@ from pydantic import BaseModel, ConfigDict, Field
 from app.db.models import JobRun, utc_now
 from app.config import settings
 from app.jobs import service as jobs
-from app.research.stock_nomination import StockNomination, create_nominations
+from app.us_market import observation_research
+from app.us_market.history_platform import ensure_watchlist_history
+from app.jobs.us_program_nomination import analyze_inline
+from app.jobs.owner_continuation import owner_continuation_arguments
+from app.utils.owner_checkpoint import OwnerWork
+from app.db.write_coordination import run_with_sqlite_write_retry
 from app.research.trade_journal_http_service import JournalHttpError
 from app.research.trade_proposal import content_hash
+from app.research.observation_screening import read_settings
 from app.us_market.trading_calendar import expected_us_daily_price_date
 from app.us_market.research_schedule import postclose_schedule
 from app.us_market.watchlist_store import list_us_watchlist_symbols
 
-JOB_TYPE = "us_watchlist_research"
-MAX_SYMBOLS_PER_SLICE = 25
-MAX_SLICE_SECONDS = 30
+JOB_TYPE = "us.watchlist_observation"
+BATCH_SIZE = 10
+MAX_CALLS = 800
+MAX_RUNTIME_SECONDS = 7200
 _scan_command_lock = Lock()
 
 
 class ScanRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    resume_job_id: int | None = Field(default=None, gt=0)
+    symbols: tuple[str, ...] | None = Field(default=None, min_length=1, max_length=500)
 
 
 def read_latest(db):
     job = db.query(JobRun).filter(JobRun.job_type == JOB_TYPE).order_by(JobRun.id.desc()).first()
     receipt = jobs.serialize_job(job) if job else None
+    if receipt and receipt["status"] in jobs.ACTIVE_STATUSES:
+        result = receipt.get("result") or {}
+        totals = (result.get("owner_continuation_v1") or {}).get("totals")
+        if totals:
+            receipt["result"] = {**result, "created": totals["created"], "nominated": totals["nominated"],
+                "data_blocked": totals["blocked"], "rejected": totals["rejected"], "count_basis": "completed_batches"}
     schedule = postclose_schedule(utc_now())
     schedule.update(enabled=settings.enable_us_watchlist_research_scheduler,
                     state="waiting_window" if not schedule["in_window"] else "ready")
@@ -39,8 +52,10 @@ def read_latest(db):
         elif receipt["request"].get("basis_trade_date") == schedule["basis_trade_date"]:
             if receipt["status"] != "success":
                 schedule["state"] = "requires_attention"
+            elif (receipt.get("result") or {}).get("stop_reason"):
+                schedule["state"] = "requires_attention"
             elif (receipt.get("result") or {}).get("next_cursor") is None:
-                schedule["state"] = "completed_for_session"
+                schedule["state"] = "completed_subset" if receipt["request"].get("selection") == "subset" else "completed_for_session"
             if schedule["state"] in {"requires_attention", "completed_for_session"}:
                 schedule["next_check_at"] = schedule["following_window_at"]
     if not schedule["enabled"]:
@@ -60,70 +75,124 @@ def _enqueue_scan(db, request):
     if active:
         return jobs.serialize_job(active)
     now = utc_now()
-    if request.resume_job_id is not None:
-        previous = db.get(JobRun, request.resume_job_id)
-        if previous is None or previous.job_type != JOB_TYPE or previous.status != "success":
-            raise JournalHttpError(409, "US_SCAN_NOT_RESUMABLE", "A completed scan receipt is required.")
-        payload, result = json.loads(previous.request_json), json.loads(previous.result_json or "{}")
-        cursor = result.get("next_cursor")
-        if type(cursor) is not int or not 0 <= cursor < len(payload["symbols"]):
-            raise JournalHttpError(409, "US_SCAN_ALREADY_COMPLETE", "The frozen watchlist scan is complete.")
-        if payload["basis_trade_date"] != expected_us_daily_price_date(now=now).isoformat():
-            raise JournalHttpError(409, "US_SCAN_SESSION_CHANGED", "Start a new scan for the latest completed session.")
-        payload = {**payload, "cursor": cursor}
-    else:
-        symbols = list_us_watchlist_symbols(db, enabled_only=True)
-        if len(symbols) > 5000:
-            raise JournalHttpError(422, "US_WATCHLIST_SCAN_LIMIT", "At most 5000 enabled watchlist symbols per scan.")
-        payload = {"symbols": symbols, "membership_hash": content_hash(symbols), "cursor": 0,
-                   "basis_trade_date": expected_us_daily_price_date(now=now).isoformat(),
-                   "requested_at": now.isoformat(), "scope": "enabled_us_watchlist"}
-    # Deduplication binds the frozen membership/session/cursor, not wall time.
-    key = {k: payload[k] for k in ("membership_hash", "basis_trade_date", "cursor")}
-    job, _ = jobs.enqueue_job(db, job_type=JOB_TYPE, target=content_hash(key), request=payload,
-        progress_total=len(payload["symbols"]) or 1, task=run_scan, task_args=(payload,),
-        message="US watchlist technical research; cache only, long and short.", dedupe_active=True)
+    enabled = list_us_watchlist_symbols(db, enabled_only=True)
+    symbols = sorted(set(request.symbols)) if request.symbols is not None else enabled
+    if not set(symbols) <= set(enabled):
+        raise JournalHttpError(422, "US_ENABLED_WATCHLIST_MEMBERSHIP_REQUIRED", "Only enabled watchlist symbols are admitted.")
+    if len(symbols) > 500:
+        raise JournalHttpError(422, "US_WATCHLIST_SCAN_LIMIT", "At most 500 enabled watchlist symbols per job.")
+    payload = {"symbols": symbols, "membership_hash": content_hash(symbols),
+        "basis_trade_date": expected_us_daily_price_date(now=now).isoformat(),
+        "requested_at": now.isoformat(), "scope": "enabled_us_watchlist",
+        "selection": "subset" if request.symbols is not None else "watchlist",
+        "history_bars": observation_research.history_requirement()}
+    job, _ = jobs.enqueue_job(db, job_type=JOB_TYPE,
+        target=content_hash([payload["membership_hash"], payload["basis_trade_date"]]), request=payload,
+        progress_total=len(symbols) or 1, task=run_scan, task_args=(payload,),
+        message="US watchlist: acquire history, screen liquidity, score technicals, analyze Price Map.", dedupe_active=True)
     return jobs.serialize_job(job)
 
 
-def scan_slice(db, payload, progress):
-    """Each symbol commits independently; resume only from a recorded cursor.
-
-    A failed/interrupted slice can be restarted safely because automatic Journal
-    IDs are deterministic. Empty membership stays empty; no universe fallback.
-    """
-    symbols, cursor = payload["symbols"], payload["cursor"]
-    started = monotonic()
-    rows = []
-    # JobService refresh starts a read transaction; end that owner-owned read.
+def scan_slice(db, payload, progress, *, continuation=None):
+    # This name remains the callable seam used by tests. There are no timed
+    # slices or new per-cursor jobs: the entire frozen membership stays here.
+    symbols = payload["symbols"]
+    basis = date.fromisoformat(payload["basis_trade_date"])
+    batches = [symbols[i:i+BATCH_SIZE] for i in range(0, len(symbols), BATCH_SIZE)]
+    items = [str(i) for i in range(len(batches))]
+    identity = {"contract": JOB_TYPE, "date": str(basis), "release": str(basis),
+        "universe": items, "budget": {"symbols": len(items), "calls": MAX_CALLS,
+        "runtime": MAX_RUNTIME_SECONDS, "attempts": 60}, "options": [payload["membership_hash"], payload["history_bars"]]}
+    work = OwnerWork("us_observation_batches", identity, items,
+        context={"membership_hash": payload["membership_hash"]},
+        **(continuation or {}))
     db.rollback()
-    stop = min(len(symbols), cursor + MAX_SYMBOLS_PER_SLICE)
-    while cursor < stop and (not rows or monotonic() - started < MAX_SLICE_SECONDS):
-        result = create_nominations(db, StockNomination(market="US", stock_ids=(symbols[cursor],),
-            as_of_trade_date=date.fromisoformat(payload["basis_trade_date"]),
-            requested_at=datetime.fromisoformat(payload["requested_at"]), nomination_origin="OMI_SCREEN",
-            direction="both", quantity=1), automatic=True,
-            discovery_context={"scope": "enabled_us_watchlist", "membership_hash": payload["membership_hash"],
-                               "membership_count": len(symbols), "full_market": False})
-        for row in result["scenarios"]:
-            proposal = row.pop("proposal")
-            rows.append({**row, "creation_id": proposal["proposal"]["creation_id"] if proposal else None})
-        cursor += 1
-        progress(current=cursor, total=len(symbols), message=f"US watchlist: {cursor}/{len(symbols)}")
-        db.rollback()  # End JobService's post-progress refresh transaction.
-    return {"status": "partial" if cursor < len(symbols) else "completed", "scope": "enabled_us_watchlist",
-        "basis_trade_date": payload["basis_trade_date"], "membership_hash": payload["membership_hash"],
-        "total_symbols": len(symbols), "processed_symbols": cursor, "slice_start": payload["cursor"],
-        "next_cursor": cursor if cursor < len(symbols) else None,
-        "created": sum(bool(r["creation_id"]) and not r["deduplicated"] for r in rows),
-        "data_blocked": sum(r["status"] == "DATA_BLOCKED" for r in rows), "scenarios": rows,
-        "quality_status": "partial" if any(r["status"] == "DATA_BLOCKED" for r in rows) else "complete",
-        "message": "Continue the frozen watchlist to finish coverage." if cursor < len(symbols) else "Watchlist scan finished.",
-        "execution_ready": False, "provider_calls": 0}
+    work.notify("save")
+    stopped = None
+    for item in items[len(work.state["results"]):]:
+        if work.state["elapsed"] >= MAX_RUNTIME_SECONDS or work.state["totals"]["calls"] + 60 > MAX_CALLS:
+            stopped = "US_SCAN_BOUNDED_BUDGET_EXHAUSTED"
+            break
+        batch = batches[int(item)]
+        started = monotonic()
+        calls, acquisition_error, rows = 0, None, []
+        work.begin(60)  # Reserve the worst case before any external IO.
+        try:
+            result = ensure_watchlist_history(db, symbols=batch, basis=basis, bars=20, include_actions=False)
+            calls += result["external_calls"]
+        except Exception as exc:
+            db.rollback()
+            acquisition_error = str(exc)
+        liquid = {}
+        for symbol in batch:
+            try:
+                liquid[symbol] = observation_research.liquidity_screen(db, symbol=symbol, basis=basis)
+            except (ValueError, LookupError) as exc:
+                liquid[symbol] = {"status": "data_blocked", "reason_codes": [str(exc)]}
+        admitted = [s for s in batch if liquid[s]["status"] == "qualified"]
+        db.rollback()
+        if admitted:
+            try:
+                result = ensure_watchlist_history(db, symbols=admitted, basis=basis, bars=payload["history_bars"])
+                calls += result["external_calls"]
+            except Exception as exc:
+                db.rollback()
+                acquisition_error = str(exc)
+        for symbol in batch:
+            row = {"symbol": symbol, "liquidity": liquid[symbol], "status": liquid[symbol]["status"],
+                   "reason_codes": liquid[symbol].get("reason_codes", []),
+                   "created": 0, "observations": [], "analyses": []}
+            if symbol in admitted:
+                try:
+                    # Acquisition has completed. Never reuse the enqueue-time cutoff.
+                    cutoff = utc_now()
+                    assessment = observation_research.evaluate_observation(db, symbol=symbol, basis=basis, cutoff=cutoff)
+                    row.update(score=assessment["signed_score"], reason_codes=assessment["missing"])
+                    row["status"] = "data_blocked" if not assessment["decision_usable"] else "qualified" if assessment["qualified_directions"] else "technical_rejected"
+                    if assessment["qualified_directions"]:
+                        saved = run_with_sqlite_write_retry(db, lambda: observation_research.save_observation(
+                            db, symbol=symbol, basis=basis, cutoff=cutoff, assessment=assessment), reset_session_before_attempt=True)
+                        row["created"] = saved["created"]
+                        for candidate in saved["candidates"]:
+                            version = candidate["proposal"]["proposal"]
+                            row["observations"].append(version["creation_id"])
+                            if read_settings(db, market="US").automatic_analysis:
+                                receipt = analyze_inline(db, version["creation_id"], version["revision_id"])
+                                row["analyses"].append({"job_id": receipt["id"], "status": (receipt.get("result") or {}).get("status", receipt["status"])})
+                except Exception as exc:
+                    db.rollback()
+                    row.update(status="data_blocked", reason_codes=[str(exc)])
+            if acquisition_error:
+                row["acquisition_error"] = acquisition_error
+            rows.append(row)
+            db.rollback()
+            progress(current=int(item)*BATCH_SIZE+len(rows), total=len(symbols), message=f"US watchlist: {symbol} / {row['status']}")
+            db.rollback()
+        # If a provider failed before a receipt, preserve the conservative
+        # reservation; never claim zero usage or reset its budget on resume.
+        delta = {"checked": len(rows), "created": sum(r["created"] for r in rows),
+            "nominated": sum(a["status"] == "nominated" for r in rows for a in r["analyses"]),
+            "rejected": sum(r["status"] in {"rejected", "technical_rejected"} for r in rows),
+            "blocked": sum(r["status"] == "data_blocked" for r in rows), "calls": 60 if acquisition_error else calls}
+        work.state["elapsed"] += monotonic() - started
+        work.finish(delta, {"rows": rows, "acquisition_error": acquisition_error})
+        work.notify("save")
+        work.notify("checkpoint")
+    totals = work.state["totals"]
+    return {"status": "partial" if stopped else "completed", "scope": "enabled_us_watchlist",
+        "basis_trade_date": str(basis), "membership_hash": payload["membership_hash"],
+        "total_symbols": len(symbols), "processed_symbols": totals["checked"],
+        "created": totals["created"], "nominated": totals["nominated"], "data_blocked": totals["blocked"],
+        "rejected": totals["rejected"], "provider_calls": totals["calls"], "stop_reason": stopped,
+        "remaining_symbols": symbols[totals["checked"]:], "next_cursor": None,
+        "scenarios": [row for result in work.state["results"] for row in result["outcome"]["rows"]],
+        "quality_status": "partial" if stopped or totals["blocked"] else "complete", "execution_ready": False,
+        "owner_continuation_v1": work.state}
 
 
 def run_scan(job_id, payload):
-    jobs.run_tracked_job(job_id, lambda db, progress: scan_slice(db, payload, progress))
+    jobs.run_tracked_job(job_id, lambda db, progress: scan_slice(db, payload, progress,
+        continuation=owner_continuation_arguments(db, "us_observation_batches")))
 
 
 def run_scheduled_scan():
@@ -140,8 +209,7 @@ def run_scheduled_scan():
     with SessionLocal() as db:
         latest = read_latest(db)["job"]
         expected = window["basis_trade_date"]
-        if latest and latest["request"]["basis_trade_date"] == expected:
-            if latest["status"] != "success" or (latest.get("result") or {}).get("next_cursor") is None:
-                return
-            return enqueue_scan(db, ScanRequest(resume_job_id=latest["id"]))
+        if latest and latest["request"]["basis_trade_date"] == expected and (
+                latest["status"] in jobs.ACTIVE_STATUSES or latest["request"].get("selection") != "subset"):
+            return  # One complete logical workflow per session, no slice jobs.
         return enqueue_scan(db, ScanRequest())

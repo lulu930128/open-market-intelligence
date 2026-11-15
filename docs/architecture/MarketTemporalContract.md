@@ -414,7 +414,15 @@ Marker可以攜帶兩個獨立的volume facts：closing-match volume與session c
 - 聚合 interval 已結束只決定 finalization。缺少 base 1m evidence 的已結束 5m 仍為 partial、不可用於 technical；形成中的 tail 不把未來分鐘當歷史缺漏。Technical owner 可保留完整 completed prefix，將唯一且已流逝部分無缺口的 forming tail 放在既有 current-partial observation，不能升格為 completed 或隱藏內部 closed hole。Fill plan 使用 canonical coverage 與既有 refresh eligibility，repair recommendation 不覆蓋明示的 provider／market／budget denial。
 - 台灣早盤可顯示 US owner 選中的完整 regular interval close，但維持 provisional、非官方、research unusable 與日線修訂待確認。所有支撐完整性的 bars 均受 receipt cutoff 約束；盤後 headline 不替代 completed role。隔夜漲跌須有 exact prior US session reference；缺前一 session 時保留價格並將 change 設為 unavailable。Quote price date 與 completed-daily volume date 分別對外傳遞。
 
+## 交易日曆逐年 receipt
+
+Exchange-calendar cache schema v1 可附帶 `year_receipts`，逐年保留 provider／source／source_url／fetched_at。
+更新一個年度不更新其他年度的 receipt。舊格式沒有此欄位時，以原市場 receipt 作相容讀取及首次合併；
+新格式缺少某年 receipt 或其內容 malformed 時維持未知，不借最新年度的時間。這不新增歷史 acquisition
+能力、不變更 verified-year／holiday 的市場判定，也不宣稱已實作 calendar 的完整 point-in-time 重建。
+
 ## Negative acceptance
+
 
 任何下列變更都必須被 architecture／contract review 拒絕：
 

@@ -36,7 +36,7 @@ from app.market.trading_calendar import (
 )
 from app.market.service import list_stock_ohlc_chart_data
 from app.market.technical_report import build_stock_technical_report
-from app.market.tw_workspace_research import project_tw_workspace_research
+from app.market.tw_workspace_research import project_tw_workspace_research, project_technical_snapshot, TaiwanTechnicalResearchRead
 from app.market.taiwan_industries import normalize_tw_industry_label
 from app.market.tw_intraday_state import (
     INTRADAY_STATE_VERSION,
@@ -1251,7 +1251,10 @@ def _dashboard_intraday_chart(
             continue
         dated_points.append((point_time.date(), point))
 
-    trade_date = max((item[0] for item in dated_points), default=None)
+    presentation = taiwan_presentation_session()
+    trade_date = presentation["trade_date"]
+    last_available = max((item[0] for item in dated_points), default=None)
+    previous_date = max((item[0] for item in dated_points if item[0] < trade_date), default=None)
     full_session_points = [
         point
         for point_date, point in dated_points
@@ -1267,7 +1270,11 @@ def _dashboard_intraday_chart(
         "source": source,
         "interval": str(history.get("effective_interval") or "1m"),
         "trade_date": trade_date,
-        "session_relation": "current_session" if trade_date == datetime.now(TAIWAN_TZ).date() else "previous_session" if trade_date else "missing",
+        "session_relation": "current_session" if presentation["is_current_trading_day"] else "previous_session",
+        "presentation_state": presentation["state"],
+        "status": str((history.get("series_coverage") or {}).get("status") or "partial") if session_points else "missing",
+        "last_available_session_date": last_available,
+        "previous_session": {"trade_date": previous_date, "points": [point for day, point in dated_points if day == previous_date][-bars:]} if previous_date else None,
         "point_count": len(session_points),
         "cache_status": str(history.get("cache_status") or "persisted_miss"),
         "cache_hit": bool(history.get("cache_hit")),
@@ -1337,7 +1344,9 @@ def _build_tw_stock_chart(
     )
     intraday_chart = None
     intraday_override = None
-    moving_average_points = chart.get("points") or []
+    # A display-only provisional day is never an input to completed MA.
+    moving_average_points = [point for point in chart.get("points") or []
+                             if point.get("official_final") is not False]
     if normalized_timeframe == "today":
         intraday_chart, intraday_override = _dashboard_intraday_chart(
             db,
@@ -1382,7 +1391,7 @@ def _build_tw_stock_chart(
         "warnings": warnings,
         "limitations": [
             "This read path uses cached local OHLC and intraday evidence only.",
-            "The today timeframe uses the latest persisted one-minute trading session and does not refresh providers.",
+            "The today timeframe uses the calendar-owned presentation session; previous-session evidence is separate and never refreshes providers.",
             "Missing or stale history is returned truthfully and never backfilled by this GET request.",
         ],
     }, intraday_override
@@ -1397,9 +1406,10 @@ def build_tw_stock_chart(
 
 def build_tw_stock_research(
     db: Session, *, stock_id: str, timeframe: str = "daily", projection: str = "full",
+    technical_scope: dict[str, Any] | None = None, max_response_bytes: int = 65536,
 ) -> dict[str, Any]:
-    if projection not in {"full", "workspace"}:
-        raise ValueError("projection must be one of: full, workspace.")
+    if projection not in {"full", "workspace", "technical"}:
+        raise ValueError("projection must be one of: full, workspace, technical.")
     with db.no_autoflush:
         normalized = str(stock_id or "").strip()
         stock = db.query(StockMaster).filter(
@@ -1408,6 +1418,39 @@ def build_tw_stock_research(
         ).first()
         if stock is None:
             raise TaiwanDashboardStockNotFoundError(f"Active Taiwan stock or ETF id='{normalized}' was not found.")
+        if projection == "technical":
+            from app.market.technical_evidence import build_tw_stock_technical_evidence
+            from app.market.technical_read_contract import TechnicalReadError, json_bytes
+            from app.market.tw_corporate_events import get_taiwan_stock_event_history
+            interval = {"daily": "1d", "weekly": "1w", "monthly": "1mo"}.get(timeframe)
+            if interval is None:
+                raise ValueError("technical projection supports daily, weekly, monthly; today retains the workspace report contract.")
+            scope = {"intervals": [interval], **(technical_scope or {})}
+            if not scope.get("cursor"):
+                scope.setdefault("include_partial", False)
+            history = get_taiwan_stock_event_history(normalized, market=stock.market, years=10,
+                max_results=200, event_types={"ex_dividend"})
+            evidence = build_tw_stock_technical_evidence(db=db, stock_id=normalized,
+                requested_capabilities={"technical.indicators"}, corporate_event_history=history,
+                technical_scope=scope, max_response_bytes=max_response_bytes)
+            technical = project_technical_snapshot(evidence.get("indicators") or {
+                "status": "missing", "stock_id": normalized, "decision_usable": False,
+                "missing": evidence.get("missing") or [], "timeframes": {},
+            })
+            snapshot = technical.get("timeframes", {}).get(timeframe, {})
+            result = TaiwanTechnicalResearchRead(stock_id=normalized, timeframe=timeframe,
+                max_bytes=max_response_bytes, technical=technical,
+                technical_summary={**(snapshot.get("completed") or {}),
+                    "basis": "daily_indicator" if timeframe == "daily" else "indicator"},
+                warnings=evidence.get("warnings") or [],
+                limitations=["Completed numerical snapshot; full report is available by explicit workspace/full projection.",
+                             "Audit records use revision-pinned technical.indicators detail/series pages; no acquisition is performed."]
+            ).model_dump(mode="json")
+            size = len(json_bytes(result))
+            if size > max_response_bytes:
+                raise TechnicalReadError("RESPONSE_BUDGET_TOO_SMALL", minimum_required_bytes=size,
+                                         max_response_bytes=max_response_bytes)
+            return result
         technical = build_stock_technical_report(
             db=db, stock_id=normalized, timeframe=timeframe,
             include_intraday=timeframe in {"daily", "today"},

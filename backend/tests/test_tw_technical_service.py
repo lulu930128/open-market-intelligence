@@ -224,7 +224,7 @@ def test_technical_uses_exact_bar_series_identity_and_backend_math() -> None:
     assert result.bar_state_digest == bars.identity.state_digest
     assert result.bar_series_revision == bars.identity.series_revision
     assert result.status is TaiwanTechnicalStatus.AVAILABLE
-    assert result.points[-1]["algorithm_version"] == "tw.technical.indicators.v4"
+    assert result.points[-1]["algorithm_version"] == "tw.technical.indicators.v5"
     assert result.points[-1]["ma"]
     assert result.points[-1]["ema"]
     assert result.points[-1]["rsi"]
@@ -435,7 +435,10 @@ def test_early_gap_is_history_warning_outside_current_decision_window() -> None:
         "bar_states": series.bar_states[:9] + series.bar_states[11:],
         "history": series.history.model_copy(update={"requested_coverage_satisfied": False}),
     })
-    result = TaiwanTechnicalService().calculate(gapped)
+    recursive = TaiwanTechnicalService().calculate(gapped)
+    assert not recursive.decision_usable
+    assert "TW_TECHNICAL_SEED_GAP" in recursive.input_quality["reason_codes"]
+    result = TaiwanTechnicalService().calculate(gapped, method_ids=frozenset({"ma"}))
     assert result.decision_usable
     assert result.input_quality["status"] == "ready"
     assert result.input_quality["decision_window"]["available_bars"] == 60
@@ -485,7 +488,9 @@ def test_period_component_gap_qualifies_only_recent_window(interval, offset, usa
     series = _period_series(interval)
     states = list(series.bar_states)
     states[offset] = states[offset].model_copy(update={"component_missing_trading_day_count": 1})
-    result = TaiwanTechnicalService().calculate(series.model_copy(update={"bar_states": tuple(states)}))
+    gapped = series.model_copy(update={"bar_states": tuple(states)})
+    assert not TaiwanTechnicalService().calculate(gapped).decision_usable
+    result = TaiwanTechnicalService().calculate(gapped, method_ids=frozenset({"ma"}))
     assert result.decision_usable is usable
     assert result.input_quality["history_coverage"]["missing_trading_day_count"] == 1
     if not usable:

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import date, datetime, timedelta, timezone
 import math
-from typing import Any
+from typing import Any, Literal
 
 from sqlalchemy.orm import Session
 
@@ -15,7 +15,7 @@ from app.market.technical_parameters import (
     TechnicalAnalysisParameters,
     get_technical_analysis_parameters,
 )
-from app.market.technical_evidence import classify_latest_period
+from app.market.technical_evidence import classify_latest_period, period_research_input_requirement
 from app.market.technical_indicator_gateway import (
     active_engine_contract,
     calculate_active_latest_daily_indicator,
@@ -307,8 +307,12 @@ def _aggregated_indicator(
     timeframe: str,
     parameters: TechnicalAnalysisParameters | None = None,
     to_date: date | None = None,
+    period_input_scope: Literal["report", "research"] = "report",
 ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
     technical_parameters = parameters or get_technical_analysis_parameters()
+    if period_input_scope not in {"report", "research"}:
+        raise ValueError("Unsupported period input scope")
+    research_requirement = period_research_input_requirement(technical_parameters)
     interval = {"weekly": "1w", "monthly": "1mo"}[timeframe]
     to_time = (
         datetime.combine(to_date + timedelta(days=1), datetime.min.time(), TAIPEI_TZ)
@@ -319,8 +323,9 @@ def _aggregated_indicator(
         instrument_id=stock_id,
         interval=interval,
         to_time=to_time,
-        limit=AGGREGATED_REPORT_BARS[timeframe],
-        include_partial=True,
+        limit=(research_requirement["read_limit"] if period_input_scope == "research"
+               else AGGREGATED_REPORT_BARS[timeframe]),
+        include_partial=period_input_scope != "research",
         price_view="analysis", analysis_anchor=to_date,
     )
     technical = TaiwanTechnicalService().calculate(
@@ -370,6 +375,8 @@ def _aggregated_indicator(
         "period": period,
         "current_partial_indicator": current_partial,
         "analysis_basis": series.analysis_basis,
+        "period_input_scope": period_input_scope,
+        "research_input_requirement": research_requirement if period_input_scope == "research" else None,
         "decision_snapshot": "completed",
         "series_fingerprint": series.identity.series_fingerprint,
         "series_revision": series.identity.series_revision,
@@ -802,10 +809,13 @@ def _with_evidence_passport(report: dict[str, Any]) -> dict[str, Any]:
             "weekly": "週線技術判斷所需的完成週期資料、暖機或連續性不足，僅保留觀測值。",
             "monthly": "月線技術判斷所需的完成月度資料、暖機或連續性不足，僅保留觀測值。",
         }[timeframe]
+        availability_messages = (input_quality.get("availability") or {}).get("messages")
+        if availability_messages:
+            quality_summary = "".join(availability_messages)
         wrapped.update({
             "status": "partial",
             "decision_usable": False,
-            "title": "技術證據不足",
+            "title": "技術研究受限",
             "summary": quality_summary,
             "score": None,
             "confidence": "low",
@@ -2409,6 +2419,7 @@ def _build_aggregated_report(
     timeframe: str,
     parameters: TechnicalAnalysisParameters | None = None,
     to_date: date | None = None,
+    period_input_scope: Literal["report", "research"] = "report",
 ) -> dict[str, Any]:
     technical_parameters = parameters or get_technical_analysis_parameters()
     indicator, chart = _aggregated_indicator(
@@ -2417,6 +2428,7 @@ def _build_aggregated_report(
         timeframe=timeframe,
         parameters=technical_parameters,
         to_date=to_date,
+        period_input_scope=period_input_scope,
     )
     report = _build_indicator_report(
         db=db,
@@ -2429,6 +2441,8 @@ def _build_aggregated_report(
     )
     period = chart.get("period") or {}
     report.setdefault("data", {})["period"] = period
+    report["data"]["period_input_scope"] = chart.get("period_input_scope")
+    report["data"]["research_input_requirement"] = chart.get("research_input_requirement")
     report["data"]["current_partial_indicator"] = chart.get(
         "current_partial_indicator"
     )
@@ -2454,6 +2468,7 @@ def build_stock_technical_report(
     to_date: date | None = None,
     parameters: TechnicalAnalysisParameters | None = None,
     requested_at: datetime | None = None,
+    period_input_scope: Literal["report", "research"] = "report",
 ) -> dict[str, Any]:
     normalized_timeframe = timeframe.strip().lower()
     normalized_stock_id = stock_id.strip()
@@ -2495,6 +2510,7 @@ def build_stock_technical_report(
                 timeframe=normalized_timeframe,
                 parameters=technical_parameters,
                 to_date=to_date,
+                period_input_scope=period_input_scope,
             )
         )
 

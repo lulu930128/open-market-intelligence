@@ -26,7 +26,7 @@ from app.market.daily_price_repository import TaiwanOfficialDailyBarRepository
 from app.market.taiwan_rules import (
     TAIWAN_DAILY_REGULAR_SCOPE, expected_daily_price_date, expected_daily_research_date,
 )
-from app.market.trading_calendar import previous_taiwan_trading_day
+from app.market.trading_calendar import previous_taiwan_trading_day, taiwan_presentation_session
 from app.market.tw_daily_freshness import read_taiwan_daily_freshness
 from app.market_data.contracts import (
     DatasetHealthStatus,
@@ -393,12 +393,17 @@ def list_stock_ohlc_chart_data(
 
     intraday_overlay = None
     if include_intraday:
+        # Historical release eligibility and the displayed session have distinct
+        # cutoffs. This does not change the daily reader's release policy.
+        display_session_date = taiwan_presentation_session()["trade_date"]
+        overlay_end_date = min(to_date, display_session_date) if to_date else display_session_date
         daily_points, intraday_overlay = append_intraday_overlay(
             points=daily_points,
             intraday=get_intraday_trend(db=db, stock_id=stock_id),
-            end_date=end_date,
+            end_date=overlay_end_date,
             null_fields=("trade_value", "transaction_count"),
             finalized_through=latest_data_date,
+            require_session_evidence=True,
         )
     points = aggregate_ohlc_points(
         points=daily_points,
@@ -431,6 +436,9 @@ def list_stock_ohlc_chart_data(
         warnings.extend(point.get("limitations") or [])
     if early_regular:
         data_quality = "partial"
+    if intraday_overlay is not None:
+        data_quality = "partial"
+        warnings.append("INTRADAY_PROVISIONAL_NOT_COMPLETED_TECHNICAL")
     final_dates = [point["time"] for point in daily_points if point.get("release_status") == "released"]
 
     return {
@@ -449,7 +457,8 @@ def list_stock_ohlc_chart_data(
         "missing_session_count": missing_session_count,
         "coverage_status": coverage_status,
         "bootstrap_recommended": bool(missing_session_count),
-        "limitations": list(dict.fromkeys((*coverage_limitations, *(("OFFICIAL_FINAL_PENDING",) if early_regular else ())))),
+        "limitations": list(dict.fromkeys((*coverage_limitations, *(("OFFICIAL_FINAL_PENDING",) if early_regular else ()),
+                                           *(("INTRADAY_PROVISIONAL_NOT_COMPLETED_TECHNICAL",) if intraday_overlay else ())))),
         "bars": bars,
         "bars_legacy_count": bars,
         "deprecated_fields": ["bars"],
@@ -474,11 +483,15 @@ def list_stock_ohlc_chart_data(
         "warnings": warnings,
         "latest_data_date": latest_data_date,
         "latest_finalized_data_date": max(final_dates, default=None) if early_regular else latest_data_date,
-        "release_status": "regular_research" if early_regular else "released" if base_points else "unavailable",
-        "trading_scope": "regular_session" if early_regular else "official_daily",
-        "official_final": bool(base_points) and not early_regular,
+        "release_status": "intraday_provisional" if intraday_overlay is not None else "regular_research" if early_regular else "released" if base_points else "unavailable",
+        "trading_scope": "regular_session" if early_regular or intraday_overlay else "official_daily",
+        "official_final": bool(base_points) and not early_regular and intraday_overlay is None,
+        "base_latest_data_date": latest_data_date,
+        "base_official_final": bool(base_points) and not early_regular,
+        "display_latest_data_date": points[-1]["time"] if points else None,
+        "display_has_provisional": intraday_overlay is not None or early_regular,
         "research_usable": bool(base_points),
-        "decision_usable": bool(base_points) and not early_regular,
+        "decision_usable": bool(base_points) and not early_regular and intraday_overlay is None,
         "expected_data_date": resolved_expected_data_date,
         "freshness_status": freshness_status,
         "is_current": freshness_status == "current",

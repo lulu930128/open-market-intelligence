@@ -125,6 +125,67 @@ def test_capability_failure_preserves_other_evidence(db, dependencies, failure):
     assert "read_node.margin" in result["missing"]
 
 
+@pytest.mark.parametrize("usable", [True, False])
+@pytest.mark.parametrize("failed_reader", ["technical_reports", "technical_evidence"])
+def test_canonical_structure_quality_does_not_borrow_legacy_report_failure(db, dependencies, usable, failed_reader):
+    structure = {"kind": "tw_technical_current_state_v2", "status": "ready" if usable else "partial",
+        "decision_usable": usable, "as_of": "2026-09-28", "lineage": {
+            "dataset_id": "tw.daily.ohlcv", "series_revision": "canonical-revision",
+            "latest_component": {"event_at": "2026-09-28T13:30:00+08:00"}},
+        "limitations": ["shadow evidence", "daily-bar approximation"]}
+    dependencies.build_tw_stock_technical_evidence.return_value = {"structure_v2": structure}
+    getattr(dependencies, "build_stock_technical_report" if failed_reader == "technical_reports"
+            else "build_tw_stock_technical_evidence").side_effect = TimeoutError("node deadline")
+    result = read(db, dependencies, ["technical.structure"])
+    compact = result["data"]["compact"]
+    status = compact["freshness_by_capability"]["technical.structure"]
+    assert f"read_node.{failed_reader}" in result["missing"]
+    assert any(row["node"] == failed_reader and row["status"] == "timeout"
+               for row in result["read_execution"]["nodes"])
+    if failed_reader == "technical_reports":
+        assert compact["technical_advanced"]["structure_v2"]["decision_usable"] is usable
+        assert status["status"] == ("current" if usable else "partial")
+        assert status["decision_usable"] is usable
+        assert status["coverage_status"] == ("complete" if usable else "partial")
+        assert structure["limitations"] == ["shadow evidence", "daily-bar approximation"]
+    else:
+        assert status["status"] == "missing" and status["reason_code"] == "READ_NODE_UNAVAILABLE"
+    # Exercise the shared outward canonicalizer, not just the context helper.
+    from app.ai import ask as ask_module
+    StockMaster.__table__.create(db.get_bind())
+    db.add(StockMaster(stock_id="2328", stock_name="Test", market="TWSE", instrument_type="stock"))
+    db.commit()
+    request = AiAskRequest(contract_version="omi.decision.v4", question="2328 structure",
+        target={"type":"tw_stock","id":"2328","market":"TW"}, mode="data_only", output="evidence_only",
+        selection={"include":["technical.structure"],"max_response_bytes":100000},
+        realtime_policy="cache_only",allow_llm=False,allow_external_fetch=False,allow_write=False)
+    with patch.object(ask_module.tools,"read_stock_context",return_value=result):
+        response = ask_module.ask(db, request)
+    outer = response["evidence"]["capability_status"]["technical.structure"]
+    assert outer["decision_usable"] is (usable and failed_reader=="technical_reports")
+    if failed_reader=="technical_reports" and usable:
+        assert outer["freshness_status"]=="current" and outer["coverage_status"]=="complete"
+
+
+def test_structure_without_canonical_lineage_keeps_failed_report_blocker(db, dependencies):
+    dependencies.build_stock_technical_report.side_effect = TimeoutError("node deadline")
+    dependencies.build_tw_stock_technical_evidence.return_value = {"structure_v2": {
+        "kind": "tw_technical_current_state_v2", "status": "ready", "decision_usable": True}}
+    result = read(db, dependencies, ["technical.structure"])
+    assert result["data"]["compact"]["freshness_by_capability"]["technical.structure"]["status"] == "missing"
+
+
+@pytest.mark.parametrize("same_scope", [True,False])
+def test_combined_technical_read_reuses_identical_intent_but_not_different_scope(db,dependencies,same_scope):
+    scope={"intervals":["1d","1w","1mo"],"calculation_limit":1800,"price_view":"analysis"}
+    structure_scope=dict(scope) if same_scope else {**scope,"intervals":["1w"]}
+    read(db,dependencies,["technical.indicators","technical.structure"],capability_parameters={
+        "technical.indicators":scope,"technical.structure":structure_scope})
+    assert dependencies.build_tw_stock_technical_evidence.call_count==(1 if same_scope else 2)
+    for call in dependencies.build_tw_stock_technical_evidence.call_args_list:
+        assert call.kwargs["technical_scope"]["calculation_limit"]==1800
+
+
 def test_sql_deadline_is_enforced_and_next_node_has_clean_read_session(db):
     execution = ReadExecution(db, (CapabilityReadNode("slow", timeout_seconds=0.02), CapabilityReadNode("fast")))
     assert execution.run("slow", lambda session: session.execute(text(

@@ -71,6 +71,7 @@ def run_twse_daily_price_job(
     source_id: int | None,
     sleep_seconds: float,
     skip_existing_months: bool,
+    missing_only: bool = False,
 ) -> None:
     def worker(db: Session, progress: ProgressCallback):
         progress(0, 1, "Backfilling TWSE daily prices.")
@@ -82,7 +83,8 @@ def run_twse_daily_price_job(
             source_id=source_id,
             sleep_seconds=sleep_seconds,
             skip_existing_months=skip_existing_months,
-            **period_checkpoint_arguments(db, 'twse_price_month'),
+            missing_only=missing_only,
+            **period_checkpoint_arguments(db, 'twse_price_month', yield_after_period=missing_only),
         )
 
     run_tracked_job(job_id, worker)
@@ -96,6 +98,7 @@ def run_tpex_daily_price_job(
     source_id: int | None,
     sleep_seconds: float,
     skip_existing_months: bool,
+    missing_only: bool = False,
 ) -> None:
     def worker(db: Session, progress: ProgressCallback):
         progress(0, 1, "Backfilling TPEx daily prices.")
@@ -107,7 +110,8 @@ def run_tpex_daily_price_job(
             source_id=source_id,
             sleep_seconds=sleep_seconds,
             skip_existing_months=skip_existing_months,
-            **period_checkpoint_arguments(db, 'tpex_price_month'),
+            missing_only=missing_only,
+            **period_checkpoint_arguments(db, 'tpex_price_month', yield_after_period=missing_only),
         )
 
     run_tracked_job(job_id, worker)

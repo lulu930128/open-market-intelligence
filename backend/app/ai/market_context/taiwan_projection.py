@@ -4327,7 +4327,7 @@ def _build_stock_compact_evidence(
     technical_evidence = (
         technical_evidence if isinstance(technical_evidence, dict) else {}
     )
-    indicator_input = technical_evidence.get("indicators") or {}
+    indicator_input = technical_evidence.get("structure_indicators") or technical_evidence.get("indicators") or {}
     if indicator_input.get("decision_usable") is False:
         from app.ai.technical_analysis import apply_technical_sufficiency_gate
 
@@ -4348,6 +4348,11 @@ def _build_stock_compact_evidence(
     technical["contract_version"] = "tw_technical_current_state_v2"
     technical["advanced_shadow"] = technical_evidence.get("structure_v2")
     technical_indicators = technical_evidence.get("indicators")
+    if indicator_input.get("read_scope"):
+        technical["read_scope"] = indicator_input["read_scope"]
+        technical["detail_read"] = indicator_input.get("detail_read")
+    if indicator_input.get("read_error"):
+        technical["read_error"] = indicator_input["read_error"]
     technical_advanced = {
         key: technical_evidence.get(key)
         for key in (
@@ -4362,6 +4367,11 @@ def _build_stock_compact_evidence(
         )
         if isinstance(technical_evidence.get(key), dict)
     }
+    if isinstance(technical_advanced.get("structure_v2"), dict):
+        technical_advanced["structure_v2"] = {
+            **technical_advanced["structure_v2"],
+            **{key: technical[key] for key in ("read_scope", "detail_read", "read_error") if key in technical},
+        }
     margin_payload = (
         _compact_row(
             latest_margin,
@@ -4634,6 +4644,8 @@ def _build_stock_compact_evidence(
         "technical.anchored_vwap": technical_advanced.get("anchored_vwap"),
         "technical.relative_strength": technical_advanced.get("relative_strength"),
     }
+    if isinstance(technical_advanced.get("structure_v2"), dict):
+        technical_payloads["technical.structure"] = technical_advanced["structure_v2"]
     for capability_id, payload in technical_payloads.items():
         raw_status = (
             str(payload.get("status") or "missing")

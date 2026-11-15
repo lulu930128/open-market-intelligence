@@ -5,6 +5,7 @@ from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import Session
 
@@ -47,6 +48,12 @@ from app.market_data.contracts import (
 
 
 TAIPEI = timezone(timedelta(hours=8))
+
+
+@pytest.fixture(autouse=True)
+def isolated_disposition_cache(monkeypatch, tmp_path):
+    from app.market import tw_disposition
+    monkeypatch.setattr(tw_disposition, "_resolved_path", lambda path: path or tmp_path / "disposition.json")
 
 
 def test_qualified_formal_close_component_preserves_close_without_making_1m_bar() -> None:

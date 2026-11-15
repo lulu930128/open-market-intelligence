@@ -745,7 +745,9 @@ class TaiwanMarketDashboardTests(unittest.TestCase):
         with patch(
             "app.market.tw_market_dashboard.get_market_intraday_history",
             return_value=cached_history,
-        ):
+        ), patch("app.market.tw_market_dashboard.taiwan_presentation_session", return_value={
+            "trade_date": date(2026, 8, 31), "is_current_trading_day": True, "state": "observing",
+        }):
             chart, technical = _dashboard_intraday_chart(
                 self.db,
                 stock_id="2330",
@@ -770,7 +772,7 @@ class TaiwanMarketDashboardTests(unittest.TestCase):
 
         self.assertEqual(previous_close, 98.0)
 
-    def test_today_stock_detail_uses_latest_persisted_intraday_session(self) -> None:
+    def test_today_stock_detail_uses_calendar_selected_intraday_session(self) -> None:
         self._seed_preopen_state()
         cached_history = {
             "source": "market_intraday_bar_cache",
@@ -810,7 +812,9 @@ class TaiwanMarketDashboardTests(unittest.TestCase):
         with patch(
             "app.market.tw_market_dashboard.get_market_intraday_history",
             return_value=cached_history,
-        ) as read_history:
+        ) as read_history, patch("app.market.tw_market_dashboard.taiwan_presentation_session", return_value={
+            "trade_date": date(2026, 8, 14), "is_current_trading_day": True, "state": "observing",
+        }):
             payload = build_tw_dashboard_stock_detail(
                 self.db,
                 stock_id="2330",

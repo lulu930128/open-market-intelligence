@@ -230,7 +230,7 @@ def test_checkpoint_rejects_open_transaction(database):
         current_job_stop.reset(context)
 
 
-@pytest.mark.parametrize("lane", ["default", "market_background", "market_interactive", "market_completed"])
+@pytest.mark.parametrize("lane", ["default", "market_background", "market_interactive", "market_completed", "research"])
 def test_every_lane_uses_fence_and_uncooperative_timeout_blocks(database, lane):
     entered, release = Event(), Event()
     def unknown(_):
@@ -782,3 +782,85 @@ def test_runtime_startup_validates_first_dispatches_only_after_components_ready(
         assert order[-1] == "resume" and provider_calls == ["fetch"]
         assert snapshot(database, job_id)["status"] == "success"
         asyncio.run(runtime.stop())
+
+
+def test_program_analysis_runs_while_provider_lane_is_busy(database, monkeypatch):
+    from app.jobs import tw_program_nomination as program
+    default_started, research_started, release = Event(), Event(), Event()
+    def provider(_):
+        default_started.set()
+        assert release.wait(5)
+    def research(job_id, worker):
+        research_started.set()
+        assert release.wait(5)
+    monkeypatch.setattr(service, "run_tracked_job", research)
+    service.submit_job_task(provider, make_job(database))
+    assert default_started.wait(2)
+    try:
+        service.submit_job_task(program.run_analysis, make_job(database), {})
+        assert research_started.wait(2), "Research was blocked by provider IO"
+        tasks = service.observe_job_quiescence()["tasks"]
+        assert {t["execution_lane"] for t in tasks if t["state"] == "running"} == {"default", "research"}
+        assert service._materialization_executors["research"]._max_workers == 1
+        # Two in-flight analyses max; a third cannot build an unbounded queue.
+        service.submit_job_task(program.run_analysis, make_job(database), {})
+        with pytest.raises(service.JobExecutionCapacityFull):
+            service.submit_job_task(program.run_analysis, make_job(database), {})
+    finally:
+        release.set()
+    wait_idle()
+
+
+def test_queued_program_claim_adopts_owner_lane_on_resume(database, monkeypatch):
+    from app.jobs import tw_program_nomination as program
+    ran = Event()
+    monkeypatch.setattr(service, "run_tracked_job", lambda job_id, worker: ran.set())
+    jid = make_job(database)
+    service._persist_job_pause(jid, program.run_analysis, ({},), "default", {"safe_point": "not_started"})
+    service._resume_ready_tasks()
+    assert ran.wait(2)
+    wait_idle()
+    result = snapshot(database, jid)
+    assert result["status"] == "queued"  # The fake worker does no domain IO.
+    assert resumption.RESUME_KEY not in (result["result"] or {})
+    assert "research" in service._materialization_executors
+
+
+def test_program_capacity_pauses_and_resumes_same_jobs_without_timer(database, monkeypatch):
+    from app.jobs import tw_program_nomination as program
+    entered, release = Event(), Event()
+    visits = []
+    def analyze(db, payload):
+        index = int(payload["creation_id"])
+        visits.append(index)
+        if index == 0:
+            entered.set()
+            assert release.wait(5)
+        return {"status": "rejected", "execution_ready": False}
+    monkeypatch.setattr(program, "analyze", analyze)
+    ids = []
+    try:
+        for index in range(3):
+            with Session(database) as db:
+                job, created = service.enqueue_job(db, job_type=program.JOB_TYPE, target=str(index),
+                    request={"index": index}, task=program.run_analysis,
+                    task_args=({"creation_id": str(index), "evidence_hash": f"hash-{index}"},))
+                ids.append(job.id)
+                assert created
+            if index == 0:
+                assert entered.wait(2)
+        assert snapshot(database, ids[2])["status"] == "paused"
+        with Session(database) as db:
+            paused = json.loads(service.get_job(db, ids[2]).result_json)
+            assert paused[resumption.RESUME_KEY]["lane"] == "research"
+    finally:
+        release.set()
+    wait_idle()
+    deadline = time.monotonic() + 3
+    while len(visits) < 3 and time.monotonic() < deadline:
+        time.sleep(.01)
+    wait_idle()
+    assert visits == [0, 1, 2]
+    assert all(snapshot(database, jid)["status"] == "success" for jid in ids)
+    with Session(database) as db:
+        assert db.query(JobRun).count() == 3

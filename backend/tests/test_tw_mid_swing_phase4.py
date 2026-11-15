@@ -185,6 +185,64 @@ def test_old_basis_repaired_handoff_rereads_today_without_external_reservation(h
     assert budgets[0] == 0 and budgets[1] > 0  # Returns to original external IO owner.
 
 
+def test_rollover_unfinished_repaired_job_gets_detail_before_cold_primary_tail(harness, sessions, monkeypatch):
+    """Rollover's UNFINISHED_BATCH must not hide the completed JobRun wakeup."""
+    jid = seed_handoff(harness, sessions)
+    state = harness.read()
+    cold = [str(8000 + index) for index in range(60)]
+    state['universe_stock_ids'] = [*cold, '2330']
+    state['cursor'] = state['recheck_cursor'] = state['detail_cursor'] = 0
+    state['deferred'] = {symbol: dict(reason='UNFINISHED_BATCH', research_attempts=0,
+        detail_pending=True, next_check_at=harness.now.isoformat()) for symbol in cold}
+    state['deferred']['2330'] = dict(reason='UNFINISHED_BATCH', research_attempts=0,
+        research_evaluated=False, detail_pending=True,
+        next_check_at=(harness.now + timedelta(hours=6)).isoformat(),
+        repair={'pending': True, 'job_id': jid},
+        prior_basis={'basis_trade_date': str(harness.now.date() - timedelta(days=1)),
+                     'reason': 'MID_SWING_HISTORY_REPAIR_PENDING'})
+    harness.path().write_text(json.dumps(state), encoding='utf-8')
+    monkeypatch.setattr(scheduler, 'SessionLocal', sessions)
+    monkeypatch.setattr(readiness, 'read_taiwan_historical_repair_input', lambda *a, **kw:
+        dict(quality([]), repair_scope='mid_swing'))
+    budgets = []
+    def prepare(db, **kw):
+        if kw['stock_id'] != '2330':
+            return {'status': 'active', 'pending': True, 'submitted': False}
+        budgets.append(kw['budget']['remaining_calls'])
+        return ORIGINAL_PREPARE(db, **kw)
+    harness.repair.side_effect = prepare
+    harness.discover.side_effect = lambda db, request: valid_result(request.stock_ids[0], no_setup=True)
+    result = harness.run()
+    row = harness.read()['deferred']['2330']
+    assert budgets == [0]  # Wakeup rereads canonical readiness, with no extra IO admission.
+    assert row['repair_handoff'] == dict(row['repair_handoff'], job_id=jid, status='completed')
+    assert row['detail_outcome'] == 'valid_no_setup' and row['research_attempts'] == 1
+    assert harness.publications[0]['timeframes'] == ('daily', 'weekly')
+    assert harness.publications[0]['allow_historical_repair'] is False
+    counts = result['performance']['stage_counts']
+    assert counts['history_pending'] > 0
+    assert counts['required_snapshots'] == counts['research_started'] == counts['research_completed'] == 1
+    with sessions() as db:
+        assert db.query(JobRun).count() == 1
+
+
+@pytest.mark.parametrize('guard', ['evaluated', 'attempt_limit', 'blocked', 'handoff_consumed'])
+def test_rollover_handoff_retains_research_and_blocker_guards(sessions, guard):
+    with sessions() as db:
+        jid = make_job(db, '2330', domain='repaired', action='WAIT_ORIGINAL_PRICE_MAP_PRODUCER').id
+        item = dict(reason='UNFINISHED_BATCH', detail_pending=True, research_attempts=0,
+                    research_evaluated=False, repair={'pending': True, 'job_id': jid})
+        if guard == 'evaluated':
+            item['research_evaluated'] = True
+        elif guard == 'attempt_limit':
+            item['research_attempts'] = 2
+        elif guard == 'blocked':
+            item['reason'] = 'MID_SWING_INPUT_BLOCKED'
+        else:
+            item['repair_handoff'] = {'job_id': jid, 'status': 'completed'}
+        assert repair.read_mid_swing_repaired_handoff(db, records={'2330': item}) is None
+
+
 def test_mid_scope_due_and_prepare_summary_follow_actual_job(sessions, monkeypatch):
     with sessions() as db:
         mid = make_job(db, '2330')
@@ -613,7 +671,9 @@ def test_real_dispatcher_cross_month_repair_then_snapshot_detail_with_ready_neig
         wait_idle(timeout=20)  # Observation only; real callbacks own all dispatch.
         if '2330' in dispatched:
             break
-    assert '2330' in dispatched and len(starts) == 4 and len(set(starts)) == 1
+    # The same four monthly operations now fit three bounded dispatches; the
+    # completion round reserves both existing tick slots for the same JobRun.
+    assert '2330' in dispatched and len(starts) == 3 and len(set(starts)) == 1
     assert http_months == ['20261101', '20261001']
     row = harness.read()['deferred']['2330']
     assert row['research_attempts'] == 1 and row['repair_handoff']['status'] == 'completed'

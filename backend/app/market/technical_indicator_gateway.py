@@ -17,6 +17,8 @@ from app.market.trading_calendar import TAIWAN_TZ
 from app.market.tw_bar_service import TaiwanBarService
 from app.market.tw_technical_service import TaiwanTechnicalService
 
+DAILY_INDICATOR_INPUT_BARS = 400
+
 
 def active_engine_contract() -> dict[str, Any]:
     return {
@@ -89,7 +91,7 @@ def calculate_active_latest_daily_indicator(
     db: Session,
     stock_id: str,
     to_date: date | None = None,
-    limit: int = 400,
+    limit: int = DAILY_INDICATOR_INPUT_BARS,
     parameters: TechnicalAnalysisParameters | None = None,
     requested_at: datetime | None = None,
     allow_early_regular: bool = False,

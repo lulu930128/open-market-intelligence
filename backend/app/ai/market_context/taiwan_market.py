@@ -20,7 +20,10 @@ from app.ai.market_payload_contract import (
     intraday_point_limit as _intraday_point_limit,
     market_data_params as _market_data_params,
     payload_level as _payload_level,
+    requested_intraday_interval,
 )
+from app.ai.market_date_request import parse_market_trade_date
+from app.market.tw_bar_service import taiwan_requested_bar_scope
 from app.db.models import StockMaster
 from app.market.calendar_status import build_taiwan_calendar_status
 from app.market.index_resolution import project_taiwan_index_headline
@@ -299,6 +302,11 @@ def _market_index_intraday_pack(
 
     rows: list[dict[str, Any]] = []
     local_warnings: list[str] = []
+    requested_interval = requested_intraday_interval(market_data_params, default="1m")
+    requested_trade_date = parse_market_trade_date((market_data_params or {}).get("trade_date"))
+    session_scope, expected_trade_date, _ = taiwan_requested_bar_scope(
+        requested_trade_date, requested_at=dependencies.now(),
+    )
     try:
         index_summary = dependencies.get_market_index_summary(
             db,
@@ -320,11 +328,14 @@ def _market_index_intraday_pack(
             bar_series = dependencies.read_taiwan_index_intraday_bars(
                 db=db,
                 index_id=index_id,
+                interval=requested_interval,
+                trade_date=requested_trade_date,
                 requested_at=dependencies.now(),
             )
             intraday = project_taiwan_bar_series(
                 bar_series,
-                session_scope="current_session",
+                session_scope=session_scope.value,
+                expected_trade_date=expected_trade_date,
             )
         except Exception as exc:
             message = f"{index_id} index intraday unavailable: {exc}"
@@ -335,7 +346,7 @@ def _market_index_intraday_pack(
 
         intraday_bars = _compact_single_intraday_series(
             raw_payload=intraday,
-            interval="1m",
+            interval=requested_interval,
             include_intraday=True,
             market_data_params=market_data_params,
         )

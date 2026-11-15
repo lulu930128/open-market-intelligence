@@ -75,6 +75,9 @@
 .editor { padding: 16px; background: var(--omi-color-surface-subtle); }
 .editor > label { margin: 12px 0; }
 .editGrid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.tableScroll { max-width: 100%; overflow-x: auto; margin: 16px 0; }
+.tableScroll table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.tableScroll th, .tableScroll td { text-align: left; padding: 8px; border-bottom: 1px solid var(--omi-color-border-subtle); white-space: nowrap; }
 @media (max-width: 1150px) { .nomination { grid-template-columns: repeat(3, minmax(0, 1fr)); } .workspace { grid-template-columns: 280px minmax(0, 1fr); } .prices dd { font-size: 21px; } }
 @media (max-width: 900px) { .prices { grid-template-columns: repeat(2, minmax(0, 1fr)); } .prices > div:nth-child(3) { border-left: 0; } .prices > div:nth-child(n+3) { border-top: 1px solid var(--omi-color-border-subtle); } }
 @media (max-width: 800px) { .workspace { grid-template-columns: minmax(0, 1fr); } .nomination { grid-template-columns: repeat(2, minmax(0, 1fr)); } .page { padding: 14px; } .panel { padding: 18px; } .candidateList { max-height: 330px; } }

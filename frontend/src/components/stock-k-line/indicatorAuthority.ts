@@ -11,7 +11,8 @@ export type IndicatorProjectionScope =
 export const backendIndicatorCapabilities: Record<string, string> = {
   volume: "volume_ma", ma: "ma", ema: "ema", bollinger: "bollinger",
   donchian: "donchian", rsi: "rsi", macd: "macd", kd: "kd",
-  atr: "atr", adx: "adx", mfi: "mfi", roc: "roc",
+  atr: "atr", adx: "adx", mfi: "mfi", cmf: "cmf", cci: "cci", roc: "roc",
+  williamsR: "williams_r", keltner: "keltner", supertrend: "supertrend",
   supportResistance: "support_resistance", vwap: "vwap", obv: "obv",
 };
 
@@ -133,6 +134,11 @@ export function indicatorProjectionScope(
       ["atr", { atr_period: parameters.atrPeriod }],
       ["adx", { adx_period: parameters.adxPeriod }],
       ["mfi", { mfi_period: parameters.mfiPeriod }],
+      ["cmf", { cmf_period: parameters.cmfPeriod }],
+      ["cci", { cci_period: parameters.cciPeriod }],
+      ["williamsR", { williams_r_period: parameters.williamsRPeriod }],
+      ["keltner", { keltner_period: parameters.keltnerPeriod, keltner_atr_period: parameters.keltnerAtrPeriod, keltner_multiplier: parameters.keltnerMultiplier }],
+      ["supertrend", { supertrend_atr_period: parameters.supertrendAtrPeriod, supertrend_multiplier: parameters.supertrendMultiplier }],
       ["roc", { roc_period: parameters.rocPeriod }],
       [
         "supportResistance",

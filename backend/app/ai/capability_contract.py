@@ -9,7 +9,8 @@ from typing import Any
 from app.ai import capability_resolution_registry, public_contract
 from app.ai.projection_temporal import series_point_sort_key, series_point_time
 from app.ai.market_context import taiwan_swing_research
-from app.market.tw_workspace_research import project_technical_input_quality
+from app.market.tw_workspace_research import project_technical_input_quality, project_technical_snapshot
+from app.market.technical_read_contract import TechnicalReadScope, technical_read_parameter_schema
 
 
 OUTPUT_MODES = {"evidence_only", "decision", "decision_with_evidence"}
@@ -65,6 +66,7 @@ LIMITED_STATUSES = {
 }
 NEUTRAL_STATUSES = {"not_applicable", "not_requested"}
 EXECUTABLE_FILL_OPERATIONS = {
+    "tw.refresh_index_intraday_bars",
     "tw.refresh_intraday_bars",
     "tw.refresh_daily_price",
     "tw.refresh_institutional",
@@ -90,6 +92,7 @@ EXECUTABLE_FILL_OPERATIONS = {
     "crypto.refresh_derivatives",
 }
 FILL_OPERATION_PRODUCED_CAPABILITIES: dict[str, tuple[str, ...]] = {
+    "tw.refresh_index_intraday_bars": ("intraday.bars",),
     "tw.refresh_intraday_bars": ("intraday.bars",),
     "tw.refresh_daily_price": ("daily.ohlcv",),
     "tw.refresh_institutional": ("chips.institutional",),
@@ -115,6 +118,7 @@ FILL_OPERATION_PRODUCED_CAPABILITIES: dict[str, tuple[str, ...]] = {
     "crypto.refresh_derivatives": ("crypto.derivatives",),
 }
 FILL_OPERATIONS_WRITING_CACHE = {
+    "tw.refresh_index_intraday_bars",
     "tw.refresh_intraday_bars",
     "tw.refresh_daily_price",
     "tw.refresh_institutional",
@@ -1083,6 +1087,7 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
             "requested_trade_date",
             "session_coverage",
             "series_coverage",
+            "coverage_status",
             "is_partial",
             "trade_date",
             "expected_trade_date",
@@ -1264,6 +1269,7 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
             "requested_trade_date",
             "session_coverage",
             "series_coverage",
+            "coverage_status",
             "is_partial",
             "trade_date",
             "expected_trade_date",
@@ -1410,6 +1416,7 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
         default_limit=20,
         fill_operations=(
             ("stock", "tw.refresh_intraday_bars"),
+            ("tw_index", "tw.refresh_index_intraday_bars"),
             ("us_stock", "us.refresh_intraday_bars"),
             ("jp_stock", "jp.refresh_intraday_trend"),
             ("jp_index", "jp.refresh_intraday_trend"),
@@ -1753,6 +1760,7 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
         unit_semantics="market_currency_price_shares_volume_percent_oscillators",
         title="Technical structure snapshot",
         description="Provider-neutral technical structure with explicit data usability, price basis, lineage, and market-specific profile.",
+        parameter_schema=technical_read_parameter_schema(),
     ),
     CapabilitySpec(
         capability_id="technical.indicators",
@@ -1767,6 +1775,7 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
             "data.technical_evidence.indicators",
         ),
         fields=(
+            "projection_version", "read_scope", "read_page", "shared_evidence", "detail_read", "parameter_contract",
             "kind",
             "schema_version",
             "status",
@@ -1805,6 +1814,7 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
             "lineage",
         ),
         default_fields=(
+            "projection_version", "read_scope", "read_page", "shared_evidence", "detail_read", "parameter_contract",
             "schema_version",
             "status",
             "stock_id",
@@ -1848,6 +1858,7 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
         unit_semantics="market_currency_price_shares_volume_percent_oscillators",
         title="Technical indicator snapshot",
         description="Versioned provider-neutral indicators with methods, warm-up, price basis, lineage, and data-usability disclosure.",
+        parameter_schema=technical_read_parameter_schema(),
     ),
     CapabilitySpec(
         capability_id="technical.swings",
@@ -6031,6 +6042,12 @@ def _normalized_parameters(
             schema=spec.parameter_schema,
             path=f"selection.parameters.{normalized_id}",
         )
+        if normalized_id in {"technical.indicators", "technical.structure"}:
+            # Typed cross-field constraints belong to the original Market owner.
+            validated = TechnicalReadScope.model_validate(normalized_parameters)
+            if normalized_id == "technical.structure" and validated.view != "snapshot":
+                raise ValueError("technical.structure supports snapshot; use technical.indicators for series/detail.")
+            normalized_parameters = validated.model_dump(mode="json", exclude_unset=True, exclude_none=True)
         if normalized_id in {
             "events.calendar",
             "events.history",
@@ -6373,6 +6390,13 @@ def normalize_selection(
         ignored_capabilities=unsupported_ids,
         clamp=False,
     )
+    # Validate explicit technical intent before unsupported capabilities are
+    # filtered. Otherwise a non-TW caller can silently lose its basis/seed scope.
+    raw_parameters = raw.get("parameters")
+    if scope_type != "stock" and isinstance(raw_parameters, dict) and any(
+        key in raw_parameters for key in ("technical.indicators", "technical.structure")
+    ):
+        raise ValueError("Technical read scopes are currently supported only for TW stock targets; other targets retain their existing contract.")
     parameters = _normalized_parameters(
         raw.get("parameters"),
         selected=selected,
@@ -6961,12 +6985,16 @@ def _project_technical_evidence(value: dict[str, Any], *, fields: tuple[str, ...
     research. Numerical snapshots and the full canonical series remain intact.
     No generic recursive list/string truncation applies to this capability.
     """
+    bounded = isinstance(value.get("read_scope"), dict)
+    if bounded:
+        value = project_technical_snapshot(value)
     mandatory = (
         "schema_version", "algorithm_version", "status", "as_of", "price_basis",
-        "decision_usable", "quality", "input_quality", "lineage", "warnings",
-        "missing", "limitations", "source_refs", "corporate_action",
+        "decision_usable", "coverage_status", "quality", "input_quality", "lineage", "warnings",
+        "missing", "limitations", "source_refs", "corporate_action", "method_quality",
         "corporate_action_coverage_by_timeframe", "freshness", "period_completeness",
         "bar_series_fingerprint", "bar_series_revision", "technical_revision",
+        "projection_version", "read_scope", "read_page", "detail_read", "read_error", "parameter_contract", "shared_evidence", "shared_evidence_version",
     )
     output = {key: value[key] for key in dict.fromkeys((*fields, *mandatory)) if key in value}
     qualities: dict[int, dict[str, Any]] = {}
@@ -7018,6 +7046,12 @@ def _project_technical_evidence(value: dict[str, Any], *, fields: tuple[str, ...
             "details_endpoint_template": "/api/market/technical/{instrument_id}/series",
             "details_field": "input_quality",
             "details_note": "Read the matching instrument, interval and history range; compare series revision before treating later detail as the same evidence. No automatic detail request is performed.",
+        }
+    if bounded:
+        output["quality_projection"] = {
+            **(output.get("quality_projection") or {}), "version": "tw.technical.quality_summary.v2",
+            "semantics_preserved": True, "detail_read": value.get("detail_read"),
+            "audit_lists": "Count and revision inline; original records available through technical.indicators view=detail.",
         }
     return output
 
@@ -7073,6 +7107,12 @@ def project_selected_data(
             continue
         raw_value = _canonical_capability_value(capability_id, raw_value)
         fields = tuple(field_map.get(capability_id) or spec.default_fields)
+        if capability_id == "intraday.bars" and isinstance(raw_value, dict):
+            # Coverage qualifies the canonical series, independently of the
+            # caller's selected values or returned point count.
+            fields = tuple(dict.fromkeys((*fields, "coverage_status", "series_coverage", "is_partial",
+                "interval", "requested_interval", "source_interval", "effective_interval", "interval_status",
+                "requested_trade_date", "expected_trade_date", "session_scope")))
         if capability_id == "market.breadth" and isinstance(raw_value, dict) and raw_value.get("pending_markets"):
             fields = tuple(dict.fromkeys((*fields, "status", "coverage_status", "release_status",
                 "pending_markets", "facts_usable", "decision_usable", "limitations")))
@@ -7230,6 +7270,27 @@ def _historical_intraday_fill_state(
     current_state: dict[str, Any] | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any] | None:
+    if scope_type == "tw_index" and capability_id == "intraday.bars" and isinstance(value, dict):
+        from app.market.trading_calendar import taiwan_presentation_session
+        session_date = taiwan_presentation_session(now or datetime.now(timezone.utc))["trade_date"].isoformat()
+        coverage = value.get("series_coverage")
+        coverage = coverage if isinstance(coverage, dict) else {}
+        target_date = str(value.get("requested_trade_date") or value.get("expected_trade_date")
+            or coverage.get("trade_date") or session_date)
+        # The owner evaluated the full window before caller field/point limits.
+        # Returned point count cannot attest completeness or create a new gap.
+        complete = value.get("is_partial") is False and (
+            coverage.get("status") in {"complete_prefix", "complete_session"}
+            or coverage.get("requested_coverage_satisfied") is True)
+        return {
+            "satisfied": complete, "refresh_required": not complete,
+            "refresh_possible_now": not complete and target_date == session_date,
+            "reason_code": "current_session_intraday" if target_date == session_date else "TW_INDEX_INTRADAY_HISTORY_REFRESH_UNAVAILABLE",
+            "market_data_params": {"trade_date": target_date,
+                "intraday_interval": value.get("requested_interval") or "1m",
+                "session_scope": "regular"},
+            "coverage_status": value.get("coverage_status", "missing"),
+        }
     if scope_type in {"stock", "tw_stock"} and capability_id == "intraday.bars" and isinstance(value, dict):
         from app.market.tw_intraday_platform import completed_taiwan_intraday_repair_eligibility
         target_date = value.get("requested_trade_date") or value.get("expected_trade_date")
@@ -7907,6 +7968,7 @@ def build_fill_plan(
                     run.get("evidence_status") or "pending"
                 ),
                 "deduplicated": bool(job.get("deduplicated")),
+                **({"resume": job["resume"]} if isinstance(job.get("resume"), dict) else {}),
                 "status_url": str(
                     job.get("status_url")
                     or f"/api/ai/refresh-status/{job_id}"
@@ -8147,7 +8209,7 @@ def build_fill_plan(
             )
             continue
         action_params = fill_state.get("market_data_params") if fill_state else None
-        if scope_type in {"stock", "tw_stock"} and capability_id == "intraday.bars":
+        if scope_type in {"stock", "tw_stock", "tw_index"} and capability_id == "intraday.bars":
             action_params = _taiwan_fill_window(action_params)
         action_id = fill_action_id(
             capability_id=capability_id,
@@ -8243,7 +8305,7 @@ def build_fill_plan(
                 "output": selection.get("output"),
                 "realtime_policy": "prefer_live",
                 **({"analysis_horizon": "intraday"}
-                   if scope_type in {"stock", "tw_stock"} and action["capability"] == "intraday.bars" else {}),
+                   if scope_type in {"stock", "tw_stock", "tw_index"} and action["capability"] == "intraday.bars" else {}),
                 "allow_external_fetch": True,
                 **({"market_data_params": action["market_data_params"]} if action.get("market_data_params") else {}),
                 **({"tool_budget": {"max_calls": 1, "max_external_fetches": 1, "max_total_seconds": 30}}
@@ -8739,7 +8801,7 @@ def fill_action_id(
     selection_version: str = public_contract.CAPABILITY_SELECTION_VERSION,
     market_data_params: dict[str, Any] | None = None,
 ) -> str:
-    if capability_id == "intraday.bars" and target.get("type") in {"stock", "tw_stock"}:
+    if capability_id == "intraday.bars" and target.get("type") in {"stock", "tw_stock", "tw_index"}:
         # Both generation and validation bind the same effective window. A
         # previous-session plan cannot silently become a new day's command.
         market_data_params = _taiwan_fill_window(market_data_params)
@@ -8785,7 +8847,7 @@ def selected_fill_capabilities(
     market_data_params: dict[str, Any] | None = None,
 ) -> tuple[str, ...]:
     # Bind completed-session continuations to their exact market-owned window.
-    if scope_type not in {"us_stock", "stock", "tw_stock"}:
+    if scope_type not in {"us_stock", "stock", "tw_stock", "tw_index"}:
         market_data_params = None
     selected_action_ids = {
         str(value).strip()
