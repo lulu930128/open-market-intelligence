@@ -10,6 +10,25 @@ from execution.validation import identifier, integer, require
 from execution.contracts import ExecutionRejected
 
 
+SUBMIT_NOT_SENT_REASONS = frozenset({
+    "PRE_EFFECT_CHECK_FAILED", "CASH_EXIT_CAPACITY_CHANGED_NOT_SENT",
+    "SESSION_NOT_STARTED", "SESSION_DISCONNECTED", "SESSION_DATE_EXPIRED",
+    "COMMAND_SESSION_MISMATCH", "PRICE_PRECISION_LOSS",
+})
+CANCEL_NOT_SENT_REASONS = frozenset({
+    "CANCEL_PRECHECK_FAILED", "SESSION_NOT_STARTED", "SESSION_DISCONNECTED", "SESSION_DATE_EXPIRED",
+    "CANCEL_SESSION_MISMATCH", "ORDER_NOT_IN_SDK_SESSION", "CANCEL_TARGET_MISMATCH", "CANCEL_TARGET_TERMINAL",
+})
+
+
+class CancelNotSent(ExecutionRejected):
+    """SDK owner proof: validation failed before cancel_order was invoked."""
+
+    def __init__(self, code):
+        require(code in CANCEL_NOT_SENT_REASONS, "INVALID_CANCEL_NOT_SENT_REASON")
+        super().__init__(code)
+
+
 class SessionTransportError(ConnectionError):
     """Sanitized pre-login transport evidence; cleanup must precede retry."""
 
@@ -89,10 +108,7 @@ class Command:
         require(self.condition in {"CASH", "MARGIN", "CASH_SELLING", "SHORT_SELLING"},
                 "UNSUPPORTED_CONDITION")
         require(self.condition == "CASH" or self.lot == "Common", "UNSUPPORTED_CREDIT_LOT")
-        require(self.condition != "MARGIN" or self.action == "Buy" or self.strategy_id is not None, "UNQUALIFIED_MARGIN_SIDE")
         require(self.condition != "CASH_SELLING" or self.action == "Sell", "UNQUALIFIED_SHORT_SIDE")
-        require(self.condition != "SHORT_SELLING" or self.action == "Sell" or self.strategy_id is not None,
-                "UNQUALIFIED_SHORT_SIDE")
         require(type(self.price) is str and decimal(self.price) > 0, "INVALID_LIMIT_PRICE")
 
 

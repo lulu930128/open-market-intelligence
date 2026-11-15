@@ -32,9 +32,18 @@ def main():
          patch.object(EnvSettingsSource, "_load_env_vars", return_value={"database_url": "sqlite:///:memory:"}):
         from app.market import exchange_calendar_cache
         import pytest
+        read_calendar = exchange_calendar_cache.read_exchange_calendar_cache
+        default_calendar_path = exchange_calendar_cache.settings.market_calendar_cache_path
+
+        def isolated_calendar(*, path=None):
+            # Explicit fixture files must exercise the real cache owner. The
+            # audit hook above still denies all production data/config access.
+            if path is not None or exchange_calendar_cache.settings.market_calendar_cache_path != default_calendar_path:
+                return read_calendar(path=path)
+            return {"markets": {}}
         # Historical fixtures use the checked-in calendar fallback, never the
         # workstation's current cached calendar snapshot.
-        with patch.object(exchange_calendar_cache, "read_exchange_calendar_cache", return_value={"markets": {}}):
+        with patch.object(exchange_calendar_cache, "read_exchange_calendar_cache", side_effect=isolated_calendar):
             return pytest.main(["-q", "-p", "no:cacheprovider", *sys.argv[1:]])
 
 

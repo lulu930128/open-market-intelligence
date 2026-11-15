@@ -15,6 +15,7 @@ from execution.contracts import EventKind, ExecutionRejected
 from execution.order_reducer import OrderFact, OrderProgress, OrderStatus, TERMINAL, reduce_order
 from execution.validation import identifier, instant, require
 from .contracts import BrokerKey, Command, Observation, QueryBatch, ReportDiagnostic, SessionRecoveryRequired, SessionTransportError, SourceRead, command_from, command_payload, decimal, digest, encoded, observation_from
+from .contracts import CancelNotSent, CANCEL_NOT_SENT_REASONS, SUBMIT_NOT_SENT_REASONS
 from .connection_windows import ConnectionWindows
 from .kgi import KgiSessionOwner, UsSessionView, callback_observation, price_observation
 from .us_contracts import UsBrokerKey, UsCommand, UsObservation
@@ -431,7 +432,12 @@ class ExecutionRuntime:
         """One human action over the existing review, selection and claim owner."""
         target = self._manual_us_context() if order.get("market", "TW") == "US" else self
         request_id = digest(["desk", selection])
-        rules = StrategyRules(**order["protection"]) if order.get("protection") else None
+        credit_close = target.market == "TW" and (order["condition"], order["action"]) in {
+            ("MARGIN", "Sell"), ("SHORT_SELLING", "Buy")}
+        # Closing credit exposure must not create a reversed new-entry strategy.
+        require(not credit_close or not order.get("protection") or order["protection"].get("enabled") is False,
+                "CREDIT_CLOSE_PROTECTION_UNSUPPORTED")
+        rules = StrategyRules(**order["protection"]) if order.get("protection") and not credit_close else None
         if rules:
             rules.validate()
         lineage = {"strategy_id": request_id, "revision": 1} if rules else {}
@@ -799,6 +805,11 @@ class ExecutionRuntime:
                 "broker_attempts_max": 0 if row["submit_stage"] == "NOT_SENT" else 1,
                 "submit_stage": row["submit_stage"], "cancel_stage": row["cancel_stage"],
                 "reconcile_required": bool(row["reconcile_required"]), "fills": fills}
+        for operation in ("submit", "cancel"):
+            if row[f"{operation}_stage"] == "NOT_SENT":
+                proof = con.execute("SELECT payload FROM journal WHERE execution_id=? AND kind=? ORDER BY seq DESC LIMIT 1",
+                    (execution_id, f"{operation.upper()}_NOT_SENT")).fetchone()
+                result[f"{operation}_error"] = json.loads(proof[0])["reason"] if proof else None
         if self.market == "US":
             aggregate = con.execute("SELECT payload FROM journal WHERE kind='US_ORDER_TOTAL_OBSERVED' AND execution_id=? ORDER BY seq DESC LIMIT 1", (execution_id,)).fetchone()
             result.update(market="US", environment=self.environment, settlement_mode=command.settlement_mode,
@@ -915,8 +926,12 @@ class ExecutionRuntime:
         with self._transaction() as con:
             con.execute("UPDATE orders SET submit_stage='RETURNED' WHERE execution_id=?", (execution_id,))
             self._append(con, "SUBMIT_RETURNED", execution_id, {"broker_id": broker_id or None})
+        if not broker_id and not returned.rejected:
+            self._uncertain(execution_id, "SUBMIT_RESULT_UNKNOWN")
         self._fault("after_binding")
         self.query()  # one readback; Pending/timeout never causes another submit
+        if self.status(execution_id)["state"] == "PENDING":
+            self._uncertain(execution_id, "SUBMIT_RESULT_UNKNOWN")
         return self.status(execution_id)
 
     @staticmethod
@@ -1537,6 +1552,11 @@ class ExecutionRuntime:
                 self._strategy_wake.clear()
                 query, self._strategy_query_needed = self._strategy_query_needed, False
             try:
+                if query:
+                    # Inspect the exact Trade objects retained by the existing
+                    # session owner, even for manual orders without protection.
+                    # No SDK query, second worker or economic-field matching.
+                    self._resolve_pending_returns()
                 with self._journal.connection(readonly=True) as con:
                     active = bool(self._strategies(con))
                 if self.us_runtime is not None:
@@ -1743,6 +1763,7 @@ class ExecutionRuntime:
             with self._transaction() as con:
                 con.execute("UPDATE orders SET reconcile_required=1 WHERE submit_stage!='NOT_SENT'")
                 self._append(con, "CALLBACK_UNRESOLVED", None, {"error_type": self.callback_error})
+            self._wake_strategies(query=True)
 
     def _ingest(self, observation):
         require(observation.key == self._key(self.account_id, observation.key.trade_date,
@@ -1843,9 +1864,22 @@ class ExecutionRuntime:
                          {"event_id": observation.event_id, "state": state.state.value})
 
     @serialized
+    def _resolve_pending_returns(self):
+        for execution_id, returned in self.session.pending_returns().items():
+            if self.market == "US":
+                self._record_us_origin(execution_id, returned.original_id)
+            if returned.order_id:
+                with self._journal.connection(readonly=True) as con:
+                    command = self._command(con, execution_id)
+                self._bind(execution_id, self._key(self.account_id, command.trade_date, returned.order_id))
+            if returned.rejected:
+                self._rejected_return(execution_id)
+
+    @serialized
     def query(self):
         if self.market == "US":
             self._drain_us_events()
+        self._resolve_pending_returns()
         try:
             batch = self.session.query()
         except Exception as exc:
@@ -1862,15 +1896,7 @@ class ExecutionRuntime:
                 # Retain quarantine evidence in the existing immutable journal;
                 # it never enters observations, external orders or the reducer.
                 self._append(con, "REPORT_ROW_QUARANTINED", None, asdict(diagnostic))
-        for execution_id, returned in self.session.pending_returns().items():
-            if self.market == "US":
-                self._record_us_origin(execution_id, returned.original_id)
-            if returned.order_id:
-                with self._journal.connection(readonly=True) as con:
-                    command = self._command(con, execution_id)
-                self._bind(execution_id, self._key(self.account_id, command.trade_date, returned.order_id))
-            if returned.rejected:
-                self._rejected_return(execution_id)
+        self._resolve_pending_returns()
         # Process chronology for status; fill identities dedupe across all sources.
         for observation in sorted(batch.observations, key=lambda o: (o.key.trade_date, o.source_time, o.kind == "DEAL")):
             self._ingest(observation)
@@ -2029,19 +2055,20 @@ class ExecutionRuntime:
             command = self._command(con, execution_id)
             original_id = self._us_origin(con, execution_id) if self.market == "US" else None
             require(self.market != "US" or original_id is not None, "US_ORIGIN_ID_UNAVAILABLE")
-            dispatch = row["cancel_stage"] is None and state.state not in TERMINAL
-            if dispatch:
-                state = self._reduce(state, EventKind.CANCEL_REQUESTED)
-                self._save(con, execution_id, state)
-                con.execute("UPDATE orders SET cancel_stage='CLAIMED',reconcile_required=1 WHERE execution_id=?", (execution_id,))
-                self._append(con, "CANCEL_CLAIMED", execution_id, asdict(key))
+            dispatch = row["cancel_stage"] in {None, "NOT_SENT"} and state.state not in TERMINAL
         if dispatch:
-            self._fault("after_cancel_claim")
             try:
                 if self.market == "US":
+                    if not self._claim_cancel(execution_id, key):
+                        return self.status(execution_id)
                     self.session.cancel(key, command, original_id=original_id)
                 else:
-                    self.session.cancel(key, command)  # no confirmation, no account-wide query, exact ID only
+                    self.session.cancel(key, command, before_send=lambda: self._claim_cancel(execution_id, key))
+            except CancelNotSent as exc:
+                with self._transaction() as con:
+                    require(self._row(con, execution_id)["cancel_stage"] in {None, "NOT_SENT"}, "CANCEL_NOT_SENT_PROOF_CONFLICT")
+                    con.execute("UPDATE orders SET cancel_stage='NOT_SENT',reconcile_required=1 WHERE execution_id=?", (execution_id,))
+                    self._append(con, "CANCEL_NOT_SENT", execution_id, {**asdict(key), "reason": exc.code, "sdk_attempted": False})
             except Exception:
                 self._uncertain(execution_id, "CANCEL_UNKNOWN")
             else:
@@ -2050,6 +2077,19 @@ class ExecutionRuntime:
                     con.execute("UPDATE orders SET cancel_stage='ACK_ONLY' WHERE execution_id=?", (execution_id,))
                     self._append(con, "CANCEL_ACK_ONLY", execution_id, asdict(key))
         return self.status(execution_id)
+
+    def _claim_cancel(self, execution_id, key):
+        with self._transaction() as con:
+            row = self._row(con, execution_id)
+            state = state_from(json.loads(row["state"]))
+            if state.state in TERMINAL:
+                return False  # a callback completed the order during precheck
+            require(row["cancel_stage"] in {None, "NOT_SENT"}, "CANCEL_ALREADY_CLAIMED")
+            self._save(con, execution_id, self._reduce(state, EventKind.CANCEL_REQUESTED))
+            con.execute("UPDATE orders SET cancel_stage='CLAIMED',reconcile_required=1 WHERE execution_id=?", (execution_id,))
+            self._append(con, "CANCEL_CLAIMED", execution_id, asdict(key))
+        self._fault("after_cancel_claim")
+        return True
 
     def external_orders(self):
         with self._journal.connection(readonly=True) as con:
@@ -2106,12 +2146,19 @@ class ExecutionRuntime:
                     elif record["kind"] == "SUBMIT_NOT_SENT":
                         require(submit_stage == "CLAIMED" and broker_id is None and cancel_stage is None
                                 and payload.get("sdk_attempted") is False
-                                and payload.get("reason") in {"PRE_EFFECT_CHECK_FAILED", "CASH_EXIT_CAPACITY_CHANGED_NOT_SENT"}
+                                and payload.get("reason") in SUBMIT_NOT_SENT_REASONS
                                 and state.state is OrderStatus.REJECTED and state.cumulative_filled == 0,
                                 "NOT_SENT_PROOF_CONFLICT")
                         submit_stage = "NOT_SENT"
                     elif record["kind"] == "CANCEL_CLAIMED":
+                        require(cancel_stage in {None, "NOT_SENT"}, "JOURNAL_CANCEL_CLAIM_MISMATCH")
                         cancel_stage = "CLAIMED"
+                    elif record["kind"] == "CANCEL_NOT_SENT":
+                        require(cancel_stage in {None, "NOT_SENT"} and payload.get("sdk_attempted") is False
+                                and payload.get("reason") in CANCEL_NOT_SENT_REASONS
+                                and (payload.get("account_id"), payload.get("trade_date"), payload.get("order_id")) ==
+                                    (command.account_id, command.trade_date, broker_id), "CANCEL_NOT_SENT_PROOF_CONFLICT")
+                        cancel_stage = "NOT_SENT"
                     elif record["kind"] == "CANCEL_ACK_ONLY":
                         cancel_stage = "ACK_ONLY"
                 require(state_payload(state) == row["state"], "JOURNAL_PROJECTION_MISMATCH")

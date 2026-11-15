@@ -68,7 +68,7 @@ class RuntimeTests(unittest.TestCase):
     def test_pending_id_appears_later_without_resend(self):
         self.sdk.submit_mode = "pending"
         cmd, result = self.submit()
-        self.assertEqual(result["state"], "PENDING")
+        self.assertEqual(result["state"], "UNKNOWN")
         self.assertIsNone(result["broker_order_id"])
         self.runtime._submit_engine(cmd)
         self.sdk.pending_trade.order.order_id = "O0001"
@@ -264,7 +264,8 @@ class RuntimeTests(unittest.TestCase):
         self.assertTrue(self.runtime.status(cmd.execution_id)["reconcile_required"])
         self.runtime.cancel(cmd.execution_id, self.key(result))
         self.assertEqual(self.broker.cancels, [])
-        self.assertEqual(self.runtime.status(cmd.execution_id)["state"], "UNKNOWN")
+        self.assertEqual(self.runtime.status(cmd.execution_id)["state"], "ACCEPTED")
+        self.assertEqual(self.runtime.status(cmd.execution_id)["cancel_stage"], "NOT_SENT")
 
     def test_projection_corruption_stops_before_session_creation(self):
         cmd, _ = self.submit()

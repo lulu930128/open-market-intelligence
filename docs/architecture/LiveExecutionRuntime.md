@@ -155,6 +155,8 @@ Claim 後 crash 有 0 或 1 次外部 effect 的不確定窗口，沒有 exactly
 
 撤單不重新確認；用已綁定的 account/date/order ID，送前僅檢查 SDK exact cache entry，無 cancel-all 或 account-wide round trip。Cancel ACK 保持 pending；D report 的剩餘量為零可套用取消，後到成交仍留在原單。Reconciliation 另比 dated Account report、SDK totals 和 journal fill identities；缺 callback／缺 cache／不一致保留 `reconcile_required`。
 
+TW exact cancel 的 SDK precheck 與 Runtime durable claim 位於同一 SDK lock：前查失敗由原 Journal 記 `CANCEL_NOT_SENT`／`cancel_stage=NOT_SENT`、sanitized reason 與 `sdk_attempted=false`，不改原委託的 reducer 狀態；允許下一次明確人工操作重新查核。claim 後 exception、SDK 無回傳或結果不明仍是 UNKNOWN，不自動重送。UI 只接受同次 exact command response 的 NOT_SENT 證據解除該次操作鎖，不用較晚 GET 猜測 timeout 是否未送。舊 CLAIMED／UNKNOWN 不追溯改成 NOT_SENT。
+
 `reconcile_required=false` 是該次可取得證據相符，非歷史完整性宣告；`fill_history_complete=false` 保持明示。原生新 session 是否回補所有 ExecReport、CNT 唯一性、成交 qty unit、跨日／重連 callback、native timeout 與 session closure，都仍需獨立驗收。
 
 Account／ExecReport 的逐列 normalization 失敗由 `QueryBatch.diagnostics` 分離；query 回 `PARTIAL`、`invalid_report_count` 與診斷，仍 ingestion 同批有效 order／deal。診斷含 source、零起算 row index、reason、可解析日期／account match 狀態及 allowlist 原值字串（保留空白／null／錯誤碼），由原 Runtime transaction owner 寫入 immutable journal 的 `REPORT_ROW_QUARANTINED`，不進 observations／fills／external orders。帳戶／個資欄位及自由文字 ErrMsg 不複製；沒有新 store 或 schema migration。
@@ -213,6 +215,8 @@ Crash 後，已持久化的 target 可根據新的 broker evidence 產生尚未 
 現股上限仍由原 KgiSessionOwner 讀 `Account.InventorySum(B)` 與 account order report，Runtime 使用既有 Journal reservations 做 account／symbol 層級扣抵，跨 Space 不分池。`max(NETQTY0,NETQTY9,0)` 沿用 OMI holdings 正規化，margin／short 不混入；這不是已證實的 sellable quantity。現有 SDK 沒有清楚的 SALEQTY deduction／as-of／完整性契約，因此保留 `UNVERIFIED` 與 `report_complete=false`，只派送不超過已知保守上限的部分。庫存 query／SDK send 串行，child effect 前再次查核；相同 broker key 的 pending sell 與 reservation 取較大佔用量而非重複加總。無完整數量單位或同 Symbol 疑義資料保留未知；無關 invalid row 逐列 quarantine，不令全帳戶不可用。沒有新 Ledger／position table 或 external_orders 推定持股。
 
 `SUBMIT_NOT_SENT` 是原 Journal 新增的 pre-effect 證據，只有 SDK owner 在呼叫 create_order 前回報才能記錄；local REJECTED／NOT_SENT、0 SDK attempts，釋放該 reservation，但 immutable intent 不能重送。新 revision／operator request 才可建立下一 child；SDK exception 後 UNKNOWN 仍永久保留原 claim／reservation。verify 檢查 claim 順序、跨日日期、未送出證據與後續 claim 的數量守恆。Schema v1 不變；舊 reader 不可覆寫新事件。
+
+送單回傳尚無可證明的受理／拒絕時保留 UNKNOWN；PENDING 與本地 STAGED 都不代表券商等待成交。呼叫前已知斷線／日期／參數失敗沿 SUBMIT_NOT_SENT 記錄，UI 顯示「未送出」，不稱券商拒單。原 session 保留的 exact Trade 若稍後更新 NewOrder.Failed，由既有 Runtime worker 處理；不依相同價量綁定匿名錯誤列，不讓無關報表讀取失敗遮住該 Trade 的明確拒絕。GET readback 仍不做這些 Journal 寫入。上述為 Source 契約，2026-11-13 incident 尚未部署，見 [incident 驗收](../exec-plans/active/kgi-order-incidents-20261113/Progress.md)。
 
 觸發與成交分開顯示，LOCAL_LIMIT_ROD 不保證成交；`protected_quantity` 的 basis 為 strategy fill lineage，`protection_guaranteed=false`。真 broker fill finality、手機同時操作競態、跨日實盤成交／callback 與完整可賣語意仍未驗收，來源／測試／實機唯讀與 Live Order 分開。
 

@@ -15,8 +15,10 @@ class MappingTests(unittest.TestCase):
     def test_four_v27_mapping_families_and_repeated_post_cancel_reads(self):
         cases = (("CASH", "Buy", "Odd", 1, 10),
                  ("MARGIN", "Buy", "Common", 1000, 2000),
+                 ("MARGIN", "Sell", "Common", 1000, 2000),
                  ("CASH_SELLING", "Sell", "Common", 1000, 1000),
-                 ("SHORT_SELLING", "Sell", "Common", 1000, 1000))
+                 ("SHORT_SELLING", "Sell", "Common", 1000, 1000),
+                 ("SHORT_SELLING", "Buy", "Common", 1000, 2000))
         for condition, action, lot, unit, quantity in cases:
             with self.subTest(condition=condition), TemporaryDirectory(dir=Path(__file__).resolve().parent) as directory:
                 sdk = FakeSession()
@@ -37,8 +39,9 @@ class MappingTests(unittest.TestCase):
     def test_invalid_numeric_and_unsupported_mapping_before_claim(self):
         for changes in ({"quantity": True}, {"quantity": 1.5}, {"quantity": 0}, {"price": "NaN"},
                         {"price": "Infinity"}, {"price": "0"}, {"condition": "OTHER"},
-                        {"condition": "MARGIN", "lot": "Common", "action": "Sell"},
-                        {"condition": "SHORT_SELLING", "lot": "Common"},
+                        {"condition": "MARGIN", "lot": "Odd", "action": "Sell"},
+                        {"condition": "SHORT_SELLING", "lot": "Odd"},
+                        {"condition": "CASH_SELLING", "lot": "Common", "action": "Buy", "strategy_id": "cannot-bypass"},
                         {"lot": "Common", "quantity": 1001, "shares_per_unit": 1000}):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 replace(command(), **changes).validate()

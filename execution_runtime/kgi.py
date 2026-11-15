@@ -11,6 +11,7 @@ from threading import Event, RLock
 from execution.contracts import ExecutionRejected
 from execution.validation import identifier, require
 from .contracts import BrokerKey, Command, Observation, QueryBatch, ReportDiagnostic, SourceRead, day, decimal, parse_stamp
+from .contracts import CancelNotSent, CANCEL_NOT_SENT_REASONS, SUBMIT_NOT_SENT_REASONS
 from .us_contracts import UsAccountBinding, UsCommand, us_symbol
 from . import kgi_us
 
@@ -651,26 +652,27 @@ class KgiSessionOwner:
     def submit(self, command: Command, *, before_send=None):
         command.validate()
         with self._lock:
-            b = self._active()
-            require((command.account_id, command.trade_date) == (self.account_id, self.trade_date),
-                    "COMMAND_SESSION_MISMATCH")
-            if before_send is not None:
-                try:
-                    allowed = before_send()  # Runtime-owned check under this same SDK lock
-                except Exception:
-                    return Submission("", False, "PRE_EFFECT_CHECK_FAILED")
-                if not allowed:
+            try:
+                b = self._active()
+                require((command.account_id, command.trade_date) == (self.account_id, self.trade_date),
+                        "COMMAND_SESSION_MISMATCH")
+                if before_send is not None and not before_send():
                     return Submission("", False, "CASH_EXIT_CAPACITY_CHANGED_NOT_SENT")
-            price = decimal(command.price)
-            native_price = int(price) if price == price.to_integral_value() else float(price)
-            require(decimal(native_price) == price, "PRICE_PRECISION_LOSS")
-            trade = b.api.Order.create_order(
-                action=getattr(b.sdk.Action, command.action), symbol=command.symbol,
-                qty=command.quantity // command.shares_per_unit, price=native_price,
-                time_in_force=b.sdk.TimeInForce.ROD, order_cond=getattr(b.sdk.OrderCond, command.condition),
-                odd_lot=getattr(b.sdk.OddLot, command.lot), name="omi_execution")
+                price = decimal(command.price)
+                native_price = int(price) if price == price.to_integral_value() else float(price)
+                require(decimal(native_price) == price, "PRICE_PRECISION_LOSS")
+                args = dict(action=getattr(b.sdk.Action, command.action), symbol=command.symbol,
+                    qty=command.quantity // command.shares_per_unit, price=native_price,
+                    time_in_force=b.sdk.TimeInForce.ROD, order_cond=getattr(b.sdk.OrderCond, command.condition),
+                    odd_lot=getattr(b.sdk.OddLot, command.lot), name="omi_execution")
+            except Exception as exc:
+                code = exc.code if isinstance(exc, ExecutionRejected) else None
+                return Submission("", False, code if code in SUBMIT_NOT_SENT_REASONS else "PRE_EFFECT_CHECK_FAILED")
+            # No catch across the effect boundary: SDK errors/None are UNKNOWN.
+            trade = b.api.Order.create_order(**args)
+            result = submission(trade)
             self._pending[command.execution_id] = trade
-            return submission(trade)
+            return result
 
     def pending_returns(self):
         with self._lock:
@@ -756,21 +758,31 @@ class KgiSessionOwner:
             return QueryBatch(tuple(observations), frozenset(cached), invalid_count, tuple(snapshots),
                               diagnostics=tuple(diagnostics), sources=sources)
 
-    def cancel(self, key: BrokerKey, command: Command):
+    def cancel(self, key: BrokerKey, command: Command, *, before_send=None):
         key.validate()
         with self._lock:
-            b = self._active()
-            require(key.account_id == self.account_id and key.trade_date == self.trade_date,
-                    "CANCEL_SESSION_MISMATCH")
-            trades = b.api.Order.get_trades(full=True)
-            require(type(trades) is dict and key.order_id in trades, "ORDER_NOT_IN_SDK_SESSION")
-            order = get(trades[key.order_id], "order")
-            action, condition, lot = labels(get(order, "action"), get(order, "order_cond"), get(order, "odd_lot"))
-            require(str(get(order, "order_id")) == key.order_id and str(get(order, "symbol")) == command.symbol
-                    and (action, condition, lot) == (command.action, command.condition, command.lot)
-                    and whole(get(order, "quantity")) * command.shares_per_unit == command.quantity
-                    and decimal(get(order, "price")) == decimal(command.price), "CANCEL_TARGET_MISMATCH")
-            return b.api.Order.cancel_order(key.order_id)
+            try:
+                b = self._active()
+                require(key.account_id == self.account_id and key.trade_date == self.trade_date,
+                        "CANCEL_SESSION_MISMATCH")
+                trades = b.api.Order.get_trades(full=True)
+                require(type(trades) is dict and key.order_id in trades, "ORDER_NOT_IN_SDK_SESSION")
+                order = get(trades[key.order_id], "order")
+                action, condition, lot = labels(get(order, "action"), get(order, "order_cond"), get(order, "odd_lot"))
+                require(str(get(order, "order_id")) == key.order_id and str(get(order, "symbol")) == command.symbol
+                        and (action, condition, lot) == (command.action, command.condition, command.lot)
+                        and whole(get(order, "quantity")) * command.shares_per_unit == command.quantity
+                        and decimal(get(order, "price")) == decimal(command.price), "CANCEL_TARGET_MISMATCH")
+            except Exception as exc:
+                code = exc.code if isinstance(exc, ExecutionRejected) else None
+                raise CancelNotSent(code if code in CANCEL_NOT_SENT_REASONS else "CANCEL_PRECHECK_FAILED") from None
+            # Keep the validated SDK target and durable claim under the same SDK
+            # lock. A claim/call failure after this point must never permit replay.
+            if before_send is not None and not before_send():
+                raise CancelNotSent("CANCEL_TARGET_TERMINAL")
+            result = b.api.Order.cancel_order(key.order_id)
+            require(result is not None, "CANCEL_RESPONSE_UNKNOWN")
+            return result
 
 
 class UsSessionView:
