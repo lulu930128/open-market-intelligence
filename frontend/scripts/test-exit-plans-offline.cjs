@@ -1,4 +1,5 @@
 /* Isolated React/Playwright interaction test. No listener or real Backend. */
+/* eslint-disable @typescript-eslint/no-require-imports */
 const fs = require("node:fs");
 const path = require("node:path");
 const assert = require("node:assert/strict");
