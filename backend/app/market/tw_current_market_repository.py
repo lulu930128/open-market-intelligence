@@ -6,11 +6,12 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from hashlib import sha256
+from itertools import groupby
 import json
 import logging
 
 from pydantic import ValidationError
-from sqlalchemy import and_, func, inspect, or_
+from sqlalchemy import and_, func, inspect, or_, tuple_
 from sqlalchemy.orm import Session, load_only, defer
 
 from app.db.models import (
@@ -21,6 +22,7 @@ from app.db.models import (
 )
 from app.market.trading_calendar import TAIWAN_TZ, TAIWAN_SESSION_OPEN_TIME, TAIWAN_SESSION_CLOSE_TIME, is_taiwan_trading_day, taiwan_evidence_session
 from app.market.tw_current_market_capabilities import (
+    FUGLE_HTTP_CURRENT_INDEX_DESCRIPTOR,
     TW_CURRENT_BREADTH_CAPABILITY_ID,
     TW_CURRENT_BREADTH_DATASET_ID,
     TW_CURRENT_INDEX_CAPABILITY_ID,
@@ -125,6 +127,39 @@ def _breadth_trade_value_metadata(limitations_json: str | None) -> dict:
     return {}
 
 
+def _breadth_limitations(value: str | None, observation: MarketBreadthObservation) -> list[str]:
+    """Verified typed companions are evidence. Preserve warnings and malformed metadata."""
+    try:
+        entries = json.loads(value or "[]")
+    except (TypeError, ValueError):
+        return ["CURRENT_BREADTH_LIMITATIONS_MALFORMED"]
+    if not isinstance(entries, list):
+        return ["CURRENT_BREADTH_LIMITATIONS_MALFORMED"]
+    companions = {
+        "TW_BREADTH_COVERAGE_REASONS": observation.coverage_reason_counts,
+        "TW_BREADTH_TRADE_VALUE": {
+            "trade_value_semantics": observation.trade_value_semantics,
+            "trade_value_is_estimate": observation.trade_value_is_estimate,
+        },
+    }
+    limitations = []
+    for entry in entries:
+        if not isinstance(entry, str):
+            limitations.append("CURRENT_BREADTH_LIMITATIONS_MALFORMED")
+            continue
+        name, separator, encoded = entry.partition(":")
+        if name in companions and separator:
+            try:
+                if json.loads(encoded) == companions[name]:
+                    continue
+            except (TypeError, ValueError):
+                pass
+            limitations.append("CURRENT_BREADTH_COMPANION_MALFORMED")
+        else:
+            limitations.append(entry)
+    return limitations
+
+
 def _breadth_coverage_reason_counts(
     limitations_json: str | None,
     *,
@@ -145,6 +180,8 @@ def _breadth_coverage_reason_counts(
             continue
         try:
             explicit = json.loads(item[len(prefix) :])
+            if not isinstance(explicit, dict):
+                continue
             counts = {str(key): int(value) for key, value in explicit.items()}
         except (TypeError, ValueError, json.JSONDecodeError):
             continue
@@ -385,13 +422,17 @@ class TaiwanCurrentMarketRepository:
                 ).first()
             if latest is not None:
                 rows.append(latest)
+        return self._index_batch_from_rows(requirement, rows)
+
+    def _index_batch_from_rows(self, requirement, rows, *, exact_minute=False):
+        target = requirement.target
         seen: set[tuple[str, str]] = set()
         candidates: list[ResolutionCandidate[MarketIndexObservation]] = []
         rejections: list[CandidateRowRejection] = []
         event_times: list[datetime] = []
         freshness_values: list[EvidenceFreshness] = []
         for row, raw, source in rows:
-            if (row.provider, row.source) in seen:
+            if not exact_minute and (row.provider, row.source) in seen:
                 continue
             seen.add((row.provider, row.source))
             binding = current_source_binding(
@@ -517,7 +558,13 @@ class TaiwanCurrentMarketRepository:
                     observation = MarketIndexObservation.model_validate({**observation.model_dump(),
                         "cumulative_trade_value": amount})
                 except (KeyError, TypeError, ValueError):
-                    continue
+                    if not exact_minute:
+                        continue
+                    # An invalid amount companion does not invalidate a separately
+                    # qualified price. Preserve the rejected role in the receipt.
+                    rejections.append(CandidateRowRejection(provider=row.provider,
+                        source=row.source, storage_row_id=row.id, raw_result_id=raw.id,
+                        event_date=row.trade_date, reason_code="INVALID_INDEX_TRADE_VALUE_COMPANION"))
             amount_role = "cumulative_trade_value" in requirement.quality.required_fields
             if amount_role:
                 amount = observation.cumulative_trade_value
@@ -540,7 +587,7 @@ class TaiwanCurrentMarketRepository:
             )
         candidates.sort(key=lambda item: item.provider_priority)
         return MarketIndexCandidateBatch(
-            candidates=tuple(candidates[: requirement.bounds.max_candidates]),
+            candidates=tuple(candidates if exact_minute else candidates[:requirement.bounds.max_candidates]),
             dataset_health=evaluate_taiwan_candidate_dataset_health(
                 requirement,
                 dataset_id=TW_CURRENT_INDEX_DATASET_ID,
@@ -770,6 +817,9 @@ class TaiwanCurrentMarketRepository:
                 .limit(requirement.bounds.max_candidates * 4)
                 .all()
             )
+        return self._breadth_batch_from_rows(requirement, rows, stored_columns)
+
+    def _breadth_batch_from_rows(self, requirement, rows, stored_columns, *, exact_minute=False):
         seen: set[str] = set()
         candidates: list[ResolutionCandidate[MarketBreadthObservation]] = []
         rejections: list[CandidateRowRejection] = []
@@ -778,7 +828,7 @@ class TaiwanCurrentMarketRepository:
         freshness_values: list[EvidenceFreshness] = []
         partial = False
         for row, raw, source in rows:
-            if row.provider in seen:
+            if not exact_minute and row.provider in seen:
                 continue
             seen.add(row.provider)
             binding = current_source_binding(
@@ -877,10 +927,7 @@ class TaiwanCurrentMarketRepository:
                     )
                 )
                 continue
-            try:
-                limitations.extend(json.loads(row.limitations_json or "[]"))
-            except (TypeError, ValueError):
-                limitations.append("CURRENT_BREADTH_LIMITATIONS_MALFORMED")
+            limitations.extend(_breadth_limitations(row.limitations_json, observation))
             freshness = (
                 EvidenceFreshness.STALE if observation.state is ObservationState.STALE
                 else _freshness(requirement, observation.lineage.event_at)
@@ -900,7 +947,7 @@ class TaiwanCurrentMarketRepository:
         if not candidates:
             limitations.append("TW_CURRENT_BREADTH_CANONICAL_CACHE_MISSING")
         return MarketBreadthCandidateBatch(
-            candidates=tuple(candidates[: requirement.bounds.max_candidates]),
+            candidates=tuple(candidates if exact_minute else candidates[:requirement.bounds.max_candidates]),
             dataset_health=evaluate_taiwan_candidate_dataset_health(
                 requirement,
                 dataset_id=TW_CURRENT_BREADTH_DATASET_ID,
@@ -914,6 +961,103 @@ class TaiwanCurrentMarketRepository:
             rejections=tuple(rejections),
             limitations=tuple(dict.fromkeys(limitations)),
         )
+
+    def iter_superseded_index_amounts(
+        self, *, scope: str, trade_date: date, as_of: datetime, successors: dict,
+    ):
+        """Recover a receipt's independent turnover when its price row was superseded."""
+        from app.market.providers.fugle_http import index_trade_value_observation, _microsecond_time
+
+        binding = current_source_binding(provider=FUGLE_HTTP_CURRENT_INDEX_DESCRIPTOR.provider_key,
+            source="fugle_http_index_quote", capability_id=TW_CURRENT_INDEX_CAPABILITY_ID)
+        source_id = (self._db.query(SourceRegistry.id)
+            .filter_by(source_name=binding.source).scalar())
+        if source_id is None:
+            return
+        fetch_times = [lineage.fetched_at for (provider, name, _), lineage in successors.items()
+            if provider == binding.descriptor.provider_key and name == binding.source]
+        if not fetch_times:
+            return
+        start = datetime.combine(trade_date, datetime.min.time(), tzinfo=TAIPEI_TZ)
+        stop = min(as_of, max(fetch_times))
+        linked = self._db.query(TaiwanCurrentIndexSnapshot.id).filter(
+            TaiwanCurrentIndexSnapshot.raw_result_id == RawFetchResult.id).exists()
+        rows = (self._db.query(RawFetchResult)
+            .filter(RawFetchResult.source_id == source_id, RawFetchResult.parser_version == binding.parser_version,
+                RawFetchResult.method == "GET", RawFetchResult.status_code == 200,
+                RawFetchResult.error_message.is_(None), RawFetchResult.fetched_at >= start.astimezone(timezone.utc),
+                RawFetchResult.fetched_at <= stop.astimezone(timezone.utc), ~linked)
+            .order_by(RawFetchResult.id))
+        for raw in rows.yield_per(64):
+            try:
+                data = json.loads(raw.raw_text or "")
+                if not isinstance(data, dict):
+                    raise ValueError("invalid JSON object")
+                if data.get("symbol") != expected_index_symbol(binding, index_id=scope):
+                    continue
+                if data.get("date") != trade_date.isoformat():
+                    continue
+                if sha256(raw.raw_text.encode("utf-8")).hexdigest() != raw.content_hash:
+                    yield None, "SUPERSEDED_AMOUNT_HASH_MISMATCH"
+                    continue
+                fetched = _aware(raw.fetched_at)
+                price_event = _microsecond_time(data.get("closeTime")) or _microsecond_time(data.get("lastUpdated"))
+                successor = successors.get((binding.descriptor.provider_key, binding.source, price_event))
+                if (price_event is None or price_event.astimezone(TAIPEI_TZ).date() != trade_date
+                        or price_event > fetched or successor is None or successor.fetched_at < fetched):
+                    yield None, "SUPERSEDED_AMOUNT_CANONICAL_SUCCESSOR_MISSING"
+                    continue
+                lineage = SourceLineage(provider=binding.descriptor.provider_key, source=binding.source,
+                    authority=binding.descriptor.authority, raw_contract_version=binding.parser_version,
+                    observation_id=successor.observation_id, raw_receipt_id=f"raw_fetch_result:{raw.id}",
+                    content_hash=raw.content_hash, received_at=fetched, fetched_at=fetched, cache_hit=True)
+                amount = index_trade_value_observation(data, scope=scope, lineage=lineage)
+                if amount.lineage.event_at > as_of:
+                    yield None, "AMOUNT_CLOCK_OR_SCOPE_MISMATCH"
+                    continue
+            except (ValueError, TypeError, KeyError, OverflowError, OSError):
+                yield None, "INVALID_SUPERSEDED_INDEX_AMOUNT"
+                continue
+            yield ResolutionCandidate(observation=amount, freshness=EvidenceFreshness.FRESH,
+                provider_priority=binding.descriptor.priority, session=taiwan_evidence_session(amount.lineage.event_at)), None
+
+    def iter_minute_replay_batches(
+        self, requirement: DataRequirementV2, *, trade_date: date, as_of: datetime,
+    ):
+        """Decode all visible canonical events on one exchange date, in clock order."""
+        is_index = requirement.target.dataset_id == TW_CURRENT_INDEX_DATASET_ID
+        table = TaiwanCurrentIndexSnapshot if is_index else TaiwanCurrentBreadthSnapshot
+        scope = table.index_id if is_index else table.venue
+        receipt_cutoff = as_of.astimezone(timezone.utc)
+        raw_columns = list(_RAW_FETCH_LINEAGE_COLUMNS)
+        if is_index:
+            raw_columns.append(RawFetchResult.raw_text)
+        columns = {column["name"] for column in inspect(self._db.connection()).get_columns(table.__tablename__)}
+        query = (self._db.query(table, RawFetchResult, SourceRegistry)
+            .join(RawFetchResult, RawFetchResult.id == table.raw_result_id)
+            .join(SourceRegistry, SourceRegistry.id == table.source_id)
+            .options(load_only(*raw_columns))
+            .filter(scope == requirement.target.scope_key, table.trade_date == trade_date,
+                table.event_at <= as_of.astimezone(TAIPEI_TZ).replace(tzinfo=None),
+                table.received_at <= receipt_cutoff, table.fetched_at <= receipt_cutoff,
+                RawFetchResult.fetched_at <= receipt_cutoff)
+            .order_by(table.event_at, table.id))
+        if not is_index:
+            for name in ("limits_json", "classification_diagnostics_json", "price_states_json"):
+                if name not in columns:
+                    query = query.options(defer(getattr(table, name)))
+        for minute, group in groupby(query.yield_per(64),
+                key=lambda entry: _aware(entry[0].event_at, tz=TAIPEI_TZ).replace(second=0, microsecond=0)):
+            rows = list(group)
+            # Historical reconstruction uses all receipts visible at as_of.
+            # Eligibility is assessed no earlier than actual receipt, never as
+            # a claim that a delayed correction was known at the event clock.
+            known_at = max(max(_aware(row.received_at), _aware(row.fetched_at),
+                _aware(row.event_at, tz=TAIPEI_TZ)) for row, _, _ in rows)
+            req = requirement.model_copy(update={"requested_at": known_at})
+            batch = (self._index_batch_from_rows(req, rows, exact_minute=True) if is_index
+                else self._breadth_batch_from_rows(req, rows, columns, exact_minute=True))
+            yield minute, req, batch, len(rows)
 
     def read_market_index_series_rows(
         self,
@@ -954,6 +1098,16 @@ class TaiwanCurrentMarketRepository:
             tuple[TaiwanCurrentIndexSnapshot, RawFetchResult, SourceRegistry]
         ] = []
         for provider, source_name, source_id in source_keys:
+            # Scope validation needs the original symbol. Fetch the body only
+            # for sources that inspect it, in the same bounded page query.
+            binding = current_source_binding(provider=provider, source=source_name,
+                capability_id=TW_CURRENT_INDEX_CAPABILITY_ID)
+            raw_columns = list(_RAW_FETCH_LINEAGE_COLUMNS)
+            if binding and expected_index_symbol(binding, index_id=normalized_index_id):
+                raw_columns.append(RawFetchResult.raw_text)
+            if source_name == "fugle_http_index_quote":
+                raw_columns.extend((RawFetchResult.status_code, RawFetchResult.error_message,
+                    RawFetchResult.fetched_at))
             cursor_event_at: datetime | None = None
             cursor_id: int | None = None
             while True:
@@ -963,7 +1117,7 @@ class TaiwanCurrentMarketRepository:
                         RawFetchResult,
                         SourceRegistry,
                     )
-                    .options(load_only(*_RAW_FETCH_LINEAGE_COLUMNS))
+                    .options(load_only(*raw_columns))
                     .join(
                         RawFetchResult,
                         RawFetchResult.id
@@ -1152,8 +1306,6 @@ def read_breadth_price_states(db: Session, *, venue: str, requested_at: datetime
     # Keep receipt/session visibility ahead of large JSON reads. SQLite may
     # evaluate json_valid before the other WHERE terms, decoding historical or
     # not-yet-visible universe payloads even when no eligible receipt exists.
-    # The ordered, unlimited subquery is a non-flattening metadata boundary;
-    # it preserves every candidate (including malformed-latest fallback).
     visible = (db.query(TaiwanCurrentBreadthSnapshot.id, TaiwanCurrentBreadthSnapshot.event_at)
            .select_from(TaiwanCurrentBreadthSnapshot)
            .join(RawFetchResult, RawFetchResult.id == TaiwanCurrentBreadthSnapshot.raw_result_id)
@@ -1161,24 +1313,23 @@ def read_breadth_price_states(db: Session, *, venue: str, requested_at: datetime
            .filter(TaiwanCurrentBreadthSnapshot.provider == "twse_mis")
            .filter(TaiwanCurrentBreadthSnapshot.source == "twse_mis_live_breadth")
            .filter(TaiwanCurrentBreadthSnapshot.trade_date == expected_date)
-           .filter(TaiwanCurrentBreadthSnapshot.event_at <= requested_at)
+           .filter(TaiwanCurrentBreadthSnapshot.event_at <= requested_at.astimezone(TAIPEI_TZ).replace(tzinfo=None))
            .filter(TaiwanCurrentBreadthSnapshot.received_at <= visible_at,
                    TaiwanCurrentBreadthSnapshot.fetched_at <= visible_at,
                    RawFetchResult.fetched_at <= visible_at)
-           .order_by(TaiwanCurrentBreadthSnapshot.event_at.desc(), TaiwanCurrentBreadthSnapshot.id.desc())
-           .limit(-1).subquery())
-    # Older SQLite versions sort/evaluate every visible JSON payload before
-    # applying LIMIT. Resolve ordered metadata first, then decode only until
-    # the first valid receipt; malformed-latest fallback remains intact.
+           .order_by(TaiwanCurrentBreadthSnapshot.event_at.desc(), TaiwanCurrentBreadthSnapshot.id.desc()))
+    # Seek only the newest visible receipt. If its JSON is malformed, continue
+    # from that exact key without materializing the entire session's metadata.
     row = None
-    candidates = (db.query(visible.c.id)
-                  .order_by(visible.c.event_at.desc(), visible.c.id.desc()))
-    for (candidate_id,) in candidates:
+    candidate = visible.first()
+    while candidate is not None:
         row = (db.query(projection)
-               .filter(TaiwanCurrentBreadthSnapshot.id == candidate_id)
+               .filter(TaiwanCurrentBreadthSnapshot.id == candidate.id)
                .filter(func.json_valid(column) == 1).first())
         if row is not None:
             break
+        candidate = visible.filter(tuple_(TaiwanCurrentBreadthSnapshot.event_at, TaiwanCurrentBreadthSnapshot.id)
+                                   < (candidate.event_at, candidate.id)).first()
     if row is None or not row[0]:
         return {}
     try:

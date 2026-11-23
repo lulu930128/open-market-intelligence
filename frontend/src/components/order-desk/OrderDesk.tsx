@@ -5,8 +5,13 @@ import { useRef, useState } from "react";
 import type { DeskCommand, DeskSnapshot, Order, Review, Rules, Space, Strategy } from "@/lib/order-desk/contract";
 import { commandDesk, openDemo, readDesk } from "@/lib/order-desk/transport";
 import styles from "./OrderDesk.module.css";
+import sideStyles from "./OrderSide.module.css";
 
 const spaceName = (space: Space) => space === "USER_SPACE" ? "使用者" : "Agent";
+const orderSides = {
+  Buy: { label: "買進", tone: sideStyles.buy },
+  Sell: { label: "賣出", tone: sideStyles.sell },
+} as const;
 const stepName: Record<string, string> = {
   entry_60: "注入 Entry 成交 60 / 100", stop_cancel40_exit60: "注入 480 停損：撤餘 40、退出 60",
   exit_60: "注入 Exit 成交 60", late_entry_15: "注入晚到 Entry 成交 15",
@@ -18,8 +23,9 @@ function Badge({ children, warning = false }: { children: React.ReactNode; warni
   return <span className={warning ? styles.warningBadge : styles.badge}>{children}</span>;
 }
 
-function ReviewForm({ review, send, blocked }: { review: Review; send: Send; blocked: boolean }) {
+function ReviewForm({ review, send, blocked, busy }: { review: Review; send: Send; blocked: boolean; busy: boolean }) {
   const command = review.draft.command;
+  const side = orderSides[command.action];
   const [quantity, setQuantity] = useState(String(command.quantity));
   const [price, setPrice] = useState(command.price);
   const editable = review.state === "DRAFT" || review.state === "PREVIEW";
@@ -32,20 +38,20 @@ function ReviewForm({ review, send, blocked }: { review: Review; send: Send; blo
         command: { ...command, quantity: Number(quantity), price } } });
     }}>
       <fieldset disabled={blocked || !editable}>
-        <legend>修訂委託</legend>
+        <legend className={`${sideStyles.direction} ${side.tone}`}>修訂{side.label}委託</legend>
         <div className={styles.formGrid}>
           <label>股數<input name="quantity" type="number" min="1" step="1" required value={quantity} onChange={e => setQuantity(e.target.value)} /></label>
           <label>限價<input name="price" type="text" inputMode="decimal" required value={price} onChange={e => setPrice(e.target.value)} /></label>
         </div>
-        <button type="submit" disabled={!changed}>儲存修訂，重新預審</button>
+        <button type="submit" className={`${sideStyles.action} ${side.tone}`} disabled={!changed}>儲存修訂，重新預審</button>
       </fieldset>
     </form>
     {editable && <p className={styles.hint}>修改後須先儲存並取得新 Preview，再核對完整單據。尚未確認的提案不會送到 fake broker。</p>}
     <div className={styles.actions}>
-      <button className={styles.primary} disabled={blocked || changed || review.state !== "PREVIEW" || !review.snapshot}
-        onClick={() => review.snapshot && void send({ type: "confirm", ...selector, expected_digest: review.snapshot.digest })}>確認此版本</button>
+      <button className={`${sideStyles.action} ${side.tone}`} aria-busy={busy} disabled={blocked || changed || review.state !== "PREVIEW" || !review.snapshot}
+        onClick={() => review.snapshot && void send({ type: "confirm", ...selector, expected_digest: review.snapshot.digest })}>確認此版本 · {side.label}</button>
       <button disabled={blocked || !editable} onClick={() => void send({ type: "reject", ...selector, reason: "USER_REJECTED" })}>拒絕提案</button>
-      {review.state === "DRAFT" && <button disabled={blocked || changed} onClick={() => void send({ type: "preview", ...selector })}>取得 Preview</button>}
+      {review.state === "DRAFT" && <button className={`${sideStyles.action} ${side.tone}`} disabled={blocked || changed} onClick={() => void send({ type: "preview", ...selector })}>取得 Preview · {side.label}</button>}
     </div>
     {review.state === "DRAFT" && <p className={styles.notice}>此版本尚無 Preview，確認已停用。</p>}
     {review.state === "EXECUTION" && <p className={styles.notice}>已核定的委託快照固定；實際成交與撤單以右側 Broker 證據為準。</p>}
@@ -184,7 +190,7 @@ export default function OrderDesk({ fakeConfigured }: { fakeConfigured: boolean 
         <label className={styles.filter}>顯示 Space<select value={space} onChange={e => setSpace(e.target.value as typeof space)}><option value="ALL">雙 Space</option><option value="USER_SPACE">使用者 USER_SPACE</option><option value="AGENT_SPACE">Agent AGENT_SPACE</option></select></label>
         <ul className={styles.queueList}>{visible.map(review => <li key={review.review_id}><button disabled={busy} aria-pressed={selectedId === review.review_id} onClick={() => setSelectedId(review.review_id)}>
           <span className={styles.queueMeta}>{spaceName(review.draft.command.space_id)} · r{review.review_revision}<Badge>{review.state}</Badge></span>
-          <strong>{review.draft.command.symbol} <span>{review.draft.command.action === "Buy" ? "買進" : "賣出"}</span></strong>
+          <strong>{review.draft.command.symbol} <span className={`${sideStyles.direction} ${orderSides[review.draft.command.action].tone}`}>{orderSides[review.draft.command.action].label}</span></strong>
           <span>{review.draft.command.quantity} 股 · 限價 {review.draft.command.price}</span>
           <small>{review.draft.command.intent_id}</small>
         </button></li>)}</ul>
@@ -194,7 +200,7 @@ export default function OrderDesk({ fakeConfigured }: { fakeConfigured: boolean 
       <section id="selected-proposal" className={styles.proposal} aria-label="選定提案" tabIndex={-1}>
         <div className={styles.panelTitle}><h2>選定單據</h2>{selected && <Badge>{selected.state}</Badge>}</div>
         {selected ? <>
-          <div className={styles.ticketTitle}><h3>{selected.draft.command.symbol}</h3><span>{selected.draft.command.action === "Buy" ? "買進" : "賣出"} · {selected.draft.command.quantity} 股 @ {selected.draft.command.price}</span></div>
+          <div className={styles.ticketTitle}><h3>{selected.draft.command.symbol}</h3><span className={`${sideStyles.direction} ${orderSides[selected.draft.command.action].tone}`}>{orderSides[selected.draft.command.action].label} · {selected.draft.command.quantity} 股 @ {selected.draft.command.price}</span></div>
           <dl className={styles.ticket}>
             <div><dt>Space / 來源</dt><dd>{selected.draft.command.space_id} / {selected.draft.source}</dd></div>
             <div><dt>帳戶 / 交易日</dt><dd>{selected.draft.command.account_id} / {selected.draft.command.trade_date}</dd></div>
@@ -204,7 +210,7 @@ export default function OrderDesk({ fakeConfigured }: { fakeConfigured: boolean 
             <div><dt>Strategy / intent</dt><dd>{selected.draft.command.strategy_id ?? "無"} / {selected.draft.command.intent_id}</dd></div>
           </dl>
           <details className={styles.selectors}><summary>核對確認 selectors · review revision {selected.review_revision}</summary><dl className={styles.identity}><dt>review_id</dt><dd><code>{selected.review_id}</code></dd><dt>digest</dt><dd><code>{selected.snapshot?.digest ?? "尚無 Preview"}</code></dd><dt>revision</dt><dd>{selected.review_revision}</dd></dl></details>
-          <ReviewForm key={`${selected.review_id}-${selected.review_revision}-${selected.state}`} review={selected} send={send} blocked={blocked} />
+          <ReviewForm key={`${selected.review_id}-${selected.review_revision}-${selected.state}`} review={selected} send={send} blocked={blocked} busy={busy} />
           <StrategyForm key={`${selected.review_id}-${strategy?.strategy_revision ?? 0}`} strategy={strategy} review={selected} send={send} blocked={blocked} />
         </> : <p className={styles.empty}>選取左側提案以核對委託。未選定時，確認、修訂與拒絕均不可操作。</p>}
       </section>

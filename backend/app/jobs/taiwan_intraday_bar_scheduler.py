@@ -25,10 +25,16 @@ BACKGROUND_ORIGINS = {"scheduler", "close_tail", "completed_session_repair"}
 TAIWAN_INTRADAY_ADMISSION_POLL_SECONDS = 15
 
 
-def _background_slots(db) -> int:
+def _background_slots(db, *, now: datetime | None = None) -> int:
     active = db.query(JobRun).filter(JobRun.job_type == JOB_TYPE,
         JobRun.target.like(PREFIX + "%"), JobRun.status.in_(("queued", "running"))).all()
-    count = sum((materialization_request(job) or {}).get("consumer") in BACKGROUND_ORIGINS for job in active)
+    # A due current symbol can enter the bounded JobRun queue even when a
+    # historical callback is running. Both still share the real semaphore.
+    count = sum(
+        (request := materialization_request(job) or {}).get("consumer") in BACKGROUND_ORIGINS
+        and not (now is not None and request["consumer"] == "completed_session_repair")
+        for job in active
+    )
     return max(0, MARKET_BACKGROUND_MAX_IN_FLIGHT - count)
 
 
@@ -38,7 +44,7 @@ def _checkpoint(db, target):
 
 def _submit_batch(db, symbols, *, now, origin, enqueuer, target_plan=None):
     results = []
-    slots = _background_slots(db)
+    slots = _background_slots(db, now=now)
     row, state = _checkpoint(db, f"tw-cadence:{origin}:{now.date()}")
     if target_plan is not None:
         # Retain the exact selection considered by this cadence, without
@@ -108,11 +114,11 @@ def collect_taiwan_intraday_bars(*, now: datetime | None = None,
         return {"status": "skipped", "reason": "outside_taiwan_intraday_acquisition_window",
                 "phase": phase, "requested_count": 0, "refreshed_count": 0, "results": []}
     with session_factory() as db:
-        dispatch_due_materializations(db, requested_at=local)
         universe = universe_resolver(db)
         symbols = list(dict.fromkeys(universe.get("symbols") or []))[:settings.scheduler_taiwan_intraday_bar_max_symbols]
         results = _submit_batch(db, symbols, now=local, origin="scheduler", enqueuer=enqueuer,
                                 target_plan=universe)
+        dispatch_due_materializations(db, requested_at=local)
         return {"status": "pending" if results else "skipped", "phase": phase,
                 "requested_count": len(symbols), "submitted_count": len(results),
                 "refreshed_count": 0, "universe": universe, "results": results}
@@ -125,13 +131,13 @@ def reconcile_taiwan_intraday_close_tails(*, now: datetime | None = None,
     if not is_taiwan_trading_day(local.date()) or not time(13, 25) <= local.time().replace(tzinfo=None) < time(13, 35):
         return {"status": "skipped", "reason": "outside_taiwan_intraday_close_tail_window", "results": []}
     with session_factory() as db:
-        dispatch_due_materializations(db, requested_at=local)
         resolver = universe_resolver or resolve_taiwan_tier_a_target_plan
         universe = resolver(db, max_symbols=settings.scheduler_taiwan_intraday_close_tail_max_symbols,
             **({"operation_profile": "production_session_close"} if universe_resolver is None else {}))
         symbols = list(dict.fromkeys(universe.get("symbols") or []))[:settings.scheduler_taiwan_intraday_close_tail_max_symbols]
         results = _submit_batch(db, symbols, now=local, origin="close_tail", enqueuer=enqueuer,
                                 target_plan=universe)
+        dispatch_due_materializations(db, requested_at=local)
         return {"status": "pending" if results else "skipped", "trade_date": local.date().isoformat(),
                 "requested_count": len(symbols), "submitted_count": len(results), "results": results}
 

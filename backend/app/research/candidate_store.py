@@ -57,6 +57,11 @@ def history(db, table, identity):
     return [decode(row) for row in db.execute(select(table).where(table.c.id == identity).order_by(table.c.revision))]
 
 
+def first_stage_revisions(db, identities):
+    query = select(candidates).where(candidates.c.id.in_(identities), candidates.c.revision == 1)
+    return {row.id: decode(row) for row in db.execute(query)}
+
+
 def append(db, table, identity, candidate_id, revision, value, now=None):
     (CandidateBody if table is candidates else PendingBody).model_validate(value)
     timestamp = (now or datetime.now(timezone.utc)).isoformat()

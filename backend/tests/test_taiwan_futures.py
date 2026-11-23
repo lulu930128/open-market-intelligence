@@ -914,3 +914,28 @@ class TaiwanFuturesPersistenceTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+def test_daily_fetch_releases_sqlite_writer_between_provider_calls(tmp_path, monkeypatch):
+    import sqlite3
+    from contextlib import closing
+    from app.market import tw_futures
+
+    path = tmp_path / "futures.db"
+    engine = create_engine(f"sqlite:///{path.as_posix()}")
+    TaiwanFuturesDailyBar.__table__.create(engine)
+    calls = []
+    def fetch(**kwargs):
+        # A second independent writer, such as a JobRun or checkpoint, can
+        # enter during every network callback, even after a cold date.
+        with closing(sqlite3.connect(path, timeout=0)) as other:
+            other.execute("BEGIN IMMEDIATE")
+            other.rollback()
+        calls.append(kwargs["trade_date"])
+        return sample_daily_html(), "https://example.test/daily"
+
+    monkeypatch.setattr(tw_futures, "fetch_taifex_daily_market_html", fetch)
+    with Session(engine) as db:
+        rows = refresh_taiwan_futures_daily_bars(db, symbols=["MXF"],
+            start_date=date(2026, 6, 11), end_date=date(2026, 6, 12))
+        assert len(calls) == len(rows) == db.query(TaiwanFuturesDailyBar).count() == 2
+    engine.dispose()

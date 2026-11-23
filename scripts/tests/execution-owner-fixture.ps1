@@ -1,6 +1,6 @@
 param([Parameter(Mandatory=$true)][string]$FixtureRoot,
     [Parameter(Mandatory=$true)][string]$PipeName,
-    [ValidateSet('normal','backoff','missing','bad-preference')][string]$Scenario = 'normal')
+    [ValidateSet('normal','backoff','orphan','missing','bad-preference')][string]$Scenario = 'normal')
 $ErrorActionPreference='Stop'
 $repo=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
 Add-Type -Path @((Join-Path $repo 'scripts/OmiRuntimeControl.cs'),(Join-Path $repo 'scripts/OmiOwnedShutdown.cs')) -ReferencedAssemblies @('System.Web.Extensions','System.Core','System.Windows.Forms')
@@ -13,7 +13,7 @@ $state=Join-Path $FixtureRoot 'state'
 $preference=Join-Path $FixtureRoot 'controller/settings/execution-preference.json'
 $python=Join-Path $repo '.venv/Scripts/python.exe'
 if($Scenario -eq 'missing') {$python=Join-Path $FixtureRoot 'missing-python.exe'}
-$arguments='-B -m execution_runtime.tests.deployment_worker --directory "'+$state+'" --address "\\.\pipe\'+$PipeName+'-native" --native-python "'+(Join-Path $repo '.venv-kgi/Scripts/python.exe')+'" --scenario '+$(if($Scenario -eq 'backoff'){'backoff'}else{'normal'})
+$arguments='-B -m execution_runtime.tests.deployment_worker --directory "'+$state+'" --address "\\.\pipe\'+$PipeName+'-native" --native-python "'+(Join-Path $repo '.venv-kgi/Scripts/python.exe')+'" --scenario '+$(if($Scenario -in @('backoff','orphan')){$Scenario}else{'normal'})
 try {
     if($Scenario -eq 'bad-preference') {
         # Real constructor failure before any process is created.

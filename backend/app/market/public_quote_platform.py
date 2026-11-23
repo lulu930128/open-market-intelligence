@@ -110,6 +110,7 @@ def build_taiwan_public_quote_requirement(
     bounds: RequestBounds | None = None,
     require_actual_trade: bool = True,
     require_cumulative_turnover: bool = False,
+    require_price_limits: bool = False,
 ) -> DataRequirementV2:
     if requested_at.tzinfo is None or requested_at.utcoffset() is None:
         raise ValueError("requested_at must be timezone-aware")
@@ -132,7 +133,8 @@ def build_taiwan_public_quote_requirement(
         max_rows=1,
     )
     required_fields = (("last_trade_price",) if require_actual_trade else ()) + (
-        ("cumulative_turnover_value",) if require_cumulative_turnover else ())
+        ("cumulative_turnover_value",) if require_cumulative_turnover else ()) + (
+        ("price_limits",) if require_price_limits else ())
     return DataRequirementV2(
         target=InstrumentTarget(instrument=instrument),
         request=SnapshotCapabilityRequest(
@@ -216,10 +218,12 @@ class TaiwanPublicQuoteCandidateReader:
         expected_trade_date = taiwan_presentation_session(
             requirement.requested_at
         )["trade_date"]
+        limits_demand = "price_limits" in requirement.request.required_fields
         stored_reads = self._repository.load_quote_candidates(
             requirement.target.instrument,
             max_candidates=requirement.bounds.max_candidates,
-            trade_date=expected_trade_date if self._session_close else None,
+            trade_date=expected_trade_date if self._session_close or limits_demand else None,
+            prefer_price_limits=limits_demand,
             allowed_sessions=(
                 (
                     MarketSession.CLOSING_AUCTION,
@@ -298,6 +302,9 @@ class TaiwanPublicQuoteCandidateReader:
             if missing_fields:
                 partial = True
                 if stored.storage_row_id is None or stored.raw_result_id is None:
+                    if limits_demand:
+                        limitations.append("PUBLIC_QUOTE_PUBLISHED_LIMITS_UNAVAILABLE")
+                        continue
                     if amount_demand:
                         # Composite breadth evidence can supply price without a
                         # quote-row receipt. It cannot supply absent totals.
@@ -528,6 +535,7 @@ def read_taiwan_quote_snapshot(
     *,
     stock_id: str,
     requested_at: datetime | None = None,
+    require_price_limits: bool = False,
 ) -> MarketDataResultV1:
     """Read canonical quote state without requiring an actual last trade."""
 
@@ -537,11 +545,13 @@ def read_taiwan_quote_snapshot(
         policy=RealtimePolicy.CACHE_ONLY,
         requested_at=effective_requested_at,
         require_actual_trade=False,
+        require_price_limits=require_price_limits,
     )
-    return _with_cumulative_evidence(db, MarketDataGateway().resolve_quote(
+    result = MarketDataGateway().resolve_quote(
         requirement,
         reader=TaiwanPublicQuoteCandidateReader(TaiwanPublicQuoteRepository(db)),
-    ))
+    )
+    return result if require_price_limits else _with_cumulative_evidence(db, result)
 
 
 def read_taiwan_session_close(

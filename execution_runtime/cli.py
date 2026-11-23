@@ -50,6 +50,10 @@ def parser():
     desk = routes.add_parser("desk-submit")
     desk.add_argument("--order-json", required=True)
     desk.add_argument("--selection-json", required=True)
+    stage = routes.add_parser("desk-stage-executions")
+    stage.add_argument("--market", choices=("TW", "US"), required=True)
+    stage.add_argument("--intents", required=True)
+    routes.add_parser("desk-statement").add_argument("--trade-date", required=True)
     for name in ("desk-order", "desk-cancel", "desk-protection"):
         desk = routes.add_parser(name)
         desk.add_argument("--market", choices=("TW", "US"), required=True)
@@ -74,6 +78,12 @@ def parser():
         if name == "reject":
             route.add_argument("--reason", default="USER_REJECTED")
     routes.add_parser("list")
+    management = routes.add_parser("strategy-management")
+    management.add_argument("identity")
+    management.add_argument("--request-id")
+    management = routes.add_parser("strategy-manage-daily")
+    management.add_argument("identity")
+    management.add_argument("--plan-json", required=True)
     routes.add_parser("status").add_argument("review_id")
     routes.add_parser("query")
     route = routes.add_parser("cancel")
@@ -97,6 +107,10 @@ def parser():
         if name == "strategy-price":
             route.add_argument("--symbol", required=True)
             route.add_argument("--price", required=True)
+    routes.add_parser("protection-catalog")
+    protection = routes.add_parser("protection-market")
+    protection.add_argument("strategy_id")
+    protection.add_argument("--evidence-json", required=True)
     routes.add_parser("exit-plan-create").add_argument("--plan-json", required=True)
     routes.add_parser("exit-plan-list")
     routes.add_parser("exit-plan-evaluate")
@@ -114,6 +128,14 @@ def parser():
 
 def run(application, argv, *, selected_account=None):
     args = parser().parse_args(argv)
+    if args.route == "strategy-management":
+        return application.strategy_management(args.identity, args.request_id)
+    if args.route == "strategy-manage-daily":
+        return application.manage_strategy_daily(args.identity, json_value(args.plan_json))
+    if args.route == "protection-catalog":
+        return application.protection_catalog()
+    if args.route == "protection-market":
+        return application.protection_market(args.strategy_id, json_value(args.evidence_json))
     if args.route == "exit-plan-create":
         return application.exit_plan_create(json_value(args.plan_json))
     if args.route == "exit-plan-list":
@@ -129,6 +151,10 @@ def run(application, argv, *, selected_account=None):
             request_id=args.request_id, expected_revision=args.expected_revision, expected_digest=args.expected_digest)
     if args.route == "desk-submit":
         return application.desk_submit(json_value(args.order_json), json_value(args.selection_json))
+    if args.route == "desk-stage-executions":
+        return application.desk_stage_executions(args.market, json_value(args.intents))
+    if args.route == "desk-statement":
+        return application.desk_statement(args.trade_date)
     if args.route in {"desk-order", "desk-cancel"}:
         return getattr(application, args.route.replace("-", "_"))(args.market, args.execution_id)
     if args.route == "desk-protection":

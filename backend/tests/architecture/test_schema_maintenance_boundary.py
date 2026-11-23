@@ -38,8 +38,12 @@ def test_maintenance_uses_lease_and_supplied_alembic_transaction():
     apply = source.split('def apply_stopped(', 1)[1].split('\ndef apply_status', 1)[0]
     assert 'SQLiteWriterLease.acquire' in apply and 'ProcessFileLock(schema_lock_path)' in apply
     assert apply.index('lease = SQLiteWriterLease.acquire') < apply.index('run_database_migrations(connection=connection)')
-    for forbidden in ('backup_sqlite_database', 'restore_verified', 'quick_check', '_sha256', 'BACKUP_VERIFIED'):
-        assert forbidden not in apply
+    assert apply.index('SQLiteWriterLease.acquire') < apply.index('_stopped_restore_point(') < apply.index('run_database_migrations(connection=connection)')
+    assert 'restore_verified' not in apply
+    backup_step = source.split('def _stopped_restore_point(', 1)[1].split('\ndef apply_stopped', 1)[0]
+    assert backup_step.index('backup_sqlite_database(') < backup_step.index('verify(database, output)')
+    assert backup_step.index('verify(database, output)') < backup_step.index('persist("BACKUP_VERIFIED"')
+    assert 'SQLiteWriterLease.acquire' not in backup_step
     assert apply.index('run_database_migrations(connection=connection)') < apply.index('connection.commit()')
     assert apply.index('connection.commit()') < apply.index('observed = MigrationContext.configure(connection).get_current_revision()')
     assert 'SQLITE_TRANSACTION' in apply and 'SQLITE_DENY' in apply

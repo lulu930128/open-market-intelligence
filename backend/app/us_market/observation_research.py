@@ -6,7 +6,8 @@ from app.db.models import utc_now
 from app.market.technical_parameters import get_technical_analysis_parameters
 from app.market.exchange_calendar_cache import exchange_calendar_read_scope
 from app.market_data.contracts import InstrumentType
-from app.research.observation_screening import evaluate_scores, read_settings
+from app.research.observation_screening import read_settings
+from app.us_market.observation_scoring import evaluate_scores
 from app.research.technical.observation import observation_input_bars, observation_points
 from app.research.trade_proposal import EvidenceItem, ObservationStrategy, ProposalEvidence, canonical_json, content_hash
 from app.us_market.corporate_action_history import read_coverage, analysis_prices
@@ -91,7 +92,7 @@ def evaluate_observation(db, *, symbol, basis, cutoff=None):
         calculated = observation_points(rows, parameters=parameters)
         points[frame] = calculated[-1] if calculated else {}
         quality[frame] = not missing and len(rows) >= observation_input_bars(parameters)
-    result = evaluate_scores(points, parameters=parameters, policy=policy, quality=quality, market="US")
+    result = evaluate_scores(points, parameters=parameters, policy=policy, quality=quality)
     result["missing"] = list(dict.fromkeys([*missing, *result["missing"]]))
     if result["missing"]:
         result.update(decision_usable=False, qualified_directions=[], signed_score=None)

@@ -22,6 +22,7 @@ from app.market_data.contracts import (
     MarketSession,
     MarketSessionContext,
     ObservationState,
+    PublishedPriceBounds,
     Quantity,
     QuantityUnit,
     QuoteObservation,
@@ -54,6 +55,14 @@ def _decimal(value: Any, *, positive: bool) -> Decimal | None:
     if not positive and parsed < 0:
         return None
     return parsed
+
+
+def published_price_bounds(message: dict) -> PublishedPriceBounds | None:
+    lower = _decimal(message.get("w"), positive=True)
+    upper = _decimal(message.get("u"), positive=True)
+    if lower is None or upper is None or lower > upper:
+        return None
+    return PublishedPriceBounds(lower=lower, upper=upper)
 
 
 def _lots_to_shares(value: Any) -> Quantity | None:
@@ -214,6 +223,7 @@ def canonical_snapshot_from_twse_mis(
         observed_at=fetched_at,
     )
     actual_price = actual_trade["actual_trade_price_decimal"]
+    bounds = published_price_bounds(message)
     quote_observation = QuoteObservation(
         instrument=instrument,
         lineage=(
@@ -252,13 +262,8 @@ def canonical_snapshot_from_twse_mis(
         high_price=_decimal(message.get("h"), positive=True),
         low_price=_decimal(message.get("l"), positive=True),
         previous_close=_decimal(message.get("y"), positive=True),
-        price_limits=(SessionPriceLimits(trade_date=observed_date,
-            lower=_decimal(message.get("w"), positive=True),
-            upper=_decimal(message.get("u"), positive=True), lineage=lineage)
-            if observed_date and _decimal(message.get("w"), positive=True) is not None
-            and _decimal(message.get("u"), positive=True) is not None
-            and _decimal(message.get("w"), positive=True) <= _decimal(message.get("u"), positive=True)
-            else None),
+        price_limits=(SessionPriceLimits(trade_date=observed_date, lineage=lineage, **bounds.model_dump())
+                      if observed_date and bounds else None),
     )
 
     bids = _depth_levels(message.get("b"), message.get("g"))

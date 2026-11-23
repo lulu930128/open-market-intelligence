@@ -32,11 +32,18 @@ AS_OF = datetime.combine(DATES[-1], time(10), UTC)
 MIGRATION_PATH = Path(__file__).parents[1] / "alembic/versions/20261030_0094_research_trade_journal.py"
 
 
-def migration():
-    spec = importlib.util.spec_from_file_location("research_journal_migration", MIGRATION_PATH)
+def migration(path=MIGRATION_PATH):
+    spec = importlib.util.spec_from_file_location("research_journal_migration", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def current_journal_schema(connection):
+    migration().upgrade()
+    if not inspect(connection).has_table("research_candidate_revision"):
+        migration(MIGRATION_PATH.with_name("20261030_0095_conditional_candidates.py")).upgrade()
+    migration(MIGRATION_PATH.with_name("20261121_0107_research_list_projection.py")).upgrade()
 
 
 @pytest.fixture
@@ -46,7 +53,7 @@ def engine(tmp_path):
     with engine.begin() as connection:
         connection.execute(text("PRAGMA foreign_keys=ON"))
         with Operations.context(MigrationContext.configure(connection)):
-            migration().upgrade()
+            current_journal_schema(connection)
     yield engine
     engine.dispose()
 
@@ -107,6 +114,53 @@ def evaluate(version, bars=None, **changes):
                   bars=path() if bars is None else bars)
     values.update(changes)
     return calculate_paper_outcomes(**values)
+
+
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_legacy_tombstone_projection_migration_is_atomic(engine, tmp_path, corrupt):
+    from app.research import trade_journal
+    from app.research.journal_projection import projection
+    from app.research.trade_proposal import content_hash, utc_text
+
+    later = DECISION + timedelta(days=1)
+    with Session(engine) as db, db.begin():
+        original = create(db)
+        marker = trade_journal.delete_proposal(
+            db, creation_id=original.creation_id, expected_revision_id=original.revision_id, now=later
+        )
+    legacy = create_engine("sqlite:///" + (tmp_path / "legacy.sqlite").as_posix())
+    upgrade = migration(MIGRATION_PATH.with_name("20261121_0107_research_list_projection.py"))
+    with legacy.begin() as conn, Operations.context(MigrationContext.configure(conn)):
+        migration().upgrade()
+        migration(MIGRATION_PATH.with_name("20261030_0095_conditional_candidates.py")).upgrade()
+        for version in (original, marker):
+            digest = content_hash(version.model_dump(mode="json"))
+            conn.exec_driver_sql(
+                "INSERT INTO research_trade_proposal_version "
+                "(creation_id, revision_id, revision, supersedes, recorded_at, effective_at, payload_json, payload_hash) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (version.creation_id, version.revision_id, version.revision, version.supersedes,
+                 utc_text(version.recorded_at), utc_text(version.effective_at), version.model_dump_json(),
+                 "bad" if corrupt and version.revision == 2 else digest),
+            )
+    if corrupt:
+        with pytest.raises(ValueError, match="payload integrity"):
+            with legacy.begin() as conn, Operations.context(MigrationContext.configure(conn)):
+                upgrade.upgrade()
+        with legacy.connect() as conn:
+            assert not inspect(conn).has_table(projection.name)
+            assert "writer_format" not in {c["name"] for c in inspect(conn).get_columns(proposal_versions.name)}
+            assert conn.exec_driver_sql("SELECT payload_json FROM research_trade_proposal_version WHERE revision=2").scalar_one() == marker.model_dump_json()
+    else:
+        with legacy.begin() as conn, Operations.context(MigrationContext.configure(conn)):
+            upgrade.upgrade()
+        with Session(legacy) as db:
+            assert db.scalars(select(projection.c.revision).order_by(projection.c.revision)).all() == [1, 2]
+            assert list_versions(db, creation_id=original.creation_id, as_of=later) == (original, marker)
+            payloads = db.execute(select(proposal_versions.c.payload_json, proposal_versions.c.writer_format)
+                                  .order_by(proposal_versions.c.revision)).all()
+            assert payloads == [(original.model_dump_json(), None), (marker.model_dump_json(), None)]
+    legacy.dispose()
 
 
 def test_journal_persists_immutable_versions_and_initial_risk(engine):
@@ -463,7 +517,7 @@ def test_partial_daily_bar_never_used(engine):
 
 
 def test_migration_is_additive_and_refuses_to_drop_research_history(engine):
-    assert inspect(engine).get_table_names() == ["research_trade_proposal_version"]
+    assert inspect(engine).has_table("research_trade_proposal_version")
     with Session(engine) as db, db.begin():
         create(db)
     with engine.begin() as connection:

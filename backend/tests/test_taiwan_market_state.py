@@ -164,19 +164,14 @@ class TaiwanMarketStateTests(unittest.TestCase):
                 tpex_trade_value=20,
             ),
         )
-        updated = persist_taiwan_market_minute_state(
-            self.db,
-            payload=market_summary_payload(
-                current_date,
-                hour=10,
-                minute=30,
-                twse_trade_value=220,
-                tpex_trade_value=20,
-            ),
-        )
+        correction = market_summary_payload(current_date, hour=10, minute=30,
+                                            twse_trade_value=220, tpex_trade_value=20)
+        correction["indices"][0]["current_data_core"]["breadth"]["raw_result_id"] = "raw_fetch_result:999"
+        updated = persist_taiwan_market_minute_state(self.db, payload=correction)
 
         self.assertEqual(first["inserted_count"], 2)
-        self.assertEqual(updated["updated_count"], 2)
+        self.assertEqual(updated["updated_count"], 1)
+        self.assertEqual(updated["unchanged_count"], 1)
         self.assertEqual(
             self.db.query(TaiwanMarketMinuteState)
             .filter(TaiwanMarketMinuteState.trade_date == current_date)

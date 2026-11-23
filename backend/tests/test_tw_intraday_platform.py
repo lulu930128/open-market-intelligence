@@ -266,7 +266,17 @@ def test_yahoo_duplicate_minute_preserves_aligned_ohlcv_and_autoflush_off_lineag
         transaction.persist_bar_acquisition(requirement, repeated)
         assert db.query(MarketIntradayBar).count() == 2
         assert db.query(MarketIntradayBarLineage).count() == 2
-        again = transaction.persist_bar_acquisition(requirement, repeated)
+        reads = []
+        def record(_conn, _cursor, sql, _params, _context, _many):
+            if sql.lstrip().upper().startswith("SELECT"):
+                reads.append(sql)
+        event.listen(engine, "before_cursor_execute", record)
+        try:
+            again = transaction.persist_bar_acquisition(requirement, repeated)
+        finally:
+            event.remove(engine, "before_cursor_execute", record)
+        assert sum("FROM market_intraday_bar " in sql for sql in reads) == 1
+        assert not any("FROM market_intraday_bar_lineage " in sql for sql in reads)
         assert again.observations_written == 0
         assert db.query(MarketIntradayBarLineage).count() == 2
     finally:

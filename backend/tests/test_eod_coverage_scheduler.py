@@ -154,7 +154,7 @@ def test_tw_existing_provider_retry_boundary_is_not_shortened_by_scheduler():
     row = Mock(status="partial", repair_status="rate_limited", next_retry_at=now + timedelta(hours=1))
     db = Mock()
     db.query.return_value.filter.return_value.filter.return_value.filter.return_value.filter.return_value.order_by.return_value.first.return_value = row
-    with patch.object(owner, "compute_eod_coverage", return_value=Mock(universe_hash="fixture")):
+    with patch.object(owner, "compute_eod_coverage", return_value=Mock(universe_hash="fixture", exhausted_official_reports={})):
         assert not owner.should_enqueue_eod_reconcile(
             db, market="TW", expected_trade_date=now.date(), now=now + timedelta(minutes=15))
         assert owner.should_enqueue_eod_reconcile(
@@ -497,6 +497,7 @@ def test_eod_enqueue_clamps_effective_work_to_registry_bounds() -> None:
     fake_job = Mock(id=31)
 
     with (
+        patch("app.jobs.eod_coverage.job_service.job_target_transaction") as admission,
         patch(
             "app.jobs.eod_coverage.job_service.find_active_job_by_target",
             return_value=None,
@@ -513,6 +514,7 @@ def test_eod_enqueue_clamps_effective_work_to_registry_bounds() -> None:
             max_runtime_seconds=1800,
         )
 
+    admission.assert_called_once_with(fake_db, max_wait_seconds=120)
     assert job is fake_job
     assert created is True
     kwargs = enqueue.call_args.kwargs

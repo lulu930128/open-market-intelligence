@@ -137,7 +137,7 @@ def _ready(value):
 
 
 @exchange_calendar_read_scope()
-def mid_swing_history_requirement(to_date):
+def mid_swing_history_requirement(to_date, *, daily_only=False):
     """Bounded required daily sessions and full weeks, from the method owner.
 
     Calendar knowledge is required. No weekday fallback, listing-date inference,
@@ -153,6 +153,8 @@ def mid_swing_history_requirement(to_date):
     weekly = period["required_bars"]
     daily = max(DAILY_RESEARCH_INPUT_BARS, DAILY_INDICATOR_INPUT_BARS,
                 daily_price_map_input_bars(parameters))
+    if daily_only:
+        daily, weekly = DAILY_INDICATOR_INPUT_BARS, 0
     current_week = to_date - timedelta(days=to_date.weekday())
     sessions, weeks = [], set()
     # Same hard local-read bound as the canonical Bar owner. Unsupported long
@@ -167,8 +169,8 @@ def mid_swing_history_requirement(to_date):
             week = day - timedelta(days=day.weekday())
             if week < current_week:
                 weeks.add(week)
-        if len(sessions) >= daily and len(weeks) >= period["read_limit"]:
-            start = min(sessions[-1], min(weeks))
+        if len(sessions) >= daily and (daily_only or len(weeks) >= period["read_limit"]):
+            start = sessions[-1] if daily_only else min(sessions[-1], min(weeks))
             return {"required_daily_bars": daily, "required_weekly_bars": weekly,
                     "from_date": start, "to_date": to_date}
     return {"required_daily_bars": daily, "required_weekly_bars": weekly,
@@ -178,7 +180,7 @@ def mid_swing_history_requirement(to_date):
 @exchange_calendar_read_scope()
 @taiwan_bar_read_scope()
 def read_taiwan_historical_repair_input(db, *, stock_id, to_date,
-                                      repair_scope: Literal["daily", "mid_swing"] = "daily"):
+                                      repair_scope: Literal["daily", "mid_swing", "screening_daily"] = "daily"):
     """Recover older blocker eligibility through the canonical Bar owner.
 
     Outward day_states may be a bounded recent projection while the blocker
@@ -188,19 +190,20 @@ def read_taiwan_historical_repair_input(db, *, stock_id, to_date,
     """
     from app.market.tw_bar_service import TaiwanBarService
     from app.market.trading_calendar import TAIWAN_TZ
-    if repair_scope == "mid_swing":
+    if repair_scope in {"mid_swing", "screening_daily"}:
         # Prepare the superset consumed by discovery, Price Map and its report;
         # the final research owner still evaluates its own unchanged scope.
         from app.market.tw_technical_service import TaiwanTechnicalService
         from app.market.technical_evidence import period_research_input_requirement
         from app.market.technical_parameters import get_technical_analysis_parameters
         cutoff = datetime.now(timezone.utc)
-        requirement = mid_swing_history_requirement(to_date)
+        daily_only = repair_scope == "screening_daily"
+        requirement = mid_swing_history_requirement(to_date, daily_only=daily_only)
         series = TaiwanBarService(db).read_bars(instrument_id=stock_id, interval="1d",
             to_time=datetime.combine(to_date, time.max, TAIWAN_TZ),
             requested_at=cutoff, include_partial=False,
             limit=requirement["required_daily_bars"], price_view="analysis", analysis_anchor=to_date)
-        technical = TaiwanTechnicalService().calculate(series)
+        technical = TaiwanTechnicalService().calculate(series, **({"method_ids": frozenset()} if daily_only else {}))
         quality = technical.input_quality
         days = [bar.start_at.astimezone(TAIWAN_TZ).date() for bar in series.bars]
         start = requirement.get("from_date")
@@ -223,12 +226,14 @@ def read_taiwan_historical_repair_input(db, *, stock_id, to_date,
                 requested_at=cutoff, include_partial=False,
                 limit=min(5000, (to_date - start).days + 1))
             states = history.day_states
-        weekly = TaiwanBarService(db).read_bars(instrument_id=stock_id, interval="1w",
-            to_time=datetime.combine(to_date + timedelta(days=1), time.min, TAIWAN_TZ),
-            requested_at=cutoff, include_partial=False,
-            limit=period_research_input_requirement(get_technical_analysis_parameters())["read_limit"],
-            price_view="analysis", analysis_anchor=to_date)
-        weekly_technical = TaiwanTechnicalService().calculate(weekly)
+        weekly_technical = None
+        if not daily_only:
+            weekly = TaiwanBarService(db).read_bars(instrument_id=stock_id, interval="1w",
+                to_time=datetime.combine(to_date + timedelta(days=1), time.min, TAIWAN_TZ),
+                requested_at=cutoff, include_partial=False,
+                limit=period_research_input_requirement(get_technical_analysis_parameters())["read_limit"],
+                price_view="analysis", analysis_anchor=to_date)
+            weekly_technical = TaiwanTechnicalService().calculate(weekly)
         return {"repair_scope": repair_scope, "available_bar_count": len(days),
             "instrument_event_history_supported": instrument_event_history_supported(series.instrument.venue),
             "coverage_status": "complete" if series.history.requested_coverage_satisfied else "partial",
@@ -239,8 +244,8 @@ def read_taiwan_historical_repair_input(db, *, stock_id, to_date,
             "earliest_available_trade_date": min(days) if days else None,
             "from_date": min(days) if days else None, "to_date": max(days) if days else None,
             "repair_from_date": start, "history_requirement": requirement, "listing_boundary": listing,
-            "weekly_decision_usable": weekly_technical.decision_usable,
-            "weekly_completed_bar_count": weekly_technical.decision_bar_count,
+            "weekly_decision_usable": weekly_technical.decision_usable if weekly_technical else None,
+            "weekly_completed_bar_count": weekly_technical.decision_bar_count if weekly_technical else None,
             "weekly_required_bars": requirement["required_weekly_bars"],
             "day_states": [item.model_dump(mode="json") for item in states],
             "day_state_blockers": quality.get("day_state_blockers", [])}
@@ -258,9 +263,9 @@ def read_taiwan_historical_repair_input(db, *, stock_id, to_date,
             requested_at=datetime.now(timezone.utc), include_partial=False, limit=5000)
         states.update({item.trade_date.isoformat(): item.model_dump(mode="json")
                        for item in series.day_states if item.trade_date.isoformat() in missing})
-    return {**value, "day_states": list(states.values()),
-            "instrument_event_history_supported": instrument_event_history_supported(
-                resolve_taiwan_instrument(db, stock_id).venue)}
+    venue = resolve_taiwan_instrument(db, stock_id).venue
+    return {**value, "day_states": list(states.values()), "venue": venue,
+            "instrument_event_history_supported": instrument_event_history_supported(venue)}
 
 
 def plan_taiwan_historical_input_repair(value, *, to_date: date):
@@ -284,7 +289,7 @@ def plan_taiwan_historical_input_repair(value, *, to_date: date):
     # canonical bar or the technical decision window bounds historical intents.
     first = value.get("repair_from_date") or value.get("earliest_available_trade_date") or (value.get("decision_window") or {}).get("from_time")
     lower = date.fromisoformat(str(first)[:10]) if first else None
-    is_mid = value.get("repair_scope") == "mid_swing"
+    is_mid = value.get("repair_scope") in {"mid_swing", "screening_daily"}
     if is_mid and (value.get("history_requirement") or {}).get("blocked_reason"):
         return {"dates": {}, "blocked": [{"trade_date": str(to_date), "reasons": [
             value["history_requirement"]["blocked_reason"]]}], "decision_usable": False}
@@ -334,10 +339,12 @@ def _historical_listing_boundary(db, *, instrument, cutoff):
 
 
 def execute_taiwan_historical_price_range(db, *, stock_id, basis, days, max_fetch_months,
-                                        before_month, after_month, checkpoint, timeout_seconds=8):
-    """One Mid-Swing intent through the existing range writer and month cursor."""
+                                        before_month, after_month, checkpoint, timeout_seconds=8, repair_scope="mid_swing"):
+    """One bounded research intent through the existing range writer and cursor."""
+    if repair_scope not in {"mid_swing", "screening_daily"}:
+        raise ValueError("Unsupported historical range repair scope")
     parsed = tuple(dict.fromkeys(date.fromisoformat(day) for day in days))
-    lower = mid_swing_history_requirement(basis).get("from_date")
+    lower = mid_swing_history_requirement(basis, daily_only=repair_scope == "screening_daily").get("from_date")
     if (not parsed or lower is None or min(parsed) < lower or max(parsed) > basis
             or not 0 < timeout_seconds <= 8):
         raise ValueError("historical price range exceeds Mid-Swing bounds")
@@ -356,9 +363,9 @@ def execute_taiwan_historical_input_step(db, *, stock_id, basis, operation, days
                                        timeout_seconds=8, repair_scope="daily"):
     """One stock, one month, one official call. Backfill owns Raw/Canonical commit."""
     parsed = sorted({date.fromisoformat(day) for day in days})
-    if repair_scope not in {"daily", "mid_swing"}:
+    if repair_scope not in {"daily", "mid_swing", "screening_daily"}:
         raise ValueError("Unsupported historical repair scope")
-    lower = (mid_swing_history_requirement(basis).get("from_date") if repair_scope == "mid_swing"
+    lower = (mid_swing_history_requirement(basis, daily_only=repair_scope == "screening_daily").get("from_date") if repair_scope in {"mid_swing", "screening_daily"}
              else basis - timedelta(days=5000))
     if (not parsed or len({(day.year, day.month) for day in parsed}) != 1
             or lower is None or parsed[0] < lower or parsed[-1] > basis

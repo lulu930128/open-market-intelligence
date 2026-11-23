@@ -397,10 +397,13 @@ def test_companion_exact_receipt_survives_cache_replacement_and_preserves_clocks
                     failure_witness.append({"phase": "after_both_derived_writers_flushed", "row_counts": counts})
                     raise RuntimeError("fixture after both derived writers flushed")
                 monkeypatch.setattr(scheduler, "persist_taiwan_intraday_stock_states", fail_after_stock_flush)
-            scheduler.collect_taiwan_market_breadth_summary()  # Real helper + two derived writers + original commit owner.
             if derived_failure:
-                # The collector catches exceptions: an earlier failure must not
-                # impersonate rollback of the intended, fully flushed writes.
+                with pytest.raises(RuntimeError, match="after both derived writers flushed"):
+                    scheduler.collect_taiwan_market_breadth_summary()
+            else:
+                scheduler.collect_taiwan_market_breadth_summary()
+            if derived_failure:
+                # Verify the failure occurred after both writers flushed.
                 assert failure_witness == [{"phase": "after_both_derived_writers_flushed", "row_counts": (1, 2)}]
             with SessionLocal(bind=wal_engine) as check:
                 if derived_failure:

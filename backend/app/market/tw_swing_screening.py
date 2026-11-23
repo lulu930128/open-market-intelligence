@@ -512,7 +512,17 @@ def _stock_candidates(request: SwingScreenRequest, item: SwingStockEvidence,
     return rows
 
 
+def assess_tw_swing_inputs(request: SwingScreenRequest, inputs: tuple[SwingStockEvidence, ...]) -> SwingScreenResult:
+    """Shared data/structure/liquidity qualification without selecting a strategy."""
+    return _assess_tw_swing_inputs(request, inputs, candidate_builder=None)
+
+
 def screen_tw_swing_candidates(request: SwingScreenRequest, inputs: tuple[SwingStockEvidence, ...]) -> SwingScreenResult:
+    """Timing selection retained for explicit Mid-Swing and its frozen monitoring."""
+    return _assess_tw_swing_inputs(request, inputs, candidate_builder=_stock_candidates)
+
+
+def _assess_tw_swing_inputs(request, inputs, *, candidate_builder):
     """Deterministic pure screen. Input owner objects must be cutoff-scoped.
 
     A whole contaminated technical revision is rejected, never truncated into a
@@ -549,9 +559,9 @@ def screen_tw_swing_candidates(request: SwingScreenRequest, inputs: tuple[SwingS
                     status = "excluded"
                 else:
                     reasons.extend(_structure_reasons(request, item))
-                    rows = _stock_candidates(request, item, reasons, basis, excluded)
+                    rows = candidate_builder(request, item, reasons, basis, excluded) if candidate_builder is not None else []
                     status = "limited" if reasons else "qualified"
-            if status == "qualified" and not rows:
+            if candidate_builder is not None and status == "qualified" and not rows:
                 reasons.append(SwingReason.NO_SETUP)
         candidates.extend(rows)
         assessments.append(SwingAssessment(stock_id=stock_id, status=status, observed=observed,

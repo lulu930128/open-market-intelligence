@@ -121,7 +121,7 @@ def test_direct_collector_serializes_venues_then_persists(monkeypatch):
     monkeypatch.setattr(tw_current_market_platform, "refresh_taiwan_current_breadth", acquire)
     monkeypatch.setattr(indices, "_shared_current_market_summary", lambda *a, **k: {"warnings": []})
     monkeypatch.setattr(owner, "attach_current_market_lineage_to_stock_rows", lambda *a, **k: [])
-    for name in ("persist_taiwan_market_minute_state", "persist_taiwan_intraday_stock_states"):
+    for name in ("stage_taiwan_market_minute_state", "persist_taiwan_intraday_stock_states"):
         monkeypatch.setattr(owner, name, lambda *a, **k: {})
     owner.collect_taiwan_market_breadth_summary()
     assert phases == ["TWSE_start", "TWSE_finish", "summary_lock_enter", "callback", "summary_lock_exit", "TPEX_start", "TPEX_finish", "summary_lock_enter", "callback", "summary_lock_exit", "derived_commit", "close"]
@@ -146,7 +146,7 @@ def test_collector_qualifies_derived_views_at_acquisition_completion(monkeypatch
     def persist(*args, now, **kwargs):
         observed.append(now)
         return {}
-    monkeypatch.setattr(owner, "persist_taiwan_market_minute_state", persist)
+    monkeypatch.setattr(owner, "stage_taiwan_market_minute_state", persist)
     monkeypatch.setattr(owner, "persist_taiwan_intraday_stock_states", persist)
     owner.collect_taiwan_market_breadth_summary()
     assert observed == [T0 + timedelta(seconds=80)] * 2

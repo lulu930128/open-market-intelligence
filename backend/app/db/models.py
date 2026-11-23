@@ -148,6 +148,9 @@ class RawFetchResult(Base):
 class JobRun(Base):
     __tablename__ = "job_run"
     __table_args__ = (
+        Index("ix_job_run_type_target_id", "job_type", "target", "id"),
+        Index("ix_job_run_type_status_id", "job_type", "status", "id"),
+        Index("ix_job_run_type_created", "job_type", "created_at"),
         Index(
             "uq_job_run_us_eod_obligation", "job_type", "target", unique=True,
             sqlite_where=text("job_type = 'us.intraday_eod_obligation'"),

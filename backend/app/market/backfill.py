@@ -372,18 +372,142 @@ def _save_market_rows(
     stock_id = rows[0]["stock_id"]
     trade_dates = sorted({row["trade_date"] for row in rows})
 
-    for trade_date in trade_dates:
-        (
-            db.query(MarketDailyPrice)
-            .filter(MarketDailyPrice.source_id == source_id)
-            .filter(MarketDailyPrice.stock_id == stock_id)
-            .filter(MarketDailyPrice.trade_date == trade_date)
-            .delete(synchronize_session=False)
-        )
+    existing = {row.trade_date: row for row in db.query(MarketDailyPrice).filter(
+        MarketDailyPrice.source_id == source_id, MarketDailyPrice.stock_id == stock_id,
+        MarketDailyPrice.trade_date.in_(trade_dates)).all()}
+    raw_ids = {item.raw_result_id for item in existing.values()} | {item["raw_result_id"] for item in rows}
+    parsers = dict(db.query(RawFetchResult.id, RawFetchResult.parser_version)
+                   .filter(RawFetchResult.id.in_(raw_ids)).all())
+    written = 0
+    for values in rows:
+        row = existing.get(values["trade_date"])
+        if row is None:
+            row = MarketDailyPrice(**values)
+            db.add(row)
+            existing[row.trade_date] = row
+        elif row.official is True or (row.raw_result_id and
+                (row.raw_result_id not in parsers or parsers[row.raw_result_id] != parsers.get(values["raw_result_id"]))):
+            # Keep an existing daily report and its identity across monthly jobs.
+            continue
+        else:
+            for key, value in values.items():
+                setattr(row, key, value)
+        written += 1
+    return written
 
-    db.add_all([MarketDailyPrice(**row) for row in rows])
 
-    return len(rows)
+_TWSE_MONTH_FIELDS = ["日期", "成交股數", "成交金額", "開盤價", "最高價", "最低價", "收盤價", "漲跌價差", "成交筆數"]
+
+
+def _write_twse_monthly_rows(db, rows, source, raw):
+    """Route verified share-unit monthly observations through the daily writer."""
+    from app.market.daily_price_transaction import TaiwanOfficialDailyTransaction
+    from app.market.providers.tw_official_daily import OfficialDailyRecord, official_daily_record_to_bar
+    from app.market.tw_instrument import resolve_taiwan_instrument
+    from app.market_data.contracts import BarFinalization
+    if not rows:
+        return 0
+    payload = json.loads(raw.raw_text)
+    symbol = rows[0]["stock_id"]
+    if (source.source_name != TWSE_DAILY_TRADING_SOURCE_NAME or payload.get("stat") != "OK"
+            or symbol not in str(payload.get("title", "")).split()
+            or (payload.get("fields") or [])[:9] != _TWSE_MONTH_FIELDS):
+        return _save_market_rows(db, rows)
+    instrument = resolve_taiwan_instrument(db, symbol)
+    if instrument.venue != "TWSE":
+        return _save_market_rows(db, rows)
+    writer = TaiwanOfficialDailyTransaction(db)
+    missing, written = [], 0
+    for row in rows:
+        try:
+            record = OfficialDailyRecord(venue="TWSE", symbol=symbol, trade_date=row["trade_date"],
+                instrument_name=row.get("stock_name"), **{key: row.get(key) for key in (
+                "open_price", "high_price", "low_price", "close_price", "trade_volume",
+                "trade_value", "transaction_count", "price_change")})
+        except ValueError:
+            # Record reported activity independently of price qualification.
+            # The repository still rejects the missing OHLC as a daily bar.
+            if (row.get("trade_volume") is not None and any(row.get(field) is None for field in
+                    ("open_price", "high_price", "low_price", "close_price"))):
+                from app.market.taiwan_rules import taiwan_daily_price_release_at
+                if raw.fetched_at.replace(tzinfo=timezone.utc) >= taiwan_daily_price_release_at(row["trade_date"]):
+                    row.update(official=True, authority="exchange", release_status="released",
+                               finalization="final", venue="TWSE", canonical_market="TW",
+                               instrument_type=instrument.instrument_type.value)
+            missing.append(row)
+            continue
+        bar = official_daily_record_to_bar(record, instrument=instrument, provider="twse_openapi",
+            source=source.source_name, parser_version=raw.parser_version, content_hash=raw.content_hash,
+            fetched_at=raw.fetched_at.replace(tzinfo=timezone.utc))
+        if bar.finalization != BarFinalization.FINAL:
+            missing.append(row)
+            continue
+        written += writer.upsert_official_bar(bar, source=source, raw=raw) != "unchanged"
+    return written + _save_market_rows(db, missing)
+
+
+def twse_monthly_repair_evidence(db, symbols, trade_date):
+    """Classify the official per-stock month response at the requested session."""
+    if not symbols:
+        return {}
+    urls = {_build_twse_stock_day_url(symbol, trade_date.replace(day=1)): symbol for symbol in symbols}
+    from app.market.taiwan_rules import taiwan_daily_price_release_at
+    rows = db.query(RawFetchResult).join(SourceRegistry).filter(
+        SourceRegistry.source_name == TWSE_DAILY_TRADING_SOURCE_NAME,
+        RawFetchResult.parser_version == "twse_stock_day_v1", RawFetchResult.url.in_(urls),
+        RawFetchResult.fetched_at >= taiwan_daily_price_release_at(trade_date).astimezone(timezone.utc),
+        RawFetchResult.status_code == 200, RawFetchResult.error_message.is_(None),
+    ).order_by(RawFetchResult.fetched_at.desc(), RawFetchResult.id.desc())
+    evidence = {}
+    for raw in rows:
+        symbol = urls[raw.url]
+        if symbol in evidence or not raw.raw_text or sha256_text(raw.raw_text) != raw.content_hash:
+            continue
+        try:
+            payload = json.loads(raw.raw_text)
+            if not isinstance(payload, dict):
+                continue
+            if payload.get("stat") == "很抱歉，沒有符合條件的資料!":
+                reason = "OFFICIAL_MONTH_QUERY_NO_MATCH"
+            elif (payload.get("stat") == "OK" and symbol in str(payload.get("title", "")).split()
+                    and (payload.get("fields") or [])[:9] == _TWSE_MONTH_FIELDS):
+                parsed, skipped = parse_twse_stock_day_raw(raw_text=raw.raw_text, stock_id=symbol,
+                    source_id=raw.source_id, raw_result_id=raw.id, start_date=trade_date, end_date=trade_date)
+                if skipped or len(parsed) > 1:
+                    continue
+                reason = ("SYMBOL_DATE_ABSENT_FROM_MONTH_REPORT" if not parsed else
+                    "PROVIDER_REQUIRED_OHLC_MISSING" if any(parsed[0][f] is None for f in (
+                        "open_price", "high_price", "low_price", "close_price")) else "MONTH_ROW_AVAILABLE")
+            else:
+                continue
+        except (TypeError, ValueError):
+            continue
+        evidence[symbol] = {"raw_result_id": raw.id, "reason": reason}
+    return evidence
+
+
+def repair_twse_monthly_session(db, symbol, trade_date, *, timeout_seconds):
+    """Reuse a verified month receipt before issuing a new exact-stock request."""
+    evidence = twse_monthly_repair_evidence(db, [symbol], trade_date).get(symbol)
+    if evidence:
+        raw = db.get(RawFetchResult, evidence["raw_result_id"])
+        source = db.get(SourceRegistry, raw.source_id)
+        try:
+            rows, _ = parse_twse_stock_day_raw(raw_text=raw.raw_text, stock_id=symbol, source_id=source.id,
+                raw_result_id=raw.id, start_date=trade_date, end_date=trade_date)
+            count = _write_twse_monthly_rows(db, rows, source, raw)
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+        return {"raw_result_id": raw.id, "inserted_count": count, "status": "success"}, 0
+    result = backfill_twse_stock_day(db, stock_id=symbol, start_date=trade_date, end_date=trade_date,
+        sleep_seconds=0, repair_dates=(trade_date,), timeout_seconds=timeout_seconds)
+    row = result["months"][0]
+    disposition = twse_monthly_repair_evidence(db, [symbol], trade_date).get(symbol)
+    if disposition and disposition["raw_result_id"] == row.get("raw_result_id"):
+        row = {**row, "official_disposition": disposition["reason"]}
+    return row, 1
 
 
 def _validate_repair_dates(repair_dates, *, start_date, end_date, skip_existing_months, missing_only=False):
@@ -444,8 +568,11 @@ def _missing_price_plan(db, stock_id, start, end, repair_dates=None):
         for item in series.day_states:
             if item.trade_date not in requested_set:
                 continue
-            if (item.confirmed_expected_session and item.state.value == "MISSING_EVIDENCE"
-                    and "OFFICIAL_DAILY_EVIDENCE_REQUIRED" in item.blockers):
+            if item.confirmed_expected_session and (
+                (item.state.value == "MISSING_EVIDENCE" and "OFFICIAL_DAILY_EVIDENCE_REQUIRED" in item.blockers)
+                or (instrument.venue == "TPEX" and item.state.value == "TRADE_ACTIVITY_WITHOUT_PRICE"
+                    and "ALTERNATE_OFFICIAL_PRICE_REQUIRED" in item.blockers)
+            ):
                 dates.append(item.trade_date)
             elif item.blockers:
                 blocked.append({"trade_date": item.trade_date.isoformat(), "reasons": list(item.blockers)})
@@ -756,7 +883,7 @@ def backfill_twse_stock_day(
 
                 parsed_count = len(parsed_rows)
                 write_rows, repair_counts = _repair_rows_to_write(db, parsed_rows, month_repair_dates)
-                inserted_count = _save_market_rows(db, write_rows)
+                inserted_count = _write_twse_monthly_rows(db, write_rows, source, raw_result)
 
                 state.totals['total_parsed_count'] += parsed_count
                 state.totals['total_inserted_count'] += inserted_count
@@ -962,314 +1089,92 @@ def backfill_tpex_trading_stock(
     month_results = state.results
     fetched_this_dispatch = 0
 
-    headers = {
-        "User-Agent": "OpenMarketIntelligence/1.1 (+local development)",
-        "Accept": "application/json,text/plain,*/*",
-    }
-
     for index, month_value in enumerate(state.items):
         if index < state.completed:
             continue
         month_start = date.fromisoformat(month_value)
-        month_started_perf = time.perf_counter()
         month_label = month_start.strftime("%Y-%m")
-        url = _build_tpex_trading_stock_url(stock_id, month_start)
         month_end = _month_end(month_start)
         effective_start = max(start_date, month_start)
         effective_end = min(end_date, month_end)
 
-        month_repair_dates = repair_dates
-        month_timeout_seconds = timeout_seconds
-        if missing_only:
-            plan = _missing_price_plan(db, stock_id, effective_start, effective_end, repair_dates)
-            month_repair_dates = tuple(plan["dates"])
-            db.rollback()  # End canonical read before admission or provider IO.
-            if not month_repair_dates:
-                row = _missing_month_receipt(plan, month=month_label, url=url)
-                month_results.append(row)
-                if row["status"] == "skipped_existing":
-                    state.totals['skipped_existing_month_count'] += 1
-                state.advance()
-                continue
+        from app.market.daily_ohlcv_platform import refresh_taiwan_official_daily
+        from app.market.daily_ohlcv_acquisition import TaiwanOfficialDailyAcquisitionExecutor
+
+        plan = _missing_price_plan(db, stock_id, effective_start, effective_end, repair_dates)
+        db.rollback()
+        pending_days = plan["dates"]
+        force_refresh = not (missing_only or repair_dates or skip_existing_months)
+        if force_refresh:
+            from app.market.trading_calendar import has_taiwan_calendar_year
+            blocked = {entry["trade_date"] for entry in plan["blocked"]}
+            requested = (date.fromisoformat(value) for value in plan["requested_dates"] if value not in blocked)
+            pending_days = [day for day in requested if has_taiwan_calendar_year(day.year) and is_taiwan_trading_day(day)]
+        row = _missing_month_receipt(plan, month=month_label, url=None)
+        row.update(repair_dates=[], raw_result_ids=[], daily_receipts=[])
+        for day in pending_days:
+            admitted = before_month(month_label, (day,)) if before_month else True
+            if not admitted:
+                break
+            timeout = min(timeout_seconds, admitted) if type(admitted) in (int, float) else timeout_seconds
+            daily = refresh_taiwan_official_daily(db, stock_id=stock_id, trade_date=day,
+                timeout_seconds=max(1, int(timeout)), repair_missing=True, max_external_calls=1,
+                acquisition=TaiwanOfficialDailyAcquisitionExecutor() if force_refresh else None)
+            receipt = {"month": month_label, "repair_dates": [day.isoformat()],
+                "status": "success" if daily.postcondition_satisfied and (
+                    not force_refresh or daily.persistence.observations_written + daily.persistence.observations_unchanged > 0
+                ) else "error",
+                "external_call_count": daily.acquisition.external_calls,
+                "raw_result_id": next(iter(daily.persistence.raw_result_ids), None),
+                "raw_result_ids": list(daily.persistence.raw_result_ids),
+                "inserted_count": daily.persistence.observations_written,
+                "limitations": list(daily.limitations),
+                "source_exhausted": "DATED_REPORT_NO_QUALIFIED_TARGET" in daily.acquisition.limitations}
+            row["daily_receipts"].append(receipt)
+            row["raw_result_ids"].extend(receipt["raw_result_ids"])
+            row["repair_dates"].append(day.isoformat())
+            row["inserted_count"] += receipt["inserted_count"]
+            row["parsed_count"] += daily.persistence.observations_written + daily.persistence.observations_unchanged
+            if after_month:
+                after_month(receipt)
+        if len(row["repair_dates"]) != len(pending_days):
+            break
+        row["actual_missing_dates"] = [day.isoformat() for day in plan["dates"]]
+        post = _missing_price_plan(db, stock_id, effective_start, effective_end, repair_dates)
+        db.rollback()
+        row.update(remaining_dates=[str(day) for day in post["dates"]], blocked=post["blocked"],
+            canonical_qualified=not post["dates"] and not post["blocked"] and all(
+                item["status"] == "success" for item in row["daily_receipts"]),
+            raw_result_id=next(iter(row["raw_result_ids"]), None))
+        for item in row["daily_receipts"]:
+            if item["source_exhausted"]:
+                row["blocked"].append({"trade_date": item["repair_dates"][0], "reasons": item["limitations"],
+                    "raw_result_ids": item["raw_result_ids"]})
+        if pending_days:
+            if row["canonical_qualified"]:
+                row["status"] = "success"
+            elif all(item["status"] == "success" or item["source_exhausted"] for item in row["daily_receipts"]):
+                row["status"] = "blocked"
+            else:
+                row["status"] = "error"
+        row["next_action"] = "COMPLETE" if row["canonical_qualified"] else "REVIEW_CANONICAL_BLOCKERS"
+        month_results.append(row)
+        state.totals["total_inserted_count"] += row["inserted_count"]
+        state.totals["total_parsed_count"] += row["parsed_count"]
+        state.totals["skipped_existing_month_count"] += int(row["status"] == "skipped_existing")
+        row["external_call_count"] = sum(item["external_call_count"] for item in row["daily_receipts"])
+        state.totals["fetched_month_count"] += int(row["external_call_count"] > 0)
+        state.advance()
+        if missing_only and pending_days:
+            fetched_this_dispatch += 1
             if fetched_this_dispatch >= max_fetch_months:
                 break
-            if before_month is not None:
-                admission = before_month(month_label, month_repair_dates)
-                if not admission:
-                    break
-                if type(admission) in (int, float):
-                    month_timeout_seconds = min(timeout_seconds, admission)
-            fetched_this_dispatch += 1
-
-        if skip_existing_months and not missing_only:
-            existing_count, latest_existing_date = _existing_market_row_stats(
-                db=db,
-                stock_id=stock_id,
-                start_date=effective_start,
-                end_date=effective_end,
-            )
-
-            if _should_skip_existing_month(
-                existing_count=existing_count,
-                latest_existing_date=latest_existing_date,
-                effective_start=effective_start,
-                effective_end=effective_end,
-                month_end=month_end,
-            ):
-                state.totals['skipped_existing_month_count'] += 1
-                month_results.append(
-                    {
-                        "month": month_label,
-                        "url": url,
-                        "fetch_log_id": None,
-                        "raw_result_id": None,
-                        "http_status_code": None,
-                        "data_quality_status": "skipped",
-                        "data_quality_message": (
-                            f"Skipped because {existing_count} existing daily rows "
-                            f"were found in this month."
-                        ),
-                        "row_count": existing_count,
-                        "parsed_count": 0,
-                        "inserted_count": 0,
-                        "skipped_count": 0,
-                        "status": "skipped_existing",
-                        "error_message": None,
-                    }
-                )
-                if checkpoint is not None:
-                    # This branch only read existing coverage; no business mutation.
-                    if db.new or db.dirty or db.deleted:
-                        raise RuntimeError("JOB_CHECKPOINT_UNEXPECTED_WRITES")
-                    db.rollback()
-                state.advance()
-                continue
-
-        fetch_log = _create_fetch_log(
-            db=db,
-            source_id=source.id,
-            stock_id=stock_id,
-            month_start=month_start,
-            job_prefix="backfill_tpex",
-            message="TPEx trading stock backfill started.",
-        )
-
-        raw_result: RawFetchResult | None = None
-        totals_before = state.totals.copy()
-
-        try:
-            response = http_post(
-                TPEX_TRADING_STOCK_URL,
-                data={
-                    "code": stock_id,
-                    "date": month_start.strftime("%Y/%m/%d"),
-                    "response": "json",
-                },
-                headers=headers,
-                timeout=month_timeout_seconds,
-            )
-            raw_text = response.text
-            content_hash = sha256_text(raw_text)
-            content_type = response.headers.get("content-type")
-
-            raw_result = RawFetchResult(
-                source_id=source.id,
-                fetch_log_id=fetch_log.id,
-                fetched_at=datetime.now(timezone.utc),
-                url=url,
-                method="POST",
-                status_code=response.status_code,
-                content_type=content_type,
-                content_hash=content_hash,
-                raw_text=raw_text,
-                parser_version="tpex_trading_stock_v1",
-                error_message=None if response.ok else f"HTTP {response.status_code}",
-            )
-
-            db.add(raw_result)
-            db.flush()
-
-            duplicate = (
-                db.query(RawFetchResult)
-                .filter(RawFetchResult.source_id == source.id)
-                .filter(RawFetchResult.content_hash == content_hash)
-                .filter(RawFetchResult.id != raw_result.id)
-                .first()
-            )
-            is_duplicate = duplicate is not None
-
-            quality_status = "error"
-            quality_message = "TPEx trading stock payload is invalid."
-            row_count = 0
-
-            if response.ok:
-                payload = json.loads(raw_text)
-                tables = payload.get("tables") or []
-                first_table = tables[0] if isinstance(tables, list) and tables else {}
-                row_count = len(first_table.get("data") or [])
-
-                if payload.get("stat") == "ok":
-                    quality_status = "warning" if row_count == 0 else "valid"
-                    quality_message = (
-                        "TPEx trading stock payload parsed with zero rows."
-                        if row_count == 0
-                        else "TPEx trading stock payload is valid."
-                    )
-                else:
-                    quality_message = str(payload.get("stat") or quality_message)
-
-            if is_duplicate and quality_status != "error":
-                quality_status = "warning"
-                quality_message = (
-                    f"{quality_message} Raw content hash already exists for this source."
-                )
-
-            quality_check = DataQualityCheck(
-                source_id=source.id,
-                fetch_log_id=fetch_log.id,
-                raw_result_id=raw_result.id,
-                status=quality_status,
-                check_name="tpex_trading_stock_payload",
-                message=quality_message,
-                row_count=row_count,
-                is_duplicate=is_duplicate,
-                detail_json=None,
-            )
-
-            db.add(quality_check)
-
-            parsed_count = 0
-            skipped_count = 0
-            inserted_count = 0
-            repair_counts = {}
-
-            if response.ok and quality_status in {"valid", "warning"}:
-                parsed_rows, skipped_count = _parse_tpex_trading_stock_raw(
-                    raw_text=raw_text,
-                    stock_id=stock_id,
-                    stock_name=stock_name,
-                    source_id=source.id,
-                    raw_result_id=raw_result.id,
-                    start_date=effective_start,
-                    end_date=effective_end,
-                )
-
-                parsed_count = len(parsed_rows)
-                write_rows, repair_counts = _repair_rows_to_write(db, parsed_rows, month_repair_dates)
-                inserted_count = _save_market_rows(db, write_rows)
-
-                state.totals['total_parsed_count'] += parsed_count
-                state.totals['total_inserted_count'] += inserted_count
-                state.totals['total_skipped_count'] += skipped_count
-
-            effective_status = "success"
-
-            if not response.ok or quality_status == "error":
-                effective_status = "error"
-
-            fetch_log.status = effective_status
-            fetch_log.ended_at = utc_now()
-            fetch_log.duration_ms = int((time.perf_counter() - month_started_perf) * 1000)
-            fetch_log.message = (
-                f"TPEx trading stock backfill completed. "
-                f"Data quality: {quality_status}. {quality_message}"
-            )
-            fetch_log.error_message = None if effective_status == "success" else quality_message
-
-            if effective_status == "success":
-                source.last_success_at = utc_now()
-                source.last_error_at = None
-                source.last_error_message = None
-                state.totals['fetched_month_count'] += 1
-            else:
-                source.last_error_at = utc_now()
-                source.last_error_message = quality_message
-
-            fetch_log_id = fetch_log.id
-            raw_result_id = raw_result.id if raw_result else None
-            fetch_error = fetch_log.error_message
-            db.commit()
-
-            month_results.append(
-                {
-                    "month": month_label,
-                    "url": url,
-                    "fetch_log_id": fetch_log_id,
-                    "raw_result_id": raw_result_id,
-                    "http_status_code": response.status_code,
-                    "data_quality_status": quality_status,
-                    "data_quality_message": quality_message,
-                    "row_count": row_count,
-                    "parsed_count": parsed_count,
-                    "inserted_count": inserted_count,
-                    "skipped_count": skipped_count,
-                    **repair_counts,
-                    "status": effective_status,
-                    "error_message": fetch_error,
-                }
-            )
-
-        except Exception as exc:
-            db.rollback()
-            # Rolled-back rows are never counted or skipped by a continuation.
-            state.totals.update(totals_before)
-
-            fetch_log.status = "error"
-            fetch_log.ended_at = utc_now()
-            fetch_log.duration_ms = int((time.perf_counter() - month_started_perf) * 1000)
-            fetch_log.message = "TPEx trading stock backfill failed."
-            fetch_log.error_message = str(exc)
-
-            source.last_error_at = utc_now()
-            source.last_error_message = str(exc)
-
-            db.add(fetch_log)
-            db.add(source)
-            fetch_log_id = fetch_log.id
-            raw_result_id = raw_result.id if raw_result else None
-            fetch_error = fetch_log.error_message
-            db.commit()
-            state.checkpoint()  # Error log durable; failed month remains pending.
-
-            month_results.append(
-                {
-                    "month": month_label,
-                    "url": url,
-                    "fetch_log_id": fetch_log_id,
-                    "raw_result_id": raw_result_id,
-                    "http_status_code": None,
-                    "data_quality_status": "error",
-                    "data_quality_message": str(exc),
-                    "error_type": type(exc).__name__,
-                    "row_count": None,
-                    "parsed_count": 0,
-                    "inserted_count": 0,
-                    "skipped_count": 0,
-                    "status": "error",
-                    "error_message": str(exc),
-                }
-            )
-
-        if missing_only:
-            month_results[-1]["requested_dates"] = plan["requested_dates"]
-            if after_month is not None:
-                after_month(month_results[-1])
-            post = _missing_price_plan(db, stock_id, effective_start, effective_end, repair_dates)
-            row = month_results[-1]
-            row.update(actual_missing_dates=[day.isoformat() for day in month_repair_dates],
-                remaining_dates=[day.isoformat() for day in post["dates"]],
-                blocked=post["blocked"], listing_boundary=post["listing_boundary"],
-                canonical_qualified=not post["dates"] and not post["blocked"],
-                next_action="REVIEW_CANONICAL_BLOCKERS" if post["dates"] or post["blocked"] else "COMPLETE")
-            db.rollback()
-        state.advance()
 
         if index < len(state.items) - 1 and sleep_seconds > 0:
             time.sleep(sleep_seconds)
 
     overall_status = "success"
-    if missing_only and (state.completed < len(state.items)
-            or any(not row.get("canonical_qualified") for row in month_results)):
+    if state.completed < len(state.items) or any(not row.get("canonical_qualified") for row in month_results):
         overall_status = "partial"
 
     if any(item["status"] == "error" for item in month_results):

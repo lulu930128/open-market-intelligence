@@ -31,7 +31,7 @@ from app.market.quote_contract_health import (
     build_taiwan_public_quote_provider_availability,
     build_taiwan_quote_scheduler_contract,
 )
-from app.market.taiwan_market_state import SUPPORTED_MARKETS
+from app.market.taiwan_market_state import SUPPORTED_MARKETS, minute_has_aligned_evidence
 from app.market.trading_calendar import TAIWAN_TZ
 from app.market.taiwan_rules import (
     TAIWAN_DATASET_DAILY_PRICE,
@@ -1003,7 +1003,13 @@ def _market_minute_state_entry(
         TaiwanMarketMinuteState.minute_at.desc(),
         TaiwanMarketMinuteState.id.desc(),
     )
-    observed_at = _taiwan_observed_at(latest.minute_at if latest else None)
+    legacy_clock = None
+    if latest is not None and not minute_has_aligned_evidence(latest):
+        legacy_clock = latest.minute_at
+        candidates = query.filter_by(trade_date=latest.trade_date).order_by(
+            TaiwanMarketMinuteState.minute_at.desc(), TaiwanMarketMinuteState.id.desc())
+        latest = next((row for row in candidates.yield_per(32) if minute_has_aligned_evidence(row)), latest)
+    observed_at = _taiwan_observed_at(latest.minute_at) if latest and minute_has_aligned_evidence(latest) else None
     latest_data_date = latest.trade_date if latest else None
     expected_data_date = _expected_observation_date(calendar_status)
     stale_after_seconds = 90
@@ -1016,25 +1022,17 @@ def _market_minute_state_entry(
         phase=str(calendar_status.get("phase") or "unknown"),
         stale_after_seconds=stale_after_seconds,
     )
-    if latest is not None and latest.quality_status not in {"ready", "current"}:
-        status_value = "partial" if latest.quality_status == "partial" else status_value
-        ok = False if status_value == "partial" else ok
-        data_quality = latest.quality_status
-        reason = (
-            f"Latest minute state quality is {latest.quality_status}; "
-            "inspect the underlying TWSE/TPEX breadth sources."
-        )
     if latest is not None:
-        latest_markets = {
-            str(row.market or "").upper()
-            for row in (
-                db.query(TaiwanMarketMinuteState)
-                .filter(TaiwanMarketMinuteState.trade_date == latest.trade_date)
-                .filter(TaiwanMarketMinuteState.minute_at == latest.minute_at)
-                .all()
-            )
-            if row.market
-        }
+        latest_rows = query.filter_by(trade_date=latest.trade_date, minute_at=latest.minute_at).all()
+        latest_markets = {row.market for row in latest_rows if minute_has_aligned_evidence(row)}
+        limited = sorted(f"{row.market}={row.quality_status}" for row in latest_rows
+                         if row.quality_status not in {"ready", "current"} or not row.lineage_complete)
+        if limited:
+            ok = False
+            if status_value not in {"stale", "missing"}:
+                status_value = "partial"
+            data_quality = "partial"
+            reason = "Latest minute has limited quality or lineage: " + ", ".join(limited)
         missing_markets = sorted(SUPPORTED_MARKETS - latest_markets)
         if missing_markets:
             status_value = "partial"
@@ -1044,6 +1042,8 @@ def _market_minute_state_entry(
                 "Latest minute state does not cover all Taiwan markets; missing "
                 f"{', '.join(missing_markets)}."
             )
+    if legacy_clock is not None and (observed_at is None or legacy_clock != latest.minute_at):
+        reason = f"{reason or ''} Stored key {legacy_clock.isoformat()} lacks aligned component evidence.".strip()
     return TaiwanSourceHealthEntry(
         resource="taiwan_market_minute_state",
         label="Taiwan minute-level market state",

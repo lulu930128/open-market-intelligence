@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 import hashlib
 import json
 import math
@@ -70,7 +71,24 @@ def backup_sqlite_database(
     max_seconds: float | None = None,
     pin_wal_snapshot: bool = False,
     cancel_file: Path | None = None,
+    discard_failed_partial: bool = False,
 ) -> dict[str, Any]:
+    with ExitStack() as cleanup:
+        return _backup(source, output, integrity_check, max_seconds, pin_wal_snapshot,
+                       cancel_file, cleanup if discard_failed_partial else None)
+
+
+def _discard_reservation(partial: Path, identity: os.stat_result) -> None:
+    try:
+        current = partial.lstat()
+    except FileNotFoundError:
+        return
+    if not os.path.samestat(identity, current) or current.st_nlink != 1:
+        raise RuntimeError("unpublished partial identity changed; preserved for inspection")
+    partial.unlink()
+
+
+def _backup(source, output, integrity_check, max_seconds, pin_wal_snapshot, cancel_file, cleanup):
     # Invalid limits fail before any filesystem or database access.
     if max_seconds is not None and (
         isinstance(max_seconds, bool) or not math.isfinite(max_seconds) or max_seconds <= 0
@@ -135,6 +153,9 @@ def backup_sqlite_database(
         check_copy_budget()
         if total <= 0:
             return
+        additional = max(0, total * page_size - partial.stat().st_size)
+        if remaining and shutil.disk_usage(output.parent).free < additional + 64 * 1024**2:
+            raise ValueError("insufficient free space to finish the reserved backup")
         percent = int(((total - remaining) * 100) / total)
         bucket = min(100, (percent // 10) * 10)
         if bucket != last_reported:
@@ -170,11 +191,17 @@ def backup_sqlite_database(
             source_db.execute("BEGIN")
             source_snapshot_active = True
         source_snapshot = _database_snapshot(source_db)
+        # Committed WAL pages can extend the logical DB beyond its main file.
+        page_size = source_db.execute("PRAGMA page_size").fetchone()[0]
+        logical_bytes = source_db.execute("PRAGMA page_count").fetchone()[0] * page_size
+        if shutil.disk_usage(output.parent).free < logical_bytes + 64 * 1024**2:
+            raise ValueError("insufficient free space for logical backup and working reserve")
         check_copy_budget()
         # Reserve exclusively. A concurrent invocation must never open/truncate
         # another backup's partial. Keep failed partials for operator inspection.
-        with partial.open("xb"):
-            pass
+        with partial.open("xb") as reservation:
+            if cleanup is not None:
+                cleanup.callback(_discard_reservation, partial, os.fstat(reservation.fileno()))
         destination_db = sqlite3.connect(partial.as_uri() + "?mode=rw", uri=True, timeout=1)
         source_db.backup(
             destination_db,
@@ -228,6 +255,7 @@ def backup_sqlite_database(
         "source": str(source),
         "output": str(output),
         "size_bytes": output.stat().st_size,
+        "source_logical_bytes": logical_bytes,
         "sha256": sha256,
         "integrity_check": integrity_result,
         "source_snapshot_mode": "bounded_wal_read_transaction" if pin_wal_snapshot else "incremental_online",

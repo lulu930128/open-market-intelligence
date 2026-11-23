@@ -5,6 +5,7 @@ import re
 from typing import Any
 
 from app.ai import capability_contract
+from app.ai.market_date_request import requested_tw_close_date
 from app.ai.capability_resolution_registry import compile_tw_stock_read_plan
 from app.ai.market_payload_contract import PAYLOAD_LEVELS
 from app.ai.question_capabilities import has_market_hot_group_intent
@@ -1056,6 +1057,10 @@ def build_query_plan(
         key in raw_selection
         for key in ("required", "include", "optional", "exclude")
     )
+    close_date = (
+        requested_tw_close_date(payload.question, explicit_value=params.get("trade_date"))
+        if scope_type == "stock" and not has_explicit_capability_selection else None
+    )
     inferred_screening_selection = (
         None
         if has_explicit_capability_selection
@@ -1115,6 +1120,17 @@ def build_query_plan(
             scope_type=scope_type,
             target_market=target_market,
         )
+        if close_date and any(
+            cap.startswith(("technical.", "research.", "screening.", "chips.", "fundamentals.", "intraday."))
+            for cap in requested_capabilities
+        ):
+            close_date = None
+        if close_date:
+            close_capabilities = ("quote.session_close", "daily.ohlcv")
+            requested_capabilities = tuple(dict.fromkeys((
+                *(cap for cap in requested_capabilities if cap not in {"quote.official_close", "quote.snapshot"}),
+                *close_capabilities,
+            )))
         normalized_question = payload.question.casefold()
         pure_quote_request = bool(
             scope_type == "stock"
@@ -1129,7 +1145,7 @@ def build_query_plan(
             and (any(
                 term.casefold() in normalized_question
                 for term in RESTRICTIVE_CAPABILITY_TERMS
-            ) or pure_quote_request)
+            ) or pure_quote_request or close_date is not None)
             and not any(
                 term.casefold() in normalized_question
                 for term in NEGATED_RESTRICTIVE_TERMS
@@ -1220,6 +1236,22 @@ def build_query_plan(
         excluded_capabilities=excluded_selection_capabilities,
     )
     selection["capability_selection_mode"] = capability_selection_mode
+    if has_explicit_capability_selection and scope_type == "stock" and (
+        set(selection["required"]) - {"target.identity", "data.freshness"} == {"daily.ohlcv"}
+    ):
+        close_date = requested_tw_close_date(payload.question, explicit_value=params.get("trade_date"))
+    if close_date and inferred_screening_selection is None:
+        selection["close_trade_date"] = close_date.isoformat()
+        selection["official_close_required"] = any(
+            term in payload.question.casefold() for term in ("正式", "官方", "最終", "official", "final")
+        )
+    if has_explicit_capability_selection and scope_type == "stock" and "quote.session_close" in selection["required"]:
+        strict_day = requested_tw_close_date(
+            payload.question if not params.get("trade_date") else "收盤",
+            explicit_value=params.get("trade_date"),
+        )
+        if strict_day is not None:
+            selection["session_close_trade_date"] = strict_day.isoformat()
     if not has_explicit_capability_selection:
         for capability in requested_capabilities:
             origin = selection.get("capability_origins", {}).get(capability)
@@ -1262,7 +1294,7 @@ def build_query_plan(
         *selection.get("optional", ()),
     }
     readonly_tw_research = scope_type == "market" and target_market == "TW" and bool(selected_capability_set & {
-        "screening.swing", "screening.swing_discovery", "research.trade_setup", "research.trade_eligibility",
+        "research.trade_setup", "research.trade_eligibility",
     })
     if scope_type == "stock" and (
         payload.contract_version == "omi.decision.v4" or has_explicit_capability_selection

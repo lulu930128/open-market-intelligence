@@ -83,7 +83,7 @@ def add_daily_history(
     for index, trade_date in enumerate(trading_dates_ending(end, count)):
         raw = RawFetchResult(source_id=source.id, method="GET", status_code=200,
             fetched_at=(datetime.combine(trade_date, datetime.min.time(), tzinfo=TAIWAN_TZ)+timedelta(hours=16)).astimezone(timezone.utc),
-            content_hash=f"daily-{stock_id}-{trade_date}", raw_text="{}")
+            content_hash=f"daily-{stock_id}-{trade_date}", raw_text="{}", parser_version="twse_mi_index_allbut0999.v2")
         db.add(raw)
         db.flush()
         close = 100.0 + index
@@ -99,6 +99,7 @@ def add_daily_history(
                 low_price=close - 2,
                 close_price=close,
                 trade_volume=1_000_000 + index,
+                authority="exchange", official=True, finalization="final", release_status="released",
             )
         )
     db.commit()

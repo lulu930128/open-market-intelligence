@@ -15,10 +15,11 @@ from app.db.session import get_db
 from app.research import trade_journal_http_service as service
 from app.research.stock_nomination import StockNomination, create_nominations, ProposalDiscovery, discover_proposals_command
 from app.research.proposal_monitor import read_proposal_monitor
+from app.research.screening_contract import ResearchCategory, ScreeningFamily, ScreeningSubtype
 from app.jobs.us_watchlist_research import ScanRequest, enqueue_scan, read_latest
 from app.research.trade_journal_http_schemas import (
     PaperEvaluationRead, PaperEvaluationRequest, ProposalCreate, ProposalRead,
-    ProposalListRead, ProposalSummaryListRead, ProposalPromote, ProposalRevise, RevisionListRead, ProposalDelete, ProposalDeleteRead, ProposalMove, ProposalStage,
+    ProposalListRead, ProposalSummaryListRead, StockProposalGroupListRead, ProposalPromote, ProposalRevise, RevisionListRead, ProposalDelete, ProposalDeleteRead, ProposalMove, ProposalStage,
 )
 
 
@@ -32,6 +33,10 @@ def _call(operation: Callable[..., T], *args, **kwargs) -> T:
     except service.JournalHttpError as exc:
         raise HTTPException(exc.status_code, detail={"code": exc.code, "message": str(exc)}) from exc
     except OperationalError as exc:
+        if any(missing in str(exc.orig) for missing in ("no such table: research_proposal_list_revision",
+                "no such table: research_proposal_active_retirement", "no such column: research_trade_proposal_version.writer_format")):
+            raise HTTPException(503, detail={"code":"RESEARCH_JOURNAL_SCHEMA_UNAVAILABLE",
+                "message":"Research Journal projection migration 0107 is required."}) from exc
         if "no such table: research_candidate_revision" in str(exc.orig):
             raise HTTPException(503, detail={"code": "RESEARCH_CANDIDATE_SCHEMA_UNAVAILABLE",
                                             "message": "Candidate schema 0095 has not been applied."}) from exc
@@ -46,17 +51,24 @@ def post_proposal(request: ProposalCreate, db: Session = Depends(get_db)):
     return _call(service.create, db, request)
 
 
-@router.get("", response_model=ProposalListRead | ProposalSummaryListRead)
+@router.get("", response_model=ProposalListRead | ProposalSummaryListRead | StockProposalGroupListRead)
 def get_proposals(limit: int = Query(default=20, ge=1, le=100), offset: int = Query(default=0, ge=0),
                   market: Literal["TW", "US"] | None = None,
                   origin: Literal["USER_NOMINATION", "AI_NOMINATION", "PROGRAM_NOMINATION", "OMI_SCREEN"] | None = None,
                   direction: Literal["long", "short", "neutral"] | None = None,
-                  screening_family: Literal["reversal", "volume", "range"] | None = None,
+                  screening_family: ScreeningFamily | None = None,
+                  research_category: ResearchCategory | None = None,
+                  event_subtype: ScreeningSubtype | None = None,
                   latest_events: bool = False,
-                  view: Literal["full", "summary"] = "full",
+                  view: Literal["full", "summary", "stock_grouped_summary"] = "full",
+                  as_of: AwareDatetime | None = None,
                   db: Session = Depends(get_db)):
+    if view == "stock_grouped_summary":
+        return _call(service.read_stock_grouped_list, db, limit, offset, market=market, origin=origin,
+                     direction=direction, screening_family=screening_family, research_category=research_category,
+                     event_subtype=event_subtype, latest_events=latest_events, as_of=as_of)
     return _call(service.read_list, db, limit, offset, market=market, origin=origin, direction=direction, view=view,
-                 screening_family=screening_family, latest_events=latest_events)
+                 screening_family=screening_family, research_category=research_category, event_subtype=event_subtype, latest_events=latest_events, as_of=as_of)
 
 
 @router.post("/nominations", status_code=201)
@@ -122,11 +134,13 @@ def ai_list(limit: int = Query(20, ge=1, le=100), offset: int = Query(0, ge=0),
             market: Literal["TW", "US"] | None = None,
             origin: Literal["AI_NOMINATION", "PROGRAM_NOMINATION", "OMI_SCREEN"] | None = None,
             direction: Literal["long", "short", "neutral"] | None = None,
-            screening_family: Literal["reversal", "volume", "range"] | None = None,
+            screening_family: ScreeningFamily | None = None,
+            research_category: ResearchCategory | None = None,
+            event_subtype: ScreeningSubtype | None = None,
             latest_events: bool = False,
             view: Literal["full", "summary"] = "summary", db: Session = Depends(get_db)):
     return _call(service.read_list, db, limit, offset, market=market, origin=origin, direction=direction,
-                 screening_family=screening_family, latest_events=latest_events, ai_scope=True, view=view)
+                 screening_family=screening_family, research_category=research_category, event_subtype=event_subtype, latest_events=latest_events, ai_scope=True, view=view)
 
 
 @router.post("/ai", response_model=ProposalRead, status_code=201)

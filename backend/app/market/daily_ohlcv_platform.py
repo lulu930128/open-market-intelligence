@@ -26,6 +26,7 @@ from app.market.providers.tw_official_daily import (
     parse_tpex_official_daily_payload,
     parse_tpex_dated_daily_payload,
     source_name_for_resource,
+    satisfies_daily_volume_request,
     TWSE_DAILY_RESOURCE_ID,
     TWSE_RWD_DAILY_RESOURCE_ID,
     TPEX_DAILY_RESOURCE_ID,
@@ -615,6 +616,10 @@ class TaiwanOfficialDailyPlatform:
         )
 
 
+class TaiwanDailyRefreshDateUnavailable(ValueError):
+    """The requested date cannot be acquired by the completed-daily owner."""
+
+
 def refresh_taiwan_official_daily(
     db: Session,
     *,
@@ -622,6 +627,9 @@ def refresh_taiwan_official_daily(
     trade_date: date,
     requested_at: datetime | None = None,
     acquisition: TaiwanOfficialDailyAcquisitionExecutor | None = None,
+    max_external_calls: int = 2,
+    timeout_seconds: int = 30,
+    repair_missing: bool = False,
 ) -> TaiwanDailyRefreshResult:
     """Execute one explicit, bounded official completed-session refresh."""
 
@@ -641,24 +649,28 @@ def refresh_taiwan_official_daily(
     effective_requested_at = requested_at or datetime.now(TAIWAN_TZ)
     expected_date = expected_daily_price_date(now=effective_requested_at)
     if (expected_date is None or trade_date > expected_date
-            or (expected_date - trade_date).days > 31
+            or (not repair_missing and (expected_date - trade_date).days > 31)
             or not has_taiwan_calendar_year(trade_date.year)
             or not is_taiwan_trading_day(trade_date)):
-        raise ValueError(
-            "official daily refresh trade_date must be a known trading day within "
-            f"31 days of the latest expected completed Taiwan session ({expected_date})"
+        raise TaiwanDailyRefreshDateUnavailable(
+            "official daily refresh trade_date must be a known trading day through "
+            f"the latest expected completed Taiwan session ({expected_date})"
         )
     historical = trade_date < expected_date
     # Snapshot-only resources cannot answer a historical correction. Keep the
     # existing dated adapters and transaction owner, with one symbol/day/call.
     descriptors = tuple(item for item in TW_OFFICIAL_DAILY_DESCRIPTORS
-                        if not historical or item.resource_id in {
-                            TWSE_RWD_DAILY_RESOURCE_ID, TPEX_DATED_DAILY_RESOURCE_ID})
+                        if item.resource_id != TPEX_DAILY_RESOURCE_ID and (
+                            not historical and not repair_missing or item.resource_id in {
+                            TWSE_RWD_DAILY_RESOURCE_ID, TPEX_DATED_DAILY_RESOURCE_ID}))
     instrument_type = (
         InstrumentType.ETF
         if str(stock.instrument_type or "").strip().lower() in {"etf", "exchange_traded_fund"}
         else InstrumentType.STOCK
     )
+    if max_external_calls < 1:
+        raise ValueError("official daily refresh requires a positive external call budget")
+    call_bound = min(max_external_calls, 2 if not historical and not repair_missing else 1)
     requirement = RefreshRequirementV1(
         dataset_id=TW_DAILY_DATASET_ID,
         target=InstrumentTarget(
@@ -673,9 +685,9 @@ def refresh_taiwan_official_daily(
         to_date=trade_date,
         requested_at=effective_requested_at,
         purpose=DataPurpose.REPAIR,
-        max_provider_attempts=2 if venue == "TWSE" and not historical else 1,
-        max_external_calls=2 if venue == "TWSE" and not historical else 1,
-        timeout_seconds=30,
+        max_provider_attempts=call_bound,
+        max_external_calls=call_bound,
+        timeout_seconds=timeout_seconds,
         max_symbols=1,
         max_range_days=1,
         postcondition=(
@@ -683,6 +695,27 @@ def refresh_taiwan_official_daily(
             f"reaches {trade_date.isoformat()}."
         ),
     )
+    if repair_missing and acquisition is None:
+        repository = TaiwanOfficialDailyBarRepository(db)
+        acquisition = TaiwanOfficialDailyAcquisitionExecutor(stored_receipt=lambda route, day:
+            repository.stored_daily_repair_receipt(route, day, as_of=effective_requested_at))
+        # A frozen OpenAPI daily-close snapshot can answer its original session
+        # even after the live endpoint rolls over. Verify the symbol and date
+        # before replacing the historical request's dated route.
+        if venue == "TPEX":
+            close_descriptor = next(item for item in TW_OFFICIAL_DAILY_DESCRIPTORS
+                                    if item.resource_id == TPEX_DAILY_CLOSE_RESOURCE_ID)
+            close_receipt = repository.stored_daily_repair_receipt(
+                close_descriptor, trade_date, as_of=effective_requested_at)
+            if close_receipt:
+                try:
+                    snapshot = parse_tpex_official_daily_payload(
+                        close_receipt.raw_text, target_symbols=frozenset({normalized_stock_id}))
+                except (ValueError, TypeError):
+                    snapshot = None
+                if snapshot and any(record.trade_date == trade_date for record in snapshot.records):
+                    descriptors = (close_descriptor,)
+                    acquisition = TaiwanOfficialDailyAcquisitionExecutor(stored_receipt=lambda route, day: close_receipt)
     return TaiwanOfficialDailyPlatform(
         reader=TaiwanCompletedDailyCandidateReader(
             TaiwanOfficialDailyBarRepository(db)
@@ -705,6 +738,7 @@ def refresh_taiwan_official_daily_venue(
     timeout_seconds: int = 30,
     max_external_calls: int = 2,
     route_state: dict[str, object] | None = None,
+    monthly_repair_symbols: tuple[str, ...] = (),
 ) -> dict[str, object]:
     """Refresh one official venue receipt through the existing daily owner.
 
@@ -754,6 +788,38 @@ def refresh_taiwan_official_daily_venue(
                 instruments.pop(bar.instrument.symbol, None)
         refresh_daily = refresh_daily and bool(instruments)
 
+    if normalized_venue == "TWSE" and monthly_repair_symbols and refresh_daily and not refresh_published:
+        from app.market.backfill import repair_twse_monthly_session
+        results = []
+        external_calls = 0
+        ordered = list(monthly_repair_symbols)
+        last = (route_state or {}).get("monthly_cursor")
+        if last in ordered:
+            start = ordered.index(last) + 1
+            ordered = ordered[start:] + ordered[:start]
+        for symbol in ordered:
+            if symbol not in instruments:
+                continue
+            remaining = timeout_seconds - (monotonic() - started_at)
+            if external_calls >= max_external_calls or remaining < 1:
+                break
+            row, calls = repair_twse_monthly_session(db, symbol, trade_date, timeout_seconds=remaining)
+            results.append({"symbol": symbol, **row})
+            external_calls += calls
+        if results:
+            ids = [row["raw_result_id"] for row in results if row.get("raw_result_id")]
+            success = all(row["status"] == "success" or row.get("official_disposition") for row in results)
+            return {"external_call_count": external_calls, "raw_result_ids": ids,
+                "raw_result_id": ids[-1] if ids else None, "monthly_results": results,
+                "route_continuation": {"version": 1, "trade_date": str(trade_date), "venue": normalized_venue,
+                    "attempted_resources": list((route_state or {}).get("attempted_resources", [])),
+                    "monthly_cursor": results[-1]["symbol"]},
+                "fetch_status": "success" if success else "error", "parse_status": "success" if success else "error",
+                "error_message": next((row.get("error_message") for row in results
+                                       if row["status"] != "success" and not row.get("official_disposition")), None),
+                "parsed_count": sum(row.get("inserted_count", 0) for row in results),
+                "source_name": source_name_for_resource(TWSE_DAILY_RESOURCE_ID),
+                "resource_attempts": [{"resource_id": "STOCK_DAY", "symbol": row["symbol"]} for row in results]}
     # Plan the bounded venue route pool independently of this job's remaining
     # calls. Execution still admits at most attempt_bound calls, including breadth.
     attempt_bound = max(int(max_external_calls), 1)
@@ -798,7 +864,11 @@ def refresh_taiwan_official_daily_venue(
             "resource_attempts": [],
         }
 
-    executor = acquisition or TaiwanOfficialDailyAcquisitionExecutor()
+    repository = TaiwanOfficialDailyBarRepository(db)
+    executor = acquisition or TaiwanOfficialDailyAcquisitionExecutor(
+        stored_receipt=(lambda route, day: repository.stored_daily_repair_receipt(
+            route, day, as_of=effective_requested_at)) if route_state is not None else None,
+    )
     companion_routes = ()
     if refresh_published and normalized_venue == "TPEX" and effective_requested_at >= taiwan_published_breadth_observation_at(trade_date):
         breadth_requirement = requirement.model_copy(update={
@@ -880,7 +950,7 @@ def refresh_taiwan_official_daily_venue(
         dict.fromkeys(bar.lineage.source for bar in acquired.observations)
     )
     attempted_resources.update(item.resource_id for item in acquired.summary.resource_attempts)
-    missing_symbols = set(instruments) - {bar.instrument.symbol for bar in acquired.observations}
+    missing_symbols = set(instruments) - {bar.instrument.symbol for bar in acquired.observations if satisfies_daily_volume_request(bar)}
     pending_resources = route_keys - attempted_resources
     if not missing_symbols:
         pending_resources -= {route.resource_id for route in daily_routes}
@@ -992,6 +1062,9 @@ def qualify_taiwan_eod_universe(
         source_name_for_resource(TPEX_DATED_DAILY_RESOURCE_ID): parse_tpex_dated_daily_payload,
     }
     diagnostics = []
+    latest_report_reasons = {}
+    report_resources = {source_name_for_resource(item.resource_id): item.resource_id
+                        for item in TW_OFFICIAL_DAILY_DESCRIPTORS}
     if unresolved:
         receipts = TaiwanOfficialDailyBarRepository(db).load_official_daily_receipts(
             trade_date=trade_date, as_of=datetime.now(TAIWAN_TZ),
@@ -1016,10 +1089,30 @@ def qualify_taiwan_eod_universe(
             dated_rejections = {record.symbol: record.reason_code for record in parsed.rejected_rows if record.trade_date == trade_date}
             if not dated_records and not dated_rejections:
                 diagnostic["payload_status"] = "expected_date_not_observed"
+                resource = report_resources[source.source_name]
+                if (resource in {TPEX_DAILY_CLOSE_RESOURCE_ID, TWSE_DAILY_RESOURCE_ID}
+                        and source.source_name not in latest_report_reasons
+                        and raw.status_code == 200 and not raw.error_message and parsed.records
+                        and repository.verifies_report(raw, resource, trade_date)
+                        and all(item.trade_date and item.trade_date > trade_date for item in (*parsed.records, *parsed.rejected_rows))
+                        and len(parsed.records) + len(parsed.rejected_rows) == parsed.input_row_count):
+                    diagnostic["payload_status"] = "snapshot_advanced_past_requested_session"
+                    diagnostic["snapshot_trade_date"] = str(min(item.trade_date for item in parsed.records))
+                    diagnostic["symbol_reasons"] = {item.stock_id: "SNAPSHOT_ONLY_LATER_SESSION_OBSERVED"
+                        for item in collection if item.stock_id in unresolved and str(item.market).upper() == parsed.venue}
+                    latest_report_reasons[source.source_name] = diagnostic
                 continue
             diagnostic["payload_status"] = "expected_date_observed"
             diagnostic["observed_symbol_count"] = len(dated_records | dated_rejections.keys())
             diagnostic["symbol_reasons"] = {}
+            # Each official report is an independent observation. Only its most
+            # recent successful exact-date revision can support source exhaustion.
+            if (source.source_name not in latest_report_reasons and raw.status_code == 200
+                    and not raw.error_message and repository.verifies_report(raw, report_resources[source.source_name], trade_date)
+                    and len(dated_records) + len(dated_rejections) == parsed.input_row_count
+                    and dated_records):
+                latest_report_reasons[source.source_name] = diagnostic
+
             for member in collection:
                 if member.stock_id not in unresolved or str(member.market).upper() != parsed.venue:
                     continue
@@ -1028,6 +1121,40 @@ def qualify_taiwan_eod_universe(
                           else "SYMBOL_ABSENT_FROM_DATED_PROVIDER_PAYLOAD")
                 reasons.setdefault(member.stock_id, []).append(reason)
                 diagnostic["symbol_reasons"][member.stock_id] = reason
+    # The TPEx monthly route reports lots. These are the two full-share
+    # reports. Record their actual dispositions without inferring trading status.
+    negative = {"PROVIDER_REQUIRED_OHLC_MISSING", "SYMBOL_ABSENT_FROM_DATED_PROVIDER_PAYLOAD",
+                "SNAPSHOT_ONLY_LATER_SESSION_OBSERVED"}
+    exhausted = {}
+    for symbol in unresolved:
+        evidence = {}
+        for resource in (TPEX_DAILY_CLOSE_RESOURCE_ID, TPEX_DATED_DAILY_RESOURCE_ID):
+            report = latest_report_reasons.get(source_name_for_resource(resource), {})
+            reason = report.get("symbol_reasons", {}).get(symbol)
+            if reason in negative:
+                evidence[resource] = {"raw_result_id": report["raw_result_id"], "reason": reason}
+        if len(evidence) == 2:
+            exhausted[symbol] = evidence
+    from app.market.backfill import twse_monthly_repair_evidence
+    twse_reports = {}
+    for symbol in unresolved:
+        reports = {}
+        for resource in (TWSE_RWD_DAILY_RESOURCE_ID, TWSE_DAILY_RESOURCE_ID):
+            report = latest_report_reasons.get(source_name_for_resource(resource), {})
+            reason = report.get("symbol_reasons", {}).get(symbol)
+            if reason in negative:
+                reports[resource] = {"raw_result_id": report["raw_result_id"], "reason": reason}
+        if TWSE_RWD_DAILY_RESOURCE_ID in reports:
+            twse_reports[symbol] = reports
+    monthly_evidence = twse_monthly_repair_evidence(db, twse_reports, trade_date)
+    monthly_targets = []
+    for symbol, reports in twse_reports.items():
+        month = monthly_evidence.get(symbol)
+        if month and month["reason"] != "MONTH_ROW_AVAILABLE":
+            if len(reports) == 2:
+                exhausted[symbol] = {**reports, "STOCK_DAY": month}
+        else:
+            monthly_targets.append(symbol)
     from app.market.official_breadth_platform import read_taiwan_official_breadth
 
     published_breadth = {}
@@ -1050,6 +1177,10 @@ def qualify_taiwan_eod_universe(
         "rows_examined": batch.rows_examined, "rows_rejected": batch.rows_rejected,
         "limitations": batch.limitations,
         "provider_diagnostics": diagnostics,
+        "exhausted_official_reports": exhausted,
+        "monthly_repair_symbols": sorted(monthly_targets) if "PROVIDER_ROW_NOT_CANONICALLY_MATERIALIZED" not in (
+            latest_report_reasons.get(source_name_for_resource(TWSE_RWD_DAILY_RESOURCE_ID), {})
+            .get("symbol_reasons", {}).values()) else [],
     }
 
 

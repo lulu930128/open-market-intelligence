@@ -809,6 +809,7 @@ def plan_tw_stock_tools(
                         "include_today": None,
                         "sleep_seconds": 0.05,
                         "requested_capabilities": [capability],
+                        **({"trade_date": trade_date} if trade_date and tool_name == "tw.refresh_daily_price" else {}),
                         **({"trade_date": trade_date, "interval": "1m"} if capability == "intraday.bars" else {}),
                     },
                     "reason": (

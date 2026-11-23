@@ -1,15 +1,16 @@
 """Test-only Launcher supervisor/Native composition, always synthetic state + SDK."""
 import argparse
 from dataclasses import replace
+from functools import partial
 import io
 import os
 from pathlib import Path
 import sys
 
-from execution_runtime import __main__ as entry, control, service
-from execution_runtime.launch import LauncherOwner, supervise
+from execution_runtime import __main__ as entry, control, launch, service
+from execution_runtime.launch import LauncherOwner, record_supervisor_failure, supervise
 from execution_runtime.native import NativeSettings
-from .fake_sdk import DAY, FakeBroker, FakeSession
+from .fake_sdk import DAY, NOW, FakeBroker, FakeSession
 
 
 def main():
@@ -17,7 +18,7 @@ def main():
     parser.add_argument('--directory', required=True)
     parser.add_argument('--address', required=True)
     parser.add_argument('--native-python', required=True)
-    parser.add_argument('--scenario', choices=('normal', 'backoff'), default='normal')
+    parser.add_argument('--scenario', choices=('normal', 'backoff', 'orphan'), default='normal')
     parser.add_argument('--native', action='store_true')
     parser.add_argument('--persistent', action='store_true')
     parser.add_argument('--startup-id', required=True)
@@ -32,12 +33,25 @@ def main():
         command = [args.native_python, '-B', '-m', __spec__.name,
                    '--directory', str(root), '--address', args.address,
                    '--native-python', args.native_python, '--scenario', args.scenario, '--native']
+        if args.scenario == 'orphan':
+            read = launch.optional_receipt
+            def read_until_fault(path):
+                if (root / 'inject-supervisor-failure').exists():
+                    raise OSError(13, 'synthetic supervisor failure')
+                return read(path)
+            launch.optional_receipt = read_until_fault
         try:
             return supervise(command, {}, root, args.startup_id, owner=owner, retry_base=10, retry_cap=10)
+        except OSError as error:
+            if args.scenario != 'orphan':
+                raise
+            record_supervisor_failure(root, args.startup_id, owner, error)
+            return 2
         finally:
             owner.close()
     entry.STATE = root
     entry.NativeSettings.from_environment = lambda: NativeSettings(True, 'synthetic', 'synthetic')
+    entry.ExecutionRuntime = partial(entry.ExecutionRuntime, clock=lambda: NOW)
 
     class Factory:
         def __init__(self, settings, owner_lease):

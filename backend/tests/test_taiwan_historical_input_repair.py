@@ -55,6 +55,24 @@ def admit(db, *, now=NOW, symbol="2330"):
     return repair.admit_taiwan_historical_input_repair(db, stock_id=symbol, basis=BASIS, input_revision=1, now=now)
 
 
+def test_worker_checks_original_job_type_before_start_and_missing_basis_before_io(sessions, monkeypatch):
+    monkeypatch.setattr(jobs, "SessionLocal", sessions)
+    reader = Mock(side_effect=AssertionError("invalid job has no market request"))
+    monkeypatch.setattr(readiness, "read_taiwan_historical_repair_input", reader)
+    with sessions() as db:
+        other = jobs.create_job(db, job_type="market.stock_shareholding_history_backfill", target="2330")
+        malformed = jobs.create_job(db, job_type=repair.JOB_TYPE, target="2330", request={"stock_id": "2330"})
+        other_id, malformed_id, prior = other.id, malformed.id, other.status
+    repair.run_taiwan_historical_input_repair_job(other_id)
+    repair.run_taiwan_historical_input_repair_job(malformed_id)
+    with sessions() as db:
+        assert db.get(JobRun, other_id).status == prior
+        row = db.get(JobRun, malformed_id)
+        assert row.status == "error"
+        assert json.loads(row.result_json)["reason"] == "HISTORICAL_REPAIR_REQUEST_IDENTITY_INVALID"
+    reader.assert_not_called()
+
+
 def step(sessions, job_id, *, now=NOW):
     with sessions() as db:
         jobs.start_job(db, job_id)
@@ -80,7 +98,7 @@ def mock_price_range_from_step(monkeypatch):
             try:
                 receipt = readiness.execute_taiwan_historical_input_step(db, stock_id=kw["stock_id"],
                     basis=kw["basis"], operation="daily_backfill", days=days, timeout_seconds=8,
-                    repair_scope="mid_swing")
+                    repair_scope=kw.get("repair_scope", "mid_swing"))
                 row = {"status": receipt["status"], **next(iter(receipt.get("months", [])), {})}
             except Exception as exc:
                 row = {"status": "error", "error_type": type(exc).__name__}
@@ -459,7 +477,7 @@ def test_real_official_backfill_canonical_ma60_revision_and_original_snapshot_re
         for day in [date(2026, 5, 12), *dates]:
             db.add(MarketDailyPrice(stock_id="1102", source_id=source.id, raw_result_id=raw.id, trade_date=day,
                 open_price=100, high_price=101, low_price=99, close_price=100,
-                trade_volume=100000, trade_value=10000000, transaction_count=100))
+                official=True, authority="exchange", release_status="released", finalization="final", trade_volume=100000, trade_value=10000000, transaction_count=100))
         db.commit()
         before = readiness.read_taiwan_historical_repair_input(db, stock_id="1102", to_date=basis)
         revision = read_input_revisions(db, ["1102"])["1102"]
@@ -477,7 +495,7 @@ def test_real_official_backfill_canonical_ma60_revision_and_original_snapshot_re
             cursor += timedelta(days=1)
         requests.append(month)
         assert kw["timeout"] == 8
-        return SimpleNamespace(text=json.dumps({"stat": "OK", "data": rows(days)}),
+        return SimpleNamespace(text=json.dumps({"stat": "OK", "title": "1102  各日成交資訊", "fields": ["日期", "成交股數", "成交金額", "開盤價", "最高價", "最低價", "收盤價", "漲跌價差", "成交筆數"], "data": rows(days)}),
             headers={"content-type": "application/json"}, status_code=200, ok=True)
     monkeypatch.setattr(backfill, "http_get", http_get)
     text = "<html>No historical status in the current announcements.</html>"
@@ -701,6 +719,51 @@ def test_mid_repair_keeps_original_job_across_basis_rollover(sessions, monkeypat
             assert json.loads(db.get(JobRun, first["job_id"]).request_json)["basis"] == str(BASIS)
 
 
+def test_screening_daily_planner_reaches_same_job_consumer_without_weekly_gate(sessions, monkeypatch):
+    mock_price_range_from_step(monkeypatch)
+    pending = ["2026-08-20", "2026-07-20", "2026-06-22"]
+    observed_scopes, calls = [], []
+    def read(*args, **kwargs):
+        observed_scopes.append(kwargs["repair_scope"])
+        return {**quality(pending, unknown=False), "repair_scope": kwargs["repair_scope"],
+                "weekly_decision_usable": False}
+    monkeypatch.setattr(readiness, "read_taiwan_historical_repair_input", read)
+    def execute(db, **kwargs):
+        assert kwargs["repair_scope"] == "screening_daily"
+        calls.extend(kwargs["days"])
+        for day in kwargs["days"]:
+            pending.remove(day)
+        return {"status": "success"}
+    monkeypatch.setattr(readiness, "execute_taiwan_historical_input_step", execute)
+    with patch.object(jobs, "submit_job_task"):
+        with sessions() as db:
+            first = repair.admit_taiwan_historical_input_repair(db, stock_id="1309", basis=BASIS,
+                input_revision=1, now=NOW, repair_scope="screening_daily", operation_budget=1)
+        for index in range(3):
+            result = step(sessions, first["job_id"])
+            if index < 2:
+                with sessions() as db:
+                    again = repair.admit_taiwan_historical_input_repair(db, stock_id="1309", basis=BASIS,
+                        input_revision=index + 2, now=NOW, repair_scope="screening_daily", operation_budget=1)
+                    assert again["job_id"] == first["job_id"] and again["submitted"]
+        assert result["status"] == "repaired" and len(calls) == 3
+        assert set(observed_scopes) == {"screening_daily"}
+        with sessions() as db:
+            assert db.query(JobRun).count() == 1
+            final = repair.admit_taiwan_historical_input_repair(db, stock_id="1309", basis=BASIS,
+                input_revision=4, now=NOW, repair_scope="screening_daily")
+            assert final["status"] == "ready" and not final["submitted"]
+
+
+def test_daily_history_requirement_omits_weekly_lookback_without_changing_mid_swing():
+    daily = readiness.mid_swing_history_requirement(BASIS, daily_only=True)
+    mid = readiness.mid_swing_history_requirement(BASIS)
+    from app.market.technical_indicator_gateway import DAILY_INDICATOR_INPUT_BARS
+    assert daily["required_daily_bars"] == DAILY_INDICATOR_INPUT_BARS
+    assert daily["required_weekly_bars"] == 0
+    assert mid["required_weekly_bars"] > 0 and daily["from_date"] >= mid["from_date"]
+
+
 def test_leading_and_internal_history_real_official_writer_reaches_completed_weekly(sessions, monkeypatch):
     """Real parser/Raw/Canonical/Bar/Technical owners; only HTTP is offline."""
     from urllib.parse import parse_qs, urlparse
@@ -730,7 +793,7 @@ def test_leading_and_internal_history_real_official_writer_reaches_completed_wee
             if day != internal_gap:
                 db.add(MarketDailyPrice(stock_id="1309", source_id=source.id, raw_result_id=raw.id, trade_date=day,
                     open_price=100, high_price=101, low_price=99, close_price=100,
-                    trade_volume=100000, trade_value=10000000, transaction_count=100))
+                    official=True, authority="exchange", release_status="released", finalization="final", trade_volume=100000, trade_value=10000000, transaction_count=100))
         db.commit()
         before = readiness.read_taiwan_historical_repair_input(db, stock_id="1309", to_date=basis, repair_scope="mid_swing")
         plan = readiness.plan_taiwan_historical_input_repair(before, to_date=basis)
@@ -743,7 +806,7 @@ def test_leading_and_internal_history_real_official_writer_reaches_completed_wee
         start = datetime.strptime(month, "%Y%m%d").date()
         end = (start.replace(day=28) + timedelta(days=4)).replace(day=1) - timedelta(days=1)
         months.append(month)
-        return SimpleNamespace(text=json.dumps({"stat": "OK", "data": [
+        return SimpleNamespace(text=json.dumps({"stat": "OK", "title": "1309 各日成交資訊", "fields": ["日期", "成交股數", "成交金額", "開盤價", "最高價", "最低價", "收盤價", "漲跌價差", "成交筆數"], "data": [
             [f"{day.year-1911}/{day.month:02}/{day.day:02}", "100000", "10000000", "100", "101", "99", "100", "0", "100"]
             for day in trading_dates(start, end)]}), headers={"content-type": "application/json"}, status_code=200, ok=True)
     monkeypatch.setattr(backfill, "http_get", http_get)

@@ -101,6 +101,30 @@ def parse_market_trade_date(value: Any) -> date | None:
         ) from exc
 
 
+def requested_tw_close_date(question: str, *, explicit_value: Any = None, now: datetime | None = None) -> date | None:
+    """Pin a dated TW close question to its exchange calendar date, including holidays."""
+    from app.market.taiwan_rules import TAIWAN_TZ, previous_taiwan_trading_day
+
+    if not (_CLOSE_HINT_PATTERN.search(question) or "盤後" in question
+            or re.search(r"(?:正式|官方|最終).{0,6}量|日\s*[KkＫｋ線]", question)):
+        return None
+    if explicit_value:
+        return parse_market_trade_date(explicit_value)
+    local_now = now or datetime.now(TAIWAN_TZ)
+    local_day = (local_now if local_now.tzinfo else local_now.replace(tzinfo=TAIWAN_TZ)).astimezone(TAIWAN_TZ).date()
+    for pattern in (_ISO_DATE_PATTERN, _CHINESE_FULL_DATE_PATTERN):
+        if match := pattern.search(question):
+            return date(*(int(value) for value in match.groups()))
+    if match := _MONTH_DAY_PATTERN.search(question):
+        month, day = map(int, match.groups())
+        return date(local_day.year - ((month, day) > (local_day.month, local_day.day)), month, day)
+    if _PREVIOUS_SESSION_PATTERN.search(question):
+        return previous_taiwan_trading_day(local_day, include_value=False)
+    if any(term in question.casefold() for term in ("今日", "今天", "當日", "盤後", "today")):
+        return local_day
+    return None
+
+
 def requests_us_daily_close(question: str) -> bool:
     """Keep close intent separate from exchange-date routing."""
     return bool(_CLOSE_HINT_PATTERN.search(str(question or "")))

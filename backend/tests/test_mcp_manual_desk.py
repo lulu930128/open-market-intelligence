@@ -119,7 +119,7 @@ def desk(tmp_path, monkeypatch):
         return result
 
     def candidate_service(db, **kwargs):
-        return CandidateService(db, control=kwargs.get("control", control), clock=lambda: NOW,
+        return CandidateService(db, control=kwargs.get("control", control), clock=lambda: state.get("now", NOW),
             evidence=lambda db, spec, now: evidence(spec, now=now, price="100"))
 
     from app.research import manual_desk_service
@@ -175,7 +175,8 @@ def native_review(desk):
     ("CASH", "Buy", "Odd", 123, 123), ("CASH", "Sell", "Odd", 123, 123),
     ("CASH", "Buy", "Common", 2000, 2), ("CASH", "Sell", "Common", 1000, 1),
     ("MARGIN", "Buy", "Common", 1000, 1), ("CASH_SELLING", "Sell", "Common", 1000, 1),
-    ("SHORT_SELLING", "Sell", "Common", 2000, 2)])
+    ("SHORT_SELLING", "Sell", "Common", 2000, 2),
+    ("MARGIN", "Sell", "Common", 1000, 1), ("SHORT_SELLING", "Buy", "Common", 1000, 1)])
 def test_fixed_draft_preview_confirm_mapping(desk, condition, action, lot, shares, broker_qty):
     client = desk.client
     result = client.post("/desk/draft", draft_body(condition=condition, action=action, lot=lot, quantity_shares=shares))
@@ -209,8 +210,8 @@ def test_fixed_draft_preview_confirm_mapping(desk, condition, action, lot, share
     {"client_intent_id": ""}, {"client_intent_id": "bad/id"}, {"symbol": "bad symbol"},
     {"quantity_shares": 0}, {"quantity_shares": True}, {"quantity_shares": 1.1},
     {"lot": "Common", "quantity_shares": 1500}, {"condition": "MARGIN"},
-    {"condition": "MARGIN", "lot": "Common", "quantity_shares": 1000, "action": "Sell"},
-    {"condition": "SHORT_SELLING", "lot": "Common", "quantity_shares": 1000},
+    {"condition": "MARGIN", "lot": "Common", "quantity_shares": 1000, "action": "Sell", "protection": {"enabled": True, "exit_limit_price": "50"}},
+    {"condition": "SHORT_SELLING", "lot": "Common", "quantity_shares": 1000, "protection": {"enabled": True, "exit_limit_price": "50"}},
     {"condition": "CASH_SELLING", "lot": "Common", "quantity_shares": 1000},
     {"price": "NaN"}, {"price": "0"}, {"source": "MCP"}, {"owner_id": "other"}, {"space_id": "AGENT_SPACE"}])
 def test_http_validation_before_native(desk, changes):
@@ -390,6 +391,23 @@ def test_partial_order_report_does_not_hide_cache_fill_or_inventory(desk, monkey
     assert value["fills"][0]["evidence"][0]["source"] == "Account.ExecReport"
     assert value["inventory"]["cash"]["items"][0]["reported_total_shares"] == 1120
     assert "SDK_READ_FAILED" in value["inventory"]["cash"]["reasons"]
+
+
+def test_stage_read_joins_exact_native_intent_and_preserves_submission_receipt(desk):
+    stage = desk.client.post("/desk/draft", draft_body(quantity_shares=40)).body
+    other = desk.client.post("/desk/draft", draft_body(client_intent_id=str(uuid4()), quantity_shares=40)).body
+    selected = confirm(desk.client, stage).body
+    receipt = selected["manual_stage"]["submission"]["receipt"]
+    desk.sdk.event(desk.sdk.broker.fill(receipt["execution"]["broker_order_id"], 40, "fill-example"))
+    assert desk.runtime._strategy_idle.wait(3)
+    before = journal_rows(desk.runtime)
+    observed = desk.client.get("/desk/staged/" + stage["id"]).body
+    assert observed["native_readback"]["execution"]["state"] == "FILLED"
+    assert observed["manual_stage"]["submission"]["receipt"] == receipt
+    assert observed["revision"] == selected["revision"]
+    pending = desk.client.get("/desk/staged/" + other["id"]).body
+    assert pending["manual_stage"]["state"] == "STAGED" and pending["manual_stage"]["submission"] is None
+    assert journal_rows(desk.runtime) == before and len(desk.sdk.broker.attempts) == 1
 
 
 def test_conflicting_fill_id_preserves_unknown_instead_of_double_count(desk):

@@ -1,6 +1,7 @@
 """Invented KGI-shaped objects; never imports native SDK or opens a socket."""
 
 from dataclasses import replace
+from enum import Enum
 from datetime import datetime, timezone
 import json
 from pathlib import Path
@@ -13,9 +14,13 @@ from execution_runtime.kgi import SessionBinding
 NOW = datetime(2026, 10, 29, 2, 0, tzinfo=timezone.utc)
 DAY = "2026-10-29"
 ACCOUNT = "fixture-account"
-SDK = NS(Action=NS(Buy="Buy", Sell="Sell"), TimeInForce=NS(ROD="ROD"),
+class PriceType(str, Enum):
+    MKT = "MKT"
+
+
+SDK = NS(Action=NS(Buy="Buy", Sell="Sell"), TimeInForce=NS(ROD="ROD"), PriceType=PriceType,
          OrderCond=NS(CASH="CASH", MARGIN="MARGIN", CASH_SELLING="CASH_SELLING", SHORT_SELLING="SHORT_SELLING"),
-         OddLot=NS(Odd="Odd", Common="Common"))
+         OddLot=NS(Odd="Odd", Common="Common", Odd_AfterMarket="Odd_AfterMarket"))
 
 
 def command(**changes):
@@ -48,6 +53,8 @@ class FakeBroker:
     def add(self, args, order_id=None, *, channel="API"):
         order_id = order_id or f"O{len(self.orders)+1:04}"
         self.orders[order_id] = {**args, "order_id": order_id, "quantity": args["qty"]}
+        if args["price"] is PriceType.MKT:
+            self.orders[order_id].update(price=0, price_type="MKT")
         self.order_rows.append(self.row(order_id, "I", "100000", channel=channel))
         self.save()
         return order_id

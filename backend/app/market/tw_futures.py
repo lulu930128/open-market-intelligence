@@ -1339,19 +1339,8 @@ def _upsert_one_minute_bar(
 
 
 def _upsert_intraday_bar(
-    db: Session,
-    *,
-    bar: dict[str, Any],
+    db: Session, *, bar: dict[str, Any], existing: TaiwanFuturesIntradayBar | None,
 ) -> TaiwanFuturesIntradayBar:
-    existing = (
-        db.query(TaiwanFuturesIntradayBar)
-        .filter(TaiwanFuturesIntradayBar.provider == bar["provider"])
-        .filter(TaiwanFuturesIntradayBar.symbol == bar["symbol"])
-        .filter(TaiwanFuturesIntradayBar.contract_month == bar["contract_month"])
-        .filter(TaiwanFuturesIntradayBar.interval == bar["interval"])
-        .filter(TaiwanFuturesIntradayBar.bar_time == bar["bar_time"])
-        .first()
-    )
     values = {
         key: value
         for key, value in bar.items()
@@ -1536,15 +1525,35 @@ def refresh_taiwan_futures_intraday_bars(
             f"TAIFEX MIS returned no {resolved_session} 1-minute bars for {normalized_symbol}."
         )
 
+    # A parsed chart is one contract and session. Fetch its existing keys
+    # together and retain new rows for repeated ticks in the same payload.
+    first = bars[0]
+    series = db.query(TaiwanFuturesIntradayBar).filter_by(provider=first["provider"],
+        symbol=first["symbol"], contract_month=first["contract_month"], interval=first["interval"])
+    sqlite = db.get_bind().dialect.name == "sqlite"
+    times = [bar["bar_time"] for bar in bars]
+    series = series.filter(TaiwanFuturesIntradayBar.bar_time.between(min(times), max(times)))
+    def time_key(value):
+        return value.replace(tzinfo=None) if sqlite else value
+
     try:
-        rows = [_upsert_intraday_bar(db=db, bar=bar) for bar in bars]
+        if sqlite:
+            connection = db.connection()
+            if not connection.connection.driver_connection.in_transaction:
+                connection.exec_driver_sql("BEGIN IMMEDIATE")
+        known = {time_key(row.bar_time): row for row in series.populate_existing()}
+        rows = []
+        for bar in bars:
+            key = time_key(bar["bar_time"])
+            row = _upsert_intraday_bar(db, bar=bar, existing=known.get(key))
+            known[key] = row
+            rows.append(row)
         db.commit()
     except Exception:
         db.rollback()
         raise
 
-    for row in rows:
-        db.refresh(row)
+    series.populate_existing().all()
     return rows
 
 
@@ -1568,7 +1577,7 @@ def refresh_taiwan_futures_daily_bars(
     resolved_start_date = refresh_window["effective_start_date"]
     resolved_end_date = refresh_window["effective_end_date"]
 
-    rows: list[TaiwanFuturesDailyBar] = []
+    acquired: list[dict[str, Any]] = []
     errors: list[str] = []
     current_date = resolved_start_date
     while current_date <= resolved_end_date:
@@ -1597,15 +1606,15 @@ def refresh_taiwan_futures_daily_bars(
                 errors.append(f"{symbol} {current_date.isoformat()}: {exc}")
                 continue
 
-            for parsed_bar in parsed_bars:
-                rows.append(_upsert_daily_bar(db=db, bar=parsed_bar))
+            acquired.extend(parsed_bars)
 
         current_date += timedelta(days=1)
 
-    if not rows and errors:
+    if not acquired and errors:
         raise TaiwanFuturesFetchError("; ".join(errors))
 
     try:
+        rows = [_upsert_daily_bar(db=db, bar=bar) for bar in acquired]
         db.commit()
     except Exception:
         db.rollback()

@@ -14,16 +14,16 @@ from datetime import date, datetime, time, timedelta, timezone
 from time import monotonic
 from typing import Callable
 
-from sqlalchemy import func, text, update
+from sqlalchemy import case, func, text, update
 from sqlalchemy.dialects.sqlite import insert
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from app.db.models import JobRun, StockMaster, TaiwanIntradaySchedulerState
 from app.jobs import service as jobs
 from app.jobs.job_types import TAIWAN_INTRADAY_BAR_BOOTSTRAP_JOB_TYPE as JOB_TYPE
 from app.market.trading_calendar import TAIWAN_TZ, is_taiwan_trading_day, taiwan_market_session_phase, taiwan_presentation_session
-from app.market.tw_bar_service import TaiwanBarService
+from app.market.tw_bar_service import TaiwanBarService, missing_taiwan_bar_ranges
 from app.market.tw_intraday_acquisition import TaiwanIntradayAcquisitionExecutor
 from app.market.tw_intraday_platform import refresh_taiwan_intraday_bars
 from app.market.tw_instrument import resolve_taiwan_instrument
@@ -99,7 +99,20 @@ def _valid_handoff_budget(request: dict, result: dict) -> bool:
 
 def _requeue_unstarted(db: Session, job: JobRun, *,
                        capacity_failure: jobs.JobExecutionCapacityFull | None = None) -> None:
+    job_id = job.id
     for _ in range(5):
+        # The claim is already committed and no callable was submitted. End
+        # the refresh's read snapshot before reserving this writer transaction;
+        # a competing SQLite writer must not strand the unstarted running claim.
+        db.rollback()
+        try:
+            db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+        except OperationalError as exc:
+            db.rollback()
+            if getattr(exc.orig, "sqlite_errorcode", 0) & 255 in {5, 6}:
+                continue
+            raise
+        job = db.get(JobRun, job_id, populate_existing=True)
         request = materialization_request(job)
         if request is None or job.status != "running" or not _valid_handoff_budget(request, _decode(job.result_json)):
             raise RuntimeError("TW_INTRADAY_UNSTARTED_CLAIM_CHANGED")
@@ -277,6 +290,7 @@ def _reread(db: Session, request: dict, now: datetime) -> dict:
                 "target_covered_bucket_count": sum(item.status.value in {"observed_trade", "verified_no_trade"} for item in buckets),
                 "target_expected_bucket_count": len(buckets),
                 "verified_no_trade_bucket_count": sum(item.status.value == "verified_no_trade" for item in buckets),
+                "missing_ranges": [gap.model_dump(mode="json") for gap in missing_taiwan_bar_ranges(buckets)],
                 "snapshot_revision": series.identity.series_revision}
     series = TaiwanBarService(db).read_current_session_bars(
         instrument_id=request["stock_id"], interval="1m", requested_at=now,
@@ -352,6 +366,27 @@ def _finish(db: Session, job: JobRun, result: dict, reason: str, *, queued_only:
     db.commit()
 
 
+def _current_work_needs_background_slots(db, now):
+    # The semaphore remains authoritative at submit. Reserve room only for
+    # actual due current work sharing this executor, including queued demand.
+    origin = func.json_extract(case((func.json_valid(JobRun.request_json), JobRun.request_json)), "$.consumer")
+    active = db.query(JobRun).filter(JobRun.job_type == JOB_TYPE, JobRun.target.like(PREFIX + "%"),
+        JobRun.status.in_(("queued", "running")),
+        (JobRun.status == "running") | origin.in_(("scheduler", "close_tail"))).all()
+    occupied = waiting = 0
+    for job in active:
+        request = materialization_request(job)
+        if not request or request["consumer"] not in {"scheduler", "close_tail", "completed_session_repair"}:
+            continue
+        if job.status == "running":
+            occupied += 1
+        elif request["consumer"] != "completed_session_repair" and now < datetime.fromisoformat(request["expires_at"]):
+            due = _decode(job.result_json).get("next_retry_at")
+            if not due or datetime.fromisoformat(due) <= now:
+                waiting += 1
+    return waiting > 0 and occupied + waiting >= jobs.MARKET_BACKGROUND_MAX_IN_FLIGHT
+
+
 def _dispatch(db: Session, job: JobRun, now: datetime) -> bool:
     # SQLite strips offsets: normalize before persistence, not after reread.
     now = _aware(now).astimezone(timezone.utc)
@@ -364,6 +399,9 @@ def _dispatch(db: Session, job: JobRun, now: datetime) -> bool:
         return False
     next_retry = result.get("next_retry_at")
     if next_retry and now < datetime.fromisoformat(next_retry):
+        return False
+    if (request["consumer"] == "completed_session_repair"
+            and _current_work_needs_background_slots(db, now)):
         return False
     # Only one caller may dispatch this attempt, even across Sessions/processes.
     changed = db.execute(update(JobRun).where(
@@ -610,6 +648,7 @@ def run_consumer_demand(job_id: int) -> None:
             return
         before_coverage = {key: result.get(key) for key in (
             "snapshot_revision", "target_covered_bucket_count", "target_expected_bucket_count")}
+        before_gaps = result.get("missing_ranges")
         if request["consumer"] in {"completed_session", "completed_session_repair"}:
             backoff = completed_lane_backoff(db)
             if backoff and now < backoff:
@@ -631,7 +670,7 @@ def run_consumer_demand(job_id: int) -> None:
         deadline = monotonic() + duration
         completed = now >= datetime.combine(date.fromisoformat(request["trade_date"]), time(13, 30), tzinfo=TAIWAN_TZ)
         reason = "COMPLETED_SESSION_COVERAGE_INCOMPLETE" if completed else "CURRENT_SESSION_BASELINE_NOT_READY"
-        acquisition_completed = False
+        qualified_response = False
         stage = "acquisition"
         try:
             acquired = refresh_taiwan_intraday_bars(
@@ -664,8 +703,21 @@ def run_consumer_demand(job_id: int) -> None:
                 and str(code).split(":", 1)[1].isdigit()
             ]
             acquisition = getattr(acquired, "acquisition", None)
-            acquisition_completed = (getattr(acquisition, "status", None) == "completed"
-                and acquired.persistence.committed is True)
+            if acquisition is not None:
+                result["last_route_attempts"] = [
+                    item.model_dump(mode="json") for item in getattr(acquisition, "resource_attempts", ())
+                ]
+                result["last_acquisition_limitations"] = list(getattr(acquisition, "limitations", ()))
+                result["last_raw_result_ids"] = list(getattr(acquired.persistence, "raw_result_ids", ()))
+            # A dated route can return valid bars and leave the Gateway
+            # postcondition partial. That is still a successful sample for
+            # detecting an unchanged gap after a committed reread.
+            qualified_response = (acquired.persistence.committed is True and (
+                getattr(acquisition, "status", None) == "completed" or (
+                    getattr(acquisition, "status", None) == "partial"
+                    and any(code.startswith("ROUTE_REQUIREMENT_UNSATISFIED:") for code in acquisition.limitations)
+                    and ((written or 0) + (getattr(acquired.persistence, "observations_unchanged", 0) or 0)) > 0
+                )))
             if (getattr(acquisition, "status", None) == "failed"
                     or "PROVIDER_REQUEST_OR_PARSE_FAILED" in getattr(acquisition, "limitations", ())):
                 result["provider_failure_count"] = result.get("provider_failure_count", 0) + 1
@@ -706,11 +758,14 @@ def run_consumer_demand(job_id: int) -> None:
         # cannot benefit from the same successful sparse acquisition 15s later.
         # Keep it incomplete and let the original delayed repair/backoff owner
         # reread/admit later; current-session heartbeat retry is unchanged.
-        if (completed and acquisition_completed and before_coverage["snapshot_revision"]
+        if (completed and qualified_response and before_coverage["snapshot_revision"]
                 and type(before_coverage["target_covered_bucket_count"]) is int
                 and type(before_coverage["target_expected_bucket_count"]) is int
                 and before_coverage["target_expected_bucket_count"] > 0
-                and all(result.get(key) == value for key, value in before_coverage.items())
+                and result.get("target_expected_bucket_count") == before_coverage["target_expected_bucket_count"]
+                and result.get("target_covered_bucket_count") == before_coverage["target_covered_bucket_count"]
+                and (result.get("snapshot_revision") == before_coverage["snapshot_revision"]
+                     or (before_gaps and before_gaps == result.get("missing_ranges")))
                 and reason == "COMPLETED_SESSION_COVERAGE_INCOMPLETE"):
             result.update(completed_no_progress=True, next_action="WAIT_ORIGINAL_COMPLETED_SESSION_REPAIR")
             _finish(db, job, result, reason)
@@ -742,6 +797,32 @@ def run_consumer_demand(job_id: int) -> None:
         db.close()
 
 
+def _due_materialization_jobs(db: Session, requested_at: datetime) -> list[JobRun]:
+    # A long prefix of not-yet-due jobs must not hide runnable work beyond
+    # the bounded page. The dispatcher's CAS rechecks each individual job.
+    request_json = case((func.json_valid(JobRun.request_json), JobRun.request_json))
+    result_json = case((func.json_valid(JobRun.result_json), JobRun.result_json))
+    expires = func.julianday(func.json_extract(request_json, "$.expires_at"))
+    retry = func.julianday(func.json_extract(result_json, "$.next_retry_at"))
+    origin = func.json_extract(request_json, "$.consumer")
+    expired = expires <= func.julianday(requested_at.isoformat())
+    runnable = (retry.is_(None) | (retry <= func.julianday(requested_at.isoformat())))
+    autonomous = origin.in_(("scheduler", "close_tail", "completed_session", "completed_session_repair"))
+    handoff = func.json_extract(result_json, "$." + RESTART_HANDOFF_KEY) == 1
+    # Give each independently bounded executor an early slot on the page.
+    # Sixty-four refusals on one semaphore cannot hide another lane's head.
+    lane = case((origin == "completed_session", "completed"),
+                (origin.in_(("scheduler", "close_tail", "completed_session_repair")), "background"),
+                else_="interactive")
+    priority = case((origin.in_(("scheduler", "close_tail")), 0), else_=1)
+    position = func.row_number().over(partition_by=lane, order_by=(priority, JobRun.id))
+    ranked = db.query(JobRun.id, position.label("position")).filter(JobRun.job_type == JOB_TYPE,
+        JobRun.target.like(PREFIX + "%"), JobRun.status == "queued",
+        expired | (runnable & (autonomous | handoff))).subquery()
+    return db.query(JobRun).join(ranked, ranked.c.id == JobRun.id).order_by(
+        ranked.c.position, JobRun.id).limit(64).all()
+
+
 def dispatch_due_materializations(db: Session, *, requested_at: datetime, limit: int = 3,
                                   should_yield: Callable[[], bool] | None = None) -> int:
     """Scheduler command only: bounded recovery with optional cooperative yield.
@@ -752,8 +833,7 @@ def dispatch_due_materializations(db: Session, *, requested_at: datetime, limit:
     dispatched = 0
     if should_yield is not None and should_yield():
         return 0
-    candidates = db.query(JobRun).filter(JobRun.job_type == JOB_TYPE,
-        JobRun.target.like(PREFIX + "%"), JobRun.status == "queued").order_by(JobRun.id).limit(64).all()
+    candidates = _due_materialization_jobs(db, requested_at)
     for job in candidates:
         if should_yield is not None and should_yield():
             break

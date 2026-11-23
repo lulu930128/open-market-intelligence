@@ -366,12 +366,14 @@ def ask(
             for key in ("refresh_domains", "requested_domains", "excluded_domains")
         )
     )
+    close_day = execution_plan.selection.get("close_trade_date") or execution_plan.selection.get("session_close_trade_date")
     payload = payload.model_copy(
         update={
             "market_data_params": {
                 **payload.market_data_params,
                 "payload_level": execution_plan.payload_level,
                 "reader_profile": execution_plan.reader_profile,
+                **({"trade_date": close_day} if close_day else {}),
                 "explicit_domain_selection": explicit_domain_selection,
                 "requested_domains": list(execution_plan.requested_domains),
                 "excluded_domains": list(execution_plan.excluded_domains),
@@ -423,6 +425,7 @@ def ask(
                 *execution_plan.optional_selected_capabilities,
             )
             if capability.startswith("quote.")
+            and not (execution_plan.selection.get("close_trade_date") and validated_fill_capabilities is None)
             and (validated_fill_capabilities is None or capability in validated_fill_capabilities)
             and (quote_resolution := capability_contract.capability_resolution_for(
                 scope_type="stock", capability_id=capability,

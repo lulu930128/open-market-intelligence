@@ -475,7 +475,7 @@ def test_cache_read_without_dates_uses_exact_latest_candidate_window(
         source_id=source.id,
         fetched_at=datetime(2026, 8, 25, 1, 0, tzinfo=timezone.utc),
         content_hash="latest-window",
-        parser_version="twse.stock_day_all.v1",
+        parser_version="twse_stock_day_all.v2", status_code=200,
         raw_text="[]",
     )
     db.add(raw)
@@ -492,7 +492,8 @@ def test_cache_read_without_dates_uses_exact_latest_candidate_window(
         [
             MarketDailyPrice(
                 source_id=source.id,
-                raw_result_id=raw.id,
+                official=True, authority="exchange", release_status="released", finalization="final",
+        raw_result_id=raw.id,
                 stock_id="2330",
                 trade_date=trade_date,
                 open_price=100.0,
@@ -533,6 +534,16 @@ def test_cache_read_without_dates_uses_exact_latest_candidate_window(
     assert latest.daily.provider == "twse_openapi"
     assert latest.daily.raw_result_id == f"raw_fetch_result:{raw.id}"
     assert latest.dataset_health is not None
+    # Legacy observations still identify missing history for a full-seed request.
+    from app.market.tw_instrument import resolve_taiwan_instrument
+    oldest = db.query(MarketDailyPrice).filter_by(stock_id="2330", trade_date=date(2026, 8, 20)).one()
+    oldest.finalization = None
+    db.flush()
+    reader = TaiwanOfficialDailyBarRepository(db)
+    latest_args = dict(instrument=resolve_taiwan_instrument(db, "2330"), end_date=date(2026, 8, 24))
+    assert reader.latest_candidate_start_date(**latest_args, max_rows=3) == date(2026, 8, 21)
+    assert reader.latest_candidate_start_date(**latest_args, max_rows=3, include_observed_history=True) == oldest.trade_date
+    assert reader.latest_candidate_start_date(**latest_args, max_rows=1, include_observed_history=True) == date(2026, 8, 24)
     valuation = read_taiwan_valuation_price(
         db,
         symbol="2330",
@@ -562,14 +573,14 @@ def test_future_of_release_row_requires_post_release_receipt(
         source_id=source.id,
         fetched_at=datetime(2026, 8, 27, 8, 0, tzinfo=timezone.utc),
         content_hash="previous-released",
-        parser_version="twse.stock_day_all.v1",
+        parser_version="twse_stock_day_all.v2", status_code=200,
         raw_text="[]",
     )
     premature_receipt = RawFetchResult(
         source_id=source.id,
         fetched_at=datetime(2026, 8, 28, 6, 1, tzinfo=timezone.utc),
         content_hash="today-premature",
-        parser_version="twse.stock_day_all.v1",
+        parser_version="twse_stock_day_all.v2", status_code=200,
         raw_text="[]",
     )
     db.add_all([previous_receipt, premature_receipt])
@@ -584,6 +595,7 @@ def test_future_of_release_row_requires_post_release_receipt(
     )
     previous_row = MarketDailyPrice(
         source_id=source.id,
+        official=True, authority="exchange", release_status="released", finalization="final",
         raw_result_id=previous_receipt.id,
         stock_id="3711",
         trade_date=date(2026, 8, 27),
@@ -595,6 +607,7 @@ def test_future_of_release_row_requires_post_release_receipt(
     )
     premature_row = MarketDailyPrice(
         source_id=source.id,
+        official=True, authority="exchange", release_status="released", finalization="final",
         raw_result_id=premature_receipt.id,
         stock_id="3711",
         trade_date=date(2026, 8, 28),
@@ -642,7 +655,7 @@ def test_future_of_release_row_requires_post_release_receipt(
         source_id=source.id,
         fetched_at=datetime(2026, 8, 28, 7, 18, tzinfo=timezone.utc),
         content_hash="today-released",
-        parser_version="twse.stock_day_all.v1",
+        parser_version="twse_stock_day_all.v2", status_code=200,
         raw_text="[]",
     )
     db.add(post_release_receipt)
@@ -759,6 +772,20 @@ def test_actual_excerpt_refresh_persists_rereads_resolves_and_is_idempotent(
 
     first = platform.refresh_instrument(requirement)
 
+    if resource_id == TPEX_DAILY_RESOURCE_ID:
+        assert not first.postcondition_satisfied
+        assert not first.result.resolved.bars
+        assert db.query(MarketDailyPrice).one().derivation_kind == "tpex_mainboard_reported"
+        assert db.query(TaiwanIssuedSharesDaily).count() == 2
+        shares = db.query(TaiwanIssuedSharesDaily).filter_by(stock_id=symbol).one()
+        assert shares.issued_shares == 478_113_725
+        assert shares.raw_result_id == first.persistence.raw_result_ids[0]
+        second = platform.refresh_instrument(requirement)
+        assert not second.postcondition_satisfied
+        assert second.persistence.observations_unchanged == 1
+        assert db.query(MarketDailyPrice).count() == 1
+        assert db.query(TaiwanIssuedSharesDaily).filter_by(stock_id=symbol).one().raw_result_id == second.persistence.raw_result_ids[0]
+        return
     assert first.postcondition_satisfied is True
     assert first.acquisition.providers_attempted
     assert len(first.acquisition.resource_attempts) == 1
@@ -774,14 +801,6 @@ def test_actual_excerpt_refresh_persists_rereads_resolves_and_is_idempotent(
     assert db.query(RawFetchResult).count() == 1
     assert db.query(MarketDailyPrice).count() == 1
     assert db.query(DataQualityCheck).count() == 1
-    if venue == "TPEX":
-        assert db.query(TaiwanIssuedSharesDaily).count() == 2
-        shares = (
-            db.query(TaiwanIssuedSharesDaily)
-            .filter(TaiwanIssuedSharesDaily.stock_id == symbol)
-            .one()
-        )
-        assert shares.issued_shares == 478_113_725
     first_raw = db.query(RawFetchResult).one()
     assert first_raw.id == first.persistence.raw_result_ids[0]
     assert first_raw.content_hash == first.result.resolved.bars[0].lineage.content_hash
@@ -800,12 +819,6 @@ def test_actual_excerpt_refresh_persists_rereads_resolves_and_is_idempotent(
     assert db.query(RawFetchResult).count() == 2
     assert db.query(MarketDailyPrice).count() == 1
     assert db.query(DataQualityCheck).count() == 2
-    if venue == "TPEX":
-        assert db.query(TaiwanIssuedSharesDaily).count() == 2
-        assert all(
-            item.raw_result_id == second.persistence.raw_result_ids[0]
-            for item in db.query(TaiwanIssuedSharesDaily).all()
-        )
     row = db.query(MarketDailyPrice).one()
     assert row.raw_result_id == second.persistence.raw_result_ids[0]
     assert row.trade_value is not None
@@ -1222,7 +1235,8 @@ def test_daily_pit_revisions_single_bulk_and_research_cutoff(db: Session) -> Non
         if is_taiwan_trading_day(day):
             days.append(day)
         day -= timedelta(days=1)
-    db.add_all([MarketDailyPrice(source_id=source.id, raw_result_id=first,
+    db.add_all([MarketDailyPrice(source_id=source.id, official=True, authority="exchange", release_status="released", finalization="final",
+        raw_result_id=first,
         stock_id="3481", trade_date=d, open_price=43.4, high_price=43.6,
         low_price=41.5, close_price=42.55, trade_volume=133002981,
         trade_value=5612381416, transaction_count=70239) for d in days])

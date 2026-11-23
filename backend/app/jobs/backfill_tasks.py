@@ -31,7 +31,7 @@ from app.market.monthly_revenue_history_backfill import ensure_stock_monthly_rev
 from app.market.cross_market.refresh import refresh_cross_market_context_sources
 from app.market.market_chips import refresh_market_chip_daily
 from app.market.indices import refresh_market_index_summary
-from app.market.taiwan_market_state import persist_taiwan_market_minute_state
+from app.market.taiwan_market_state import persist_taiwan_market_minute_state, reconcile_taiwan_market_minutes
 from app.market.shareholding_history_backfill import ensure_stock_shareholding_history
 from app.market.stock_selection_refresh import refresh_selected_stock_data
 from app.market.taiwan_fundamental_snapshot_refresh import (
@@ -223,17 +223,28 @@ def run_market_chip_daily_refresh_job(
     run_tracked_job(job_id, worker)
 
 
-def run_market_index_summary_refresh_job(job_id: int) -> None:
+def run_market_index_summary_refresh_job(job_id: int, trade_date: date | None = None) -> None:
     def worker(db: Session, progress: ProgressCallback):
+        if trade_date is not None:
+            progress(0, 1, "Replaying Taiwan market minute receipts.")
+            result = reconcile_taiwan_market_minutes(db, trade_date=trade_date, as_of=utc_now())
+            if not result["verified_keys"]:
+                raise JobExecutionError("No eligible market minutes for the requested date.", result=result)
+            progress(1, 1, "Taiwan market minutes verified.")
+            return result
         progress(0, 1, "Refreshing Taiwan market index summary.")
         payload = refresh_market_index_summary(db=db)
         persistence = persist_taiwan_market_minute_state(db, payload=payload)
+        if persistence.get("outcome") == "no_eligible_evidence":
+            raise JobExecutionError("No eligible Taiwan market minute evidence.", result=persistence)
         progress(1, 1, "Taiwan market index summary refreshed.")
         return {
             "status": "success",
             "as_of": payload.get("as_of"),
             "source": payload.get("source"),
             "index_count": len(payload.get("indices") or []),
+            "minute_state_outcome": persistence.get("outcome"),
+            "minute_state_skipped": persistence.get("skipped", []),
             "minute_state_rows": persistence.get("inserted_count", 0)
             + persistence.get("updated_count", 0),
         }

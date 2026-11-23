@@ -10,6 +10,8 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, time, timezone
+import hashlib
+from urllib.parse import urlencode
 from decimal import Decimal
 import json
 
@@ -39,9 +41,9 @@ from app.market.taiwan_rules import (
     TAIWAN_DAILY_REGULAR_SCOPE, taiwan_daily_price_release_at,
     taiwan_daily_regular_research_at,
 )
-from app.market.providers.tw_official_daily import TWSE_RWD_DAILY_PARSER_VERSION
+from app.market.providers.tw_official_daily import FULL_SHARE_CONTRACTS, TWSE_RWD_DAILY_PARSER_VERSION
 from app.market.official_index_contract import taiwan_index_close_release_at
-from app.market.trading_calendar import TAIWAN_TZ
+from app.market.trading_calendar import TAIWAN_TZ, next_taiwan_trading_day
 from app.market_data.candidate_repository import (
     CandidateReadLimitExceeded,
     CandidateRowRejection,
@@ -216,7 +218,18 @@ def _receipt_is_release_qualified(
     ).astimezone(timezone.utc)
     research_row = price is not None and price.release_status == TAIWAN_DAILY_REGULAR_RESEARCH_RELEASE
     if not research_row:
-        return _as_aware_utc(fetched_at) >= release_at
+        if price is None or receipt is None or _as_aware_utc(fetched_at) < release_at:
+            return False
+        return bool(
+            price.official is True and price.authority == "exchange"
+            and price.release_status == "released" and price.finalization in {"final", "corrected"}
+            and receipt.source_id == price.source_id and receipt.status_code == 200
+            and receipt.error_message is None and receipt.content_hash
+            and (instrument_type is InstrumentType.INDEX or (
+                price.trade_volume is not None and price.derivation_kind is None
+                and receipt.parser_version in FULL_SHARE_CONTRACTS.get(source_name, ())
+            ))
+        )
     return bool(
         allow_early_regular and instrument_type in {InstrumentType.STOCK, InstrumentType.ETF}
         and source_name == TWSE_RWD_DAILY_TRADING_SOURCE_NAME
@@ -245,7 +258,13 @@ def taiwan_official_daily_release_qualified_filter(price=MarketDailyPrice, *, al
     trade_date = func.date(price.trade_date)
     fetched_time = func.time(RawFetchResult.fetched_at)
     final_receipt = and_(
-        or_(price.release_status.is_(None), price.release_status != TAIWAN_DAILY_REGULAR_RESEARCH_RELEASE),
+        price.official.is_(True), price.authority == "exchange",
+        price.release_status == "released", price.finalization.in_(("final", "corrected")),
+        price.trade_volume.isnot(None), price.derivation_kind.is_(None),
+        RawFetchResult.source_id == price.source_id, RawFetchResult.status_code == 200,
+        RawFetchResult.error_message.is_(None), RawFetchResult.content_hash != "",
+        or_(*(and_(SourceRegistry.source_name == source, RawFetchResult.parser_version.in_(versions))
+              for source, versions in FULL_SHARE_CONTRACTS.items())),
         or_(
         fetched_date > trade_date,
         and_(fetched_date == trade_date, fetched_time >= "07:15:00"),
@@ -274,6 +293,25 @@ def _missing_ohlc(row: MarketDailyPrice) -> tuple[str, ...]:
         for name in ("open_price", "high_price", "low_price", "close_price")
         if getattr(row, name) is None
     )
+
+
+def verified_daily_receipt_content(raw: RawFetchResult) -> bool:
+    """Older receipts lost their final line ending after hashing."""
+    return bool(raw.raw_text and raw.content_hash and any(
+        hashlib.sha256((raw.raw_text + suffix).encode()).hexdigest() == raw.content_hash
+        for suffix in ("", "\n", "\r\n")))
+
+
+def _daily_report_url(resource: str, trade_date: date) -> str:
+    from app.market.providers.tw_official_daily import (
+        TWSE_RWD_DAILY_RESOURCE_ID, TPEX_DATED_DAILY_RESOURCE_ID, endpoint_for_resource,
+    )
+    url = endpoint_for_resource(resource)
+    if resource == TWSE_RWD_DAILY_RESOURCE_ID:
+        return url + "?" + urlencode({"date": trade_date.strftime("%Y%m%d"), "type": "ALLBUT0999", "response": "json"})
+    if resource == TPEX_DATED_DAILY_RESOURCE_ID:
+        return url + "?" + urlencode({"date": trade_date.strftime("%Y/%m/%d"), "response": "json"})
+    return url
 
 
 class TaiwanOfficialDailyBarRepository:
@@ -447,6 +485,7 @@ class TaiwanOfficialDailyBarRepository:
         instrument: InstrumentKey,
         end_date: date,
         max_rows: int,
+        include_observed_history: bool = False,
     ) -> date | None:
         """Return the exact lower bound for a latest-N cache read.
 
@@ -501,7 +540,16 @@ class TaiwanOfficialDailyBarRepository:
         )
         eligible_dates: list[date] = []
         seen_dates: set[date] = set()
+        oldest_observed = None
         for row, raw, source, lineage in rows:
+            # A historical receipt can establish the calculation horizon even when
+            # its volume/qualification prevents the bar from entering the series.
+            if (include_observed_history and max_rows > 1
+                    and instrument.instrument_type in {InstrumentType.STOCK, InstrumentType.ETF}
+                    and raw is not None and raw.source_id == row.source_id
+                    and raw.status_code == 200 and not raw.error_message and raw.content_hash
+                    and _as_aware_utc(raw.fetched_at) >= taiwan_daily_price_release_at(row.trade_date)):
+                oldest_observed = row.trade_date
             if row.trade_date in seen_dates:
                 continue
             binding = binding_by_source.get(source.source_name)
@@ -572,6 +620,8 @@ class TaiwanOfficialDailyBarRepository:
             eligible_dates.append(row.trade_date)
             if len(eligible_dates) >= max_rows:
                 break
+        if oldest_observed is not None and len(eligible_dates) < max_rows:
+            return min(oldest_observed, eligible_dates[-1]) if eligible_dates else oldest_observed
         return eligible_dates[-1] if eligible_dates else None
 
     def has_qualified_final_row(self, *, row: MarketDailyPrice, instrument: InstrumentKey) -> bool:
@@ -721,7 +771,9 @@ class TaiwanOfficialDailyBarRepository:
                             raw_result.id if raw_result is not None else None
                         ),
                         event_date=row.trade_date,
-                        reason_code="DAILY_RECEIPT_PREDATES_RELEASE",
+                        reason_code=("DAILY_RECEIPT_PREDATES_RELEASE" if raw_result is None or
+                                _as_aware_utc(raw_result.fetched_at) < taiwan_daily_price_release_at(row.trade_date)
+                                else "DAILY_FULL_SHARES_OR_RELEASE_UNQUALIFIED"),
                     )
                 )
                 continue
@@ -867,7 +919,7 @@ class TaiwanOfficialDailyBarRepository:
                     finalization=(
                         BarFinalization(row.finalization)
                         if row.finalization
-                        else BarFinalization.FINAL
+                        else BarFinalization.UNKNOWN
                     ),
                     derivation_kind=row.derivation_kind,
                     limitations=TAIWAN_DAILY_REGULAR_LIMITATIONS if row.release_status == TAIWAN_DAILY_REGULAR_RESEARCH_RELEASE else (
@@ -1269,7 +1321,9 @@ class TaiwanOfficialDailyBarRepository:
                 allow_early_regular=self._allow_early_regular,
             ):
                 rejected += 1
-                rejection_reasons.append((row.stock_id, "DAILY_RECEIPT_BEFORE_RELEASE"))
+                reason = ("DAILY_RECEIPT_BEFORE_RELEASE" if _as_aware_utc(raw_result.fetched_at)
+                          < taiwan_daily_price_release_at(row.trade_date) else "DAILY_FULL_SHARES_OR_RELEASE_UNQUALIFIED")
+                rejection_reasons.append((row.stock_id, reason))
                 continue
             if _missing_ohlc(row):
                 rejected += 1
@@ -1329,7 +1383,7 @@ class TaiwanOfficialDailyBarRepository:
                     price_change=(
                         _decimal(row.price_change) if row.price_change is not None else None
                     ),
-                    finalization=BarFinalization(row.finalization) if row.finalization else BarFinalization.FINAL,
+                    finalization=BarFinalization(row.finalization) if row.finalization else BarFinalization.UNKNOWN,
                     derivation_kind=row.derivation_kind,
                     limitations=TAIWAN_DAILY_REGULAR_LIMITATIONS if row.release_status == TAIWAN_DAILY_REGULAR_RESEARCH_RELEASE else (
                         TAIWAN_DAILY_REGULAR_LIMITATIONS[-1:] if row.derivation_kind == TAIWAN_DAILY_REGULAR_SCOPE else ()
@@ -1384,22 +1438,79 @@ class TaiwanOfficialDailyBarRepository:
             limitations=tuple(limitations),
         )
 
+    def stored_daily_repair_receipt(self, route, trade_date, *, as_of):
+        """Locate an immutable venue report for missing daily bars; parser verifies its session."""
+        from app.market.daily_ohlcv_acquisition import StoredDailyReceipt
+        from app.market.providers.tw_official_daily import (
+            TWSE_RWD_DAILY_RESOURCE_ID, TPEX_DAILY_RESOURCE_ID, TPEX_DAILY_CLOSE_RESOURCE_ID, TPEX_DATED_DAILY_RESOURCE_ID,
+            parser_version_for_resource, source_name_for_resource,
+        )
+        resource = route.resource_id
+        if resource not in {TWSE_RWD_DAILY_RESOURCE_ID, TPEX_DAILY_RESOURCE_ID, TPEX_DAILY_CLOSE_RESOURCE_ID, TPEX_DATED_DAILY_RESOURCE_ID}:
+            return None
+        source_name = source_name_for_resource(resource)
+        query = self._db.query(RawFetchResult).join(SourceRegistry).filter(
+            SourceRegistry.source_name == source_name,
+            RawFetchResult.parser_version == parser_version_for_resource(resource),
+            RawFetchResult.status_code == 200, RawFetchResult.error_message.is_(None),
+            RawFetchResult.fetched_at >= taiwan_daily_price_release_at(trade_date).astimezone(timezone.utc),
+            RawFetchResult.fetched_at <= _as_aware_utc(as_of),
+        )
+        url = _daily_report_url(resource, trade_date)
+        if resource not in {TWSE_RWD_DAILY_RESOURCE_ID, TPEX_DATED_DAILY_RESOURCE_ID}:
+            next_session = taiwan_daily_price_release_at(next_taiwan_trading_day(trade_date))
+            query = query.filter(RawFetchResult.fetched_at < next_session.astimezone(timezone.utc))
+        raw = query.filter(RawFetchResult.url == url).order_by(
+            RawFetchResult.fetched_at.desc(), RawFetchResult.id.desc()).first()
+        if raw is None or not verified_daily_receipt_content(raw):
+            return None
+        return StoredDailyReceipt(raw_result_id=raw.id, provider=route.provider_key, source=source_name,
+            resource_id=resource, fetched_at=_as_aware_utc(raw.fetched_at), method=raw.method,
+            url=raw.url, status_code=raw.status_code, content_type=raw.content_type,
+            content_hash=raw.content_hash, raw_text=raw.raw_text, parser_version=raw.parser_version)
+
     def load_official_daily_receipts(
         self, *, trade_date: date, as_of: datetime, max_receipts_per_source: int = 3,
     ) -> tuple[tuple[RawFetchResult, SourceRegistry], ...]:
         """Bounded diagnostic receipts, independent of canonical bar qualification."""
         if not 1 <= max_receipts_per_source <= 8:
             raise ValueError("daily diagnostic receipt bound must be between 1 and 8")
+        from app.market.providers.tw_official_daily import (
+            TW_OFFICIAL_DAILY_DESCRIPTORS, TPEX_DATED_DAILY_RESOURCE_ID, TWSE_RWD_DAILY_RESOURCE_ID,
+            TWSE_DAILY_RESOURCE_ID, TPEX_DAILY_CLOSE_RESOURCE_ID,
+            parser_version_for_resource, source_name_for_resource,
+        )
         rows = []
-        for binding in (binding for bindings in _SOURCES_BY_VENUE.values() for binding in bindings):
-            rows.extend(self._db.query(RawFetchResult, SourceRegistry)
-                        .join(SourceRegistry, SourceRegistry.id == RawFetchResult.source_id)
-                        .filter(SourceRegistry.source_name == binding.source_name)
-                        .filter(RawFetchResult.fetched_at >= taiwan_daily_price_release_at(trade_date).astimezone(timezone.utc))
-                        .filter(RawFetchResult.fetched_at <= _as_aware_utc(as_of))
-                        .order_by(RawFetchResult.fetched_at.desc(), RawFetchResult.id.desc())
+        end = taiwan_daily_price_release_at(next_taiwan_trading_day(trade_date)).astimezone(timezone.utc)
+        for descriptor in TW_OFFICIAL_DAILY_DESCRIPTORS:
+            resource = descriptor.resource_id
+            query = self._db.query(RawFetchResult, SourceRegistry).join(
+                SourceRegistry, SourceRegistry.id == RawFetchResult.source_id
+            ).filter(SourceRegistry.source_name == source_name_for_resource(resource),
+                     RawFetchResult.parser_version == parser_version_for_resource(resource),
+                     RawFetchResult.fetched_at >= taiwan_daily_price_release_at(trade_date).astimezone(timezone.utc),
+                     RawFetchResult.fetched_at <= _as_aware_utc(as_of))
+            url = _daily_report_url(resource, trade_date)
+            later_snapshot = None
+            if resource in {TWSE_RWD_DAILY_RESOURCE_ID, TPEX_DATED_DAILY_RESOURCE_ID}:
+                # Older normalized receipts sometimes omitted query parameters.
+                # Expose these for diagnostics but only the exact URL certifies absence.
+                query = query.filter(or_(RawFetchResult.url == url, RawFetchResult.fetched_at < end))
+            else:
+                if resource in {TWSE_DAILY_RESOURCE_ID, TPEX_DAILY_CLOSE_RESOURCE_ID} and _as_aware_utc(as_of) >= end:
+                    later_snapshot = query.filter(RawFetchResult.fetched_at >= end, RawFetchResult.url == url,
+                        RawFetchResult.status_code == 200, RawFetchResult.error_message.is_(None)).order_by(
+                        RawFetchResult.fetched_at.desc(), RawFetchResult.id.desc()).first()
+                query = query.filter(RawFetchResult.fetched_at < end)
+            rows.extend(query.order_by(RawFetchResult.fetched_at.desc(), RawFetchResult.id.desc())
                         .limit(max_receipts_per_source).all())
+            if later_snapshot is not None:
+                rows.append(later_snapshot)
         return tuple(rows)
+
+    @staticmethod
+    def verifies_report(raw, resource: str, trade_date: date) -> bool:
+        return raw.url == _daily_report_url(resource, trade_date) and verified_daily_receipt_content(raw)
 
     def latest_market_contribution_date(
         self,

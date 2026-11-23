@@ -640,6 +640,67 @@ def test_missing_z_retains_original_trade_across_many_receipts(db: Session) -> N
     assert read_current_stock_price_states(db, venue="TWSE", requested_at=now + timedelta(days=1)) == {}
 
 
+def test_recorded_breadth_receipt_delivers_session_bounds_through_native_scheduler(db, tmp_path):
+    from contextlib import nullcontext
+    from dataclasses import replace
+    from app.jobs.exit_plan_scheduler import run_exit_plan_cycle
+    from app.market.providers.twse_mis_current_breadth import _build_payload
+    from app.research.exit_plan_service import ExitPlanService
+    from execution_runtime.application import ExecutionApplication
+    from execution_runtime.headless import dispatch
+    from execution_runtime.protection import order_terms
+    from execution_runtime.runtime import ExecutionRuntime
+    from execution_runtime.tests.fake_sdk import ACCOUNT, FakeSession
+    from test_tw_current_market_platform import (CurrentBreadthAdapter, _binding, _payload_reader,
+        TaiwanCurrentBreadthAcquisitionExecutor, TW_CURRENT_BREADTH_CAPABILITY_ID,
+        TWSE_MIS_CURRENT_BREADTH_DESCRIPTOR, refresh_taiwan_current_breadth)
+
+    record = _records()["2330"]
+    received = datetime.fromisoformat(record["received_at"])
+    msg = parse_twse_mis_quote_payload(_raw(record), target_symbol="2330")
+    payload = _build_payload("TWSE", ["2330"], [msg], 0)
+    adapter = CurrentBreadthAdapter(_binding("twse_mis", "twse_mis_live_breadth", TW_CURRENT_BREADTH_CAPABILITY_ID),
+        _payload_reader(payload, [], "archived-mis"), clock=lambda: received)
+    refresh_taiwan_current_breadth(db, venue="TWSE", requested_at=received,
+        descriptors=(TWSE_MIS_CURRENT_BREADTH_DESCRIPTOR,), acquisition=TaiwanCurrentBreadthAcquisitionExecutor((adapter,)),
+        completion_clock=lambda: received)
+    raw_id = db.query(TaiwanCurrentBreadthSnapshot).one().raw_result_id
+    db.commit()
+    now = received.replace(minute=41)
+    day = now.date().isoformat()
+    sdk = FakeSession()
+    with ExecutionRuntime(tmp_path / "journal.sqlite", account_id=ACCOUNT, trade_date=day,
+            session_factory=lambda: replace(sdk.binding(), trade_date=day), clock=lambda: now, strategy_effects=False) as runtime:
+        app = ExecutionApplication(runtime)
+        def control(value):
+            return dispatch(app, value["request"], selected_account=ACCOUNT)
+        order = dict(symbol="2330", action="Buy", condition="CASH", lot="Odd", quantity_shares=50,
+            price="2400", protection={"enabled": True, "stop_loss": "2300", "take_profit": "2500", "exit_limit_price": "2300"})
+        selection = dict(candidate_id="archived", candidate_revision=1, pending_id="archived",
+                         pending_revision=1, pending_digest="a" * 64)
+        result = dispatch(app, {"id": "archived", "argv": ["desk-submit", "--order-json", json.dumps(order),
+            "--selection-json", json.dumps(selection)]}, selected_account=ACCOUNT)
+        sid = result["result"]["execution"]["strategy_id"]
+        for _ in range(2):
+            cycle = run_exit_plan_cycle(lambda: nullcontext(db), lambda session: ExitPlanService(session, control=control), clock=lambda: now)
+            assert cycle["status"] == "DELIVERED"
+            assert cycle["protection"][0]["reasons"] == []
+        market = runtime.strategy_status(sid)["market_evidence"]
+        assert market["source"]["lineage"]["raw_receipt_id"] == f"raw_fetch_result:{raw_id}"
+        assert market["limits"] == {"lower": msg["w"], "upper": msg["u"]}
+        assert market["market_order_allowed"] is False
+        assert order_terms(market, 50, "Sell", now)["price"] == msg["w"]
+        with runtime._journal.connection(readonly=True) as con:
+            assert con.execute("SELECT COUNT(*) FROM journal WHERE kind='STRATEGY_MARKET_OBSERVED'").fetchone()[0] == 1
+        from datetime import timedelta
+        now += timedelta(seconds=30)
+        renewed = run_exit_plan_cycle(lambda: nullcontext(db), lambda session: ExitPlanService(session, control=control), clock=lambda: now)
+        assert renewed["protection"][0]["status"] == "DELIVERED"
+        assert runtime.strategy_status(sid)["market_evidence"]["evaluated_at"] == now.isoformat()
+        assert runtime.verify()
+        assert len(sdk.broker.attempts) == 1
+
+
 def test_session_close_candidate_bound_is_applied_after_role_filter(db: Session) -> None:
     record = _records()["2330"]
     acquire_taiwan_session_close(

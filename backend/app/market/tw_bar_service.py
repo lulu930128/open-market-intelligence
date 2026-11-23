@@ -449,7 +449,7 @@ def _candidate_id(provider: str, source: str) -> str:
     return f"{provider}:{source}"
 
 
-def _missing_ranges(
+def missing_taiwan_bar_ranges(
     coverage: tuple[BarBucketCoverage, ...],
 ) -> tuple[TaiwanMissingBarRange, ...]:
     missing = tuple(
@@ -573,7 +573,7 @@ def _current_session_coverage(
             BarBucketCoverageStatus.VERIFIED_NO_TRADE,
         }
     )
-    missing_ranges = _missing_ranges(coverage)
+    missing_ranges = missing_taiwan_bar_ranges(coverage)
     missing_count = sum(item.bucket_count for item in missing_ranges)
     starts = {item.bucket_start for item in observed}
     first_covered = bool(expected and expected[0].bucket_start in starts)
@@ -1589,6 +1589,7 @@ class TaiwanBarService:
                 instrument=instrument,
                 end_date=requested_to.date(),
                 max_rows=base_row_limit,
+                include_observed_history=True,
             )
             requested_from = (
                 datetime.combine(latest_start, time.min, tzinfo=TAIWAN_TZ)

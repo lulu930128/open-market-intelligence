@@ -1,6 +1,7 @@
 """Local stage -> explicit pinned confirmation, isolated DB + Fake Native only."""
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
+from datetime import datetime
 
 import pytest
 from sqlalchemy import text
@@ -21,6 +22,7 @@ def offline(desk, monkeypatch):
 
 def test_local_stage_offline_saturday_persistent_and_separate_from_broker(desk, monkeypatch):
     offline(desk, monkeypatch)
+    desk.state["now"] = NOW.replace(day=31)
     before = journal_rows(desk.runtime)
     # A local write does not consult the session clock, market/provider or Native.
     with desk.factory() as db:
@@ -110,11 +112,17 @@ def test_lost_phase_reply_locked_across_new_sessions_no_resend(desk, phase):
     desk.state["lost"] = phase
     assert confirm(desk.client, stage).status_code == 503
     value = desk.client.get("/desk/staged/" + stage["id"]).body
-    assert value["lifecycle"] == "SUBMISSION_UNKNOWN"
+    # Native may already observe the execution after the lost confirm reply.
+    # Replay returns the immutable candidate receipt without starting another read.
+    frozen = desk.client.post("/desk/draft", draft_body()).body
+    assert frozen["lifecycle"] == "SUBMISSION_UNKNOWN"
+    assert value["manual_stage"]["submission"] == frozen["manual_stage"]["submission"]
+    assert value["digest"] == frozen["digest"] and value["revision"] == frozen["revision"]
+    assert value["manual_stage"].get("recorded_state", value["manual_stage"]["state"]) == "SUBMISSION_UNKNOWN"
     assert value["manual_stage"]["submission"]["phase"] == phase.upper()
     calls = list(desk.calls)
-    assert confirm(desk.client, stage).body == value and desk.calls == calls
-    assert desk.client.post("/desk/draft", draft_body()).body == value
+    assert confirm(desk.client, stage).body == frozen and desk.calls == calls
+    assert desk.client.post("/desk/draft", draft_body()).body == frozen
     assert len(desk.sdk.broker.attempts) == int(phase == "confirm")
 
 
@@ -169,6 +177,7 @@ def test_known_rejection_locks_identity_without_automatic_retry(desk, monkeypatc
     assert "PRIVATE_FIXTURE_MESSAGE" not in str(current)
     calls = list(desk.calls)
     response = confirm(desk.client, stage)
+    assert current.pop("native_readback")["status"] == "UNKNOWN"
     assert response.status_code == 200 and response.body == current
     assert desk.calls == calls and desk.sdk.broker.attempts == []
 
@@ -251,8 +260,73 @@ def test_interrupted_sender_leaves_durable_submitting_latch(desk):
         CandidateService(db, control=desk.control, clock=lambda: NOW).send_staged(stage["id"],
             expected_revision=stage["revision"], expected_digest=stage["digest"])
     value = desk.client.get("/desk/staged/" + stage["id"]).body
+    assert value.pop("native_readback")["status"] == "UNKNOWN"
     assert value["lifecycle"] == "SUBMITTING"
     assert value["manual_stage"]["submission"]["native_intent_id"]
     calls = list(desk.calls)
     assert confirm(desk.client, stage).body == value and desk.calls == calls
     assert len(desk.app.list()) == 1 and desk.sdk.broker.attempts == []
+
+def test_original_decision_does_not_roll_forward_on_revision_or_read(desk):
+    desk.state["now"] = datetime.fromisoformat("2026-11-19T03:35:00+00:00")
+    body = draft_body(symbol="00685L")
+    original = desk.client.post("/desk/draft", body).body
+    assert original["stage_validity"]["state"] == "CURRENT"
+    desk.state["now"] = datetime.fromisoformat("2026-11-23T10:54:00+08:00")
+    revised = desk.client.post("/" + original["id"] + "/revisions", {
+        "expected_revision": 1, "raw": {**body, "price": "51"}}).body
+    assert revised["stage_validity"]["created_at"] == original["recorded_at"]
+    assert revised["stage_validity"]["decision_date"] == "2026-11-19"
+    assert revised["stage_validity"]["state"] == "EXPIRED"
+    assert confirm(desk.client, original).body["detail"]["code"] == "STALE_STAGE_SELECTION"
+    assert confirm(desk.client, revised).body["detail"]["code"] == "STAGE_DECISION_EXPIRED"
+    assert desk.client.get("/desk/staged").body == [revised]
+    with desk.factory() as db:
+        history = CandidateService(db).history(original["id"])
+    assert [row["digest"] for row in history] == [original["digest"], revised["digest"]]
+    assert desk.calls == [] and not desk.sdk.broker.attempts
+
+
+@pytest.mark.parametrize("protected", [False, True])
+def test_status_crossing_close_cannot_claim(desk, protected):
+    order = draft_body(protection={"stop_loss": "45", "exit_limit_price": "44"}) if protected else draft_body()
+    stage = desk.client.post("/desk/draft", order).body
+    def slow_status(value):
+        assert value == {"operation": "status"}
+        desk.state["now"] = datetime.fromisoformat("2026-10-29T13:30:00+08:00")
+        return {"broker_session": "CONNECTED", "session_date_matches": True, "trade_date": "2026-10-29"}
+    desk.state["exchange"] = slow_status
+    assert confirm(desk.client, stage).body["detail"]["code"] == "STAGE_DECISION_EXPIRED"
+    read = desk.client.get("/desk/staged/" + stage["id"]).body
+    assert read["revision"] == 1 and read["manual_stage"]["submission"] is None
+    assert desk.calls == [{"operation": "status"}] and not desk.sdk.broker.attempts
+
+
+def test_close_during_native_preview_stops_before_final_confirm(desk):
+    stage = desk.client.post("/desk/draft", draft_body()).body
+    original = desk.state["exchange"]
+    def slow_preview(value):
+        result = original(value)
+        if value.get("request", {}).get("argv", [None])[0] == "preview":
+            desk.state["now"] = datetime.fromisoformat("2026-10-29T13:30:00+08:00")
+        return result
+    desk.state["exchange"] = slow_preview
+    assert confirm(desk.client, stage).body["detail"]["code"] == "STAGE_DECISION_EXPIRED"
+    assert [c.get("request", {}).get("argv", [c["operation"]])[0] for c in desk.calls] == ["status", "draft", "preview"]
+    calls = list(desk.calls)
+    frozen = confirm(desk.client, stage).body
+    assert frozen["manual_stage"]["submission"]["error"] == "STAGE_DECISION_EXPIRED"
+    assert frozen["lifecycle"] == "SUBMISSION_REJECTED"
+    assert desk.calls == calls and not desk.sdk.broker.attempts
+
+
+def test_undated_first_revision_blocks_confirm(desk):
+    # A legacy naive timestamp is written once by the fixture, then reread
+    # under an aware clock. The journal's immutability triggers stay enabled.
+    desk.state["now"] = datetime.fromisoformat("2026-10-29T10:00:00")
+    stage = desk.client.post("/desk/draft", draft_body()).body
+    desk.state["now"] = NOW
+    value = desk.client.get("/desk/staged/" + stage["id"]).body
+    assert value["stage_validity"]["state"] == "REVIEW"
+    assert confirm(desk.client, stage).body["detail"]["code"] == "STAGE_DATE_UNKNOWN"
+    assert desk.calls == [] and not desk.sdk.broker.attempts

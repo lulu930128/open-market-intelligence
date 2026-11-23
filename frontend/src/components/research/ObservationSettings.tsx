@@ -12,10 +12,10 @@ export const factorNames: Record<string, string> = {
 type Policy = { automatic_analysis: boolean; minimum_score: number; daily_weight: number; weekly_weight: number; factors: Record<string, number>; minimum_average_volume?: number; minimum_average_turnover?: number; minimum_active_sessions?: number };
 
 export default function ObservationSettings({ market = "TW" }: { market?: "TW" | "US" }) {
-  return market === "TW" ? <ScreeningSettings /> : <LegacyObservationSettings market={market} />;
+  return market === "TW" ? <ScreeningSettings /> : <USObservationSettings market={market} />;
 }
 
-function LegacyObservationSettings({ market }: { market: "TW" | "US" }) {
+function USObservationSettings({ market }: { market: "TW" | "US" }) {
   const endpoint = `/api/settings/observation-screening${market === "US" ? "?market=US" : ""}`;
   const [policy, setPolicy] = useState<Policy | null>(null);
   const [error, setError] = useState("");

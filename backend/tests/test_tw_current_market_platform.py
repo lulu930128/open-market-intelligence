@@ -963,3 +963,53 @@ def test_require_live_does_not_route_to_non_live_yahoo_descriptor() -> None:
     finally:
         db.close()
         engine.dispose()
+
+
+def test_complete_breadth_companions_are_not_quality_warnings():
+    from app.market.taiwan_market_state import persist_taiwan_market_minute_state
+    from app.market.tw_current_market_platform import build_taiwan_market_minute_replay
+    from app.db.models import TaiwanMarketMinuteState
+
+    db, engine = _db()
+    try:
+        adapter = CurrentBreadthAdapter(
+            _binding("twse_mis", "twse_mis_live_breadth", TW_CURRENT_BREADTH_CAPABILITY_ID),
+            _payload_reader({"snapshot_as_of": NOW.isoformat(), "trade_date": NOW.date().isoformat(),
+                "scope": "registered_universe", "universe_source": "StockMaster active TWSE",
+                "universe_count": 4, "advance_count": 2, "decline_count": 1, "unchanged_count": 1,
+                "received_unclassified_count": 0, "not_received_count": 0, "trade_value": 100,
+                "trade_value_is_estimate": True,
+                "trade_value_semantics": "estimated_latest_price_x_cumulative_volume_lots"}, [], "breadth"),
+            clock=lambda: NOW)
+        refresh_taiwan_current_breadth(db, venue="TWSE", requested_at=NOW,
+            descriptors=(TWSE_MIS_CURRENT_BREADTH_DESCRIPTOR,),
+            acquisition=TaiwanCurrentBreadthAcquisitionExecutor((adapter,)))
+        seen = project_taiwan_current_breadth(read_taiwan_current_breadth(db, venue="TWSE", requested_at=NOW))
+        assert seen["status"] == "available" and seen["decision_usable"]
+        assert seen["warnings"] == [] and seen["coverage_reason_counts"]["advance"] == 2
+        result = build_taiwan_market_minute_replay(db, trade_date=NOW.date(), as_of=NOW)
+        persist_taiwan_market_minute_state(db, payload=result["payload"], now=NOW)
+        row = db.query(TaiwanMarketMinuteState).one()
+        assert row.breadth_status == "ready" and row.breadth_decision_usable
+        assert row.quality_status == "partial" and row.trade_value_quality_status == "estimated"
+
+        snapshot = db.query(TaiwanCurrentBreadthSnapshot).one()
+        snapshot.limitations_json = '["TW_BREADTH_COVERAGE_REASONS:[]", "KNOWN_GAP"]'
+        db.commit()
+        seen = project_taiwan_current_breadth(read_taiwan_current_breadth(db, venue="TWSE", requested_at=NOW))
+        assert "CURRENT_BREADTH_COMPANION_MALFORMED" in seen["warnings"]
+        assert "KNOWN_GAP" in seen["warnings"]
+    finally:
+        db.close()
+        engine.dispose()
+
+
+@pytest.mark.parametrize("state", ["partial", "stale", "indicative"])
+def test_breadth_slot_preserves_source_restriction_even_with_clear_warning_list(state):
+    from app.market.indices import _with_breadth_status_contract
+
+    item = _with_breadth_status_contract({"indices": [{"market": "TWSE", "breadth": {
+        "scope": "full_market", "status": state, "decision_usable": False, "warnings": []}}]})["indices"][0]
+    assert item["breadth"]["status"] == state
+    assert item["breadth_status"]["status"] == "partial"
+    assert item["breadth"]["decision_usable"] is False

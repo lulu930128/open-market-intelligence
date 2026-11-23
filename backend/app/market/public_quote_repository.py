@@ -33,6 +33,7 @@ from app.market_data.contracts import (
     Quantity,
     QuantityUnit,
     QuoteObservation,
+    SessionPriceLimits,
     SourceLineage,
     TradeObservationState,
 )
@@ -402,7 +403,10 @@ class TaiwanPublicQuoteRepository:
                     session=MarketSession(row.market_session), received_at=_as_utc(row.received_at),
                     fetched_at=_as_utc(raw.fetched_at), content_hash=raw.content_hash)
                 if parsed.trade_date == row.trade_date and parsed.price_limits is not None:
-                    price_limits = parsed.price_limits.model_copy(update={"lineage": parsed.lineage})
+                    limit_lineage = parsed.price_limits.lineage.model_copy(update={
+                        "cache_hit": True, "raw_receipt_id": f"raw_fetch_result:{raw.id}",
+                        "observation_id": f"taiwan_stock_quote_snapshot:{row.id}"})
+                    price_limits = parsed.price_limits.model_copy(update={"lineage": limit_lineage})
             except (ValueError, TypeError):
                 pass  # Independent limit evidence remains unknown; price truth is unchanged.
         quote = QuoteObservation(
@@ -540,6 +544,15 @@ class TaiwanPublicQuoteRepository:
                 state = None
         if state is not None:
             existing = next((item for item in reads if item.provider == state.lineage.provider), None)
+            limits = None
+            if state.published_bounds and state.published_bounds_at:
+                limits = SessionPriceLimits(**state.published_bounds.model_dump(), trade_date=state.trade_date,
+                    lineage=state.lineage.model_copy(update={"event_at": state.published_bounds_at}))
+            original = existing.observation if existing else None
+            if original and original.trade_date == state.trade_date and original.price_limits:
+                if limits is None or (original.price_limits.lineage.received_at and limits.lineage.received_at
+                                      and original.price_limits.lineage.received_at > limits.lineage.received_at):
+                    limits = original.price_limits
             if existing is None or existing.observation is None or (
                 existing.observation.last_trade_price is None
                 or existing.observation.lineage.event_at < state.price_as_of
@@ -564,6 +577,7 @@ class TaiwanPublicQuoteRepository:
                     trade_state=TradeObservationState.TRADE_OBSERVED,
                     last_trade_price=state.price,
                     previous_close=state.previous_close,
+                    price_limits=limits,
                     cumulative_quantity=_quantity_from_lots(state.cumulative_volume_lots),
                 )
                 reads = [item for item in reads if item.provider != state.lineage.provider]
@@ -580,6 +594,9 @@ class TaiwanPublicQuoteRepository:
                         () if state.current_price_verified else ("CURRENT_PRICE_UNVERIFIED",)
                     ),
                 ))
+            elif limits and original.trade_date == state.trade_date and original.price_limits != limits:
+                reads = [replace(item, observation=original.model_copy(update={"price_limits": limits}))
+                         if item is existing else item for item in reads]
         return reads
 
     def load_quote_candidates(
@@ -587,6 +604,7 @@ class TaiwanPublicQuoteRepository:
         instrument: InstrumentKey,
         *,
         max_candidates: int = 8,
+        prefer_price_limits: bool = False,
         trade_date: date | None = None,
         allowed_sessions: tuple[MarketSession, ...] | None = None,
         requested_at: datetime | None = None,
@@ -727,6 +745,7 @@ class TaiwanPublicQuoteRepository:
                     # cannot requalify that fact as the current trade.
                     read = replace(read, observation=read.observation.model_copy(update={
                         "latest_observation_lineage": latest_read.observation.lineage,
+                        "price_limits": latest_read.observation.price_limits or read.observation.price_limits,
                         "state": state,
                     }), limitations=tuple(dict.fromkeys((*read.limitations, *(
                         ("CURRENT_PRICE_UNVERIFIED",) if volume_changed else ()
@@ -748,7 +767,7 @@ class TaiwanPublicQuoteRepository:
             same_date = valid and (expected_date is None or observation.trade_date == expected_date)
             actual = valid and observation.last_trade_price is not None and observation.trade_state is TradeObservationState.TRADE_OBSERVED
             event = observation.lineage.event_at if valid else None
-            return (not same_date, not valid, not actual,
+            return (not same_date, not valid, prefer_price_limits and not (valid and observation.price_limits), not actual,
                     -(event.timestamp() if event is not None else 0),
                     item.provider_priority, item.source or "")
         reads.sort(key=candidate_rank)

@@ -31,6 +31,7 @@ from app.research.paper_outcome import calculate_paper_outcomes
 from app.research.trade_journal_http_schemas import (
     HorizonAssessment, PaperEvaluationRead, PaperEvaluationRequest, ProposalCreate,
     ProposalListRead, ProposalPromote, ProposalRead, ProposalRevise, RevisionListRead,
+    StockProposalGroupListRead, StockProposalGroupRead,
     ProposalDelete, ProposalDeleteRead,
     ProposalSummaryRead, ProposalSummaryListRead,
 )
@@ -55,7 +56,9 @@ def _proposal_read(version: ProposalVersion, as_of: datetime) -> ProposalRead:
     if version.deleted_at is not None:
         raise JournalHttpError(410, "PROPOSAL_DELETED", "The research proposal was deleted.")
     if version.contract_version == "research.observation.v1":
+        from app.research.screening_contract import current_screening_observation
         return ProposalRead(status="proposed", proposal=version,
+            program_analysis_supported=version.market == "US" or current_screening_observation(version),
             workflow_origin=trade_journal.workflow_origin(version), currency="USD" if version.market == "US" else "TWD",
             promotion_supported=False, setup_evaluation=None,
             eligibility={"research_eligible": True, "execution_ready": False,
@@ -332,7 +335,13 @@ def read_at(db: Session, creation_id: str, decision_at: datetime | None = None, 
             version = trade_journal.proposal_at(db, creation_id=creation_id, decision_at=at)
         if ai_scope:
             require_ai_scope(version)
-        return _proposal_read(version, at)
+        read = _proposal_read(version, at)
+        signal = getattr(version.strategy, "screening", None)
+        if decision_at is None and version.contract_version == "research.observation.v1" and signal is not None and signal.reversal_evidence is not None:
+            from app.jobs.tw_program_nomination import read_analysis
+            # Current Job readback is explicitly outside the frozen evidence.
+            read = read.model_copy(update={"program_analysis": read_analysis(db, creation_id)})
+        return read
     except trade_journal.ProposalDeletedError as exc:
         raise JournalHttpError(410, "PROPOSAL_DELETED", str(exc)) from exc
     except LookupError as exc:
@@ -350,43 +359,41 @@ def read_revisions(db: Session, creation_id: str, as_of: datetime | None = None)
 
 
 def _proposal_summary(version: ProposalVersion, as_of: datetime) -> ProposalSummaryRead:
-    # Project the frozen journal only. Never relabel this as a complete ProposalVersion
-    # or replace its evidence/hash with a truncated snapshot.
-    snapshot = next((json.loads(item.snapshot_json) for item in version.evidence.items
-        if item.source_ref in {"research.stock_nomination.v1", "research.us_watchlist_nomination.v1"}), {})
-    snapshot = snapshot if isinstance(snapshot, dict) else {}
-    price_map = snapshot.get("price_map")
-    identity = price_map.get("payload") if isinstance(price_map, dict) else snapshot.get("identity")
-    identity = identity if isinstance(identity, dict) else {}
-    name = identity.get("stock_name") if identity.get("stock_id") == version.symbol else None
-    assessment = snapshot.get("assessment")
-    assessment = assessment if isinstance(assessment, dict) else {}
-    assessment_status = assessment.get("status")
-    reasons = assessment.get("reason_codes")
-    reasons = tuple(reasons) if isinstance(reasons, list) and all(isinstance(code, str) for code in reasons) else ()
-    return ProposalSummaryRead(
-        creation_id=version.creation_id, revision_id=version.revision_id, revision=version.revision,
-        market=version.market, symbol=version.symbol,
-        stock_name=name.strip() if isinstance(name, str) and name.strip() else None,
-        direction={1: "long", -1: "short", 0: "neutral"}[version.strategy.direction],
-        screening=getattr(version.strategy, "screening", None),
-        status="scheduled" if version.effective_at > as_of else "proposed",
-        workflow_origin=trade_journal.workflow_origin(version),
-        as_of_trade_date=version.evidence.as_of_trade_date.isoformat(), cutoff=version.evidence.cutoff,
-        recorded_at=version.recorded_at, effective_at=version.effective_at,
-        assessment_status=assessment_status if isinstance(assessment_status, str) else None, reason_codes=reasons,
-        evidence_hash=version.evidence_hash,
+    from .journal_projection import projection_row, read_summary
+    return read_summary(projection_row(version)["summary_json"], as_of)
+
+
+def read_stock_grouped_list(
+    db: Session, limit: int, offset: int, *, market=None, origin=None, direction=None,
+    screening_family=None, research_category=None, event_subtype=None, latest_events=False,
+    as_of: datetime | None = None,
+) -> StockProposalGroupListRead:
+    now = utc_now()
+    at = _known_time(as_of or now, now)
+    groups, has_more = trade_journal.list_stock_proposal_heads(
+        db, as_of=at, limit=limit, offset=offset, market=market, origin=origin, direction=direction,
+        screening_family=screening_family, research_category=research_category,
+        event_subtype=event_subtype, latest_events=latest_events, summaries=True,
     )
+    items = []
+    for group in groups:
+        scenarios = group
+        items.append(StockProposalGroupRead(
+            market=scenarios[0].market, symbol=scenarios[0].symbol, scenarios=scenarios,
+            stock_name=next((item.stock_name for item in scenarios if item.stock_name), None),
+        ))
+    return StockProposalGroupListRead(as_of=at, items=tuple(items), limit=limit, offset=offset, has_more=has_more)
 
 
 def read_list(db: Session, limit: int = 20, offset: int = 0, *, market=None, origin=None, direction=None, ai_scope=False,
-              view: str = "full", screening_family=None, latest_events=False) -> ProposalListRead | ProposalSummaryListRead:
+              view: str = "full", screening_family=None, research_category=None, event_subtype=None, latest_events=False, as_of: datetime | None = None) -> ProposalListRead | ProposalSummaryListRead:
     now = utc_now()
+    now = _known_time(as_of or now, now)
     versions = trade_journal.list_proposal_heads(db, as_of=now, limit=limit + 1, offset=offset,
                                                market=market, origin=origin, direction=direction, ai_scope=ai_scope,
-                                               screening_family=screening_family, latest_events=latest_events)
+                                               screening_family=screening_family, research_category=research_category, event_subtype=event_subtype, latest_events=latest_events, summaries=view == "summary")
     if view == "summary":
-        return ProposalSummaryListRead(as_of=now, items=tuple(_proposal_summary(v, now) for v in versions[:limit]),
+        return ProposalSummaryListRead(as_of=now, items=versions[:limit],
                                        limit=limit, offset=offset, has_more=len(versions) > limit)
     return ProposalListRead(as_of=now, items=tuple(_proposal_read(v, now) for v in versions[:limit]),
                             limit=limit, offset=offset, has_more=len(versions) > limit)

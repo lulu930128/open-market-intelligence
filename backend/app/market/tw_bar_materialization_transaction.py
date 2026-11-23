@@ -43,6 +43,15 @@ from app.market_data.contracts import BarObservation, InstrumentType, Market
 from app.market_data.integration_contracts import PersistenceSummary, RawFetchReceiptV1
 
 
+_BarKey = tuple[str, str, str, datetime]
+
+
+def _bar_key(provider: str, symbol: str, interval: str, start_at: datetime) -> _BarKey:
+    # Index events are materialized in Taiwan local wall time. SQLite drops
+    # tzinfo on read, as it does for the existing bar_time equality filter.
+    return provider, symbol, interval, start_at.replace(tzinfo=None)
+
+
 class TaiwanBarMaterializationTransaction:
     def __init__(self, db: Session) -> None:
         self._db = db
@@ -139,24 +148,39 @@ class TaiwanBarMaterializationTransaction:
             raise ValueError("materialized bar component digest mismatch")
         return source
 
+    def _load_existing_bars(
+        self, keys: list[_BarKey],
+    ) -> dict[_BarKey, tuple[MarketIntradayBar, MarketIntradayBarLineage | None]]:
+        by_series: dict[tuple[str, str, str], set[datetime]] = {}
+        for provider, symbol, interval, start_at in keys:
+            by_series.setdefault((provider, symbol, interval), set()).add(start_at)
+        existing = {}
+        for (provider, symbol, interval), minutes in by_series.items():
+            times = sorted(minutes)
+            for offset in range(0, len(times), 400):
+                rows = (
+                    self._db.query(MarketIntradayBar, MarketIntradayBarLineage)
+                    .outerjoin(MarketIntradayBarLineage,
+                        MarketIntradayBarLineage.bar_id == MarketIntradayBar.id)
+                    .filter(MarketIntradayBar.provider == provider,
+                        MarketIntradayBar.stock_id == symbol,
+                        MarketIntradayBar.interval == interval,
+                        MarketIntradayBar.bar_time.in_(times[offset:offset + 400]))
+                    .all()
+                )
+                for bar, lineage in rows:
+                    existing[_bar_key(provider, symbol, interval, bar.bar_time)] = bar, lineage
+        return existing
+
     def _upsert(
         self,
         candidate: TaiwanMaterializedBarCandidate,
-        lineages_by_bar_id: dict[int, MarketIntradayBarLineage],
+        bar_key: _BarKey,
+        bars_by_key: dict[_BarKey, tuple[MarketIntradayBar, MarketIntradayBarLineage | None]],
         source: SourceRegistry,
     ) -> bool:
         observation = candidate.observation
-        existing = (
-            self._db.query(MarketIntradayBar)
-            # The legacy provider key remains a DB constraint, including rows
-            # that predate canonical identity. Promote that same row and its
-            # lineage instead of inserting a competing source-scoped candidate.
-            .filter(MarketIntradayBar.provider == observation.lineage.provider)
-            .filter(MarketIntradayBar.stock_id == observation.instrument.symbol)
-            .filter(MarketIntradayBar.interval == "1m")
-            .filter(MarketIntradayBar.bar_time == observation.start_at)
-            .first()
-        )
+        existing, lineage = bars_by_key.get(bar_key, (None, None))
         incoming = {
             "source_id": source.id,
             "provider": observation.lineage.provider,
@@ -191,15 +215,6 @@ class TaiwanBarMaterializationTransaction:
                 for key, value in incoming.items():
                     setattr(existing, key, value)
                 existing.updated_at = utc_now()
-        # With production autoflush=False, a query cannot see the lineage added
-        # for an earlier candidate sharing this provider key in the same batch.
-        lineage = lineages_by_bar_id.get(existing.id)
-        if lineage is None:
-            lineage = (
-                self._db.query(MarketIntradayBarLineage)
-                .filter(MarketIntradayBarLineage.bar_id == existing.id)
-                .first()
-            )
         lineage_incoming = {
             "source_id": source.id,
             "raw_result_id": None,
@@ -228,7 +243,7 @@ class TaiwanBarMaterializationTransaction:
         if lineage is None:
             lineage = MarketIntradayBarLineage(bar_id=existing.id)
             self._db.add(lineage)
-        lineages_by_bar_id[existing.id] = lineage
+        bars_by_key[bar_key] = existing, lineage
         if not lineage_unchanged:
             for key, value in lineage_incoming.items():
                 setattr(lineage, key, value)
@@ -241,15 +256,15 @@ class TaiwanBarMaterializationTransaction:
     ) -> PersistenceSummary:
         written = unchanged = 0
         coalesced = 0
-        lineages_by_bar_id: dict[int, MarketIntradayBarLineage] = {}
         try:
             raw_metadata = self._load_raw_metadata(candidates)
             # The existing legacy unique key cannot retain two sources of one
             # provider/minute. Preserve its existing final-in-batch result,
             # while avoiding transient A -> B rewrites on every scheduler pass.
             # This is write coalescing, not a new Resolver selection policy.
-            keys = [(c.observation.lineage.provider, c.observation.instrument.symbol,
+            keys = [_bar_key(c.observation.lineage.provider, c.observation.instrument.symbol,
                      c.observation.interval, c.observation.start_at) for c in candidates]
+            bars_by_key = self._load_existing_bars(keys)
             sources_by_key = {}
             last_by_key = {}
             for index, (key, candidate) in enumerate(zip(keys, candidates)):
@@ -262,7 +277,7 @@ class TaiwanBarMaterializationTransaction:
                 if len(sources_by_key[key]) > 1 and last_by_key[key] != index:
                     coalesced += 1
                     continue
-                if self._upsert(candidate, lineages_by_bar_id, source):
+                if self._upsert(candidate, key, bars_by_key, source):
                     unchanged += 1
                 else:
                     written += 1

@@ -15,7 +15,7 @@ import unittest
 from uuid import uuid4
 
 from execution_runtime import control
-from execution_runtime.launch import optional_receipt
+from execution_runtime.launch import LauncherOwner, optional_receipt, process_exited, reconcile_stopped_supervisor
 from execution_runtime.storage import OwnerLease
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -210,6 +210,50 @@ class DeploymentOwnerTests(unittest.TestCase):
                             eventually(lambda: self.lease_free(lease))
                         self.assertEqual((root / 'state/fake-logins.txt').read_text().count('synthetic'), 1)
                 finally:
+                    self.close(process)
+
+    def test_orphaned_native_clean_stop_unlocks_original_launcher(self):
+        with TemporaryDirectory(dir=ROOT / '.tmp') as directory:
+            root = Path(directory)
+            state = root / 'state'
+            process, owner = self.owner(root, 'orphan')
+            reconciled = False
+            try:
+                self.request(owner, 'Start')
+                first = eventually(lambda: self.running(owner))
+                startup = first['startup_id']
+                heartbeat = optional_receipt(state / 'supervisor-status.json')
+                (state / 'inject-supervisor-failure').touch()
+                eventually(lambda: process_exited(first['supervisor_pid']))
+                self.assertEqual(self.request(owner, 'Stop')['state'], 'UNKNOWN')
+                self.assertFalse(self.request(owner, 'PrepareUpdate')['update_prepared'])
+                retained = LauncherOwner(owner['pid'], heartbeat['owner_created'])
+                try:
+                    with self.assertRaises(RuntimeError):
+                        reconcile_stopped_supervisor(state, startup, retained)
+                    address = rf"\\.\pipe\{owner['pipe']}-native"
+                    original = control.ADDRESS
+                    try:
+                        control.ADDRESS = address
+                        reply = control.request_control({'operation': 'stop'}, expected_pid=first['native_pid'], timeout=5)
+                    finally:
+                        control.ADDRESS = original
+                    self.assertTrue(reply['ok'])
+                    for pid in (first['native_pid'], heartbeat['child_launcher_pid']):
+                        eventually(lambda: process_exited(pid))
+                    repair = reconcile_stopped_supervisor(state, startup, retained)
+                    reconciled = True
+                finally:
+                    retained.close()
+                self.assertEqual(repair['reason'], 'SUPERVISOR_EXIT_RECONCILED')
+                self.assertTrue(self.request(owner, 'PrepareUpdate')['update_prepared'])
+                self.assertEqual((state / 'fake-logins.txt').read_text().count('synthetic'), 1)
+            finally:
+                if reconciled or not (state / 'inject-supervisor-failure').exists():
+                    self.close(process)
+                else:
+                    process.stdin.write('owner-loss\n'); process.stdin.flush()
+                    process.wait(timeout=10)
                     self.close(process)
 
     @staticmethod

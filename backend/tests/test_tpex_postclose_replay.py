@@ -121,7 +121,7 @@ def test_official_highlight_close_has_real_stat_raw_join_and_reconciliation(db):
         acquisition=index_executor(calls))
     # Close is usable for reconciliation, but complete index totals remain missing.
     assert not result.postcondition_satisfied
-    assert any(r.reason_code == 'QUALITY_PARTIAL_NOT_ALLOWED' for r in result.result.resolved.candidates)
+    assert any(r.reason_code == 'QUALITY_PARTIAL_ALLOWED' for r in result.result.resolved.candidates)
     assert calls == ['tpex_daily_trading_index', HIGHLIGHT]
     row, source, raw = db.query(MarketIndexDailyStat, SourceRegistry, RawFetchResult).join(
         SourceRegistry, SourceRegistry.id == MarketIndexDailyStat.source_id).join(
@@ -132,7 +132,8 @@ def test_official_highlight_close_has_real_stat_raw_join_and_reconciliation(db):
     assert raw.parser_version == 'tpex.highlight_index_close.v1'
     assert json.loads(raw.raw_text) == FIXTURE['highlight']
     read = read_taiwan_official_index(db, index_id='TPEX', trade_date=DAY, requested_at=NOW)
-    assert read.resolved.market_index is None  # Existing complete-index read contract stays strict.
+    assert read.resolved.market_index.close_value == Decimal('343.5')
+    assert read.resolved.health.status.value == 'partial' and not read.resolved.health.research_usable
     stored = TaiwanOfficialIndexRepository(db).load_market_index(index_id='TPEX', trade_date=DAY)
     assert stored.observation.close_value == Decimal('343.5')
     assert stored.observation.state.value == 'partial'
@@ -211,7 +212,7 @@ def test_current_complete_primary_stops_fallback_and_later_partial_cannot_replac
     assert calls == ['tpex_daily_trading_index'] + ['tpex_daily_trading_index', HIGHLIGHT] * 2
 
 
-@pytest.mark.parametrize('fault', ['date', 'table_date', 'fields', 'ohlc', 'status'])
+@pytest.mark.parametrize('fault', ['date', 'table_date', 'fields', 'null_fields', 'invalid_tables', 'ohlc', 'status'])
 def test_dated_payload_qualification_does_not_fabricate_current_bars(db, fault):
     seed(db)
     payload = json.loads(json.dumps(FIXTURE['dated']))
@@ -222,6 +223,10 @@ def test_dated_payload_qualification_does_not_fabricate_current_bars(db, fault):
         payload['tables'][0]['date'] = '115/11/03'
     elif fault == 'fields':
         payload['tables'][0]['fields'][8] = '成交張數'
+    elif fault == 'null_fields':
+        payload['tables'][0]['fields'] = None
+    elif fault == 'invalid_tables':
+        payload['tables'] = {'unexpected': []}
     elif fault == 'ohlc':
         for row in payload['tables'][0]['data']:
             row[4] = '--'
@@ -320,7 +325,8 @@ def test_real_scheduler_upgrades_partial_then_skips_complete_index(db, monkeypat
     assert first[-1]['status'] == 'postcondition_unsatisfied'
     assert calls == ['twse_fmtqik', 'tpex_daily_trading_index', HIGHLIGHT]
     partial = read_taiwan_official_index(db, index_id='TPEX', trade_date=DAY, requested_at=NOW)
-    assert partial.resolved.market_index is None and not partial.resolved.health.facts_usable
+    assert partial.resolved.market_index.close_value == Decimal('343.5')
+    assert partial.resolved.health.status.value == 'partial' and not partial.resolved.health.research_usable
     row = db.query(MarketIndexDailyStat).filter_by(index_id='TPEX').one()
     old_raw = row.raw_result_id
     assert row.transaction_count is None

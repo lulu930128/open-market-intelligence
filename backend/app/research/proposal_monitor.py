@@ -11,7 +11,7 @@ from app.db.models import utc_now
 from app.market.taiwan_rules import expected_daily_price_date
 from app.market.trading_calendar import TAIWAN_TZ
 from app.market.tw_swing_screening import (
-    SwingScreenRequest, build_tw_swing_screening_snapshot, read_tw_swing_evidence, screen_tw_swing_candidates,
+    SwingScreenRequest, build_tw_swing_screening_snapshot, read_tw_swing_evidence, screen_tw_swing_candidates, assess_tw_swing_inputs,
 )
 from app.market.tw_trade_eligibility import (
     EligibilityPrice, EligibilityRequest, EvidenceStamp,
@@ -23,12 +23,43 @@ from app.research.screening_management import close_invalidated
 from app.research.trade_journal_http_service import evaluate_strategy, read_at
 
 
+def _left_observation_reaction(db, version, now):
+    """Current completed-bar replay is separate from the immutable observation."""
+    from datetime import datetime, time
+    from app.market.tw_bar_service import TaiwanBarService
+    from app.market.tw_technical_service import TaiwanTechnicalService
+    from app.market.technical_parameters import get_technical_analysis_parameters
+    from app.research.screening_contract import MultiStrategySettings
+    from app.research.observation_screening import _event_points, _event_context, DAILY_INDICATOR_INPUT_BARS
+    from app.research.screening_left_reversal import reaction_evidence
+    basis = expected_daily_price_date(now=now)
+    unknown = {"status": "data_unknown", "action": "review_only", "reason_codes": ["LEFT_FROZEN_INPUT_UNKNOWN"]}
+    try:
+        frozen = json.loads(version.evidence.items[0].snapshot_json)["observation"]
+        policy = MultiStrategySettings.model_validate(frozen["settings"]["screening"])
+    except (KeyError, TypeError, ValueError):
+        return unknown, str(basis)
+    parameters = get_technical_analysis_parameters()
+    if parameters.revision != frozen.get("technical_parameter_revision") or policy.left_reversal is None:
+        return {**unknown, "reason_codes": ["LEFT_FROZEN_PARAMETER_REVISION_CHANGED"]}, str(basis)
+    bars = TaiwanBarService(db).read_bars(instrument_id=version.symbol, interval="1d",
+        to_time=datetime.combine(basis, time.max, TAIWAN_TZ), requested_at=now, include_partial=False,
+        limit=DAILY_INDICATOR_INPUT_BARS, price_view="analysis", analysis_anchor=basis)
+    technical = TaiwanTechnicalService().calculate(bars, parameters=parameters, method_ids=frozenset({"atr_dmi_adx"}))
+    context = _event_context(bars, technical)
+    if not technical.decision_usable or not context["basis_ready"] or not context["atr_usable"] or not context["calendar_known"]:
+        return {**unknown, "reason_codes": [*context["reason_codes"], "LEFT_CURRENT_COMPLETED_INPUT_UNKNOWN"]}, str(basis)
+    result = reaction_evidence(points=_event_points(bars, technical), signal=version.strategy.screening,
+        parameters=parameters, settings=policy, context=context)
+    return result.model_dump(mode="json"), str(basis)
+
+
 def read_proposal_monitor(db: Session, creation_id: str) -> dict:
     now = utc_now()
     read = read_at(db, creation_id, now)
     version, strategy = read.proposal, read.proposal.strategy
     if version.contract_version == "research.observation.v1":
-        return {"creation_id": creation_id, "revision_id": version.revision_id,
+        observation = {"creation_id": creation_id, "revision_id": version.revision_id,
             "revision": version.revision, "checked_at": now.isoformat(),
             "status": "OBSERVATION_QUALIFIED", "reason_codes": ["TRADE_STRUCTURE_PENDING_CONFIRMATION"],
             "execution_ready": False, "promotion_supported": False,
@@ -38,6 +69,11 @@ def read_proposal_monitor(db: Session, creation_id: str) -> dict:
             "setup_evaluation": None, "eligibility": read.eligibility,
             "valid_from_date": None, "valid_until_date": None,
             "limitations": ["Frozen technical observation; trade structure requires separate review."]}
+        if strategy.screening is not None and strategy.screening.reversal_evidence is not None:
+            reaction, basis = _left_observation_reaction(db, version, now)
+            observation.update(left_reaction=reaction, reaction_basis_date=basis,
+                observation_id=digest({"revision_id": version.revision_id, "reaction": reaction, "basis": basis}))
+        return observation
     if version.market == "US":
         from app.us_market.watchlist_research import read_monitor
         return read_monitor(db, version, now)
@@ -71,6 +107,8 @@ def read_proposal_monitor(db: Session, creation_id: str) -> dict:
             "price_evidence": {k: result["quote"]["evidence"].get(k) for k in ("value", "source_at", "revision", "quality")}
                 if result["quote"].get("evidence") else None, "price_condition": result["price_condition"],
             "confirmation": result["confirmation"], "confirmation_evidence": result.get("confirmation_evidence"),
+            "left_reaction": result.get("left_reaction"),
+            "research_hypothesis_warning": result.get("research_hypothesis_warning"),
             "math": result["setup_evaluation"], "eligibility": {
                 k: result["eligibility"].get(k) for k in ("research_eligible", "regulation_eligible",
                     "current_price_eligible", "event_coverage_complete", "ineligibility_reason", "event_risk")
@@ -78,7 +116,8 @@ def read_proposal_monitor(db: Session, creation_id: str) -> dict:
         }, custom_encoder={Decimal: str}))
         return jsonable_encoder(result, custom_encoder={Decimal: str})
 
-    if today > last:
+    left_followup = strategy.screening is not None and strategy.screening.reversal_evidence is not None
+    if today > last and not left_followup:
         return finish("EXPIRED", "VALID_UNTIL_PASSED")
     if today < first:
         return finish("WAITING_PRICE", "VALID_FROM_NOT_REACHED")
@@ -88,14 +127,14 @@ def read_proposal_monitor(db: Session, creation_id: str) -> dict:
         selection = SwingScreenRequest(stock_ids=(version.symbol,), direction="long" if strategy.direction == 1 else "short",
             as_of_trade_date=expected_daily_price_date(now=now), requested_at=now, horizon_sessions=10)
         if strategy.screening is not None:
-            from app.research.screening_contract import MultiStrategySettings
+            from app.research.screening_management import FrozenScreeningRisk
             try:
-                policy = MultiStrategySettings.model_validate(snapshot.get("screening_settings"))
+                policy = FrozenScreeningRisk.model_validate(snapshot.get("screening_settings"))
             except ValueError:
                 return finish("DATA_UNKNOWN", "SCREENING_FROZEN_SETTINGS_UNKNOWN")
             selection = selection.model_copy(update={"minimum_turnover_twd": policy.minimum_turnover_twd})
         inputs = read_tw_swing_evidence(db, request=selection)
-        mid_daily = screen_tw_swing_candidates(selection, inputs)
+        mid_daily = assess_tw_swing_inputs(selection, inputs) if strategy.screening is not None else screen_tw_swing_candidates(selection, inputs)
         result.update(research_only=True, promotion_supported=False, holding_clock="simulated_fill_inclusive",
                       stop_policy=version.mid_swing.stop_policy)
         if not inputs or not mid_daily.coverage.complete:
@@ -115,12 +154,26 @@ def read_proposal_monitor(db: Session, creation_id: str) -> dict:
                 return finish("WAITING_RESEARCH", "WEEKLY_DIRECTION_NOT_CONFIRMED")
         else:
             result["confirmation_basis"] = "frozen_screening_structure_and_current_price"
+            if strategy.screening.reversal_evidence is not None:
+                from app.research.observation_screening import _event_points, _event_context
+                from app.research.screening_left_reversal import reaction_evidence
+                from app.market.technical_parameters import get_technical_analysis_parameters
+                context = _event_context(current.bars, current.technical)
+                if context["basis_ready"] and context["atr_usable"] and current.technical.decision_usable:
+                    reaction = reaction_evidence(points=_event_points(current.bars, current.technical),
+                        signal=strategy.screening, parameters=get_technical_analysis_parameters(), settings=policy, context=context)
+                    result["left_reaction"] = reaction.model_dump(mode="json")
+                else:
+                    result["left_reaction"] = {"status": "data_unknown", "reason_codes": context["reason_codes"], "action": "review_only"}
+                result["research_hypothesis_warning"] = close_invalidated(strategy, current.bars.bars[-1].close_price, include_warning=True)
             if close_invalidated(strategy, current.bars.bars[-1].close_price):
                 return finish("INVALIDATED", "SCREENING_COMPLETED_CLOSE_BACK_INSIDE")
         completed = current.bars.bars[-1]
         extreme = completed.low_price if strategy.direction == 1 else completed.high_price
         if strategy.direction * (Decimal(str(extreme)) - Decimal(str(strategy.stop_price))) <= 0:
             return finish("INVALIDATED", "COMPLETED_DAILY_STRUCTURAL_STOP_TOUCHED")
+    if today > last:
+        return finish("EXPIRED", "VALID_UNTIL_PASSED")
     market = read_research_price_evidence(db, version.symbol, now)
     metric = Metric(kind="price", field="last_trade", timeframe="snapshot")
     price = market.values.get(metric.key)

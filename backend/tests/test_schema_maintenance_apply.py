@@ -77,6 +77,77 @@ def test_real_upgrade_excludes_writers_without_database_copies(database, monkeyp
     assert calls == ['migration']
 
 
+@pytest.mark.parametrize("restore_point", ["none", "ok", "readback_failure"])
+def test_populated_journal_migrates_with_only_declared_restore_points(database, monkeypatch, restore_point):
+    import hashlib
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+    from alembic.script import ScriptDirectory
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+    from app.research.trade_proposal import content_hash, utc_text
+    from test_research_trade_journal import MIGRATION_PATH, migration, current_journal_schema, create
+
+    sample = create_engine("sqlite://")
+    with sample.begin() as conn, Operations.context(MigrationContext.configure(conn)):
+        current_journal_schema(conn)
+    with Session(sample) as db, db.begin():
+        version = create(db)
+    target = create_engine("sqlite:///" + database.as_posix())
+    with target.begin() as conn, Operations.context(MigrationContext.configure(conn)):
+        conn.exec_driver_sql("pragma journal_mode=wal")
+        migration().upgrade()
+        migration(MIGRATION_PATH.with_name("20261030_0095_conditional_candidates.py")).upgrade()
+        conn.exec_driver_sql("update alembic_version set version_num='20261120_0105'")
+        conn.exec_driver_sql("insert into research_trade_proposal_version "
+            "(revision_id,creation_id,revision,recorded_at,effective_at,payload_json,payload_hash) values(?,?,1,?,?,?,?)",
+            (version.revision_id, version.creation_id, utc_text(version.recorded_at), utc_text(version.effective_at),
+             version.model_dump_json(), content_hash(version.model_dump(mode="json"))))
+    target.dispose()
+    sample.dispose()
+    if restore_point == "none":
+        monkeypatch.setattr(maintenance, "_stopped_restore_point", lambda *args: pytest.fail("0107 must not copy the DB"))
+    else:
+        # Fixture opt-in exercises the generic contract independently of 0107.
+        def verify_restore_point(source, restored):
+            writer(source, 3)
+            if restore_point == "readback_failure":
+                raise ValueError("fixture readback failure")
+            with sqlite3.connect(restored.as_uri() + "?mode=ro", uri=True) as db:
+                assert db.execute("select payload_json from research_trade_proposal_version").fetchone()[0] == version.model_dump_json()
+            return {"revisions": 1}
+
+        original_iterate = ScriptDirectory.iterate_revisions
+        def revisions(*args, **kwargs):
+            for revision in original_iterate(*args, **kwargs):
+                if revision.revision == "20261121_0107":
+                    monkeypatch.setattr(revision.module, "requires_restore_point", lambda conn: True, raising=False)
+                    monkeypatch.setattr(revision.module, "verify_restore_point", verify_restore_point, raising=False)
+                yield revision
+        monkeypatch.setattr(ScriptDirectory, "iterate_revisions", revisions)
+    args = arguments(database)
+    result = maintenance.apply_stopped(**args)
+    readback_ok = restore_point != "readback_failure"
+    assert result["status"] == ("SUCCEEDED" if readback_ok else "FAILED"), result
+    if restore_point == "none":
+        assert result["backup"] == "NOT_REQUESTED"
+        assert not (database.parent / "backups").exists()
+    else:
+        restored = Path(result["backup_path"])
+        assert restored.parent == database.parent / "backups"
+        assert hashlib.sha256(restored.read_bytes()).hexdigest() == result["backup_sha256"]
+        with sqlite3.connect(restored.as_uri()+"?mode=ro", uri=True) as db:
+            assert db.execute("select version_num from alembic_version").fetchone()[0] == "20261120_0105"
+            assert db.execute("select payload_json from research_trade_proposal_version").fetchone()[0] == version.model_dump_json()
+        assert result["backup"] == ("VERIFIED" if readback_ok else "READBACK_FAILED")
+    with sqlite3.connect(database) as db:
+        assert db.execute("select version_num from alembic_version").fetchone()[0] == (migrations.get_head_revision() if readback_ok else "20261120_0105")
+        assert db.execute("select payload_json from research_trade_proposal_version").fetchone()[0] == version.model_dump_json()
+    assert result["migration"] == ("COMMITTED" if readback_ok else "NOT_ATTEMPTED")
+    assert maintenance.apply_stopped(**args) == result
+    writer(database, 0)
+
+
 @pytest.mark.parametrize('phase', ['ddl', 'early_commit', 'commit_reader', 'lock', 'writer'])
 def test_failed_maintenance_is_durable_no_retry_no_restore(database, monkeypatch, phase):
     args = arguments(database)

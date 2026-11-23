@@ -43,10 +43,10 @@ class ForegroundAdmissionTests(unittest.TestCase):
         return worker, done, values
 
     @contextmanager
-    def heartbeat(self):
+    def heartbeat(self, name="heartbeat"):
         entered, release = Event(), Event()
         def hold():
-            with self.runtime.operation("heartbeat"):
+            with self.runtime.operation(name):
                 entered.set()
                 release.wait(5)
         worker = Thread(target=hold)
@@ -88,6 +88,20 @@ class ForegroundAdmissionTests(unittest.TestCase):
         time.sleep(0.05)
         query.assert_not_called()
         self.assertEqual(self.runtime.connection_status()["foreground_admission"]["pending"], 0)
+
+    def test_us_read_allows_bounded_tw_read_but_protection_has_priority(self):
+        with self.heartbeat("US.query") as release:
+            self.assertEqual(self.runtime.connection_status()["foreground_admission"]["state"], "WAITABLE")
+            self.runtime._protection_pending.set()
+            try:
+                self.assertEqual(self.runtime.connection_status()["foreground_admission"]["state"], "BLOCKED")
+            finally:
+                self.runtime._protection_pending.clear()
+            worker, done, values = self.start_request("readback")
+            release.set()
+            self.assertTrue(done.wait(2))
+            worker.join()
+            self.assertEqual(values[0][0]["trade_date"], DAY)
 
     def test_stop_cancels_waiter_without_waiting_for_sdk_release(self):
         with self.heartbeat() as release, patch.object(self.app, "query") as query:

@@ -2,10 +2,9 @@
 from __future__ import annotations
 
 from datetime import datetime, time
-import math
 from uuid import NAMESPACE_URL, uuid5
 
-from pydantic import Field, model_validator
+from pydantic import Field
 
 from app.db.models import utc_now
 from app.market.technical_parameters import get_technical_analysis_parameters
@@ -18,220 +17,157 @@ from app.research.trade_proposal import (
     FrozenInput, EvidenceItem, ObservationStrategy, ProposalEvidence, canonical_json, content_hash,
 )
 from app.settings.store import get_setting_payload, save_setting_payload
-from app.research.screening_contract import MultiStrategySettings, ScreeningSignal, SCREENING_POLICY
+from app.research.screening_contract import MultiStrategySettings, ScreeningSignal, DIRECTION_POLICY
 
 SETTING_KEY = "tw_observation_screening"
-POLICY = "tw.observation.screening.v1"
 
 
-class FactorWeights(FrozenInput):
-    trend: float = Field(default=3, ge=0, le=10)
-    momentum: float = Field(default=2, ge=0, le=10)
-    rsi: float = Field(default=1, ge=0, le=10)
-    directional_strength: float = Field(default=1, ge=0, le=10)
-    money_flow: float = Field(default=1, ge=0, le=10)
+def observation_directions(assessment, allowed):
+    """Right and objective consolidation research precede short-price eligibility.
+
+    The scheduler already qualified the stock's completed daily/liquidity input.
+    Preserve direction eligibility for LEFT and independent volume events.
+    """
+    allowed = set(allowed)
+    signals = assessment.get("signals", ())
+    independent = {{1: "long", -1: "short", 0: "neutral"}[s["direction"]] for s in signals
+        if s.get("right_trend") or s.get("consolidation")}
+    if independent:
+        assessment["signals"] = [s for s in signals if s.get("right_trend") or s.get("consolidation") or
+            {1: "long", -1: "short", 0: "neutral"}[s["direction"]] in allowed or s["direction"] == 0 and allowed]
+    assessment["qualified_directions"] = [side for side in assessment["qualified_directions"]
+        if side in allowed | independent or side == "neutral" and allowed]
+    return tuple(sorted(allowed | independent))
 
 
-class ObservationSettings(FrozenInput):
+class TaiwanObservationSettings(FrozenInput):
     automatic_analysis: bool = True
-    minimum_score: float = Field(default=50, gt=0, le=100)
-    daily_weight: float = Field(default=1, gt=0, le=10)
-    weekly_weight: float = Field(default=1, gt=0, le=10)
-    factors: FactorWeights = Field(default_factory=FactorWeights)
-
-    @model_validator(mode="after")
-    def enabled_factors(self):
-        if not any(self.factors.model_dump().values()):
-            raise ValueError("AT_LEAST_ONE_TECHNICAL_FACTOR_REQUIRED")
-        return self
+    screening: MultiStrategySettings = Field(default_factory=MultiStrategySettings)
 
     @property
     def revision(self):
-        return content_hash({"policy": POLICY, **self.model_dump(mode="json")})
-
-
-class USObservationSettings(ObservationSettings):
-    minimum_average_volume: float = Field(default=10_000, ge=0, le=1_000_000_000)
-    minimum_average_turnover: float = Field(default=250_000, ge=0, le=1_000_000_000_000)
-    minimum_active_sessions: int = Field(default=15, ge=1, le=20)
-
-
-class TaiwanObservationSettings(ObservationSettings):
-    screening: MultiStrategySettings = Field(default_factory=MultiStrategySettings)
+        return content_hash({"policy": DIRECTION_POLICY, **self.model_dump(mode="json")})
 
 
 def read_settings(db=None, *, market="TW"):
     if market not in {"TW", "US"}:
         raise ValueError("UNSUPPORTED_RESEARCH_MARKET")
+    from app.us_market.observation_scoring import USObservationSettings
     model = USObservationSettings if market == "US" else TaiwanObservationSettings
     return model.model_validate(get_setting_payload(
         SETTING_KEY if market == "TW" else "us_observation_screening", db=db, fallback_on_error=False) or {})
 
 
-def update_settings(db, payload: ObservationSettings, *, market="TW"):
+def update_settings(db, payload, *, market="TW"):
+    from app.us_market.observation_scoring import USObservationSettings
     if market not in {"TW", "US"}:
         raise ValueError("UNSUPPORTED_RESEARCH_MARKET")
-    if market == "TW" and not isinstance(payload, TaiwanObservationSettings):
-        # A legacy settings client cannot reset the new family's parameters.
-        payload = TaiwanObservationSettings(**payload.model_dump(), screening=read_settings(db).screening)
-    save_setting_payload(db, SETTING_KEY if market == "TW" else "us_observation_screening", payload.model_dump(mode="json"),
-                         description=f"{market} technical observation weights and qualification threshold.")
-    return {"policy": POLICY if market == "TW" else "us.observation.screening.v1", "revision": payload.revision, "settings": payload.model_dump(mode="json")}
+    model = TaiwanObservationSettings if market == "TW" else USObservationSettings
+    parsed = model.model_validate(payload.model_dump(mode="json"))
+    save_setting_payload(db, SETTING_KEY if market == "TW" else "us_observation_screening", parsed.model_dump(mode="json"),
+        description=f"{market} current research selection settings.")
+    return {"policy": DIRECTION_POLICY if market == "TW" else "us.observation.screening.v1",
+        "revision": parsed.revision, "settings": parsed.model_dump(mode="json")}
 
 
-def _number(value):
-    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) else None
+def evaluate_observation(db, *, stock_id, basis, cutoff, frozen_policy=None):
+    return _evaluate_screening(db, stock_id=stock_id, basis=basis, cutoff=cutoff,
+        parameters=get_technical_analysis_parameters(), policy=frozen_policy or read_settings(db))
 
 
-def _sign(value):
-    return 1 if value > 0 else -1 if value < 0 else 0
-
-
-def score_point(point, parameters):
-    """Use the existing canonical indicators and user-configured indicator periods."""
-    def get(group, key):
-        return _number((point.get(group) or {}).get(key))
-    close = _number(point.get("close"))
-    ma = [get("ma", key) for key in (parameters.ma_short_key, parameters.ma_medium_key, parameters.ma_long_key)]
-    histogram = get("macd", "histogram")
-    rsi = get("rsi", parameters.rsi_key)
-    adx, plus, minus = [get("adx", key) for key in (parameters.adx_key, parameters.plus_di_key, parameters.minus_di_key)]
-    mfi = get("mfi", parameters.mfi_key)
-    return {
-        "trend": sum((_sign(close - ma[1]), _sign(ma[0] - ma[1]), _sign(ma[1] - ma[2]))) / 3
-            if close is not None and all(v is not None for v in ma) else None,
-        "momentum": _sign(histogram) if histogram is not None else None,
-        "rsi": (1 if parameters.rsi_bull_min <= rsi < parameters.rsi_overheated_at else
-                -1 if rsi < parameters.rsi_weak_below else 0) if rsi is not None else None,
-        "directional_strength": (_sign(plus - minus) if adx >= parameters.adx_trend_threshold else 0)
-            if all(v is not None for v in (adx, plus, minus)) else None,
-        "money_flow": (1 if parameters.mfi_inflow_min <= mfi <= parameters.mfi_inflow_max else
-                       -1 if mfi < parameters.mfi_outflow_below else 0) if mfi is not None else None,
-    }
-
-
-def evaluate_scores(points, *, parameters, policy: ObservationSettings, quality, market="TW"):
-    components, missing = [], []
-    numerator = denominator = 0.0
-    for frame, frame_weight in (("daily", policy.daily_weight), ("weekly", policy.weekly_weight)):
-        if quality.get(frame) is not True:
-            missing.append(frame.upper() + "_TECHNICAL_NOT_USABLE")
-        factors = score_point(points.get(frame, {}), parameters)
-        for factor, weight in policy.factors.model_dump().items():
-            if weight == 0:
-                continue
-            value = factors[factor]
-            total_weight = weight * frame_weight
-            components.append({"timeframe": frame, "factor": factor, "value": value,
-                               "weight": total_weight, "contribution": value * total_weight if value is not None else None})
-            if value is None:
-                missing.append(frame.upper() + "_" + factor.upper() + "_MISSING")
-            else:
-                numerator += value * total_weight
-            denominator += total_weight
-    signed = None if missing else round(100 * numerator / denominator, 6)
-    return {"policy": POLICY if market == "TW" else "us.observation.screening.v1", "settings_revision": policy.revision,
-        "settings": policy.model_dump(mode="json"), "signed_score": signed,
-        "minimum_score": policy.minimum_score, "components": components,
-        "missing": missing, "decision_usable": not missing,
-        "qualified_directions": [] if signed is None else [side for side, sign in (("long", 1), ("short", -1))
-            if sign * signed >= policy.minimum_score]}
-
-
-def evaluate_observation(db, *, stock_id, basis, cutoff, legacy_score=False):
-    from app.market.price_map_snapshot_repository import read_input_revisions, read_price_map_external_revision
-    from fastapi.encoders import jsonable_encoder
-    parameters, policy = get_technical_analysis_parameters(), read_settings(db)
-    if legacy_score and isinstance(policy, TaiwanObservationSettings):
-        policy = ObservationSettings.model_validate(policy.model_dump(exclude={"screening"}))
-    if isinstance(policy, TaiwanObservationSettings):
-        return _evaluate_screening(db, stock_id=stock_id, basis=basis, cutoff=cutoff, parameters=parameters, policy=policy)
-    input_revision = read_input_revisions(db, [stock_id]).get(stock_id, 0)
-    external_revision = read_price_map_external_revision()
-    bar_service, engine = TaiwanBarService(db), TaiwanTechnicalService()
-    points, quality, revisions, input_quality = {}, {}, {}, {}
-    for frame, interval, limit in (("daily", "1d", DAILY_INDICATOR_INPUT_BARS),
-            ("weekly", "1w", period_research_input_requirement(parameters)["read_limit"])):
-        bars = bar_service.read_bars(instrument_id=stock_id, interval=interval,
-            to_time=datetime.combine(basis, time.max, TAIWAN_TZ), requested_at=cutoff,
-            include_partial=False, limit=limit, price_view="analysis", analysis_anchor=basis)
-        technical = engine.calculate(bars, parameters=parameters)
-        points[frame] = technical.points[-1] if technical.points else {}
-        quality[frame] = technical.decision_usable
-        revisions[frame] = technical.technical_revision
-        input_quality[frame] = technical.input_quality
-    result = evaluate_scores(points, parameters=parameters, policy=policy, quality=quality)
-    result.update(stock_id=stock_id, basis_date=str(basis), observed_at=cutoff.isoformat(),
-                  technical_parameter_revision=parameters.revision, technical_revisions=revisions,
-                  input_quality=input_quality, input_revision=input_revision, external_revision=external_revision)
-    from app.db.models import StockMaster
-    result["stock_name"] = db.query(StockMaster.stock_name).filter(StockMaster.stock_id == stock_id).scalar()
-    if (read_input_revisions(db, [stock_id]).get(stock_id, 0) != input_revision
-            or read_price_map_external_revision() != external_revision):
-        result.update(decision_usable=False, signed_score=None, qualified_directions=[])
-        result["missing"].append("INPUT_REVISION_CHANGED_DURING_SCORE")
-    return jsonable_encoder(result)
+def reusable_observation_assessment(db, *, assessment, stock_id, basis, cutoff, frozen_policy=None):
+    """Reuse a failed append only after the canonical inputs still match exactly."""
+    if (not assessment or assessment.get("checkpoint_projection") or not assessment.get("decision_usable")
+            or assessment.get("stock_id") != stock_id or assessment.get("basis_date") != str(basis)):
+        return None
+    policy = frozen_policy or read_settings(db)
+    parameters = get_technical_analysis_parameters()
+    if (policy.revision != assessment.get("settings_revision")
+            or parameters.revision != assessment.get("technical_parameter_revision")):
+        return None
+    observed = _evaluate_screening(db, stock_id=stock_id, basis=basis, cutoff=cutoff,
+        parameters=parameters, policy=policy, inputs_only=True)
+    keys = ("input_revision", "external_revision", "technical_revisions")
+    if observed["decision_usable"] and all(observed[key] == assessment.get(key) for key in keys):
+        return assessment
+    return None
 
 
 def save_observation(db, *, stock_id, basis, cutoff, assessment, directions=("long", "short")):
-    """Freeze qualified scores independently of Price Map / trade-plan readiness."""
+    """Freeze current strategy events independently of trade-plan readiness."""
     from app.market.price_map_snapshot_repository import read_input_revisions, read_price_map_external_revision
     from app.research import trade_journal
     from app.research.trade_journal_http_service import _proposal_read
+    if assessment.get("policy") != DIRECTION_POLICY:
+        raise ValueError("RETIRED_SCREENING_POLICY")
     if not assessment["decision_usable"]:
         raise ValueError("OBSERVATION_TECHNICAL_INPUT_NOT_USABLE")
-    revision = read_input_revisions(db, [stock_id]).get(stock_id, 0)
-    external = read_price_map_external_revision()
-    current_policy = read_settings(db)
-    if (revision != assessment["input_revision"] or external != assessment["external_revision"]
-            or current_policy.revision != assessment["settings_revision"]):
-        raise ValueError("OBSERVATION_INPUT_REVISION_CHANGED")
-    result = {"created": 0, "deduplicated": 0, "candidates": [], "data_blocked": 0}
-    now = utc_now()
-    signals = [ScreeningSignal.model_validate(value) for value in assessment.get("signals", [])]
-    if any(s.basis_date != basis or s.settings_revision != current_policy.screening.revision for s in signals):
-        raise ValueError("SCREENING_SIGNAL_PROVENANCE_MISMATCH")
-    selections = [( {1: "long", -1: "short", 0: "neutral"}[signal.direction], signal) for signal in signals]
-    if assessment.get("policy") != SCREENING_POLICY:
-        selections = [(direction, None) for direction in assessment["qualified_directions"]]
-    for direction, signal in selections:
-        if direction not in directions and not (direction == "neutral" and directions):
-            continue
-        identity = str(uuid5(NAMESPACE_URL, canonical_json([SCREENING_POLICY if signal else POLICY,
-            stock_id, str(basis), direction, assessment["settings_revision"], assessment["technical_parameter_revision"],
-            *([signal.family, signal.event_id, assessment["technical_revisions"]] if signal else [])])))
-        versions = trade_journal.list_versions(db, creation_id=identity, as_of=now)
-        if versions and versions[-1].deleted_at is not None:
-            continue
-        snapshot = {"request": {"nomination_origin": "OMI_SCREEN", "strategy_profile": "observation"},
-            "identity": {"market": "TW", "stock_id": stock_id, "stock_name": assessment.get("stock_name")},
-            "assessment": {"status": "observation_qualified", "reason_codes": []},
-            "observation": assessment, "price_map_status": "not_required_for_observation",
-            "trade_structure": {"status": "pending_confirmation", "reason_codes": ["SEPARATE_TRADE_REVIEW_REQUIRED"]},
-            "execution_ready": False}
-        if signal:
-            snapshot["screening"] = signal.model_dump(mode="json")
-            snapshot["assessment"] = {"status": signal.state, "reason_codes": list(signal.reason_codes)}
-        if versions:
-            version = versions[-1]
-            result["deduplicated"] += 1
+    if db.new or db.dirty or db.deleted:
+        raise RuntimeError("OBSERVATION_UNEXPECTED_WRITES")
+    db.rollback()  # End only this owner's read phase before reserving the writer.
+    with db.begin():
+        trade_journal.reserve_write(db)
+        revision = read_input_revisions(db, [stock_id]).get(stock_id, 0)
+        external = read_price_map_external_revision()
+        context = assessment.get("research_evaluation_context") or {}
+        if context.get("mode") == "historical_reconstruction":
+            from app.research.screening_frozen_settings import parse_frozen_settings
+            current_policy = parse_frozen_settings(assessment["settings"], expected_revision=assessment["settings_revision"])
+            if context.get("basis_trade_date") != str(basis) or context.get("settings_revision") != current_policy.revision:
+                raise ValueError("HISTORICAL_RESEARCH_CONTEXT_MISMATCH")
         else:
-            evidence = ProposalEvidence(as_of_trade_date=basis, cutoff=cutoff, price_basis="completed_reference_adjusted",
-                items=(EvidenceItem(source_ref="research.stock_nomination.v1", source_available_at=cutoff,
-                    received_at=cutoff, data_revision=content_hash(snapshot), snapshot_json=canonical_json(snapshot)),))
-            version = trade_journal.create_observation(db, symbol=stock_id, evidence=evidence, creation_id=identity, now=now,
-                strategy=ObservationStrategy(direction=signal.direction if signal else 1 if direction == "long" else -1,
-                    **({"version": "tw.research.observation.v2", "screening": signal} if signal else {}),
-                    thesis=signal.label if signal else "Technical score qualifies for observation; trade structure requires separate review.",
-                    qualification_refs=("research.stock_nomination.v1",)))
-            result["created"] += 1
-        result["candidates"].append({"stock_id": stock_id, "direction": direction, "status": "OBSERVATION_QUALIFIED",
-            "reason_codes": [], "proposal": _proposal_read(version, now).model_dump(mode="json")})
-    db.commit()
+            current_policy = read_settings(db)
+        if (revision != assessment["input_revision"] or external != assessment["external_revision"]
+                or current_policy.revision != assessment["settings_revision"]):
+            raise ValueError("OBSERVATION_INPUT_REVISION_CHANGED")
+        result = {"created": 0, "deduplicated": 0, "candidates": [], "data_blocked": 0}
+        now = utc_now()
+        signals = [ScreeningSignal.model_validate(value) for value in assessment.get("signals", [])]
+        if any(s.basis_date != basis or s.settings_revision != current_policy.screening.revision for s in signals):
+            raise ValueError("SCREENING_SIGNAL_PROVENANCE_MISMATCH")
+        selections = [( {1: "long", -1: "short", 0: "neutral"}[signal.direction], signal) for signal in signals]
+        for direction, signal in selections:
+            if direction not in directions and not (direction == "neutral" and directions):
+                continue
+            identity = str(uuid5(NAMESPACE_URL, canonical_json([DIRECTION_POLICY,
+                stock_id, str(basis), direction, assessment["settings_revision"], assessment["technical_parameter_revision"],
+                *([signal.family, signal.event_id, assessment["technical_revisions"]] if signal else [])])))
+            versions = trade_journal.list_versions(db, creation_id=identity, as_of=now)
+            if versions and versions[-1].deleted_at is not None:
+                continue
+            frozen_assessment = assessment
+            if any(s.event_history is not None for s in signals):
+                # Full event studies belong to their own frozen observation. Do not
+                # copy every study into every other direction's evidence payload.
+                frozen_assessment = {**assessment, "signals": [s.model_dump(mode="json", exclude={"event_history"}) for s in signals]}
+            snapshot = {"request": {"nomination_origin": "OMI_SCREEN", "strategy_profile": "observation"},
+                "identity": {"market": "TW", "stock_id": stock_id, "stock_name": assessment.get("stock_name")},
+                "assessment": {"status": "observation_qualified", "reason_codes": []},
+                "observation": frozen_assessment, "price_map_status": "not_required_for_observation",
+                "trade_structure": {"status": "pending_confirmation", "reason_codes": ["SEPARATE_TRADE_REVIEW_REQUIRED"]},
+                "execution_ready": False}
+            if signal:
+                snapshot["screening"] = signal.model_dump(mode="json")
+                snapshot["assessment"] = {"status": signal.state, "reason_codes": list(signal.reason_codes)}
+            if versions:
+                version = versions[-1]
+                result["deduplicated"] += 1
+            else:
+                evidence = ProposalEvidence(as_of_trade_date=basis, cutoff=cutoff, price_basis="completed_reference_adjusted",
+                    items=(EvidenceItem(source_ref="research.stock_nomination.v1", source_available_at=cutoff,
+                        received_at=cutoff, data_revision=content_hash(snapshot), snapshot_json=canonical_json(snapshot)),))
+                version = trade_journal.create_observation(db, symbol=stock_id, evidence=evidence, creation_id=identity, now=now,
+                    strategy=ObservationStrategy(direction=signal.direction,
+                        version="tw.research.observation.v2", screening=signal,
+                        thesis=signal.label,
+                        qualification_refs=("research.stock_nomination.v1",)))
+                result["created"] += 1
+            result["candidates"].append({"stock_id": stock_id, "direction": direction, "status": "OBSERVATION_QUALIFIED",
+                "reason_codes": [], "proposal": _proposal_read(version, now).model_dump(mode="json")})
     return result
 
 
-def _evaluate_screening(db, *, stock_id, basis, cutoff, parameters, policy):
+def _evaluate_screening(db, *, stock_id, basis, cutoff, parameters, policy, inputs_only=False):
     from app.market.price_map_snapshot_repository import read_input_revisions, read_price_map_external_revision
     from app.research.multi_strategy import evaluate_screens
     from app.research import trade_journal
@@ -247,15 +183,17 @@ def _evaluate_screening(db, *, stock_id, basis, cutoff, parameters, policy):
     # Base qualification has no indicator warmup. Each family then consumes
     # the technical owner's method availability; MA must not suppress volume.
     baseline = engine.calculate(bars, parameters=parameters, method_ids=frozenset())
-    technical = engine.calculate(bars, parameters=parameters,
-        method_ids=frozenset({"ma", "atr_dmi_adx"}) if policy.screening.reversal.enabled else frozenset({"atr_dmi_adx"}))
+    method_ids = {"ma", "atr_dmi_adx"} if policy.screening.reversal.enabled or policy.screening.directions else {"atr_dmi_adx"}
+    if policy.screening.consolidation is not None:
+        method_ids.add("donchian_bollinger")
+    technical = engine.calculate(bars, parameters=parameters, method_ids=frozenset(method_ids))
     missing = []
     if not baseline.decision_usable:
         missing.append("DAILY_TECHNICAL_NOT_USABLE")
     if not technical.points or str(technical.points[-1].get("time"))[:10] != str(basis):
         missing.append("DAILY_BASIS_MISMATCH")
     signals, families = [], {}
-    if not missing:
+    if not missing and not inputs_only:
         methods = technical.availability.methods if technical.availability else {}
         unavailable = {name for name, method in {"ma": "ma", "atr": "atr_dmi_adx"}.items() if method not in methods
             or not methods[method].research_usable or methods[method].reason_codes}
@@ -272,27 +210,73 @@ def _evaluate_screening(db, *, stock_id, basis, cutoff, parameters, policy):
         if "atr" in unavailable:
             points = [{**point, "atr": {}} for point in points]
         blocked = {family: ["SCREENING_METHOD_NOT_USABLE:" + method for method in required if method in unavailable]
-            for family, required in {"reversal": ("ma", "atr"), "range": ("atr",)}.items()
+            for family, required in {"reversal": ("atr",), "range": ("atr",), "trend": ("ma", "atr")}.items()
             if any(method in unavailable for method in required)}
         advanced = engine.calculate_advanced(points=points, canonical_points=points, benchmark_points=[],
-            parameters=parameters, requested_capabilities={"technical.swings"}) if policy.screening.reversal.enabled and "reversal" not in blocked else {}
+            parameters=parameters, requested_capabilities={"technical.swings"}) if (
+                policy.screening.reversal.enabled and "reversal" not in blocked
+                or policy.screening.directions and policy.screening.directions.trend_enabled and "trend" not in blocked) else {}
         previous = trade_journal.list_proposal_heads(db, as_of=cutoff, limit=1, offset=0, market="TW",
             symbol=stock_id, screening_family="range", before_basis=basis,
             screening_settings_revision=policy.screening.revision, observations_only=True)
         old = previous[0].strategy.screening if previous else None
         volume = trade_journal.list_proposal_heads(db, as_of=cutoff, limit=1, offset=0, market="TW",
             symbol=stock_id, screening_family="volume", before_basis=basis,
+            event_subtype="volume_anomaly",
             screening_settings_revision=policy.screening.revision, observations_only=True) if policy.screening.quality else []
+        accumulation = trade_journal.list_proposal_heads(db, as_of=cutoff, limit=1, offset=0, market="TW",
+            symbol=stock_id, event_subtype="accumulation_launch", before_basis=basis,
+            screening_settings_revision=policy.screening.revision, observations_only=True) if policy.screening.accumulation else []
+        reversals = []
+        if policy.screening.left_reversal is not None:
+            for direction in ("long", "short"):
+                heads = trade_journal.list_proposal_heads(db, as_of=cutoff, limit=1, offset=0, market="TW",
+                    symbol=stock_id, screening_family="reversal", direction=direction, before_basis=basis,
+                    screening_settings_revision=policy.screening.revision, observations_only=True)
+                reversals.extend(head.strategy.screening for head in heads)
+        previous_trends = trade_journal.list_proposal_heads(db, as_of=cutoff, limit=2, offset=0, market="TW",
+            symbol=stock_id, screening_family="trend", before_basis=basis,
+            screening_settings_revision=policy.screening.revision, observations_only=True) if policy.screening.directions else ()
         signals, families = evaluate_screens(symbol=stock_id, points=points, swings=advanced.get("swings", {}),
             parameters=parameters, settings=policy.screening, previous_range=old, blocked_families=blocked,
-            previous_volume=volume[0].strategy.screening if volume else None)
+            previous_volume=volume[0].strategy.screening if volume else None,
+            previous_accumulation=accumulation[0].strategy.screening if accumulation else None,
+            previous_reversals=reversals, previous_trends=tuple(v.strategy.screening for v in previous_trends),
+            event_context=_event_context(bars, technical))
+        if any(s.reversal_evidence is not None or s.right_trend is not None or s.consolidation is not None for s in signals):
+            from app.market.tw_swing_screening import (
+                SwingScreenRequest, read_tw_swing_evidence, _structure_reasons, _daily_reasons,
+            )
+            from app.research.screening_setup import build_price_research, align_right_price_map
+            selection = SwingScreenRequest(stock_ids=(stock_id,), as_of_trade_date=basis, requested_at=cutoff, horizon_sessions=10)
+            items = read_tw_swing_evidence(db, request=selection)
+            item = items[0] if items else None
+            problems = [r.value for r in (*_daily_reasons(selection, item), *_structure_reasons(selection, item))] if item else ["LEFT_PRICE_MAP_UNKNOWN"]
+            signals = [align_right_price_map(item, s, blocked=problems).model_copy(
+                update={"price_research": build_price_research(item, s, policy.screening, blocked=problems)})
+                if s.reversal_evidence is not None or s.right_trend is not None or s.consolidation is not None else s for s in signals]
+        if any(s.event_subtype for s in signals):
+            from app.research.screening_accumulation import research_history
+            config = policy.screening.accumulation
+            history_bars, history_technical, history_points = bars, technical, points
+            # Extra local history only for triggered candidates, not every stock.
+            # Same Canonical owner, no provider fetch or parallel persistent cache.
+            if config.history_sessions > DAILY_INDICATOR_INPUT_BARS and any(s.event_subtype and s.trigger_date for s in signals):
+                history_bars = TaiwanBarService(db).read_bars(instrument_id=stock_id, interval="1d",
+                    to_time=datetime.combine(basis, time.max, TAIWAN_TZ), requested_at=cutoff,
+                    include_partial=False, limit=config.history_sessions, price_view="analysis", analysis_anchor=basis)
+                history_technical = engine.calculate(history_bars, parameters=parameters, method_ids=frozenset({"atr_dmi_adx"}))
+                history_points = _event_points(history_bars, history_technical)
+            history_points = history_points[-config.history_sessions:]
+            context = _event_context(history_bars, history_technical)
+            signals = [s.model_copy(update={"event_history": research_history(signal=s, points=history_points,
+                parameters=parameters, config=config, context=context)}) if s.event_subtype else s for s in signals]
     if (revision != read_input_revisions(db, [stock_id]).get(stock_id, 0)
             or external != read_price_map_external_revision()):
         missing.append("INPUT_REVISION_CHANGED_DURING_SCORE")
         signals = []
-    result = {"policy": SCREENING_POLICY, "settings_revision": policy.revision,
-        "settings": policy.model_dump(mode="json"), "signed_score": None, "minimum_score": None,
-        "components": [], "signals": [s.model_dump(mode="json") for s in signals], "families": families,
+    result = {"policy": DIRECTION_POLICY, "settings_revision": policy.revision,
+        "settings": policy.model_dump(mode="json"), "signals": [s.model_dump(mode="json") for s in signals], "families": families,
         "decision_usable": not missing, "missing": missing,
         "qualified_directions": sorted({{1: "long", -1: "short", 0: "neutral"}[s.direction] for s in signals}),
         "stock_id": stock_id, "stock_name": db.query(StockMaster.stock_name).filter(StockMaster.stock_id == stock_id).scalar(),
@@ -303,3 +287,27 @@ def _evaluate_screening(db, *, stock_id, basis, cutoff, parameters, policy):
     if not missing and families and all(v["status"] in {"data_blocked", "disabled"} for v in families.values()) and any(v["status"] == "data_blocked" for v in families.values()):
         result.update(decision_usable=False, missing=sorted({r for v in families.values() for r in v["reasons"]}))
     return jsonable_encoder(result)
+
+
+def _event_points(bars, technical):
+    canonical = {bar.start_at.astimezone(TAIWAN_TZ).date().isoformat(): bar for bar in bars.bars}
+    return [{**point, "open": float(bar.open_price), "high": float(bar.high_price),
+        "low": float(bar.low_price), "close": float(bar.close_price),
+        "volume": float(bar.volume.value) if bar.volume is not None else None}
+        for point in technical.points if (bar := canonical.get(str(point["time"])[:10])) is not None]
+
+
+def _event_context(bars, technical):
+    """Project owner qualification; never infer holidays, adjustments or finality."""
+    basis = bars.analysis_basis or {}
+    method = technical.availability.methods.get("atr_dmi_adx") if technical.availability else None
+    return {"basis_ready": basis.get("status") == "ready", "price_basis": basis.get("price_basis", "unknown"),
+        "basis_revision": basis.get("revision"), "technical_revision": technical.technical_revision,
+        "calendar_known": bool(bars.expected_sessions), "sessions": sorted(str(d) for d in bars.expected_sessions),
+        "unknown_dates": [str(s.trade_date) for s in bars.day_states if s.market_open is None],
+        "action_dates": [str(e["effective_date"]) for e in basis.get("event_factors", ()) if e.get("effective_date")],
+        "eligible_dates": {str(s.start_at.astimezone(TAIWAN_TZ).date()) for s in bars.bar_states if s.technical_eligible},
+        "atr_usable": bool(method and method.research_usable and not method.reason_codes),
+        "reason_codes": list(dict.fromkeys([*(method.reason_codes if method else ("ATR_OWNER_QUALIFICATION_MISSING",)),
+            *(technical.input_quality.get("history_coverage", {}).get("reason_codes", ())),
+            *(["ANALYSIS_PRICE_BASIS_UNRESOLVED"] if basis.get("status") != "ready" else [])]))}

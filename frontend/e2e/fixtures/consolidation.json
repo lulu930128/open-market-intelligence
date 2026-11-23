@@ -1,0 +1,697 @@
+{
+  "signals": [
+    {
+      "policy": "tw.screening.research_directions.v3",
+      "family": "range",
+      "research_category": "CONSOLIDATION_LONG",
+      "price_research": {
+        "version": "tw.consolidation_price_research.v1",
+        "status": "available",
+        "basis_revision": null,
+        "scenarios": [
+          {
+            "scenario_id": "S1",
+            "zone_id": "entry",
+            "evidence_ids": [
+              "entry"
+            ],
+            "lower_bound": 102.0,
+            "upper_bound": 103.0,
+            "entry": 105.0,
+            "invalidation": 101.6,
+            "stop": 100.0,
+            "stop_buffer_atr": 1.0,
+            "risk_per_share": 5.0,
+            "targets": [
+              115.0,
+              120.0
+            ],
+            "target_zone_ids": [
+              "tp1",
+              "tp2"
+            ],
+            "target_gross_rr": [
+              2.0,
+              3.0
+            ],
+            "theoretical_weighted_gross_rr": 2.5,
+            "invalidated": false,
+            "qualification": "qualified_geometry",
+            "suggested_shares": 2000,
+            "gross_risk_twd": 10000.0,
+            "reason_codes": [],
+            "obstacles": [],
+            "entry_mode": "breakout"
+          },
+          {
+            "scenario_id": "S1",
+            "zone_id": "entry",
+            "evidence_ids": [
+              "entry"
+            ],
+            "lower_bound": 102.0,
+            "upper_bound": 103.0,
+            "entry": 103.0,
+            "invalidation": 101.6,
+            "stop": 100.0,
+            "stop_buffer_atr": 1.0,
+            "risk_per_share": 3.0,
+            "targets": [
+              115.0,
+              120.0
+            ],
+            "target_zone_ids": [
+              "tp1",
+              "tp2"
+            ],
+            "target_gross_rr": [
+              4.0,
+              5.666666666666667
+            ],
+            "theoretical_weighted_gross_rr": 4.833333333333334,
+            "invalidated": false,
+            "qualification": "watching",
+            "suggested_shares": 3333,
+            "gross_risk_twd": 9999.0,
+            "reason_codes": [
+              "SCREENING_SIGNAL_NOT_PLAN_READY"
+            ],
+            "obstacles": [],
+            "entry_mode": "retest"
+          }
+        ],
+        "reason_codes": [],
+        "limitations": [
+          "PRICE_RESEARCH_IS_NOT_TRADE_ELIGIBILITY",
+          "NET_COSTS_AND_KGI_FEASIBILITY_UNKNOWN",
+          "NO_AUTOMATIC_STOP_WIDENING"
+        ]
+      },
+      "consolidation": {
+        "version": "tw.consolidation.v1",
+        "patterns": [
+          "BOX"
+        ],
+        "background": "unknown",
+        "phase": "BREAKOUT_CONFIRMED",
+        "observed_breakout_direction": 1,
+        "conditions": {
+          "box": "pass",
+          "coil": "fail",
+          "range_contraction": "fail",
+          "volume_contraction": "fail",
+          "bandwidth_contraction": "unknown"
+        },
+        "measurements": {
+          "anchor_atr": 2.0,
+          "width_atr": 3.0,
+          "envelope_upper": 103.0,
+          "envelope_lower": 97.0,
+          "upper_touches": 3.0,
+          "lower_touches": 3.0,
+          "alternating_touches": 5.0,
+          "coil_width_ratio": 1.0,
+          "upper_boundary_move_atr": 0.0,
+          "lower_boundary_move_atr": 0.0,
+          "range_ratio": 1.0,
+          "volume_ratio": 1.0,
+          "atr_ratio": 1.0,
+          "bandwidth_ratio": null,
+          "background_move_atr": null,
+          "envelope_1_upper": 103.0,
+          "envelope_1_lower": 97.0,
+          "envelope_2_upper": 103.0,
+          "envelope_2_lower": 99.0,
+          "envelope_3_upper": 101.0,
+          "envelope_3_lower": 97.0,
+          "envelope_4_upper": 103.0,
+          "envelope_4_lower": 97.0
+        },
+        "quality_reasons": [
+          "CONSOLIDATION_BOX_PASS",
+          "CONSOLIDATION_COIL_FAIL",
+          "CONSOLIDATION_RANGE_CONTRACTION_FAIL",
+          "CONSOLIDATION_VOLUME_CONTRACTION_FAIL",
+          "CONSOLIDATION_BANDWIDTH_CONTRACTION_UNKNOWN"
+        ],
+        "transitions": [
+          {
+            "date": "2026-09-30",
+            "phase": "WATCHING",
+            "observed_direction": 0,
+            "close": 100.0,
+            "reference_atr": 2.0,
+            "rvol": 1.0,
+            "close_fraction": 0.5,
+            "reason_codes": [
+              "CONSOLIDATION_BREAKOUT_PENDING"
+            ]
+          },
+          {
+            "date": "2026-10-01",
+            "phase": "BREAKOUT_CONFIRMED",
+            "observed_direction": 1,
+            "close": 105.0,
+            "reference_atr": 2.0,
+            "rvol": 1.4,
+            "close_fraction": 0.75,
+            "reason_codes": [
+              "CONSOLIDATION_PRICE_AND_VOLUME_CONFIRMED"
+            ]
+          }
+        ],
+        "research_entry_modes": [
+          "breakout"
+        ],
+        "plan_eligibility": "requires_price_research",
+        "limitations": [
+          "BACKGROUND_IS_PRE_STRUCTURE_NOT_PREDICTION",
+          "QUALITY_IS_NOT_A_TRADE_GATE",
+          "CONFIRMATION_IS_NOT_TRADE_ELIGIBILITY",
+          "RESEARCH_ONLY"
+        ]
+      },
+      "market_structure": {
+        "structure_id": "a8364b30545b1cb99d80294aaf3397e31bd0108f93a99b69845c876bc7b273d6",
+        "start": "2026-09-10",
+        "end": "2026-09-29",
+        "upper": 103.0,
+        "lower": 97.0,
+        "method": "prior_window",
+        "price_basis": "unknown",
+        "basis_revision": null,
+        "related_event_ids": [],
+        "sample_group_id": "a8364b30545b1cb99d80294aaf3397e31bd0108f93a99b69845c876bc7b273d6",
+        "relationship": "single_structure",
+        "limitations": [
+          "RELATED_EVENTS_ARE_NOT_INDEPENDENT_OUTCOMES"
+        ]
+      },
+      "settings_revision": "e4abca7889fe6bd77e8825af36b6fc2d6b86d822e8eebbfed690d43b53b9bb12",
+      "event_id": "f09e49bddd9dd70ff85370597b77cee5f0f027898d52cc927621ab22faf4299f",
+      "direction": 1,
+      "state": "confirmed",
+      "label": "整理帶量突破做多",
+      "basis_date": "2026-10-01",
+      "anchor_start": "2026-09-10",
+      "anchor_end": "2026-09-29",
+      "trigger_date": "2026-10-01",
+      "rank_value": 5.0,
+      "metrics": {
+        "anchor_atr": 2.0,
+        "width_atr": 3.0,
+        "envelope_upper": 103.0,
+        "envelope_lower": 97.0,
+        "upper_touches": 3.0,
+        "lower_touches": 3.0,
+        "alternating_touches": 5.0,
+        "coil_width_ratio": 1.0,
+        "upper_boundary_move_atr": 0.0,
+        "lower_boundary_move_atr": 0.0,
+        "range_ratio": 1.0,
+        "volume_ratio": 1.0,
+        "atr_ratio": 1.0,
+        "bandwidth_ratio": null,
+        "background_move_atr": null,
+        "envelope_1_upper": 103.0,
+        "envelope_1_lower": 97.0,
+        "envelope_2_upper": 103.0,
+        "envelope_2_lower": 99.0,
+        "envelope_3_upper": 101.0,
+        "envelope_3_lower": 97.0,
+        "envelope_4_upper": 103.0,
+        "envelope_4_lower": 97.0,
+        "upper": 103.0,
+        "lower": 97.0,
+        "atr": 2.0,
+        "close": 105.0,
+        "entry_mode": "breakout",
+        "consolidation_rvol": 1.4,
+        "consolidation_baseline_volume": 100.0,
+        "consolidation_trigger_rvol": 1.4
+      },
+      "reason_codes": [
+        "CONSOLIDATION_PRICE_AND_VOLUME_CONFIRMED"
+      ],
+      "counter_evidence": [
+        "型態及量價確認不代表可交易；需獨立結構、停損、目標及風險資格。"
+      ],
+      "plan_ready": true
+    },
+    {
+      "policy": "tw.screening.research_directions.v3",
+      "family": "range",
+      "research_category": "CONSOLIDATION_UNDECIDED",
+      "consolidation": {
+        "version": "tw.consolidation.v1",
+        "patterns": [
+          "BOX"
+        ],
+        "background": "unknown",
+        "phase": "BREAKOUT_ATTEMPT",
+        "observed_breakout_direction": 1,
+        "conditions": {
+          "box": "pass",
+          "coil": "fail",
+          "range_contraction": "fail",
+          "volume_contraction": "fail",
+          "bandwidth_contraction": "unknown"
+        },
+        "measurements": {
+          "anchor_atr": 2.0,
+          "width_atr": 3.0,
+          "envelope_upper": 103.0,
+          "envelope_lower": 97.0,
+          "upper_touches": 3.0,
+          "lower_touches": 3.0,
+          "alternating_touches": 5.0,
+          "coil_width_ratio": 1.0,
+          "upper_boundary_move_atr": 0.0,
+          "lower_boundary_move_atr": 0.0,
+          "range_ratio": 1.0,
+          "volume_ratio": 1.0,
+          "atr_ratio": 1.0,
+          "bandwidth_ratio": null,
+          "background_move_atr": null,
+          "envelope_1_upper": 103.0,
+          "envelope_1_lower": 97.0,
+          "envelope_2_upper": 103.0,
+          "envelope_2_lower": 99.0,
+          "envelope_3_upper": 101.0,
+          "envelope_3_lower": 97.0,
+          "envelope_4_upper": 103.0,
+          "envelope_4_lower": 97.0
+        },
+        "quality_reasons": [
+          "CONSOLIDATION_BOX_PASS",
+          "CONSOLIDATION_COIL_FAIL",
+          "CONSOLIDATION_RANGE_CONTRACTION_FAIL",
+          "CONSOLIDATION_VOLUME_CONTRACTION_FAIL",
+          "CONSOLIDATION_BANDWIDTH_CONTRACTION_UNKNOWN"
+        ],
+        "transitions": [
+          {
+            "date": "2026-09-30",
+            "phase": "WATCHING",
+            "observed_direction": 0,
+            "close": 100.0,
+            "reference_atr": 2.0,
+            "rvol": 1.0,
+            "close_fraction": 0.5,
+            "reason_codes": [
+              "CONSOLIDATION_BREAKOUT_PENDING"
+            ]
+          },
+          {
+            "date": "2026-10-01",
+            "phase": "BREAKOUT_ATTEMPT",
+            "observed_direction": 1,
+            "close": 105.0,
+            "reference_atr": 2.0,
+            "rvol": 1.0,
+            "close_fraction": 0.75,
+            "reason_codes": [
+              "CONSOLIDATION_VOLUME_NOT_CONFIRMED"
+            ]
+          }
+        ],
+        "research_entry_modes": [],
+        "plan_eligibility": "observation_only",
+        "limitations": [
+          "BACKGROUND_IS_PRE_STRUCTURE_NOT_PREDICTION",
+          "QUALITY_IS_NOT_A_TRADE_GATE",
+          "CONFIRMATION_IS_NOT_TRADE_ELIGIBILITY",
+          "RESEARCH_ONLY"
+        ]
+      },
+      "market_structure": {
+        "structure_id": "a8364b30545b1cb99d80294aaf3397e31bd0108f93a99b69845c876bc7b273d6",
+        "start": "2026-09-10",
+        "end": "2026-09-29",
+        "upper": 103.0,
+        "lower": 97.0,
+        "method": "prior_window",
+        "price_basis": "unknown",
+        "basis_revision": null,
+        "related_event_ids": [],
+        "sample_group_id": "a8364b30545b1cb99d80294aaf3397e31bd0108f93a99b69845c876bc7b273d6",
+        "relationship": "single_structure",
+        "limitations": [
+          "RELATED_EVENTS_ARE_NOT_INDEPENDENT_OUTCOMES"
+        ]
+      },
+      "settings_revision": "e4abca7889fe6bd77e8825af36b6fc2d6b86d822e8eebbfed690d43b53b9bb12",
+      "event_id": "f09e49bddd9dd70ff85370597b77cee5f0f027898d52cc927621ab22faf4299f",
+      "direction": 0,
+      "state": "watching",
+      "label": "整理方向未定",
+      "basis_date": "2026-10-01",
+      "anchor_start": "2026-09-10",
+      "anchor_end": "2026-09-29",
+      "trigger_date": null,
+      "rank_value": 5.0,
+      "metrics": {
+        "anchor_atr": 2.0,
+        "width_atr": 3.0,
+        "envelope_upper": 103.0,
+        "envelope_lower": 97.0,
+        "upper_touches": 3.0,
+        "lower_touches": 3.0,
+        "alternating_touches": 5.0,
+        "coil_width_ratio": 1.0,
+        "upper_boundary_move_atr": 0.0,
+        "lower_boundary_move_atr": 0.0,
+        "range_ratio": 1.0,
+        "volume_ratio": 1.0,
+        "atr_ratio": 1.0,
+        "bandwidth_ratio": null,
+        "background_move_atr": null,
+        "envelope_1_upper": 103.0,
+        "envelope_1_lower": 97.0,
+        "envelope_2_upper": 103.0,
+        "envelope_2_lower": 99.0,
+        "envelope_3_upper": 101.0,
+        "envelope_3_lower": 97.0,
+        "envelope_4_upper": 103.0,
+        "envelope_4_lower": 97.0,
+        "upper": 103.0,
+        "lower": 97.0,
+        "atr": 2.0,
+        "close": 105.0,
+        "entry_mode": "retest",
+        "consolidation_rvol": 1.0,
+        "consolidation_baseline_volume": 100.0,
+        "consolidation_trigger_rvol": null
+      },
+      "reason_codes": [
+        "CONSOLIDATION_VOLUME_NOT_CONFIRMED"
+      ],
+      "counter_evidence": [
+        "型態及量價確認不代表可交易；需獨立結構、停損、目標及風險資格。"
+      ],
+      "plan_ready": false
+    },
+    {
+      "policy": "tw.screening.research_directions.v3",
+      "family": "range",
+      "research_category": "CONSOLIDATION_LONG",
+      "consolidation": {
+        "version": "tw.consolidation.v1",
+        "patterns": [
+          "BOX"
+        ],
+        "background": "unknown",
+        "phase": "FAILED_BREAKOUT",
+        "observed_breakout_direction": 1,
+        "conditions": {
+          "box": "pass",
+          "coil": "fail",
+          "range_contraction": "fail",
+          "volume_contraction": "fail",
+          "bandwidth_contraction": "unknown"
+        },
+        "measurements": {
+          "anchor_atr": 2.0,
+          "width_atr": 3.0,
+          "envelope_upper": 103.0,
+          "envelope_lower": 97.0,
+          "upper_touches": 3.0,
+          "lower_touches": 3.0,
+          "alternating_touches": 5.0,
+          "coil_width_ratio": 1.0,
+          "upper_boundary_move_atr": 0.0,
+          "lower_boundary_move_atr": 0.0,
+          "range_ratio": 1.0,
+          "volume_ratio": 1.0,
+          "atr_ratio": 1.0,
+          "bandwidth_ratio": null,
+          "background_move_atr": null,
+          "envelope_1_upper": 103.0,
+          "envelope_1_lower": 97.0,
+          "envelope_2_upper": 103.0,
+          "envelope_2_lower": 99.0,
+          "envelope_3_upper": 101.0,
+          "envelope_3_lower": 97.0,
+          "envelope_4_upper": 103.0,
+          "envelope_4_lower": 97.0
+        },
+        "quality_reasons": [
+          "CONSOLIDATION_BOX_PASS",
+          "CONSOLIDATION_COIL_FAIL",
+          "CONSOLIDATION_RANGE_CONTRACTION_FAIL",
+          "CONSOLIDATION_VOLUME_CONTRACTION_FAIL",
+          "CONSOLIDATION_BANDWIDTH_CONTRACTION_UNKNOWN"
+        ],
+        "transitions": [
+          {
+            "date": "2026-09-30",
+            "phase": "WATCHING",
+            "observed_direction": 0,
+            "close": 100.0,
+            "reference_atr": 2.0,
+            "rvol": 1.0,
+            "close_fraction": 0.5,
+            "reason_codes": [
+              "CONSOLIDATION_BREAKOUT_PENDING"
+            ]
+          },
+          {
+            "date": "2026-10-01",
+            "phase": "BREAKOUT_CONFIRMED",
+            "observed_direction": 1,
+            "close": 105.0,
+            "reference_atr": 2.0,
+            "rvol": 1.4,
+            "close_fraction": 0.75,
+            "reason_codes": [
+              "CONSOLIDATION_PRICE_AND_VOLUME_CONFIRMED"
+            ]
+          },
+          {
+            "date": "2026-10-02",
+            "phase": "FAILED_BREAKOUT",
+            "observed_direction": 1,
+            "close": 100.0,
+            "reference_atr": 2.0,
+            "rvol": 0.9803921568627451,
+            "close_fraction": 0.5,
+            "reason_codes": [
+              "CONSOLIDATION_RETURNED_INSIDE"
+            ]
+          }
+        ],
+        "research_entry_modes": [],
+        "plan_eligibility": "observation_only",
+        "limitations": [
+          "BACKGROUND_IS_PRE_STRUCTURE_NOT_PREDICTION",
+          "QUALITY_IS_NOT_A_TRADE_GATE",
+          "CONFIRMATION_IS_NOT_TRADE_ELIGIBILITY",
+          "RESEARCH_ONLY"
+        ]
+      },
+      "market_structure": {
+        "structure_id": "a8364b30545b1cb99d80294aaf3397e31bd0108f93a99b69845c876bc7b273d6",
+        "start": "2026-09-10",
+        "end": "2026-09-29",
+        "upper": 103.0,
+        "lower": 97.0,
+        "method": "prior_window",
+        "price_basis": "unknown",
+        "basis_revision": null,
+        "related_event_ids": [],
+        "sample_group_id": "a8364b30545b1cb99d80294aaf3397e31bd0108f93a99b69845c876bc7b273d6",
+        "relationship": "single_structure",
+        "limitations": [
+          "RELATED_EVENTS_ARE_NOT_INDEPENDENT_OUTCOMES"
+        ]
+      },
+      "settings_revision": "e4abca7889fe6bd77e8825af36b6fc2d6b86d822e8eebbfed690d43b53b9bb12",
+      "event_id": "f09e49bddd9dd70ff85370597b77cee5f0f027898d52cc927621ab22faf4299f",
+      "direction": 1,
+      "state": "invalidated",
+      "label": "整理帶量突破做多",
+      "basis_date": "2026-10-02",
+      "anchor_start": "2026-09-10",
+      "anchor_end": "2026-09-29",
+      "trigger_date": "2026-10-01",
+      "rank_value": 5.0,
+      "metrics": {
+        "anchor_atr": 2.0,
+        "width_atr": 3.0,
+        "envelope_upper": 103.0,
+        "envelope_lower": 97.0,
+        "upper_touches": 3.0,
+        "lower_touches": 3.0,
+        "alternating_touches": 5.0,
+        "coil_width_ratio": 1.0,
+        "upper_boundary_move_atr": 0.0,
+        "lower_boundary_move_atr": 0.0,
+        "range_ratio": 1.0,
+        "volume_ratio": 1.0,
+        "atr_ratio": 1.0,
+        "bandwidth_ratio": null,
+        "background_move_atr": null,
+        "envelope_1_upper": 103.0,
+        "envelope_1_lower": 97.0,
+        "envelope_2_upper": 103.0,
+        "envelope_2_lower": 99.0,
+        "envelope_3_upper": 101.0,
+        "envelope_3_lower": 97.0,
+        "envelope_4_upper": 103.0,
+        "envelope_4_lower": 97.0,
+        "upper": 103.0,
+        "lower": 97.0,
+        "atr": 2.0,
+        "close": 100.0,
+        "entry_mode": "retest",
+        "consolidation_rvol": 0.9803921568627451,
+        "consolidation_baseline_volume": 102.0,
+        "consolidation_trigger_rvol": 1.4
+      },
+      "reason_codes": [
+        "CONSOLIDATION_RETURNED_INSIDE"
+      ],
+      "counter_evidence": [
+        "型態及量價確認不代表可交易；需獨立結構、停損、目標及風險資格。"
+      ],
+      "plan_ready": false
+    }
+  ],
+  "settings": {
+    "automatic_analysis": true,
+    "screening": {
+      "version": 4,
+      "minimum_turnover_twd": 5000000.0,
+      "reversal": {
+        "enabled": true,
+        "structure_distance_atr": 1.0
+      },
+      "volume": {
+        "enabled": true,
+        "lookback": 20,
+        "minimum_rvol": 2.0,
+        "strong_close_fraction": 0.7
+      },
+      "range": {
+        "enabled": true,
+        "lookback": 20,
+        "minimum_touches": 2,
+        "touch_spacing": 3,
+        "edge_tolerance_atr": 0.5,
+        "minimum_width_atr": 2.0,
+        "maximum_width_atr": 12.0,
+        "breakout_margin_atr": 0.2,
+        "followup_sessions": 10,
+        "maximum_age_sessions": 60
+      },
+      "plan": {
+        "minimum_weighted_gross_rr": 1.5,
+        "risk_budget_twd": 10000.0,
+        "lot_size": 1,
+        "max_notional_twd": 1000000.0,
+        "holding_sessions": 20,
+        "entry_validity_sessions": 5
+      },
+      "quality": {
+        "version": 2,
+        "reversal_entry_mode": "structure_probe",
+        "structure_maximum_age_sessions": 60,
+        "reclaim_margin_atr": 0.2,
+        "structure_break_margin_atr": 0.2,
+        "volume_entry_mode": "breakout",
+        "volume_followup_sessions": 10,
+        "volume_breakout_margin_atr": 0.2,
+        "range_minimum_alternations": 3,
+        "reversal_plan": {
+          "stop_buffer_atr": 1.0,
+          "minimum_stop_atr": 1.0,
+          "maximum_stop_atr": 4.0,
+          "minimum_target_atr": 1.5,
+          "minimum_first_target_rr": 1.0,
+          "first_target_fraction": 0.5,
+          "maximum_chase_atr": 1.0
+        },
+        "volume_plan": {
+          "stop_buffer_atr": 1.0,
+          "minimum_stop_atr": 1.0,
+          "maximum_stop_atr": 4.0,
+          "minimum_target_atr": 1.5,
+          "minimum_first_target_rr": 1.0,
+          "first_target_fraction": 0.5,
+          "maximum_chase_atr": 1.0
+        },
+        "range_plan": {
+          "stop_buffer_atr": 1.0,
+          "minimum_stop_atr": 1.0,
+          "maximum_stop_atr": 4.0,
+          "minimum_target_atr": 1.5,
+          "minimum_first_target_rr": 1.0,
+          "first_target_fraction": 0.5,
+          "maximum_chase_atr": 1.0
+        },
+        "after_first_target": "breakeven",
+        "trailing_atr": 2.5,
+        "time_exit_sessions": null,
+        "maximum_turnover_participation": 0.05,
+        "liquidity_lookback": 20
+      },
+      "directions": {
+        "version": 3,
+        "trend_enabled": true,
+        "trend_lookback": 20,
+        "trend_slope_sessions": 3,
+        "trend_breakout_margin_atr": 0.2,
+        "trend_structure_distance_atr": 3.0,
+        "consolidation_volume_lookback": 20,
+        "consolidation_minimum_rvol": 1.3,
+        "consolidation_close_fraction": 0.6,
+        "trend_plan": {
+          "stop_buffer_atr": 1.0,
+          "minimum_stop_atr": 1.0,
+          "maximum_stop_atr": 4.0,
+          "minimum_target_atr": 1.5,
+          "minimum_first_target_rr": 1.0,
+          "first_target_fraction": 0.5,
+          "maximum_chase_atr": 2.0
+        },
+        "preparation": {
+          "near_fraction": 0.2,
+          "minimum_range_atr": 0.5,
+          "minimum_breakout_rvol": 1.3,
+          "strong_close_fraction": 0.6,
+          "compression_ratio": 0.85
+        }
+      },
+      "left_reversal": {
+        "version": 1,
+        "atr_baseline": "prior",
+        "median_atr_sessions": 20,
+        "history_sessions": 252,
+        "minimum_samples": 60,
+        "tail_probability": 0.05,
+        "touch_tolerance_atr": 0.25,
+        "rebound_atr": 0.5,
+        "pressure_rvol": 1.5,
+        "maximum_followup_sessions": 40
+      },
+      "consolidation": {
+        "version": 1,
+        "coil_width_ratio": 0.85,
+        "coil_boundary_move_atr": 0.2,
+        "contraction_range_ratio": 0.85,
+        "contraction_volume_ratio": 0.85,
+        "background_sessions": 20,
+        "background_move_atr": 1.0
+      }
+    }
+  },
+  "consolidation_defaults": {
+    "version": 1,
+    "coil_width_ratio": 0.85,
+    "coil_boundary_move_atr": 0.2,
+    "contraction_range_ratio": 0.85,
+    "contraction_volume_ratio": 0.85,
+    "background_sessions": 20,
+    "background_move_atr": 1.0
+  }
+}

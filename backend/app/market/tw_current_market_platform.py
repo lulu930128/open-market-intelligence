@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from app.market.tw_breadth_projection import project_breadth_coverage
 
-from collections import defaultdict
-from datetime import date, datetime, time
+from collections import Counter, defaultdict
+from dataclasses import replace
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from typing import Iterable, Literal
 
@@ -61,6 +62,7 @@ from app.market_data.integration_contracts import (
     RequestBounds,
 )
 from app.market_data.policies import DataPurpose, RealtimePolicy
+from app.market_data.resolution import resolve_market_breadth, resolve_market_index, resolve_market_trade_value
 from app.market_data.provider_catalog import ProviderCapabilityDescriptorV2
 
 
@@ -642,6 +644,7 @@ def project_taiwan_current_index(result: MarketDataResultV1) -> dict[str, object
         "provisional": observation.provisional,
         "official": observation.official,
         "raw_result_id": observation.lineage.raw_receipt_id,
+        "lineage": observation.lineage.model_dump(mode="json"),
         "decision_usable": result.resolved.health.research_usable,
         "resolved_health": result.resolved.health.model_dump(mode="json"),
         "candidate_rejections": [
@@ -655,16 +658,20 @@ def project_taiwan_current_trade_value(result: MarketDataResultV1) -> dict[str, 
     """Projection of the amount role; never borrow the price selection clock."""
     index = result.resolved.market_index
     amount = index.cumulative_trade_value if index is not None else None
-    if amount is None or not result.resolved.health.facts_usable:
+    return _project_trade_value_observation(amount, result.resolved.health)
+
+
+def _project_trade_value_observation(amount, health) -> dict[str, object]:
+    if amount is None or not health.facts_usable:
         return {"status": "missing", "trade_value": None,
-                "resolved_health": result.resolved.health.model_dump(mode="json")}
+                "resolved_health": health.model_dump(mode="json")}
     return {"status": "available", "market": amount.venue, "trade_date": amount.trade_date.isoformat(),
         "as_of": amount.lineage.event_at.isoformat(), "trade_value": int(amount.value),
         "currency": amount.currency, "trade_value_unit": amount.currency, "scope": amount.scope,
         "trade_value_semantics": amount.semantics, "trade_value_is_estimate": amount.is_estimate,
         "official_flag": amount.official, "provider": amount.lineage.provider, "source": amount.lineage.source,
         "raw_result_id": amount.lineage.raw_receipt_id, "lineage": amount.lineage.model_dump(mode="json"),
-        "resolved_health": result.resolved.health.model_dump(mode="json")}
+        "resolved_health": health.model_dump(mode="json")}
 
 
 def _project_auction_breadth(result: MarketDataResultV1) -> dict[str, object]:
@@ -850,8 +857,160 @@ def project_taiwan_current_breadth(result: MarketDataResultV1) -> dict[str, obje
             item.model_dump(mode="json") for item in result.candidate_rejections
         ],
         "limitations": list(result.limitations),
-        "warnings": list(result.limitations),
+        "warnings": [reason for reason in result.limitations
+            if not (reason == "PRE_RESOLUTION_SATISFIED" and not result.acquisition.attempted
+                    and reason in result.acquisition.limitations)],
     }
+
+
+def _resolve_replay_role(requirement, candidates, *, role, limitations=()):
+    # Preserve the Resolver's authority and provider precedence. Within the
+    # same quality and priority, the latest qualified event/revision wins.
+    def order(candidate):
+        observation = candidate.observation
+        return observation.lineage.event_at, observation.lineage.fetched_at
+
+    ordered = sorted(candidates, key=order, reverse=True)
+    resolve = resolve_market_breadth if role == "breadth" else resolve_market_index
+    kwargs = {} if role == "breadth" else {"official_first": False}
+    kwargs.update(policy=RealtimePolicy.CACHE_ONLY, requirement=requirement,
+        now=requirement.requested_at, max_age=timedelta(seconds=requirement.freshness.max_age_seconds))
+    # Breadth prefers a fully observed directional partition. Quote and
+    # turnover each retain normal Resolver priority even if unrelated fields
+    # (e.g. index volume) make the whole source observation partial.
+    complete = [candidate for candidate in ordered if role == "breadth"
+        and candidate.observation.universe_count > 0
+        and candidate.observation.classified_count == candidate.observation.universe_count]
+    resolved = resolve(complete or ordered, **kwargs)
+    if complete and len(complete) < len(ordered) and not resolved.health.facts_usable:
+        resolved = resolve(ordered, **kwargs)
+    return MarketDataResultV1(requirement=requirement, resolved=resolved,
+        result_kind="market_breadth" if role == "breadth" else "market_index",
+        limitations=limitations)
+
+
+def build_taiwan_market_minute_replay(
+    db: Session, *, trade_date: date, as_of: datetime,
+) -> dict:
+    """Prepare an exact-date projection outside the minute writer transaction."""
+    from app.market.indices import _breadth_status_contract
+    from app.market.official_breadth_platform import read_taiwan_official_breadth, project_taiwan_official_breadth
+
+    if as_of.utcoffset() is None or trade_date > as_of.astimezone(TAIWAN_TZ).date():
+        raise ValueError("market minute replay needs an aware cutoff on or after the trade date")
+    repository = TaiwanCurrentMarketRepository(db)
+    items = {}
+    amount_companions = defaultdict(list)
+    counts = Counter()
+    rejected = Counter()
+    for index_id, venue in (("TAIEX", "TWSE"), ("TPEX", "TPEX")):
+        def item_at(minute):
+            return items.setdefault((minute, venue), {"market": venue, "index_id": index_id,
+                "time": trade_date, "current_data_core": {}})
+
+        for role, scope, dataset, capability in (
+            ("quote", index_id, TW_CURRENT_INDEX_DATASET_ID, TW_CURRENT_INDEX_CAPABILITY_ID),
+            ("breadth", venue, TW_CURRENT_BREADTH_DATASET_ID, TW_CURRENT_BREADTH_CAPABILITY_ID),
+        ):
+            requirement = build_taiwan_current_requirement(dataset_id=dataset,
+                capability_id=capability, scope_key=scope, requested_at=datetime.combine(
+                    trade_date, time(12), tzinfo=TAIWAN_TZ), policy=RealtimePolicy.CACHE_ONLY, acquiring=False)
+            amounts = defaultdict(list)
+            successors = {}
+            for minute, req, batch, total in repository.iter_minute_replay_batches(
+                    requirement, trade_date=trade_date, as_of=as_of):
+                counts[role] += total
+                rejected.update(entry.reason_code for entry in batch.rejections)
+                if minute.date() != trade_date:
+                    rejected["EVENT_DATE_MISMATCH"] += total
+                    continue
+                for candidate in batch.candidates if role == "quote" else ():
+                    lineage = candidate.observation.lineage
+                    successors[lineage.provider, lineage.source, lineage.event_at] = lineage
+                    amount = candidate.observation.cumulative_trade_value
+                    if amount is None:
+                        continue
+                    event = amount.lineage.event_at.astimezone(TAIWAN_TZ)
+                    if event > as_of or event.date() != trade_date or amount.venue != venue:
+                        rejected["AMOUNT_CLOCK_OR_SCOPE_MISMATCH"] += 1
+                        continue
+                    amounts[event.replace(second=0, microsecond=0)].append(replace(candidate, observation=amount))
+                if not batch.candidates:
+                    continue
+                result = _resolve_replay_role(req, batch.candidates, role=role, limitations=batch.limitations)
+                if not result.resolved.health.facts_usable:
+                    rejected[result.resolved.health.selection_reason] += 1
+                    continue
+                item = item_at(minute)
+                if role == "quote":
+                    quote = project_taiwan_current_index(result)
+                    item.update(close=quote["close"], as_of=quote["as_of"], source=quote["source"])
+                    item["current_data_core"]["index"] = quote
+                else:
+                    breadth = project_taiwan_current_breadth(result)
+                    item["breadth"] = breadth
+                    item["current_data_core"]["breadth"] = breadth
+                    item["breadth_status"] = _breadth_status_contract(item)
+                    # A second same-minute breadth receipt may own a qualified
+                    # amount even when its direction counts are superseded.
+                    # Preserve the original breadth domain and its lineage.
+                    for candidate in batch.candidates:
+                        observation = candidate.observation
+                        if (observation.trade_value is None or
+                                observation.lineage.raw_receipt_id == breadth.get("raw_result_id")):
+                            continue
+                        companion = _resolve_replay_role(req, [candidate], role=role)
+                        if companion.resolved.health.facts_usable:
+                            projection = project_taiwan_current_breadth(companion)
+                            sibling = {"market": venue, "index_id": index_id, "time": trade_date,
+                                "breadth": projection, "current_data_core": {"breadth": projection}}
+                            sibling["breadth_status"] = _breadth_status_contract(sibling)
+                            amount_companions[minute, venue].append(sibling)
+            if role == "quote":
+                for candidate, reason in repository.iter_superseded_index_amounts(
+                        scope=index_id, trade_date=trade_date, as_of=as_of, successors=successors):
+                    if reason:
+                        rejected[reason] += 1
+                        continue
+                    counts["superseded_amount"] += 1
+                    event = candidate.observation.lineage.event_at.astimezone(TAIWAN_TZ)
+                    amounts[event.replace(second=0, microsecond=0)].append(candidate)
+            for minute, candidates in amounts.items():
+                def revision(candidate):
+                    lineage = candidate.observation.lineage
+                    return lineage.event_at, lineage.fetched_at, int(lineage.raw_receipt_id.partition(":")[2])
+                known_at = max(max(c.observation.lineage.received_at, c.observation.lineage.fetched_at,
+                    c.observation.lineage.event_at) for c in candidates)
+                req = requirement.model_copy(update={"requested_at": known_at,
+                    "quality": requirement.quality.model_copy(update={
+                        "required_fields": ("value", "currency", "trade_date", "lineage.event_at")})})
+                selected, health = resolve_market_trade_value(sorted(candidates, key=revision, reverse=True),
+                    requirement=req)
+                amount = _project_trade_value_observation(selected, health)
+                if amount.get("trade_value") is None:
+                    rejected[health.selection_reason] += 1
+                    continue
+                item_at(minute)["trade_value_observation"] = amount
+        if as_of >= datetime.combine(trade_date, TAIWAN_SESSION_CLOSE_TIME, tzinfo=TAIWAN_TZ):
+            published = project_taiwan_official_breadth(read_taiwan_official_breadth(
+                db, venue=venue, trade_date=trade_date, requested_at=as_of, allow_universe_fallback=False))
+            if published.get("official") and published.get("published_limits"):
+                event = published["as_of"].astimezone(TAIWAN_TZ)
+                if event.date() == trade_date and event <= as_of:
+                    minute = event.replace(second=0, microsecond=0)
+                    item = item_at(minute)
+                    if item.get("breadth"):
+                        previous = item["breadth"]
+                        amount_companions[minute, venue].append({"market": venue, "index_id": index_id,
+                            "time": trade_date, "breadth": previous, "breadth_status": item["breadth_status"]})
+                    item["breadth"] = published
+                    item["current_data_core"]["breadth"] = published
+                    item["breadth_status"] = _breadth_status_contract(item)
+                    counts["official_breadth"] += 1
+    return {"trade_date": trade_date.isoformat(), "as_of": as_of.isoformat(),
+        "source_rows": dict(counts), "rejections": dict(rejected), "minute_keys": len(items),
+        "payload": {"as_of": as_of, "indices": [
+            item for key in sorted(items) for item in (items[key], *amount_companions[key])]}}
 
 
 def read_taiwan_completed_auction_breadth(db: Session, *, venue: str, requested_at: datetime) -> list[dict]:

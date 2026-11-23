@@ -14,6 +14,7 @@ from execution.contracts import ExecutionRejected
 from .cli import json_value
 from .headless import MAX_LINE, dispatch, public_result
 from .ipc import ADDRESS, ROOT, authenticate
+from .research_management import CONTRACTS as RESEARCH_MANAGEMENT_CONTRACTS
 
 
 def source_identity():
@@ -32,6 +33,8 @@ def receipt(runtime, simulation, loaded):
             "strategy_effects": runtime.strategy_effects, "callback_registered": runtime.session.order_callback_registered,
             "callback_error": runtime.callback_error, "strategy_error": runtime.strategy_error,
             "broker_session": "CONNECTED" if runtime.session.connected else "DISCONNECTED",
+            "research_management_contracts": list(RESEARCH_MANAGEMENT_CONTRACTS),
+            "protection_contracts": ["omi.protection-market.v1", "PRIORITY_STOP_V1"],
             "callback_counts": dict(runtime.session.callback_counts),
             "price_source": runtime.price_source_status(),
             "cash_inventory": runtime.cash_inventory_status(),
@@ -81,6 +84,14 @@ def record_startup(state_path, startup_id, value):
     replace_receipt(temporary, target)
 
 
+def journal_command(request):
+    """These fixed commands only read/write the original Journal and wake its pump."""
+    value = request.get("request") if isinstance(request, dict) else None
+    argv = value.get("argv") if isinstance(value, dict) else None
+    return (request.get("operation") == "command" and isinstance(argv, list) and bool(argv)
+        and argv[0] in {"protection-catalog", "protection-market", "desk-stage-executions"}) if isinstance(request, dict) else False
+
+
 def handle(runtime, application, request, *, simulation, loaded):
     require(type(request) is dict, "INVALID_CONTROL_REQUEST")
     operation = request.get("operation")
@@ -93,6 +104,9 @@ def handle(runtime, application, request, *, simulation, loaded):
         # Cold start has no Journal/session yet. Register demand without waiting
         # on the SDK lane; only the managed worker may actually recover it.
         return runtime.request_reconnect(), False
+    if journal_command(request):
+        require(runtime._started, "EXECUTOR_NOT_READY")
+        return _command(runtime, application, request, operation)
     # Foreground reads and commands share bounded FIFO admission. Waiting never
     # replays a request; a transport timeout after dispatch still has UNKNOWN effects.
     with runtime.foreground_operation(str(operation)):
@@ -148,7 +162,7 @@ def serve_runtime(runtime, application, simulation, state_path, *, startup=None)
                 authenticate(connection, server=True)
                 require(connection.poll(5), "CONTROL_READ_TIMEOUT")
                 request = json_value(connection.recv_bytes(MAX_LINE).decode("utf-8"))
-                if isinstance(request, dict) and request.get("operation") not in {"status", "stop"}:
+                if isinstance(request, dict) and request.get("operation") not in {"status", "stop"} and not journal_command(request):
                     effect_slot = effects.acquire(blocking=False)
                     require(effect_slot, "EXECUTOR_BUSY")
                 result, stop = handle(runtime, application, request, simulation=simulation, loaded=loaded)

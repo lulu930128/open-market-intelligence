@@ -9,6 +9,7 @@ import argparse
 from datetime import datetime, timezone
 import hashlib
 import http.client
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -52,6 +53,28 @@ def maintenance_phase_seconds(database_bytes: int) -> int:
     # Bound migration SQL cooperatively; no whole-database validation or copies.
     unit = 32 * 1024 * 1024
     return max(120, min(7200, (database_bytes + unit - 1) // unit))
+
+
+def _stopped_restore_point(database, request_id, checks, persist):
+    """Use the existing online-backup owner while ApplyStopped holds the writer lease."""
+    directory = database.parent / "backups"
+    if directory.is_symlink() or (directory.exists() and getattr(directory.stat(), "st_file_attributes", 0) & 0x400):
+        raise RuntimeError("BACKUP_DIRECTORY_ALIAS")
+    directory.mkdir(exist_ok=True)
+    output = directory / f"{database.name}.{request_id}.sqlite"
+    persist("BACKUP", backup="RUNNING", backup_path=str(output))
+    spec = importlib.util.spec_from_file_location("omi_sqlite_backup", ROOT / "scripts/backup-omi-sqlite.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    # Separate reader, same frozen database. The operator's existing 2 GiB
+    # limit applies to a pin with concurrent writers, which is unnecessary here.
+    result = module.backup_sqlite_database(source=database, output=output, integrity_check="quick",
+                                           discard_failed_partial=True)
+    persist("RESTORE_VERIFY", backup="PUBLISHED", backup_bytes=result["size_bytes"],
+            backup_sha256=result["sha256"], backup_integrity=result["integrity_check"],
+            backup_revision=result["snapshot"]["revision"])
+    checksums = {rev: verify(database, output) for rev, verify in checks}
+    persist("BACKUP_VERIFIED", backup="VERIFIED", restore_readback=checksums)
 
 
 def apply_stopped(*, database: Path, schema_lock_path: Path,
@@ -129,6 +152,13 @@ def apply_stopped(*, database: Path, schema_lock_path: Path,
                         before_revision=before, after_revision=before, target_revision=head)
                 return receipt
             phase_seconds = maintenance_phase_seconds(database.stat().st_size)
+            checks = []
+            for step in graph.iterate_revisions(head, before):
+                required = getattr(step.module, "requires_restore_point", None)
+                if required is not None and required(connection):
+                    checks.append((step.revision, step.module.verify_restore_point))
+            if checks:
+                _stopped_restore_point(database, request_id, checks, persist)
             if not lease.held or maintenance_source_id() != source_id:
                 raise RuntimeError("MAINTENANCE_SOURCE_OR_LEASE_CHANGED")
             persist("MIGRATING", migration="RUNNING", before_revision=before,
@@ -166,6 +196,11 @@ def apply_stopped(*, database: Path, schema_lock_path: Path,
                 error_code = "SCHEMA_MIGRATION_TIMEOUT" if phase == "MIGRATING" else error_code
             elif interrupted:
                 error_code = "SCHEMA_QUERY_INTERRUPTED"
+            if phase in {"BACKUP", "RESTORE_VERIFY"}:
+                receipt["backup"] = "FAILED" if phase == "BACKUP" else "READBACK_FAILED"
+                if phase == "BACKUP":
+                    receipt["unpublished_partial_exists"] = Path(receipt["backup_path"] + ".partial").exists()
+                error_code = "BACKUP_FAILED" if phase == "BACKUP" else "BACKUP_READBACK_FAILED"
             persist("FAILED", status="FAILED" if not committed else "UNKNOWN", failed_phase=phase,
                     error_type=type(exc).__name__, error_code=error_code,
                     migration="COMMITTED" if committed else (

@@ -25,10 +25,15 @@
 .toolbar { justify-content: flex-start; margin: 12px 0; }
 .toolbar h2, .toolbar h3 { margin: 0 auto 0 0; }
 .toolbar label { min-width: 115px; }
+.candidateFilters { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin: 12px 0; }
+.strategyFilter { grid-column: 1 / -1; }
 .candidateList { list-style: none; margin: 16px -8px; padding: 3px; max-height: 620px; overflow-y: auto; scrollbar-gutter: stable; }
-.candidateList li + li { margin-top: 6px; }
+.candidateList > li + li, .scenarioList > li + li { margin-top: 6px; }
+.stockCard { border: 1px solid var(--omi-color-border-subtle); border-radius: 8px; padding: 4px; min-width: 0; }
+.scenarioList { list-style: none; margin: 0; padding: 4px 4px 4px 12px; }
 .page .candidate { display: block; width: 100%; padding: 14px 12px; text-align: left; background: var(--omi-color-surface); border-color: transparent; border-bottom-color: var(--omi-color-border-subtle); }
 .page .candidate[aria-pressed="true"] { background: var(--omi-color-info-soft); border-color: var(--omi-color-info-border); }
+.page .candidate { overflow-wrap: anywhere; }
 .candidateHeading, .candidateFooter { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
 .candidateHeading strong { font-size: 16px; font-weight: 600; overflow-wrap: anywhere; }
 .candidateMeta { display: block; margin: 6px 0 10px; font-variant-numeric: tabular-nums; color: var(--omi-color-text-muted); }

@@ -18,7 +18,7 @@
 - [Market Temporal Contract](MarketTemporalContract.md)：Market Session、item finalization、authority、release、reconciliation 與 freshness 的正交 axes。
 - [Taiwan Technical Research](TaiwanTechnicalResearch.md)：技術參數、Price Map 結構、背景 snapshot 與唯讀 Scanner 的責任與驗收。
 - [Mid-Swing Research](MidSwingResearch.md)：中線日／週／月證據、風險股數、進場／持有期、bounded discovery 與 research-only 邊界。
-- [Multi-Strategy Screening](MultiStrategyScreening.md)：台股三類自動觀察、可調參數、事件關聯與各類交易結構；舊 Mid-Swing 預留。
+- [Multi-Strategy Screening](MultiStrategyScreening.md)：台股七向研究分類、異常爆量／蓄勢放量特殊事件、同股歷史比較、可調參數與事件關聯；舊台股 selector 退役與精確清除，獨立 Mid-Swing／美股及共用能力保留。
 - [US Watchlist Research](USWatchlistResearch.md)：美股觀察名單技術研究、Journal 市場邊界、分批掃描與公司行動資料限制。
 - [Research Proposal Lifecycle](ResearchProposalLifecycle.md)：台股／美股研究候選的刪除、版本保留、分頁與重掃去重。
 - [Radar v2](RadarV2.md)：Radar contract、evaluation 與 legacy audit boundary。

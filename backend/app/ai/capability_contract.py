@@ -4328,29 +4328,6 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
         side_effect_policy="cache_read_only_no_refresh",
     ),
     CapabilitySpec(
-        capability_id="screening.swing_discovery", schema_version="tw.swing.prefilter.v1",
-        domain="screening", slot="screening_swing_discovery", scopes=("market",), markets=("TW",),
-        paths=("compact.screening.swing_discovery", "data.screening.swing_discovery"),
-        fields=taiwan_swing_research.DISCOVERY_FIELDS, default_fields=taiwan_swing_research.DISCOVERY_FIELDS,
-        default_limit=20, title="Taiwan bounded universe swing discovery",
-        description="One cache-only completed-daily cheap scan, at most 20 batches of 100 stocks, then bounded Top-N detailed research. Returns lightweight summaries and separate scope/progress/quality coverage. Internal checkpoint and full-universe rows are omitted; incomplete inputs remain partial.",
-        parameter_schema=taiwan_swing_research.parameter_schema(taiwan_swing_research.SwingDiscoveryParameters),
-        frequency="daily", unit_semantics="TWD_percent_and_universe_counts",
-        event_time_basis="completed_trade_date_and_receipt_cutoff", side_effect_policy="cache_read_only_no_refresh",
-    ),
-    CapabilitySpec(
-        capability_id="screening.swing", schema_version="tw.swing.screen.v1",
-        domain="screening", slot="screening_swing", scopes=("market",), markets=("TW",),
-        paths=("compact.screening.swing", "data.screening.swing"),
-        fields=taiwan_swing_research.SWING_FIELDS, default_fields=taiwan_swing_research.SWING_FIELDS,
-        default_limit=20, title="Taiwan completed-daily swing research",
-        description="Cache-only Long/Short research over 1-100 explicit stock_ids, one 10/15-session horizon. Selected-universe sample only; coverage and exclusions precede pagination. No refresh, trigger or execution.",
-        parameter_schema=taiwan_swing_research.parameter_schema(taiwan_swing_research.SwingScreenRequest),
-        frequency="daily", unit_semantics="TWD_and_selected_universe_counts",
-        event_time_basis="completed_trade_date_and_receipt_cutoff",
-        side_effect_policy="cache_read_only_no_refresh",
-    ),
-    CapabilitySpec(
         capability_id="research.trade_setup", schema_version="tw.trade_setup.math.v1",
         domain="research", slot="research_trade_setup", scopes=("market",), markets=("TW",),
         paths=("compact.research.trade_setup", "data.research.trade_setup"),
@@ -6077,7 +6054,7 @@ def _normalized_parameters(
                 )
         output[normalized_id] = normalized_parameters
     for capability_id in selected:
-        if capability_id in {"screening.swing", "screening.swing_discovery", "research.trade_setup", "research.trade_eligibility"}:
+        if capability_id in {"research.trade_setup", "research.trade_eligibility"}:
             output[capability_id] = taiwan_swing_research.validate_parameters(
                 capability_id, output.get(capability_id, {}),
             )
@@ -7129,7 +7106,7 @@ def project_selected_data(
         if capability_id in {"technical.indicators", "technical.structure"} and isinstance(raw_value, dict):
             projected[capability_id] = _project_technical_evidence(raw_value, fields=fields)
             continue
-        if capability_id in {"screening.swing", "screening.swing_discovery", "research.trade_setup", "research.trade_eligibility"}:
+        if capability_id in {"research.trade_setup", "research.trade_eligibility"}:
             projected[capability_id] = taiwan_swing_research.project_research_payload(
                 capability_id, raw_value, fields=fields, limit=int(raw_limit),
             )
@@ -7539,9 +7516,7 @@ def build_manifest(
         )
         payload_truncated = bool(
             isinstance(projected_value, dict)
-            and (projected_value.get("truncated") is True or (
-                capability_id in {"screening.swing", "screening.swing_discovery"} and projected_value.get("response_truncated") is True
-            ))
+            and projected_value.get("truncated") is True
         )
         realtime = (realtime_assessments or {}).get(capability_id)
         if realtime is None and isinstance(projected_data.get(capability_id), dict):
@@ -8529,6 +8504,8 @@ def build_refresh_reconciliation(
             "result_status": run.get("result_status"),
             "requested_capabilities": requested,
             "refresh_outcome": refresh_outcome,
+            **({"external_call_count": result_summary["external_call_count"]}
+               if type(result_summary.get("external_call_count")) is int else {}),
             "external_fetch": bool(run.get("external_fetch")),
             "writes_cache": bool(
                 run.get("writes_cache") or run.get("writes_market_cache")
@@ -8571,6 +8548,7 @@ def build_refresh_reconciliation(
             for attempt in reader_attempts
         ) or any(
             attempt.get("external_fetch") is True
+            and attempt.get("external_call_count") != 0
             and str(attempt.get("operation_status") or "")
             not in {"blocked", "skipped", "not_attempted"}
             for attempt in related_attempts

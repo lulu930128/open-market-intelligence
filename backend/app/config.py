@@ -237,8 +237,6 @@ class Settings(BaseSettings):
     )
     enable_taiwan_session_close_scheduler: bool = True
     enable_taiwan_price_map_snapshot_scheduler: bool = False
-    # Retired Daily automatic nomination switch; manual Daily research remains.
-    enable_taiwan_swing_research_scheduler: bool = False
     enable_taiwan_mid_swing_research_scheduler: bool = True
     # Continue the same released-session checkpoint on verified market closures.
     taiwan_mid_swing_closed_day_continuation: bool = True
@@ -256,7 +254,6 @@ class Settings(BaseSettings):
         lambda value: int(value) if isinstance(value, str) else value)] = 50
     taiwan_swing_research_interval_minutes: Annotated[Literal[5, 10], BeforeValidator(
         lambda value: int(value) if isinstance(value, str) else value)] = 5
-    taiwan_swing_research_detail_symbols: int = Field(default=2, ge=1, le=5)
     taiwan_swing_research_external_calls: int = Field(default=4, ge=0, le=4)
     # Reserve one stock's complete preparation in the existing history lane.
     taiwan_mid_swing_history_external_calls: int = Field(default=64, ge=1, le=64)

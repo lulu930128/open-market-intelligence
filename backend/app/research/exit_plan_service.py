@@ -1,15 +1,20 @@
 """Thin plan control and cache-only market-owner evidence -> existing Native pipe."""
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, time
+from contextlib import nullcontext
 from decimal import Decimal
 import json
+import logging
 
 from app.market.trading_calendar import (
     TAIWAN_TZ, has_taiwan_calendar_year, is_taiwan_trading_day, taiwan_order_acceptance_window,
 )
 from app.market.taiwan_price_rules import normalize_taiwan_stock_price
-from app.market_data.contracts import AuthorityClass
-from .candidate_control import command, request_control
+from app.market_data.contracts import AuthorityClass, RegulatoryFlag
+from .candidate_control import ControlUnavailable, command, request_control
+
+
+logger = logging.getLogger(__name__)
 
 
 def market_evidence(plan, plan_digest, now, quote):
@@ -57,14 +62,120 @@ def market_evidence(plan, plan_digest, now, quote):
 def read_exit_market(db, plan, plan_digest, now):
     from app.market.public_quote_platform import read_taiwan_quote_snapshot
 
-    result = read_taiwan_quote_snapshot(db, stock_id=plan["symbol"], requested_at=now)
+    result = read_taiwan_quote_snapshot(db, stock_id=plan["symbol"], requested_at=now, require_price_limits=True)
     return market_evidence(plan, plan_digest, now, result.resolved.quote)
+
+
+def protection_market_evidence(strategy, now, quote, trading_status=None):
+    """One daily official price basis; Native rechecks windows at each effect.
+
+    No quote fetch here. Intraday matching restrictions remain explicit; unknown
+    status selects aggressive legal limit, never invents permission for MKT.
+    """
+    today = now.astimezone(TAIWAN_TZ).date()
+    venue = quote.instrument.venue if quote else "TWSE"
+    plan = {"symbol": strategy["symbol"], "venue": venue, "lot": "Common",
+        "legs": [{"leg_id": str(i), "limit_price": p} for i, p in enumerate(strategy["targets"])]}
+    proof = market_evidence(plan, "protection", now, quote)
+    source = proof["source"]
+    reasons = [] if source else ["OFFICIAL_PRICE_LIMITS_UNVERIFIED"]
+    if quote is None or quote.instrument.symbol != strategy["symbol"] or quote.instrument.instrument_type.value != "stock":
+        reasons.append("INSTRUMENT_EVIDENCE_MISSING")
+    if not proof["calendar_known"] or not proof["trading_day"]:
+        reasons.append("TRADING_DAY_UNCONFIRMED")
+    def at(hour, minute=0):
+        return datetime.combine(today, time(hour, minute), TAIWAN_TZ).isoformat()
+    windows = {}
+    for lot in ("Common", "Odd"):
+        start, end, _ = taiwan_order_acceptance_window(today, lot)
+        windows[lot] = [start.isoformat(), end.isoformat()]
+    windows.update(Continuous=[at(9), at(13, 25)], Odd_AfterMarket=[at(13, 40), at(14, 30)])
+    allowed = bool(quote and trading_status and trading_status.official
+        and trading_status.instrument == quote.instrument
+        and trading_status.status.value == "tradable"
+        and not trading_status.regulatory_flags.intersection({RegulatoryFlag.DISPOSITION, RegulatoryFlag.RESTRICTED, RegulatoryFlag.ABNORMAL})
+        and trading_status.lineage.authority is AuthorityClass.EXCHANGE
+        and trading_status.lineage.content_hash
+        and trading_status.lineage.event_at and trading_status.lineage.event_at.astimezone(TAIWAN_TZ).date() == today
+        and all(value is None or value <= now for value in (trading_status.effective_at,
+            trading_status.lineage.event_at, trading_status.lineage.received_at, trading_status.lineage.fetched_at)))
+    source = {**source, "market_order_eligibility": {
+        "status": "ALLOWED" if allowed else "UNVERIFIED_OR_RESTRICTED",
+        "trading_status": trading_status.model_dump(mode="json") if trading_status else None,
+        "fallback": "AGGRESSIVE_LIMIT"}}
+    return {"contract": "omi.protection-market.v1", "symbol": strategy["symbol"],
+        "trade_date": today.isoformat(), "evaluated_at": now.isoformat(), "valid_until": at(14, 30),
+        "source": source, "windows": windows, "market_order_allowed": allowed,
+        "limits": {key: source[key] for key in ("lower", "upper")} if "lower" in source else None,
+        "targets": {p["limit_price"]: p["legal"] for p in proof["legs"]}, "reasons": reasons}
+
+
+def deliver_protection_market(db, *, control=request_control, now=None, strategies=None):
+    from app.market.public_quote_platform import read_taiwan_quote_snapshot
+
+    now = now or datetime.now(timezone.utc)
+    if strategies is None:
+        strategies = command(control, ["protection-catalog"])["strategies"]
+    results = []
+    snapshots = {}
+    for strategy in strategies:
+        strategy_id = None
+        try:
+            strategy_id = strategy["strategy_id"]
+            if now.astimezone(TAIWAN_TZ).time() >= time(14, 30):
+                results.append({"strategy_id": strategy_id, "status": "WAITING_SESSION"})
+                continue
+            # End this read-owned transaction before IPC. Do not leave SQLAlchemy
+            # autobegin active for the caller's next explicit write transaction.
+            symbol = strategy["symbol"]
+            if symbol not in snapshots:
+                with db.begin() if db is not None and not db.in_transaction() else nullcontext():
+                    snapshots[symbol] = read_taiwan_quote_snapshot(db, stock_id=symbol,
+                        requested_at=now, require_price_limits=True)
+            # TW quote snapshots carry published limits. The separate intraday
+            # instrument.trading_status capability has no official cached reader.
+            snapshot = snapshots[symbol]
+            evidence = protection_market_evidence(strategy, now, snapshot.resolved.quote)
+            evidence["source"]["quote_resolution"] = {"reason": snapshot.resolved.health.selection_reason,
+                                                       "limitations": list(snapshot.limitations)}
+            receipt = command(control, ["protection-market", strategy_id, "--evidence-json", json.dumps(evidence)])
+            matched = receipt.get("strategy_id") == strategy_id and receipt.get("market_evidence") == evidence
+            results.append({"strategy_id": strategy_id, "status": "DELIVERED" if matched else "READBACK_UNCONFIRMED",
+                            "market_order_allowed": evidence["market_order_allowed"], "reasons": evidence["reasons"]})
+        except Exception as exc:
+            logger.exception("Protection market delivery failed for strategy %s", strategy_id)
+            results.append({"strategy_id": strategy_id, "status": "UNAVAILABLE",
+                            "reason": str(exc) if isinstance(exc, ControlUnavailable) else type(exc).__name__})
+    return results
+
+
+def deliver_order_protection_market(db, receipt, order, *, control=request_control, now=None):
+    """An authorized submit/revision delivers cached evidence immediately.
+
+    A delivery failure is separate from the already-known broker outcome;
+    the existing scheduled delivery can resume the same strategy later.
+    """
+    rules = order.get("protection") or {}
+    execution = receipt.get("execution") or {}
+    if order.get("market", "TW") != "TW" or not rules.get("enabled") or not execution.get("strategy_id"):
+        return receipt
+    strategy = {"strategy_id": execution["strategy_id"], "symbol": order["symbol"],
+        "targets": [str(t["limit_price"]) for t in rules.get("targets", [])]
+            or ([rules["take_profit"]] if rules.get("take_profit") else [])}
+    try:
+        delivered = deliver_protection_market(db, control=control, now=now, strategies=[strategy])
+    except Exception as exc:
+        delivered = [{"strategy_id": strategy["strategy_id"], "status": "UNAVAILABLE", "reason": type(exc).__name__}]
+    return {**receipt, "protection_market_delivery": delivered}
 
 
 class ExitPlanService:
     def __init__(self, db=None, *, control=request_control, evidence=read_exit_market, clock=None):
         self.db, self.control, self.evidence = db, control, evidence
         self.clock = clock or (lambda: datetime.now(timezone.utc))
+
+    def deliver_protection_market(self, now):
+        return deliver_protection_market(self.db, control=self.control, now=now)
 
     def create(self, value):
         return command(self.control, ["exit-plan-create", "--plan-json", json.dumps(value, allow_nan=False)])

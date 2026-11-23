@@ -46,6 +46,28 @@ from app.ai.answer_scenarios import (
 )
 
 
+def build_requested_close_answer(fact: dict[str, Any], preferences: dict | None) -> dict:
+    day, role = fact["trade_date"], fact["role"]
+    volume = fact.get("volume_shares")
+    amount = f"{volume:,}" if isinstance(volume, (int, float)) else None
+    if response_is_english(preferences):
+        labels = {"session_close": "regular-session close", "official_daily": "official final daily bar",
+                  "regular_research": "regular-session research bar (official final volume pending)"}
+        line = (f"{day} {labels[role]}. Close TWD {fact['close']}. Volume {amount + ' shares' if amount else 'unavailable'}."
+                if role in labels else f"No qualifying close is available for {day}.")
+    elif response_is_japanese(preferences):
+        labels = {"session_close": "通常取引の終値", "official_daily": "公式確定日足",
+                  "regular_research": "通常取引の研究用日足（公式最終出来高は未確定）"}
+        line = (f"{day} {labels[role]}、終値 {fact['close']} 台湾ドル、出来高 {amount + ' 株' if amount else '未取得'}。"
+                if role in labels else f"{day} の条件を満たす終値は未取得です。")
+    else:
+        labels = {"session_close": "一般交易收盤", "official_daily": "官方最終日 K",
+                  "regular_research": "研究用日 K（一般交易範圍，官方最終量待發布）"}
+        line = (f"{day} {labels[role]}，收盤 {fact['close']} 元，成交量 {amount + ' 股' if amount else '未提供'}。"
+                if role in labels else f"{day} 尚無符合問題資格的收盤資料。")
+    return {"style": "selected_market_facts", "headline": line, "summary": [line], "detail": line, "text": line}
+
+
 SUMMARY_LIMIT_DEFAULT = 3
 
 ANSWER_GAP_DOMAIN_PATTERNS: dict[str, tuple[str, ...]] = {

@@ -55,6 +55,14 @@
   --omi-color-success: #047857;
   --omi-color-success-strong: #065f46;
 
+  --omi-color-order-buy-accent: #802e3b;
+  --omi-color-order-buy-soft: #f6e8eb;
+  --omi-color-order-buy-solid: #a94352;
+  --omi-color-order-sell-accent: #166048;
+  --omi-color-order-sell-soft: #e7f3ef;
+  --omi-color-order-sell-solid: #24795f;
+  --omi-color-order-solid-text: #fff;
+
   --omi-color-market-up-soft: #fef2f2;
   --omi-color-market-up-border: #fecaca;
   --omi-color-market-up: #dc2626;
@@ -147,6 +155,11 @@
 
 :root[data-theme="dark"] {
   color-scheme: dark;
+
+  --omi-color-order-buy-accent: #e1818a;
+  --omi-color-order-buy-soft: #32232b;
+  --omi-color-order-sell-accent: #59b89a;
+  --omi-color-order-sell-soft: #1d3334;
 
   --omi-color-canvas: #080a0f;
   --omi-color-surface: #111720;

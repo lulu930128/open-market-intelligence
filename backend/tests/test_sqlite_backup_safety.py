@@ -128,6 +128,36 @@ def test_pin_refuses_non_wal_without_changing_source(source):
     assert not (source.parent / "backup.sqlite3.partial").exists()
 
 
+def test_stopped_owner_removes_only_its_failed_partial(source, monkeypatch):
+    def fail_hash(*args, **kwargs):
+        raise OSError("fixture I/O failure")
+    monkeypatch.setattr(backup, "_sha256", fail_hash)
+    with pytest.raises(OSError, match="fixture I/O failure"):
+        run(source, discard_failed_partial=True)
+    partial = source.parent / "backup.sqlite3.partial"
+    assert not partial.exists()
+    partial.write_bytes(b"another operation")
+    with pytest.raises(ValueError, match="already exists"):
+        run(source, discard_failed_partial=True)
+    assert partial.read_bytes() == b"another operation"
+
+
+def test_logical_page_capacity_includes_wal_growth(source, monkeypatch):
+    with sqlite3.connect(source) as db:
+        db.execute("pragma journal_mode=wal")
+        db.execute("pragma wal_autocheckpoint=0")
+        db.execute("create table large(value blob)")
+        db.execute("insert into large values(zeroblob(2000000))")
+        db.commit()
+        logical = db.execute("pragma page_count").fetchone()[0] * db.execute("pragma page_size").fetchone()[0]
+        assert logical > source.stat().st_size
+        usage = shutil.disk_usage(source.parent)
+        monkeypatch.setattr(backup.shutil, "disk_usage", lambda _: usage._replace(free=logical - 1 + 64 * 1024**2))
+        with pytest.raises(ValueError, match="logical backup"):
+            run(source)
+    assert not (source.parent / "backup.sqlite3.partial").exists()
+
+
 def test_operator_cancel_before_copy(source):
     marker = source.parent / "cancel"
     marker.write_text("stop", encoding="utf-8")

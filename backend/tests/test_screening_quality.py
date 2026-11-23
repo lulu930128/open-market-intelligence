@@ -6,10 +6,10 @@ import pytest
 from pydantic import ValidationError
 
 from app.research.multi_strategy import evaluate_screens
-from app.research.screening_contract import MultiStrategySettings, QUALITY_POLICY
+from app.research.screening_contract import MultiStrategySettings, QUALITY_POLICY, DIRECTION_POLICY
 
 
-PARAMETERS = SimpleNamespace(atr_period=14, ma_medium_key="ma20")
+PARAMETERS = SimpleNamespace(atr_period=14, ma_medium_key="ma20", ma_short_key="ma5")
 
 
 def point(i, **updates):
@@ -28,14 +28,6 @@ def family(result, name):
     return next(s for s in result[0] if s.family == name)
 
 
-def test_quality_opt_in_preserves_legacy_serialization_and_hash():
-    config = MultiStrategySettings()
-    assert "quality" not in config.model_dump(mode="json")
-    assert config.revision == "e3c952bfdea9cbfad390838527cbf83ea13cf06d7710a3cd0a5b8ce7cf87f32f"
-    assert MultiStrategySettings.model_validate_json(config.model_dump_json()) == config
-    assert MultiStrategySettings(quality={}).revision != config.revision
-
-
 @pytest.mark.parametrize("quality", [{"range_minimum_alternations": 20},
     {"time_exit_sessions": 40}, {"reversal_plan": {"minimum_stop_atr": 5, "maximum_stop_atr": 4}},
     {"trailing_atr": float("nan")}, {"volume_followup_sessions": 0}])
@@ -48,7 +40,7 @@ def test_invalid_quality_settings_rejected(quality):
 def test_volume_event_survives_normal_volume_breakout_and_retest(sign):
     rows = [point(i) for i in range(30)]
     rows[-1].update(close=102.5, high=103., low=99., volume=300.)
-    rows.extend([point(30, open=103., close=105., high=106., low=102.),
+    rows.extend([point(30, open=103., close=105., high=106., low=102., volume=200.),
                  point(31, open=104., close=104., high=105., low=102.8)])
     if sign == -1:
         rows = [{**p, "open": 200-p["open"], "close": 200-p["close"],
@@ -60,7 +52,7 @@ def test_volume_event_survives_normal_volume_breakout_and_retest(sign):
     assert breakout.event_id == event.event_id and breakout.anchor_start == event.anchor_start
     retest = family(screen(rows, previous_volume=breakout), "volume")
     assert retest.state == "retest_held" and retest.event_id == event.event_id
-    assert retest.policy == QUALITY_POLICY
+    assert retest.policy == DIRECTION_POLICY
     failed_row = point(32, open=102., close=102., high=102.5, low=101.) if sign == 1 else point(32, open=98., close=98., high=99., low=97.5)
     failed = family(screen([*rows, failed_row], previous_volume=retest), "volume")
     assert failed.state == "invalidated" and not failed.plan_ready
@@ -84,7 +76,6 @@ def test_range_requires_alternating_sides_not_monotonic_or_unordered_bars():
     for i in range(30):
         close = 97.5 + 5*i/29
         rising.append(point(i, open=close, close=close, high=close+1, low=close-1))
-    assert family(screen(rising, settings=MultiStrategySettings()), "range")
     assert not any(s.family == "range" for s in screen(rising)[0])
     assert not any(s.family == "range" for s in screen([point(i) for i in range(30)])[0])
 
@@ -97,30 +88,13 @@ def test_true_range_followup_and_missing_anchor_atr():
         rows[i].update(open=98., close=98., high=99., low=97.)
     event = family(screen(rows), "range")
     assert event.metrics["alternating_touches"] >= 3 and not event.plan_ready
-    rows.append(point(30, open=103., close=105., high=106., low=102.))
+    rows.append(point(30, open=103., close=105., high=106., low=102., volume=200.))
     breakout = family(screen(rows, previous_range=event), "range")
-    assert breakout.state == "confirmed" and not breakout.plan_ready
+    assert breakout.state == "confirmed" and breakout.plan_ready
     rows.append(point(31, open=104., close=104., high=105., low=102.8))
     assert family(screen(rows, previous_range=breakout), "range").plan_ready
     rows[28]["atr"] = {}
     assert screen(rows, previous_range=breakout)[1]["range"]["status"] == "data_blocked"
-
-
-def test_reversal_probe_reclaim_age_and_broken_structure():
-    rows = [point(i) for i in range(30)]
-    rows[-2].update(open=80., close=80., high=81., low=79.)
-    rows[-1].update(open=80., close=80., high=81., low=79.)
-    pivot = {"type": "low", "price": 79., "pivot_time": rows[-10]["time"], "confirmed_at": rows[-8]["time"]}
-    swings = {"pivots": [pivot]}
-    assert family(screen(rows, swings=swings), "reversal").plan_ready
-    reclaim = MultiStrategySettings(quality={"reversal_entry_mode": "reclaim"})
-    assert not family(screen(rows, swings=swings, settings=reclaim), "reversal").plan_ready
-    rows[-2].update(open=79.5, close=79.5, high=79.5, low=79.)
-    assert family(screen(rows, swings=swings, settings=reclaim), "reversal").plan_ready
-    rows[-3].update(open=78., close=78., high=79., low=77.)
-    assert not any(s.family == "reversal" for s in screen(rows, swings=swings)[0])
-    old = MultiStrategySettings(quality={"structure_maximum_age_sessions": 5})
-    assert not any(s.family == "reversal" for s in screen(rows, swings=swings, settings=old)[0])
 
 
 def setup_fixture(*, fib_only=False):
@@ -136,7 +110,7 @@ def setup_fixture(*, fib_only=False):
             "source_type": "fibonacci" if fib_only and name != "entry" else "support_resistance"})
     item = SimpleNamespace(stock_id="2330", price_map=SimpleNamespace(payload={"zones": zones, "levels": levels}),
         bars=SimpleNamespace(bars=[SimpleNamespace(close_price=100., turnover_value=100000000., turnover_currency="TWD") for _ in range(21)]))
-    signal = ScreeningSignal(policy=QUALITY_POLICY, family="reversal", settings_revision=config.revision,
+    signal = ScreeningSignal(policy=DIRECTION_POLICY, family="reversal", research_category="LEFT_LONG", settings_revision=config.revision,
         event_id="test", direction=1, state="triggered", label="test", basis_date=date(2026, 11, 13),
         anchor_start=date(2026, 11, 6), anchor_end=date(2026, 11, 10), rank_value=2,
         metrics={"atr": 2., "structure_price": 98.5, "entry_mode": "structure_probe"},
@@ -179,7 +153,7 @@ def managed_version(**management):
     import json
     from app.research.trade_proposal import PaperStrategy, PaperCosts
     _, signal, _, _ = setup_fixture()
-    strategy = PaperStrategy(version="tw.screening.reversal.v2", direction=1, mode="aggressive", entry_rule="next_open",
+    strategy = PaperStrategy(version="tw.screening.reversal.v3", direction=1, mode="aggressive", entry_rule="next_open",
         entry_price=100, stop_price=95, targets=({"price": 110, "fraction": .5}, {"price": 120, "fraction": .5}),
         shares=1000, thesis="fixture", paper_eligibility="eligible", qualification_refs=("fixture",),
         screening=signal, management={"entry_atr": 2, **management})

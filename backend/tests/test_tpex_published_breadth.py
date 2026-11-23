@@ -16,7 +16,7 @@ from app.market.daily_ohlcv_platform import refresh_taiwan_official_daily_venue
 from app.market.daily_price_transaction import TaiwanOfficialDailyTransaction
 from app.market.official_breadth_platform import read_taiwan_official_breadth, project_taiwan_official_breadth
 from app.market.providers import tpex, twse
-from app.market.providers.tw_official_daily import TPEX_DAILY_RESOURCE_ID, TPEX_HIGHLIGHT_RESOURCE_ID
+from app.market.providers.tw_official_daily import TPEX_DAILY_CLOSE_RESOURCE_ID, TPEX_DAILY_RESOURCE_ID, TPEX_HIGHLIGHT_RESOURCE_ID
 from app.parsers.twse_published_breadth import parse_tpex_published_breadth, TPEX_AGGREGATE_SCOPE
 from app.sources.defaults import TPEX_MARKET_HIGHLIGHT_SOURCE_NAME
 from test_tw_official_daily_platform import db, FakeResponse, _fixture
@@ -62,19 +62,24 @@ def test_unverified_date_fields_scope_or_partition_rejected(mutation):
         parse_tpex_published_breadth(json.dumps(payload), trade_date=DAY)
 
 
+def full_daily_fixture():
+    daily = copy.deepcopy(_fixture("tpex_daily_close_excerpt_20261102.json")["payload"])
+    for row in daily:
+        row["Date"] = DAY.strftime("%Y%m%d")
+    return FakeResponse(text=json.dumps(daily))
+
+
 def acquire(db, *, highlight=None, clock=NOW, requested_at=NOW):
-    # Synthetic dated bar input for transaction composition; only RAW is the
-    # exact 10/22 public payload. We do not claim these are 10/22 stock prices.
-    daily = copy.deepcopy(_fixture("tpex_mainboard_quotes_excerpt_20260825.json")["payload"])
-    daily["date"] = DAY.strftime("%Y%m%d")
-    daily_fetch = Mock(return_value=FakeResponse(text=json.dumps(daily)))
+    # Synthetic exact-share bars; RAW is the original dated breadth report.
+    daily_fetch = Mock(return_value=full_daily_fixture())
     highlight_fetch = Mock(return_value=highlight or FakeResponse(text=RAW.decode("utf-8"), url=tpex.MARKET_HIGHLIGHT_URL))
     executor = TaiwanOfficialDailyAcquisitionExecutor(
-        fetchers={TPEX_DAILY_RESOURCE_ID: daily_fetch, TPEX_HIGHLIGHT_RESOURCE_ID: highlight_fetch},
+        fetchers={TPEX_DAILY_CLOSE_RESOURCE_ID: daily_fetch, TPEX_HIGHLIGHT_RESOURCE_ID: highlight_fetch},
         clock=lambda: clock, monotonic=lambda: 10.0,
     )
     result = refresh_taiwan_official_daily_venue(db, venue="TPEX", trade_date=DAY,
-        requested_at=requested_at, acquisition=executor)
+        requested_at=requested_at, acquisition=executor, route_state={"version": 1, "venue": "TPEX",
+            "trade_date": str(DAY), "attempted_resources": [TPEX_DAILY_RESOURCE_ID]})
     return result, daily_fetch, highlight_fetch
 
 
@@ -91,7 +96,7 @@ def test_eod_producer_receipt_transaction_gateway_projection(seeded, monkeypatch
     result, daily_fetch, highlight_fetch = acquire(seeded)
     assert daily_fetch.call_count == highlight_fetch.call_count == 1
     assert len(commits) == 1
-    assert [a["resource_id"] for a in result["resource_attempts"]] == [TPEX_DAILY_RESOURCE_ID, TPEX_HIGHLIGHT_RESOURCE_ID]
+    assert [a["resource_id"] for a in result["resource_attempts"]] == [TPEX_DAILY_CLOSE_RESOURCE_ID, TPEX_HIGHLIGHT_RESOURCE_ID]
     snapshot = seeded.query(TaiwanPublishedBreadthSnapshot).one()
     receipt = seeded.get(RawFetchResult, snapshot.raw_result_id)
     assert snapshot.venue == "TPEX" and snapshot.trade_date == DAY and snapshot.error_code is None
@@ -246,18 +251,17 @@ def test_published_reader_release_venue_and_date_gates(seeded):
 def test_daily_and_companion_share_soft_deadline(seeded, monkeypatch, daily_seconds, expected_calls, remaining):
     monkeypatch.setattr("app.market.daily_ohlcv_platform.monotonic", lambda: 0.0)
     tick = [0.0]
-    daily_payload = copy.deepcopy(_fixture("tpex_mainboard_quotes_excerpt_20260825.json")["payload"])
-    daily_payload["date"] = DAY.strftime("%Y%m%d")
     def daily(route):
         assert route.timeout_seconds == 30
         tick[0] += daily_seconds
-        return FakeResponse(text=json.dumps(daily_payload))
+        return full_daily_fixture()
     highlight = Mock(return_value=FakeResponse(text=RAW.decode("utf-8")))
     executor = TaiwanOfficialDailyAcquisitionExecutor(fetchers={
-        TPEX_DAILY_RESOURCE_ID: daily, TPEX_HIGHLIGHT_RESOURCE_ID: highlight},
+        TPEX_DAILY_CLOSE_RESOURCE_ID: daily, TPEX_HIGHLIGHT_RESOURCE_ID: highlight},
         clock=lambda: NOW, monotonic=lambda: tick[0])
     result = refresh_taiwan_official_daily_venue(seeded, venue="TPEX", trade_date=DAY,
-        requested_at=NOW, acquisition=executor)
+        requested_at=NOW, acquisition=executor, route_state={"version": 1, "venue": "TPEX",
+            "trade_date": str(DAY), "attempted_resources": [TPEX_DAILY_RESOURCE_ID]})
     assert result["parse_status"] == "success"
     assert seeded.query(MarketDailyPrice).count() == 1
     assert highlight.call_count == expected_calls
@@ -311,6 +315,7 @@ def test_valid_published_is_not_refetched_for_partial_daily(seeded, monkeypatch)
     highlight = Mock(side_effect=AssertionError("published is already qualified"))
     executor = TaiwanOfficialDailyAcquisitionExecutor(fetchers={
         TPEX_DAILY_RESOURCE_ID: lambda _: FakeResponse(text=json.dumps(daily_payload)),
+        TPEX_DAILY_CLOSE_RESOURCE_ID: lambda _: full_daily_fixture(),
         TPEX_HIGHLIGHT_RESOURCE_ID: highlight}, clock=lambda: NOW, monotonic=lambda: 0.0)
     from app.market.daily_ohlcv_platform import qualify_taiwan_eod_universe
     from app.market_data.eod_coverage import reconcile_eod_coverage
@@ -320,7 +325,7 @@ def test_valid_published_is_not_refetched_for_partial_daily(seeded, monkeypatch)
     monkeypatch.setattr("app.market_data.eod_coverage.taiwan_bulk_eod_refresh_window", lambda **_: (True, None, "test"))
     result = reconcile_eod_coverage(seeded, market="TW", expected_trade_date=DAY,
         taiwan_daily_qualifier=qualify_taiwan_eod_universe, taiwan_venue_refresher=refresh)
-    assert result["postcondition_met"] and result["external_call_budget_used"] == 1
+    assert result["postcondition_met"] and result["external_call_budget_used"] == 2
     assert seeded.query(TaiwanPublishedBreadthSnapshot).one().raw_result_id == published_receipt
     highlight.assert_not_called()
 

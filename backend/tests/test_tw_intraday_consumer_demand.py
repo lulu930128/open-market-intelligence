@@ -23,7 +23,9 @@ NOW = datetime(2026, 9, 16, 10, 0, tzinfo=TAIWAN_TZ)
 @pytest.fixture
 def env(tmp_path, monkeypatch):
     engine = create_engine(f"sqlite:///{tmp_path / 'demand.db'}", connect_args={"timeout": 20})
-    Base.metadata.create_all(engine)
+    with engine.begin() as connection:
+        connection.exec_driver_sql("BEGIN")
+        Base.metadata.create_all(connection)
     factory = sessionmaker(engine)
     with factory() as db:
         db.add_all([StockMaster(stock_id=code, stock_name=code, market="TWSE", instrument_type="stock", is_active=True)
@@ -112,13 +114,14 @@ def test_completed_date_uses_dated_owner_and_keeps_sparse_unknown_minutes(env, m
     target = NOW.date()
     after_close = NOW.replace(hour=16)
     calls = []
+    from app.market.tw_bar_contracts import BarBucketCoverageStatus
     def dated(**kwargs):
         calls.append(kwargs)
         assert kwargs["from_time"].date() == kwargs["to_time"].date() == target
         assert kwargs["requested_at"] == after_close and kwargs["interval"] == "1m"
         return SimpleNamespace(bars=tuple(SimpleNamespace(start_at=NOW) for _ in range(214)),
             bucket_coverage=tuple(SimpleNamespace(expected_by_trading_policy=True,
-                bucket_start=NOW, bucket_end=NOW + timedelta(minutes=1), status=SimpleNamespace(value=
+                bucket_start=NOW + timedelta(minutes=i), bucket_end=NOW + timedelta(minutes=i + 1), status=BarBucketCoverageStatus(
                     "observed_trade" if i < 214 else "verified_no_trade" if qualified else "missing_evidence")) for i in range(265)),
             session_resolution=(SimpleNamespace(trade_date=target, market_semantics_usable=True,
                 coverage_status=SimpleNamespace(value="ready" if qualified else "partial")),),
@@ -133,10 +136,11 @@ def test_completed_date_uses_dated_owner_and_keeps_sparse_unknown_minutes(env, m
     assert result["current_session_bar_count"] == 214  # No synthetic 51 bars.
     assert result["target_expected_bucket_count"] == 265
     assert result["target_covered_bucket_count"] == (265 if qualified else 214)
+    assert sum(item["bucket_count"] for item in result["missing_ranges"]) == (0 if qualified else 51)
     assert len(calls) == 1
 
 
-@pytest.mark.parametrize("outcome", ["stable", "progress", "provider_failure", "backoff"])
+@pytest.mark.parametrize("outcome", ["partial_replay", "stable", "progress", "provider_failure", "backoff"])
 def test_completed_successful_acquisition_without_progress_waits_for_original_repair(env, monkeypatch, outcome):
     now = NOW.replace(hour=16)
     env.clock[0] = now
@@ -147,14 +151,17 @@ def test_completed_successful_acquisition_without_progress_waits_for_original_re
         return dict(reread_ready=False, reread_trade_date=str(now.date()),
             current_session_bar_count=215 if changed else 214,
             target_covered_bucket_count=215 if changed else 214, target_expected_bucket_count=265,
-            snapshot_revision="changed-canonical" if changed else "unchanged-canonical")
+            missing_ranges=[{"start_at": "09:16", "end_at": "09:17"}],
+            snapshot_revision="changed-canonical" if changed or (
+                outcome == "partial_replay" and len(reads) >= 3) else "unchanged-canonical")
     monkeypatch.setattr(subject, "_reread", reread)
     calls = []
     def acquire(*args, **kwargs):
         calls.append(kwargs)
-        return SimpleNamespace(acquisition=SimpleNamespace(status="failed" if outcome == "provider_failure" else "completed",
-            external_calls=2, limitations=("PROVIDER_RETRY_AFTER_SECONDS:600",) if outcome == "backoff" else ()),
-            persistence=SimpleNamespace(attempted=True, committed=True, observations_written=0))
+        return SimpleNamespace(acquisition=SimpleNamespace(status="failed" if outcome == "provider_failure" else "partial" if outcome == "partial_replay" else "completed",
+            external_calls=2, limitations=("PROVIDER_RETRY_AFTER_SECONDS:600",) if outcome == "backoff" else (
+                ("ROUTE_REQUIREMENT_UNSATISFIED:yahoo_finance_chart:tw.yahoo.chart.intraday",) if outcome == "partial_replay" else ())),
+            persistence=SimpleNamespace(attempted=True, committed=True, observations_written=0, observations_unchanged=214))
     monkeypatch.setattr(subject, "refresh_taiwan_intraday_bars", acquire)
     with env.factory() as db:
         job, _ = subject.enqueue_intraday_materialization_demand(db, stock_id="2330", requested_at=now,
@@ -163,9 +170,9 @@ def test_completed_successful_acquisition_without_progress_waits_for_original_re
     subject.run_consumer_demand(job_id)
     with env.factory() as db:
         job = db.get(JobRun, job_id)
-        assert job.status == ("error" if outcome in {"stable", "backoff"} else "queued")
+        assert job.status == ("error" if outcome in {"stable", "partial_replay", "backoff"} else "queued")
         result = json.loads(job.result_json)
-        if outcome == "stable":
+        if outcome in {"stable", "partial_replay"}:
             assert result["reason_code"] == "COMPLETED_SESSION_COVERAGE_INCOMPLETE"
             assert result["completed_no_progress"]
         else:

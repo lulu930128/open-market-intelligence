@@ -12,12 +12,12 @@ from threading import Lock
 from time import monotonic
 
 from sqlalchemy import case, func, or_, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 
 from app.config import settings
 from app.db.models import JobRun, StockMaster, TaiwanIntradayRepairItem, TaiwanIntradaySchedulerState
 from app.jobs.taiwan_intraday_demand import JOB_TYPE, PREFIX, materialization_request, completed_lane_backoff
-from app.market.trading_calendar import TAIWAN_TZ, latest_completed_taiwan_session_date, previous_taiwan_trading_day, taiwan_market_session_phase
+from app.market.trading_calendar import TAIWAN_TZ, latest_completed_taiwan_session_date, previous_taiwan_trading_day
 from app.market.tw_instrument import resolve_taiwan_instrument
 from app.market.tw_intraday_platform import completed_taiwan_intraday_repair_eligibility
 from app.market_data.contracts import InstrumentType
@@ -25,6 +25,7 @@ from app.market_data.contracts import InstrumentType
 logger = logging.getLogger(__name__)
 AUDIT_PREFIX = "tw-coverage-audit:"
 SLICE_SIZE = 32
+AUDIT_HISTORY_PAGE = 16
 FREEZE_SLICE_SIZE = 128
 FREEZE_COMMIT_SIZE = 16
 AUDIT_SLICE_SECONDS = 5.0
@@ -265,11 +266,7 @@ def _normal_slots(db):
     return max(0, settings.taiwan_completed_materialization_concurrency - used)
 
 
-def _normal_materialization(db, target, now, reread, enqueuer, frozen, budget):
-    budget.check()
-    batch = settings.scheduler_taiwan_completed_materialization_batch_size
-    query = db.query(TaiwanIntradayRepairItem).filter(TaiwanIntradayRepairItem.trade_date == target,
-        TaiwanIntradayRepairItem.stock_id.in_(list(frozen)))
+def _scan_normal_members(db, query, now, reread, frozen, budget, batch):
     # Scan every frozen member, including legacy recovery rows, in bounded pages.
     for item in query.filter(TaiwanIntradayRepairItem.scanned_at.is_(None)).order_by(
             TaiwanIntradayRepairItem.stock_id).limit(batch).all():
@@ -287,6 +284,35 @@ def _normal_materialization(db, target, now, reread, enqueuer, frozen, budget):
                 item.next_check_at = max(_aware(previous_due), _aware(item.next_check_at))
         item.scanned_at = now
         db.commit()
+
+
+def _normal_materialization(db, target, now, reread, enqueuer, frozen, budget):
+    budget.check()
+    batch = settings.scheduler_taiwan_completed_materialization_batch_size
+    query = db.query(TaiwanIntradayRepairItem).filter(TaiwanIntradayRepairItem.trade_date == target,
+        TaiwanIntradayRepairItem.stock_id.in_(list(frozen)))
+    # Resume already-scanned admissions before spending the shared slice on
+    # another metadata page. Otherwise slow canonical reads can consume every
+    # slice until the entire market has been scanned, starving current-day IO.
+    awaiting_admission = query.filter(
+        TaiwanIntradayRepairItem.acquisition_lane == "normal",
+        TaiwanIntradayRepairItem.status == "pending",
+        TaiwanIntradayRepairItem.scanned_at.is_not(None),
+        TaiwanIntradayRepairItem.normal_attempted_at.is_(None),
+    ).first() is not None and _normal_slots(db) > 0
+    if awaiting_admission:
+        # Both sides may consume a whole slice. Use the durable progress of
+        # unattempted members to alternate after an admission, so prioritizing
+        # acquisition cannot indefinitely starve the remaining market scan.
+        last_scan, last_admission = query.with_entities(
+            func.max(case((TaiwanIntradayRepairItem.normal_attempted_at.is_(None),
+                           TaiwanIntradayRepairItem.scanned_at))),
+            func.max(TaiwanIntradayRepairItem.normal_attempted_at),
+        ).one()
+        if last_admission is not None and (last_scan is None or last_admission >= last_scan):
+            awaiting_admission = False
+    if not awaiting_admission:
+        _scan_normal_members(db, query, now, reread, frozen, budget, batch)
     budget.check()
     # Reconcile before admitting more; never infer coverage from Job success.
     for item in query.filter(TaiwanIntradayRepairItem.acquisition_lane == "normal",
@@ -306,7 +332,9 @@ def _normal_materialization(db, target, now, reread, enqueuer, frozen, budget):
     budget.check()
     slots = _normal_slots(db)
     backoff = completed_lane_backoff(db)
-    if slots <= 0 or (backoff and now < backoff) or taiwan_market_session_phase(now) in {"regular", "closing_auction"}:
+    if slots <= 0 or (backoff and now < backoff):
+        if awaiting_admission:
+            _scan_normal_members(db, query, now, reread, frozen, budget, batch)
         return
     items = query.filter(TaiwanIntradayRepairItem.acquisition_lane == "normal",
         TaiwanIntradayRepairItem.status == "pending", TaiwanIntradayRepairItem.scanned_at.is_not(None),
@@ -326,7 +354,10 @@ def _normal_materialization(db, target, now, reread, enqueuer, frozen, budget):
                 _handoff(item, now, "EXISTING_PROVIDER_BACKOFF", job)
                 db.commit()
                 continue
-        budget.check()
+        # This member already consumed its canonical reread. Finishing its
+        # admission is one bounded unit, even if that read exceeded the slice.
+        if budget.should_pause():
+            raise _AuditYield("scheduler_pause")
         item.normal_attempted_at = now
         item.status = "active"
         db.commit()  # Crash uncertainty hands off; normal never retries blindly.
@@ -346,13 +377,22 @@ def _normal_materialization(db, target, now, reread, enqueuer, frozen, budget):
             logger.warning("TW normal admission failed %s %s: %s", item.stock_id, target, type(exc).__name__)
         db.commit()
 
+    if awaiting_admission:
+        _scan_normal_members(db, query, now, reread, frozen, budget, batch)
+
 
 def _latest_job(db, item):
     # Recover admission that committed before the backlog could store its id.
-    candidates = db.query(JobRun).filter(JobRun.job_type == JOB_TYPE,
-        JobRun.target.like(f"{PREFIX}TW:%:{item.stock_id}:{item.trade_date}:tw.intraday.1m:1m")
-    ).order_by(JobRun.id.desc()).limit(1).all()
-    return next((job for job in candidates if materialization_request(job)), None)
+    targets = [f"{PREFIX}TW:{venue}:{item.stock_id}:{item.trade_date}:tw.intraday.1m:1m"
+               for venue in ("TWSE", "TPEX")]
+    with db.no_autoflush:
+        # IN (..., ...) ORDER BY id can make SQLite walk the entire type index
+        # backwards. Each venue has an independently ordered exact-key range.
+        ids = [db.query(func.max(JobRun.id)).filter_by(job_type=JOB_TYPE, target=target).scalar()
+               for target in targets]
+        newest = max((value for value in ids if value is not None), default=None)
+        job = db.get(JobRun, newest) if newest is not None else None
+    return job if job is not None and materialization_request(job) else None
 
 
 def _process_backlog(db, target, now, reread, enqueuer, background_slots, frozen, budget):
@@ -391,9 +431,11 @@ def _process_backlog(db, target, now, reread, enqueuer, background_slots, frozen
         # fairness order. Never renew it from the active-priority slice.
         if was_active:
             continue
-        budget.check()
+        if budget.should_pause():
+            raise _AuditYield("scheduler_pause")
         backoff = completed_lane_backoff(db)
-        if not repairable or slots <= 0 or (backoff and now < backoff) or not _reserve(db, now):
+        if (not repairable or slots <= 0 or (backoff and now < backoff)
+                or not _reserve(db, now)):
             continue
         # Save attempted admission before invoking the independently committing
         # Job owner. A crash never loses the coverage obligation or its budget.
@@ -502,6 +544,43 @@ def _summary(db, row, state, target, now):
     return state
 
 
+def _audit_session_turn(db, newest, now):
+    # Evaluate completion only on a primary-key page. Sparse older obligations
+    # must advance even if the first expensive day consumes the entire slice.
+    model = TaiwanIntradaySchedulerState
+    turn = db.get(model, "tw-coverage-turn")
+    cursor = json.loads(turn.state_json) if turn is not None else {}
+    after = cursor.get("after_key", AUDIT_PREFIX)
+    query = db.query(model.key, func.json_extract(model.state_json, "$.lifecycle_complete"),
+                     func.json_type(model.state_json, "$.universe_revision")).filter(
+        model.key < newest.key,
+    ).order_by(model.key)
+    page = query.filter(model.key > after).limit(AUDIT_HISTORY_PAGE).all()
+    if not page and after != AUDIT_PREFIX:
+        # The empty probe examined no JSON. Wrap so small backlogs retain cadence.
+        page = query.filter(model.key > AUDIT_PREFIX).limit(AUDIT_HISTORY_PAGE).all()
+    selected = [newest]
+    if not page and not cursor:
+        return selected
+    older_key = next((key for key, closed, revision in page if closed != 1 or revision is None), None)
+    next_cursor = dict(cursor)
+    if older_key is None:
+        next_cursor["after_key"] = page[-1].key if len(page) == AUDIT_HISTORY_PAGE else AUDIT_PREFIX
+    else:
+        older = db.get(model, older_key)
+        if cursor.get("older_first"):
+            selected = [older, newest]
+            next_cursor["after_key"] = older_key
+        else:
+            selected.append(older)
+        next_cursor["older_first"] = selected[0] is newest
+    if next_cursor != cursor:
+        if turn is None:
+            turn, _ = checkpoint(db, "tw-coverage-turn")
+        save_checkpoint(db, turn, next_cursor, now)
+    return selected
+
+
 def audit_completed_sessions(db, *, now, reread, enqueuer, background_slots, budget=None):
     if not _pass_lock.acquire(blocking=False):
         return {"status": "skipped", "reason": "coverage_audit_in_flight"}
@@ -512,15 +591,7 @@ def audit_completed_sessions(db, *, now, reread, enqueuer, background_slots, bud
         if latest == now.date() and now.time().replace(tzinfo=None) < time(13, 35):
             latest = previous_taiwan_trading_day(latest, include_value=False)
         newest, _ = checkpoint(db, f"{AUDIT_PREFIX}{latest}", initial={"trade_date": latest.isoformat()})
-        state_model = TaiwanIntradaySchedulerState
-        unresolved = db.query(state_model).filter(
-            state_model.key.like(AUDIT_PREFIX + "%"), state_model.key < newest.key,
-            or_(func.coalesce(func.json_extract(state_model.state_json, "$.lifecycle_complete"), 0) != 1,
-                func.json_type(state_model.state_json, "$.universe_revision").is_(None)),
-        ).order_by(state_model.key).limit(1).all()
-        # Latest normal ingestion takes the current-date provider opportunity;
-        # the oldest unresolved session still advances toward terminalization.
-        selected = [newest] + unresolved
+        selected = _audit_session_turn(db, newest, now)
         summaries = []
         for row in selected:
             budget.check()
@@ -537,7 +608,8 @@ def audit_completed_sessions(db, *, now, reread, enqueuer, background_slots, bud
                     seconds=settings.scheduler_taiwan_intraday_repair_interval_seconds)).isoformat()
             budget.check()
             summaries.append(_summary(db, row, state, target, now))
-        return {**summaries[0], "sessions": summaries}
+        latest_summary = next(item for item in summaries if item["trade_date"] == latest.isoformat())
+        return {**latest_summary, "sessions": summaries}
     except _AuditYield as exc:
         # Previous per-item commits remain durable. Do not run an expensive
         # summary or advance the repair-cycle deadline on an unfinished slice.
@@ -545,5 +617,10 @@ def audit_completed_sessions(db, *, now, reread, enqueuer, background_slots, bud
         return {"status": "partial", "reason": str(exc),
                 "coverage_scan_complete": False, "lifecycle_complete": False,
                 "data_complete": False, "repair_complete": False}
+    except OperationalError:
+        # The caller may reuse its Session. Only the current unit rolls back;
+        # prior committed obligations, admissions and the cycle cursor survive.
+        db.rollback()
+        raise
     finally:
         _pass_lock.release()

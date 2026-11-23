@@ -178,6 +178,10 @@ Completed-session 正常 ingestion 與 residual recovery 由 `jobs/taiwan_intrad
 
 正常 lane 設定由 `taiwan_completed_materialization_concurrency`、`scheduler_taiwan_completed_materialization_batch_size` 與 `scheduler_taiwan_completed_materialization_interval_seconds` 擁有。Repair 仍使用 `scheduler_taiwan_intraday_repair_max_symbols_per_window`、`scheduler_taiwan_intraday_repair_window_seconds` 與 `scheduler_taiwan_intraday_repair_interval_seconds`；durable CAS reservation 包含 crash 不確定消耗，不因 Job 終止釋放。兩者 quota、cadence、counts 分離。
 
+同一 5 秒 cooperative slice 內，已掃描且待入列的 normal obligation 先取得 admission 機會；以既有 `scanned_at`／`normal_attempted_at` 的 durable 進度輪替下一次 scan，避免慢 scan 或慢 admission 任一方永久餓死另一方。容量已滿、provider backoff、regular／closing-auction 暫停 admission 時仍推進 bounded scan；不新增 quota、任務或另一套 checkpoint owner。
+
+Latest 與 oldest unresolved session 共用 5 秒 slice，但輪替誰先執行。下一輪的 session key 在開始工作前存入 latest 的既有 audit checkpoint，避免第一個 session 提早 yield 時永遠阻塞舊日期；重啟後延續同一游標，不延長 slice，也不新增 scheduler owner。
+
 Checkpoint 保留 frozen universe、eligible／scanned／complete／pending／queued／active／failed-retryable／terminal／remaining counts、normal submitted／succeeded／failed、repair retries 與 duration／throughput。`lifecycle_complete` 需要所有 frozen members 已 audit 且無 pending／queued／active；terminal unfillable 不視為 data complete。Job success 與 scan complete 均不等於 canonical coverage complete；read path 不更新 checkpoint、不 enqueue、不 acquisition。Quota 不代表外部 calls，normal failure 也不等同 provider outage。
 
 Active obligation 的 acquisition episode 結束後，先 canonical reread 並交回 pending；不得在 active 優先 reconciliation 的同一輪直接重送。後續 admission 按 pending attempt count、updated time 與 stock id 排序，保留 next-check／provider backoff，避免持續 partial 的少數標的壟斷名額、阻塞尚未嘗試的 universe。
@@ -190,7 +194,13 @@ Migration 將舊 audit 日期轉入新 state 並從頭唯讀重掃，修復舊 c
 
 POST history refresh 保留 chart response、interval 與 range，最多處理 bounded reachable sessions，短暫等待後 canonical reread；未完成回 pending／partial、repair scope 與 Job 參照。GET 不提交 demand。Projection cache 綁定 storage revision；session rollover 不刪除已持久化 Base-1m，任何 retention／prune 必須另有明示 owner、policy 與 migration。
 
-Materialization dispatch 由既有 jobs service 管理有界 execution lanes：interactive 與 background 各一個 worker，分別最多 8／2 個 callback；completed lane 預設 3、上限 4 個 workers 且 callback 數不超過 workers，均納入既有 shutdown lifecycle。Global job worker concurrency 不變。Completed／repair 的 Retry-After 以既有 scheduler state 原子保存最大 UTC deadline，coordinator 與 worker 在 IO 前檢查，重啟不清空；這是保守的 lane throttle，provider selection／health 仍由既有 Gateway 與 adapter 擁有。同一股票需求仍共用原 JobRun，排隊耗時不重設 deadline。Quote-only primary reader 保持唯讀，但明示 refresh 的 intraday command 可進入同一 owner，且不擴張至其他 refresh domain；MCP continuation 綁定目標日期與 interval。
+Materialization dispatch 由既有 jobs service 管理有界 execution lanes：interactive 一個 worker、最多 8 個 callback；background 兩個 workers、最多 2 個 callback，避免一個慢工作阻塞另一個已取得容量的當日標的；completed lane 預設 3、上限 4 個 workers 且 callback 數不超過 workers，均納入既有 shutdown lifecycle。Global job worker concurrency 不變。Completed／repair 的 Retry-After 以既有 scheduler state 原子保存最大 UTC deadline，coordinator 與 worker 在 IO 前檢查，重啟不清空；這是保守的 lane throttle，provider selection／health 仍由既有 Gateway 與 adapter 擁有。同一股票需求仍共用原 JobRun，排隊耗時不重設 deadline。Quote-only primary reader 保持唯讀，但明示 refresh 的 intraday command 可進入同一 owner，且不擴張至其他 refresh domain；MCP continuation 綁定目標日期與 interval。
+
+盤中與收盤集合競價期間，歷史 repair 保留 obligation 與原 JobRun，但暫停 admission／dispatch。暫停的 queued repair 不計入當日邏輯容量，running repair 仍計入；實際 semaphore 上限不變。原 dispatcher 保留到期終態及收盤後同一未到期工作的恢復，不延長 deadline／重置 quota。未啟動工作的 capacity handoff 先結束 read snapshot，再於原 Session 取得 SQLite writer transaction，避免 read-to-write 升級失敗留下沒有執行中的 running claim。
+
+完成交易日 audit 優先接續已掃描待取得的標的；slot／backoff／盤中 gate 禁止 admission 時仍掃描下一頁，保持同一 cooperative slice、freeze membership 與 checkpoint。到期排序與輪詢週期不構成逐股 freshness SLA；吞吐仍受 provider／DB／既有容量限制。
+
+今日走勢由原 BarService presentation-event owner 加入已驗證 session／official close，事件明示 price_semantics、source 及 indicator_eligible=false；不寫入 continuous 1m，不補造 13:25–13:29 K，不改 canonical coverage 或 cache_latest_time 的分鐘資料語意。
 
 `bootstrap_taiwan_intraday_bars` 是不提供預設 acquisition 的 private fixture／migration seam；production operator 透過 JobRun child fan-out，parent 不宣稱 child coverage 完成。移除此 seam 的 gate 是遷移其唯一 fixture caller；architecture guard 禁止 outward／scheduler 重新使用它。
 

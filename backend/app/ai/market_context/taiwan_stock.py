@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any, Callable
 
@@ -279,6 +279,7 @@ def _apply_taiwan_official_daily_release_truth(
     calendar_status: dict[str, Any],
     missing: list[str],
     warnings: list[str],
+    requested_trade_date: date | None = None,
 ) -> dict[str, Any]:
     """Project release-window truth without treating D-1 as today's official EOD."""
 
@@ -298,6 +299,12 @@ def _apply_taiwan_official_daily_release_truth(
     is_released = bool(
         daily_window.get("is_released") is True or release_status == "released"
     )
+    if requested_trade_date is not None and expected_trade_date and requested_trade_date.isoformat() < str(expected_trade_date):
+        from app.market.trading_calendar import has_taiwan_calendar_year, is_taiwan_trading_day
+
+        expected_trade_date = requested_trade_date.isoformat()
+        is_released = has_taiwan_calendar_year(requested_trade_date.year) and is_taiwan_trading_day(requested_trade_date)
+        release_status = "released" if is_released else "not_applicable"
     latest_is_older = bool(
         latest_trade_date
         and expected_trade_date
@@ -2385,7 +2392,7 @@ def read_stock_context(
             _append_source_ref_once(source_refs, {"type": "table", "name": resource})
     official_daily_release = _apply_taiwan_official_daily_release_truth(
         latest_daily=latest_daily, calendar_status=market_calendar_status,
-        missing=missing, warnings=warnings,
+        missing=missing, warnings=warnings, requested_trade_date=requested_trade_date,
     ) if "latest_daily" in plan else {}
     source_health = read("source_health", lambda read_db: dependencies.build_taiwan_source_health(
         db=read_db, stock_id=normalized_stock_id, sync_snapshots=False,
@@ -2412,8 +2419,13 @@ def read_stock_context(
     quote_depth: dict[str, Any] | None = None
     quote_error: str | None = None
     quote_requested = "quote" in plan
+    quote_time = {}
+    if requested_trade_date and {cap for cap in requested_capabilities if cap.startswith("quote.")} == {"quote.session_close"}:
+        from app.market.trading_calendar import TAIWAN_TZ
+        if requested_trade_date < dependencies.now().astimezone(TAIWAN_TZ).date():
+            quote_time["requested_at"] = datetime.combine(requested_trade_date, time.max, tzinfo=TAIWAN_TZ)
     quote_depth = read("quote", lambda read_db: dependencies.read_taiwan_quote_evidence(
-        db=read_db, stock_id=normalized_stock_id,
+        db=read_db, stock_id=normalized_stock_id, **quote_time,
     ))
     if quote_requested and quote_depth is None:
         quote_error = "Selected quote read unavailable"
@@ -2816,6 +2828,12 @@ def read_stock_context(
     compact_payload["chart"] = envelope["data"]["chart"]
     if "daily" in plan:
         status = str(chart.get("freshness_status") or "missing")
+        # The narrow daily graph has no latest_daily node. Expose the chart
+        # owner's dated gap to the existing selected-dataset command planner.
+        if ("daily.ohlcv" in requested_capabilities and status in {"missing", "stale"}
+                and any(run["node"] == "daily" and run["status"] == "completed" for run in execution.runs)
+                and "market_daily_price" not in missing):
+            missing.append("market_daily_price")
         compact_payload["freshness_by_capability"]["daily.ohlcv"] = {
             "status": status, "is_current": status == "current", "release_status": chart.get("release_status") or "released",
             "official_final": chart.get("official_final"), "research_usable": chart.get("research_usable"),

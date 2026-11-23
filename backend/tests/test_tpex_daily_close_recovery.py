@@ -86,14 +86,16 @@ def test_primary_failure_selects_recorded_batch_and_retains_both_receipts(db, fa
     assert not evidence.limitations or "EXPECTED_TRADE_DATE_NOT_OBSERVED" not in evidence.limitations
 
 
-def test_primary_current_never_fetches_fallback_or_overwrites_its_qualified_row(db):
+def test_narrow_primary_requires_complete_report(db):
     seed(db)
-    result, calls = acquire(db, FakeResponse(text=raw_payload()), FakeResponse(text="must not fetch"))
-    assert calls == [TPEX_DAILY_RESOURCE_ID]
-    assert result["external_call_count"] == 1
-    assert db.query(SourceRegistry).filter_by(source_name=TPEX_DAILY_CLOSE_QUOTES_SOURCE_NAME).count() == 0
-    row = db.query(MarketDailyPrice).filter_by(stock_id="6488").one()
-    assert db.get(SourceRegistry, row.source_id).source_name == TPEX_DAILY_QUOTES_SOURCE_NAME
+    result, calls = acquire(db, FakeResponse(text=raw_payload()), FakeResponse(text=raw_payload()))
+    assert calls == [TPEX_DAILY_RESOURCE_ID, TPEX_DAILY_CLOSE_RESOURCE_ID]
+    assert result["external_call_count"] == 2
+    rows = db.query(MarketDailyPrice).filter_by(stock_id="6488").all()
+    assert {db.get(SourceRegistry, row.source_id).source_name for row in rows} == {
+        TPEX_DAILY_QUOTES_SOURCE_NAME, TPEX_DAILY_CLOSE_QUOTES_SOURCE_NAME}
+    selected = read_taiwan_latest_daily_evidence(db, stock_id="6488", to_date=DAY, requested_at=NOW)
+    assert selected.daily.source == TPEX_DAILY_CLOSE_QUOTES_SOURCE_NAME
 
 
 @pytest.mark.parametrize("payload", ["[]", "{}", "not json", raw_payload().replace("1151102", "1151030"),
@@ -216,7 +218,7 @@ def test_recorded_primary_partial_still_attempts_secondary_without_inventing_mis
     db.commit()
     result, calls = acquire(db, FakeResponse(text=json.dumps(primary_payload())), FakeResponse(text=raw_payload()))
     assert calls == [TPEX_DAILY_RESOURCE_ID, TPEX_DAILY_CLOSE_RESOURCE_ID]
-    assert result["parsed_count"] == 2
+    assert result["parsed_count"] == 4
     assert {row.stock_id for row in db.query(MarketDailyPrice)} == {"6488", "3105"}
     assert db.query(RawFetchResult).count() == 2
     assert "ELIGIBLE_DAILY_TARGETS_MISSING" in result["limitations"]
@@ -230,12 +232,12 @@ def test_partial_primary_secondary_only_fills_missing_union_with_separate_lineag
     primary = [row for row in primary_payload() if row["SecuritiesCompanyCode"] == "6488"]
     result, calls = acquire(db, FakeResponse(text=json.dumps(primary)), FakeResponse(text=raw_payload()))
     assert calls == [TPEX_DAILY_RESOURCE_ID, TPEX_DAILY_CLOSE_RESOURCE_ID]
-    assert result["parsed_count"] == 2
-    rows = {row.stock_id: row for row in db.query(MarketDailyPrice)}
-    assert set(rows) == {"6488", "3105"}
-    assert db.get(SourceRegistry, rows["6488"].source_id).source_name == TPEX_DAILY_QUOTES_SOURCE_NAME
-    assert db.get(SourceRegistry, rows["3105"].source_id).source_name == TPEX_DAILY_CLOSE_QUOTES_SOURCE_NAME
-    for row in rows.values():
+    assert result["parsed_count"] == 3
+    rows = db.query(MarketDailyPrice).all()
+    assert {(row.stock_id, db.get(SourceRegistry, row.source_id).source_name) for row in rows} == {
+        ("6488", TPEX_DAILY_QUOTES_SOURCE_NAME), ("6488", TPEX_DAILY_CLOSE_QUOTES_SOURCE_NAME),
+        ("3105", TPEX_DAILY_CLOSE_QUOTES_SOURCE_NAME)}
+    for row in rows:
         raw = db.get(RawFetchResult, row.raw_result_id)
         assert raw.source_id == row.source_id and row.trade_date == DAY
         assert row.authority == "exchange" and row.finalization == "final" and row.release_status == "released"
@@ -289,7 +291,7 @@ def eod_harness(db, monkeypatch, *, extra_missing=False):
     def reconcile(day=DAY, *, advance=True):
         if advance:
             clock[0] += timedelta(seconds=61)
-        return reconcile_eod_coverage(db, market="TW", expected_trade_date=day,
+        return reconcile_eod_coverage(db, market="TW", expected_trade_date=day, max_symbols=2,
             taiwan_daily_qualifier=qualify_taiwan_eod_universe,
             taiwan_venue_refresher=lambda **kw: refresh_taiwan_official_daily_venue(
                 **kw, requested_at=clock[0], acquisition=executor), error_backoff_seconds=60)
@@ -302,11 +304,11 @@ def test_eod_two_calls_resume_secondary_then_breadth_without_refetching_current_
     reconcile, calls, responses, clock = eod_harness(db, monkeypatch)
     first = reconcile()
     assert calls == [TWSE_RWD_DAILY_RESOURCE_ID, TPEX_DAILY_RESOURCE_ID]
-    assert first["external_call_budget_used"] == 2 and first["current_count"] == 2
+    assert first["external_call_budget_used"] == 2 and first["current_count"] == 1
     state = first["checkpoint"]["detail"]["venue_route_states"]["TPEX"]
     assert state["attempted_resources"] == [TPEX_DAILY_RESOURCE_ID]
     assert set(state["pending_resources"]) == {TPEX_DAILY_CLOSE_RESOURCE_ID, TPEX_DATED_DAILY_RESOURCE_ID, TPEX_HIGHLIGHT_RESOURCE_ID}
-    original_ids = {row.stock_id: row.raw_result_id for row in db.query(MarketDailyPrice)}
+    original_ids = {row.id: row.raw_result_id for row in db.query(MarketDailyPrice)}
     # Existing retry backoff admits zero calls and retains the same state.
     assert reconcile(advance=False)["attempted_count"] == 0
     assert len(calls) == 2
@@ -318,12 +320,12 @@ def test_eod_two_calls_resume_secondary_then_breadth_without_refetching_current_
     assert second["published_breadth"] == {"TPEX": False, "TWSE": True}
     assert not second["postcondition_met"]
     assert db.query(MarketDatasetCoverageCheckpoint).count() == 1
-    for symbol, raw_id in original_ids.items():
-        assert db.query(MarketDailyPrice).filter_by(stock_id=symbol).one().raw_result_id == raw_id
+    for row_id, raw_id in original_ids.items():
+        assert db.get(MarketDailyPrice, row_id).raw_result_id == raw_id
     third = reconcile()
     assert calls[-1] == TPEX_HIGHLIGHT_RESOURCE_ID and len(calls) == 5
     assert third["external_call_budget_used"] == 1 and not third["postcondition_met"]
-    assert db.query(MarketDailyPrice).count() == 3
+    assert db.query(MarketDailyPrice).count() == 4
 
 
 @pytest.mark.parametrize("twse_gap", ["partial_daily", "published_only"])
@@ -386,20 +388,23 @@ def test_complementary_sources_retain_independent_correction_revisions_and_cutof
     seed(db)
     primary = [row for row in primary_payload() if row["SecuritiesCompanyCode"] == "6488"]
     first, _ = acquire(db, FakeResponse(text=json.dumps(primary)), FakeResponse(text=raw_payload()))
-    original = {row.stock_id: (row.raw_result_id, row.close_price) for row in db.query(MarketDailyPrice)}
+    original = {row.id: (row.raw_result_id, row.close_price) for row in db.query(MarketDailyPrice)}
     primary[0]["Close"] = str(Decimal(primary[0]["Close"]) + 1)
     changed_secondary = json.loads(raw_payload())
     next(row for row in changed_secondary if row["SecuritiesCompanyCode"] == "3105")["Close"] = "589.00"
     later = NOW + timedelta(minutes=10)
     second, _ = acquire(db, FakeResponse(text=json.dumps(primary)), FakeResponse(text=json.dumps(changed_secondary)), now=later)
-    assert first["parsed_count"] == second["parsed_count"] == 2
+    assert first["parsed_count"] == second["parsed_count"] == 3
     for row in db.query(MarketDailyPrice):
-        raw_id, old_close = original[row.stock_id]
+        raw_id, old_close = original[row.id]
         cutoff = read_taiwan_latest_daily_evidence(db, stock_id=row.stock_id, to_date=DAY, requested_at=NOW)
         current = read_taiwan_latest_daily_evidence(db, stock_id=row.stock_id, to_date=DAY, requested_at=later)
+        if row.derivation_kind:
+            assert current.daily.source == TPEX_DAILY_CLOSE_QUOTES_SOURCE_NAME
+            continue
         assert cutoff.daily.raw_result_id == f"raw_fetch_result:{raw_id}"
         assert cutoff.daily.close_price == Decimal(str(old_close))
-        assert current.daily.close_price == Decimal(str(old_close)) + 1
+        assert current.daily.close_price == Decimal(str(old_close)) + int(row.stock_id == "3105")
         assert db.query(MarketDailyPriceRevision).filter_by(id=row.id).count() == 2
         assert db.query(MarketDailyPriceLineage).filter_by(daily_price_id=row.id).one().raw_result_id == row.raw_result_id
 
@@ -424,13 +429,13 @@ def test_breadth_only_continuation_succeeds_independently_while_bars_remain_part
         TPEX_DAILY_RESOURCE_ID, TPEX_DAILY_CLOSE_RESOURCE_ID, TPEX_DATED_DAILY_RESOURCE_ID, TPEX_HIGHLIGHT_RESOURCE_ID)}, clock=lambda: clock[0])
     monkeypatch.setattr("app.market_data.eod_coverage.utc_now", lambda: clock[0])
     def run():
-        return reconcile_eod_coverage(db, market="TW", expected_trade_date=breadth_day,
+        return reconcile_eod_coverage(db, market="TW", expected_trade_date=breadth_day, max_symbols=2,
             taiwan_daily_qualifier=qualify_taiwan_eod_universe, error_backoff_seconds=60,
             taiwan_venue_refresher=lambda **kw: refresh_taiwan_official_daily_venue(
                 **kw, requested_at=clock[0], acquisition=executor))
     first = run()
     assert first["external_call_budget_used"] == 2 and not first["postcondition_met"]
-    first_raw = db.query(MarketDailyPrice).one().raw_result_id
+    first_rows = {row.id: row.raw_result_id for row in db.query(MarketDailyPrice)}
     clock[0] += timedelta(seconds=61)
     second = run()
     assert calls == [TPEX_DAILY_RESOURCE_ID, TPEX_DAILY_CLOSE_RESOURCE_ID, TPEX_DATED_DAILY_RESOURCE_ID, TPEX_HIGHLIGHT_RESOURCE_ID]
@@ -438,7 +443,56 @@ def test_breadth_only_continuation_succeeds_independently_while_bars_remain_part
     assert second["published_breadth"] == {"TPEX": True}
     assert second["current_count"] == second["missing_count"] == 1
     assert not second["postcondition_met"]
-    assert db.query(MarketDailyPrice).one().raw_result_id == first_raw
+    assert {row.id: row.raw_result_id for row in db.query(MarketDailyPrice)} == first_rows
     provider = second["checkpoint"]["detail"]["repair"]["provider_results"][0]
     assert provider["fetch_status"] == provider["parse_status"] == "success"
     assert provider["published_postcondition_met"] and not provider["venue_postcondition_met"]
+
+
+def test_exact_share_repair_reuses_receipt_without_promoting_legacy_month(db, monkeypatch):
+    from app.market.daily_price_repository import TaiwanOfficialDailyBarRepository
+    from app.market_data.candidate_repository import DailyBarCandidateQuery
+    from app.market.tw_instrument import resolve_taiwan_instrument
+
+    seed(db)
+    source = SourceRegistry(source_name=TPEX_DAILY_QUOTES_SOURCE_NAME, category="market",
+                            source_type="api", reliability_level="official")
+    full = SourceRegistry(source_name=TPEX_DAILY_CLOSE_QUOTES_SOURCE_NAME, category="market",
+                          source_type="api", reliability_level="official")
+    db.add_all([source, full])
+    db.flush()
+    legacy = RawFetchResult(source_id=source.id, fetched_at=NOW, status_code=200,
+        parser_version="tpex_trading_stock_v1", raw_text="{}", content_hash=hashlib.sha256(b"{}").hexdigest())
+    text = raw_payload()
+    receipt = RawFetchResult(source_id=full.id, fetched_at=NOW, status_code=200, method="GET",
+        url=tpex.DAILY_CLOSE_QUOTES_URL, parser_version=TPEX_DAILY_CLOSE_PARSER_VERSION,
+        raw_text=text, content_hash=hashlib.sha256((text + "\n").encode()).hexdigest())
+    db.add_all([receipt, legacy])
+    db.flush()
+    row = MarketDailyPrice(source_id=source.id, raw_result_id=legacy.id, stock_id="6488",
+        trade_date=DAY, open_price=740, high_price=770, low_price=731, close_price=760, trade_volume=10402000)
+    db.add(row)
+    db.commit()
+    reader = TaiwanOfficialDailyBarRepository(db)
+    query = DailyBarCandidateQuery(instrument=resolve_taiwan_instrument(db, "6488"), start_date=DAY, end_date=DAY, max_rows=1)
+    assert not reader.load_daily_bars(query).series
+    state = {"venue": "TPEX", "trade_date": str(DAY), "version": 1, "attempted_resources": [TPEX_DAILY_RESOURCE_ID]}
+    result = refresh_taiwan_official_daily_venue(db, venue="TPEX", trade_date=DAY, requested_at=NOW,
+        refresh_published=False, route_state=state)
+    assert result["external_call_count"] == 0
+    assert result["raw_result_ids"] == [receipt.id]
+    assert db.query(RawFetchResult).count() == 2
+    assert row.finalization is None and row.trade_volume == 10402000
+    selected = reader.load_daily_bars(query).series
+    assert len(selected) == 1
+    assert int(selected[0].bars[0].volume.value) == 10401885
+    assert selected[0].bars[0].lineage.raw_receipt_id == f"raw_fetch_result:{receipt.id}"
+    from app.market.daily_ohlcv_platform import refresh_taiwan_official_daily
+    def deny(*args, **kwargs):
+        pytest.fail("archived full-share snapshot must not issue HTTP")
+    monkeypatch.setattr(tpex, "get_response", deny)
+    reread = refresh_taiwan_official_daily(db, stock_id="6488", trade_date=DAY,
+        requested_at=NOW + timedelta(days=40), repair_missing=True)
+    assert reread.postcondition_satisfied and reread.acquisition.external_calls == 0
+    assert reread.persistence.observations_unchanged == 1
+    assert db.query(RawFetchResult).count() == 2

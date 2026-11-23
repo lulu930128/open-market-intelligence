@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
 from datetime import date, datetime, timezone, timedelta
 import json
 
@@ -104,7 +105,7 @@ def run_eod_coverage_reconcile_job(
         )
         if market.strip().upper() == "US":
             result["distribution_snapshot"] = US_FULL_MARKET_EOD_LIFECYCLE.publish_distribution(db)
-        if result.get("postcondition_met") is not True and not (
+        if result.get("postcondition_met") is not True and result.get("status") != "source_exhausted" and not (
             result.get("continuation_required") is True
             and result.get("status") == "partial"
             and result.get("error_count") == 0
@@ -154,44 +155,49 @@ def enqueue_eod_coverage_reconcile(
         bounds.timeout_seconds,
     )
     target = f"{normalized}:full_market_stock_universe"
-    active = job_service.find_active_job_by_target(
-        db,
-        MARKET_EOD_COVERAGE_RECONCILE_JOB_TYPE,
-        target,
+    admission = (
+        job_service.job_target_transaction(db, max_wait_seconds=effective_max_runtime_seconds)
+        if normalized == "TW" else nullcontext()
     )
-    if active is not None:
-        return active, False
-    request = {
-        "market": normalized,
-        "repair": repair,
-        "grouped_daily": grouped_daily,
-        "expected_trade_date": expected_trade_date,
-        "max_symbols": effective_max_symbols,
-        "max_runtime_seconds": effective_max_runtime_seconds,
-        "sleep_seconds": sleep_seconds,
-        "max_consecutive_errors": max_consecutive_errors,
-        "error_backoff_seconds": error_backoff_seconds,
-    }
-    return job_service.enqueue_job(
-        db=db,
-        job_type=MARKET_EOD_COVERAGE_RECONCILE_JOB_TYPE,
-        target=target,
-        request=request,
-        progress_total=effective_max_symbols,
-        message=message,
-        task=run_eod_coverage_reconcile_job,
-        task_args=(
-            normalized,
-            repair,
-            expected_trade_date,
-            effective_max_symbols,
-            effective_max_runtime_seconds,
-            sleep_seconds,
-            max_consecutive_errors,
-            error_backoff_seconds,
-            grouped_daily,
-        ),
-    )
+    with admission:
+        active = job_service.find_active_job_by_target(
+            db,
+            MARKET_EOD_COVERAGE_RECONCILE_JOB_TYPE,
+            target,
+        )
+        if active is not None:
+            return active, False
+        request = {
+            "market": normalized,
+            "repair": repair,
+            "grouped_daily": grouped_daily,
+            "expected_trade_date": expected_trade_date,
+            "max_symbols": effective_max_symbols,
+            "max_runtime_seconds": effective_max_runtime_seconds,
+            "sleep_seconds": sleep_seconds,
+            "max_consecutive_errors": max_consecutive_errors,
+            "error_backoff_seconds": error_backoff_seconds,
+        }
+        return job_service.enqueue_job(
+            db=db,
+            job_type=MARKET_EOD_COVERAGE_RECONCILE_JOB_TYPE,
+            target=target,
+            request=request,
+            progress_total=effective_max_symbols,
+            message=message,
+            task=run_eod_coverage_reconcile_job,
+            task_args=(
+                normalized,
+                repair,
+                expected_trade_date,
+                effective_max_symbols,
+                effective_max_runtime_seconds,
+                sleep_seconds,
+                max_consecutive_errors,
+                error_backoff_seconds,
+                grouped_daily,
+            ),
+        )
 
 
 __all__ = [

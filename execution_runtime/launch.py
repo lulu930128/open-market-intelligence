@@ -144,6 +144,84 @@ def request_supervisor_stop(state, *, timeout=5):
             "acknowledged": False, "code": "SUPERVISOR_STOP_UNCONFIRMED"}
 
 
+def process_exited(pid):
+    """A reused PID or an inaccessible process is not proof of exit."""
+    import ctypes
+    from ctypes import wintypes as W
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.argtypes = [W.DWORD, W.BOOL, W.DWORD]
+    kernel.OpenProcess.restype = W.HANDLE
+    kernel.WaitForSingleObject.argtypes = [W.HANDLE, W.DWORD]
+    kernel.WaitForSingleObject.restype = W.DWORD
+    kernel.CloseHandle.argtypes = [W.HANDLE]
+    handle = kernel.OpenProcess(0x100000 | 0x1000, False, pid)
+    if handle:
+        try:
+            return kernel.WaitForSingleObject(handle, 0) == 0
+        finally:
+            kernel.CloseHandle(handle)
+    return ctypes.get_last_error() == 87  # ERROR_INVALID_PARAMETER: PID absent.
+
+
+def reconcile_stopped_supervisor(state, startup_id, owner, *, exited=process_exited):
+    """Reconcile an exact failed generation after its Native has stopped itself."""
+    if len(startup_id) != 32 or any(c not in "0123456789abcdef" for c in startup_id):
+        raise ValueError("INVALID_STARTUP_ID")
+    supervisor_lease = OwnerLease(state / "launch-supervisor")
+    native_lease = OwnerLease(state / "native-session")
+    supervisor_lease.acquire()
+    try:
+        native_lease.acquire()
+        heartbeat = read_receipt(state / "supervisor-status.json")
+        failed = read_receipt(state / f"startup-{startup_id}.json")
+        identity = {"startup_id": startup_id, "owner_pid": owner.pid, "owner_created": owner.created}
+        if (any(heartbeat.get(key) != value for key, value in identity.items()) or
+                failed.get("startup_id") != startup_id or
+                failed.get("owner_pid", owner.pid) != owner.pid or
+                failed.get("owner_created", owner.created) != owner.created or not owner.alive()):
+            raise RuntimeError("SUPERVISOR_IDENTITY_UNVERIFIED")
+        if failed.get("status") == "STOPPED" and failed.get("reason") == "SUPERVISOR_EXIT_RECONCILED":
+            return failed
+        if failed.get("status") != "BLOCKED" or failed.get("code") != "SUPERVISOR_FAILED_CHECK_OWNER":
+            raise RuntimeError("SUPERVISOR_FAILURE_UNVERIFIED")
+        child_id = heartbeat.get("child_startup_id")
+        if (not isinstance(child_id, str) or child_id == startup_id or
+                len(child_id) != 32 or any(c not in "0123456789abcdef" for c in child_id)):
+            raise RuntimeError("NATIVE_GENERATION_UNVERIFIED")
+        native = read_receipt(state / f"startup-{child_id}.json")
+        pids = [heartbeat.get(key) for key in ("supervisor_pid", "child_launcher_pid", "pid")]
+        if (any(type(pid) is not int or not 0 < pid <= 0xffffffff or pid == owner.pid for pid in pids) or
+                pids[0] in pids[1:] or native.get("pid") != pids[-1] or
+                native.get("startup_id") != child_id or native.get("status") != "STOPPED" or
+                native.get("reason") != "OPERATOR_STOP" or native.get("owner_released") is not True or
+                not all(exited(pid) for pid in set(pids)) or not owner.alive()):
+            raise RuntimeError("NATIVE_EXIT_UNVERIFIED")
+        result = {**identity, "status": "STOPPED", "reason": "SUPERVISOR_EXIT_RECONCILED",
+                  "owner_released": True, "child_startup_id": child_id,
+                  "observed_at": datetime.now(timezone.utc).isoformat(), "prior_failure": failed}
+        record_startup(state, startup_id, result)
+        return result
+    finally:
+        native_lease.release()
+        supervisor_lease.release()
+
+
+def record_supervisor_failure(state, startup_id, owner, error):
+    failure = {"status": "BLOCKED", "code": "SUPERVISOR_FAILED_CHECK_OWNER",
+               "error_type": type(error).__name__, "observed_at": datetime.now(timezone.utc).isoformat()}
+    if owner is not None:
+        failure.update(owner_pid=owner.pid, owner_created=owner.created)
+    if isinstance(error, OSError):
+        failure.update(errno=error.errno, winerror=getattr(error, "winerror", None))
+    frame = error.__traceback__
+    if frame is not None:
+        while frame.tb_next is not None:
+            frame = frame.tb_next
+        failure.update(failure_function=frame.tb_frame.f_code.co_name, failure_line=frame.tb_lineno)
+    record_startup(state, startup_id, failure)
+
+
 def supervise(command, environment, state, startup_id, *, spawn=subprocess.Popen,
               retry_base=5.0, retry_cap=300.0, owner=None):
     """The one existing launch owner supervises one fully exited child at a time.
@@ -299,6 +377,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="Load existing OMI .env/.env.runtime and start the native stdin runtime")
     parser.add_argument("--connect", action="store_true", help="Explicit native login; never sends an entry without confirm")
     parser.add_argument("--stop", action="store_true", help="Request OFFLINE from the exact launch supervisor, including recovery backoff")
+    parser.add_argument("--reconcile-stopped", action="store_true", help="Reconcile a failed supervisor after its exact Native has stopped")
     parser.add_argument("--enable-strategy-effects", action="store_true")
     parser.add_argument("--enable-exit-plan-effects", action="store_true")
     parser.add_argument("--supervise", action="store_true", help=argparse.SUPPRESS)
@@ -309,6 +388,24 @@ def main(argv=None):
     mode.add_argument("--probe", action="store_true")
     mode.add_argument("--background", action="store_true")
     args = parser.parse_args(argv)
+    if args.reconcile_stopped:
+        if (args.stop or args.connect or args.background or args.probe or args.supervise or
+                args.enable_strategy_effects or args.enable_exit_plan_effects or not args.owner_pid or
+                not args.owner_created or not args.startup_id or len(args.startup_id) != 32 or
+                any(c not in "0123456789abcdef" for c in args.startup_id)):
+            parser.error("--reconcile-stopped requires the exact Launcher and failed startup identity")
+        try:
+            owner = LauncherOwner(args.owner_pid, args.owner_created)
+            try:
+                value = reconcile_stopped_supervisor(ROOT / "data" / "execution-runtime", args.startup_id, owner)
+            finally:
+                owner.close()
+            print(json.dumps(value, ensure_ascii=True))
+            return 0
+        except (OSError, RuntimeError, ValueError) as error:
+            print(json.dumps({"status": "UNKNOWN", "code": "SUPERVISOR_RECONCILIATION_UNCONFIRMED",
+                              "error_type": type(error).__name__}))
+            return 2
     if args.stop:
         if args.connect or args.background or args.probe or args.supervise or args.enable_strategy_effects or args.enable_exit_plan_effects:
             parser.error("--stop cannot start or connect")
@@ -332,6 +429,7 @@ def main(argv=None):
     if not interpreter.is_file():
         print('{"status":"BLOCKED","error":"OMI_VENV_KGI_MISSING"}')
         return 2
+    owner = None
     try:
         environment = child_environment(ROOT, os.environ)
         command = [str(interpreter), "-B", "-m", "execution_runtime", "native", "--connect"]
@@ -343,11 +441,7 @@ def main(argv=None):
             command.append("--probe")
         if args.supervise:
             owner = LauncherOwner(args.owner_pid, args.owner_created) if args.owner_pid else None
-            try:
-                return supervise(command, environment, ROOT / "data" / "execution-runtime", args.startup_id, owner=owner)
-            finally:
-                if owner is not None:
-                    owner.close()
+            return supervise(command, environment, ROOT / "data" / "execution-runtime", args.startup_id, owner=owner)
         if args.background:
             startup_id = uuid4().hex
             command = [str(ROOT / ".venv" / "Scripts" / "python.exe"), "-B", "-m", "execution_runtime.launch",
@@ -376,12 +470,19 @@ def main(argv=None):
                 continue
     except KeyboardInterrupt:
         return 130
-    except Exception:
+    except Exception as error:
         if args.supervise:
-            record_startup(ROOT / "data" / "execution-runtime", args.startup_id,
-                           {"status": "BLOCKED", "code": "SUPERVISOR_FAILED_CHECK_OWNER"})
+            try:
+                record_supervisor_failure(ROOT / "data" / "execution-runtime", args.startup_id, owner, error)
+            except Exception:
+                # The original receipt may itself be unwritable. Keep the exact
+                # process and lease checks as the authority for any later recovery.
+                print('{"status":"UNKNOWN","code":"SUPERVISOR_FAILURE_RECEIPT_UNAVAILABLE"}')
         print('{"status":"BLOCKED","error":"OMI_CONFIG_OR_LAUNCH_FAILED"}')
         return 2
+    finally:
+        if owner is not None:
+            owner.close()
 
 
 if __name__ == "__main__":

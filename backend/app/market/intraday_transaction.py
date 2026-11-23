@@ -147,36 +147,45 @@ class TaiwanIntradayBarTransaction:
         if observation.lineage.event_at is None:
             raise ValueError("intraday observation requires event_at")
 
+    def _time_key(self, value: datetime) -> datetime:
+        # SQLite stores the supplied local wall time, PostgreSQL stores the instant.
+        return value.replace(tzinfo=None) if self._db.get_bind().dialect.name == "sqlite" else value
+
+    def _load_existing(self, instrument, observations, stored):
+        times_by_source = {}
+        for bar in observations:
+            source, _, _ = stored[(bar.lineage.provider, bar.lineage.source)]
+            times_by_source.setdefault(source.id, set()).add(bar.start_at)
+        existing = {}
+        for source_id, times in times_by_source.items():
+            ordered = sorted(times)
+            for offset in range(0, len(ordered), 400):
+                rows = self._db.query(MarketIntradayBar, MarketIntradayBarLineage).outerjoin(
+                    MarketIntradayBarLineage, MarketIntradayBarLineage.bar_id == MarketIntradayBar.id
+                ).filter(
+                    MarketIntradayBar.source_id == source_id,
+                    MarketIntradayBar.canonical_market == Market.TW.value,
+                    MarketIntradayBar.venue == instrument.venue,
+                    MarketIntradayBar.instrument_type == instrument.instrument_type.value,
+                    MarketIntradayBar.stock_id == instrument.symbol,
+                    MarketIntradayBar.interval == "1m",
+                    MarketIntradayBar.bar_time.in_(ordered[offset:offset + 400]),
+                ).populate_existing().all()
+                for row, lineage in rows:
+                    existing[(source_id, self._time_key(row.bar_time))] = row, lineage
+        return existing
+
     def _upsert(
         self,
-        requirement: DataRequirementV2,
         observation: BarObservation,
         *,
+        existing_rows: dict,
         source: SourceRegistry,
         raw: RawFetchResult,
         receipt: RawFetchReceiptV1,
     ) -> bool:
-        self._validate_observation(requirement, observation, receipt)
-        resolved_instrument = resolve_taiwan_instrument(
-            self._db,
-            observation.instrument.symbol,
-        )
-        if resolved_instrument != observation.instrument:
-            raise ValueError("intraday observation instrument identity mismatch")
-        existing = (
-            self._db.query(MarketIntradayBar)
-            .filter(MarketIntradayBar.source_id == source.id)
-            .filter(MarketIntradayBar.canonical_market == Market.TW.value)
-            .filter(MarketIntradayBar.venue == observation.instrument.venue)
-            .filter(
-                MarketIntradayBar.instrument_type
-                == observation.instrument.instrument_type.value
-            )
-            .filter(MarketIntradayBar.stock_id == observation.instrument.symbol)
-            .filter(MarketIntradayBar.interval == observation.interval)
-            .filter(MarketIntradayBar.bar_time == observation.start_at)
-            .first()
-        )
+        key = (source.id, self._time_key(observation.start_at))
+        existing, lineage = existing_rows.get(key, (None, None))
         incoming = {
             "source_id": source.id,
             "provider": receipt.provider,
@@ -205,7 +214,7 @@ class TaiwanIntradayBarTransaction:
         if existing is None:
             existing = MarketIntradayBar(**incoming)
             self._db.add(existing)
-            self._db.flush()
+            self._db.flush([existing])
         else:
             comparable = {
                 key: value
@@ -218,11 +227,6 @@ class TaiwanIntradayBarTransaction:
             for key, value in incoming.items():
                 setattr(existing, key, value)
             existing.updated_at = utc_now()
-        lineage = (
-            self._db.query(MarketIntradayBarLineage)
-            .filter(MarketIntradayBarLineage.bar_id == existing.id)
-            .first()
-        )
         if lineage is None:
             lineage = MarketIntradayBarLineage(bar_id=existing.id)
             self._db.add(lineage)
@@ -242,10 +246,7 @@ class TaiwanIntradayBarTransaction:
         lineage.calculation_version = None
         lineage.component_raw_result_ids_json = None
         lineage.updated_at = utc_now()
-        # Sessions used by the application disable autoflush. Make the new
-        # lineage visible to subsequent observations of the same bucket in
-        # this transaction; otherwise its unique bar_id can be inserted twice.
-        self._db.flush()
+        existing_rows[key] = existing, lineage
         return unchanged
 
     def persist_bar_acquisition(
@@ -271,23 +272,24 @@ class TaiwanIntradayBarTransaction:
                 raw = self._raw(source, receipt)
                 stored[key] = (source, raw, receipt)
                 raw_ids.append(raw.id)
-            for observation in acquisition.observations:
-                matched = stored.get(
-                    (observation.lineage.provider, observation.lineage.source)
-                )
-                if matched is None:
-                    raise ValueError("intraday observation has no raw receipt")
-                source, raw, receipt = matched
-                if self._upsert(
-                    requirement,
-                    observation,
-                    source=source,
-                    raw=raw,
-                    receipt=receipt,
-                ):
-                    unchanged += 1
-                else:
-                    written += 1
+            if acquisition.observations:
+                if not isinstance(requirement.target, InstrumentTarget):
+                    raise ValueError("intraday transaction requires instrument target")
+                instrument = resolve_taiwan_instrument(self._db, requirement.target.instrument.symbol)
+                for bar in acquisition.observations:
+                    matched = stored.get((bar.lineage.provider, bar.lineage.source))
+                    if matched is None:
+                        raise ValueError("intraday observation has no raw receipt")
+                    self._validate_observation(requirement, bar, matched[2])
+                    if instrument != bar.instrument:
+                        raise ValueError("intraday observation instrument identity mismatch")
+                existing = self._load_existing(instrument, acquisition.observations, stored)
+                for bar in acquisition.observations:
+                    source, raw, receipt = stored[(bar.lineage.provider, bar.lineage.source)]
+                    if self._upsert(bar, existing_rows=existing, source=source, raw=raw, receipt=receipt):
+                        unchanged += 1
+                    else:
+                        written += 1
             self._db.commit()
         except Exception:
             self._db.rollback()

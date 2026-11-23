@@ -100,13 +100,20 @@ def test_scheduler_phase_log_preserves_owner_result_and_failure(monkeypatch, cap
     monkeypatch.setattr(scheduler, "taiwan_presentation_session", lambda _: {"trade_date": date(2026, 11, 4)})
     monkeypatch.setattr(scheduler, "materialize_index_minute_candidates", build)
     monkeypatch.setattr(scheduler, "TaiwanBarMaterializationTransaction", Writer)
+    monkeypatch.setattr(scheduler, "stage_taiwan_market_minute_state", lambda *a, **k: step(.25, {"inserted_count": 2}))
     monkeypatch.setattr(scheduler, "persist_taiwan_market_minute_state", lambda *a, **k: step(.25, {"inserted_count": 2}))
     monkeypatch.setattr(scheduler, "attach_current_market_lineage_to_stock_rows", lambda *a, **k: [])
     monkeypatch.setattr(scheduler, "persist_taiwan_intraday_stock_states", lambda *a, **k: step(.5, {"inserted_count": 3}))
     monkeypatch.setattr(db, "rollback", lambda: rolled_back.append(True))
     try:
         with caplog.at_level(logging.WARNING):
-            getattr(scheduler, f"collect_taiwan_market_{lane}_summary")()
+            collect = getattr(scheduler, f"collect_taiwan_market_{lane}_summary")
+            if failure:
+                with pytest.raises(ValueError) as raised:
+                    collect()
+                assert raised.value is sentinel
+            else:
+                collect()
         records = [r for r in caplog.records if r.msg == "Taiwan summary invocation timing=%s"]
         assert len(records) == 1
         trace = json.loads(records[0].args[0])

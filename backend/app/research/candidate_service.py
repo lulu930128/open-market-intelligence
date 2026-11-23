@@ -9,9 +9,14 @@ from . import candidate_store as store
 from .candidate_control import ControlRejected, ControlUnavailable, SubmissionNotAttempted, command, request_control
 from .candidate_evidence import read_market_evidence, order_qualification
 from .conditional_candidate import ManualStageOrder, TAIPEI, Truth, digest, evaluate, lifecycle, validate_raw
+from .manual_stage_validity import decision_window
 
 
 TERMINAL_PENDING = {"CANCELLED", "STALE", "SELECTING", "SELECTED", "SELECTION_UNKNOWN"}
+
+
+class StageDecisionExpired(ValueError):
+    """The Backend stopped a claimed stage before the final Native command."""
 
 
 @contextmanager
@@ -32,10 +37,47 @@ class CandidateService:
         self.db, self.control, self.evidence = db, control, evidence
         self.clock = clock or (lambda: datetime.now(timezone.utc))
 
-    def _view(self, record):
+    def _research_entry_dates(self, order, now):
+        """Only the pinned Research revision can authorize a multi-session entry."""
+        management = (order.get("protection") or {}).get("research_management")
+        link = order.get("research_proposal") or {}
+        if not management and not link.get("mid_swing"):
+            return None
+        if not management or not link.get("creation_id") or management.get("creation_id") != link["creation_id"]:
+            return ()
+        from . import trade_journal
+        versions = trade_journal.list_versions(self.db, creation_id=link["creation_id"], as_of=now)
+        version = next((v for v in versions if v.revision_id == link.get("revision_id")), None)
+        if (not version or not version.mid_swing or not version.calendar_verified or versions[-1].deleted_at is not None
+                or trade_journal.workflow_origin(versions[-1]) != "AI_NOMINATION"
+                or version.symbol != order["symbol"] or version.market != order.get("market", "TW")
+                or version.revision_id != management.get("revision_id")
+                or management.get("entry_validity_sessions") != version.mid_swing.entry_validity_sessions
+                or management.get("planned_trade_dates") != [d.isoformat() for d in version.planned_trade_dates]):
+            return ()
+        return version.planned_trade_dates[:version.mid_swing.entry_validity_sessions]
+
+    def _stage_window(self, record, first=None, now=None):
+        now = now or self.clock()
+        if record["revision"] == 1:
+            first = record
+        elif first is None:
+            first = store.first_stage_revisions(self.db, [record["id"]]).get(record["id"])
+        dates = self._research_entry_dates(record["raw"], now) if record["manual_stage"]["submission"] is None else None
+        return decision_window(record, first, now, entry_dates=dates)
+
+    def _dispatch_stage(self, identity, pin, window, argv):
+        if self.clock() >= datetime.fromisoformat(window["expires_at"]):
+            self._stage_progress(identity, pin, state="SUBMISSION_REJECTED", phase="CONFIRM",
+                                 error="STAGE_DECISION_EXPIRED")
+            raise StageDecisionExpired("STAGE_DECISION_EXPIRED")
+        return command(self.control, argv)
+
+    def _view(self, record, *, first=None, now=None):
         if record.get("kind") == "manual_stage":
             stage = record["manual_stage"]
             return {**record, "space_id": "USER_SPACE", "source": "MANUAL",
+                    "stage_validity": self._stage_window(record, first, now),
                     "lifecycle": stage["state"] if record["state"] == "ACTIVE" else record["state"]}
         spec, reasons = validate_raw(record["raw"])
         return {**record, "lifecycle": lifecycle(record["raw"], record["state"], self.clock()),
@@ -80,7 +122,7 @@ class CandidateService:
                     "state": "STAGED", "submission": None}} if manual_stage else {}
                 record = store.append(self.db, store.candidates, identity, identity, 1,
                     {"raw": raw, "owner_id": owner_id, "state": "ACTIVE", "event": "CREATED", **extra}, self.clock())
-        view = self._view(record)
+            view = self._view(record)
         return {**view, "created": created} if research_revision is not None else view
 
     def get(self, identity):
@@ -91,8 +133,13 @@ class CandidateService:
 
     def staged(self, identity=None, *, after="", limit=100):
         if identity is None:
-            return [self._view(r) for r in store.latest(self.db, store.candidates,
-                after=after, limit=limit, kind="manual_stage") if r["owner_id"] == "MCP"]
+            records = store.latest(self.db, store.candidates, after=after, limit=limit, kind="manual_stage")
+            revised = [r["id"] for r in records if r["revision"] > 1]
+            originals = store.first_stage_revisions(self.db, revised) if revised else {}
+            now = self.clock()
+            from app.market.exchange_calendar_cache import exchange_calendar_read_scope
+            with exchange_calendar_read_scope():
+                return [self._view(r, first=originals.get(r["id"], {}), now=now) for r in records if r["owner_id"] == "MCP"]
         record = store.get(self.db, store.candidates, identity)
         require(record.get("kind") == "manual_stage" and record["owner_id"] == "MCP", "MANUAL_STAGE_REQUIRED")
         return self._view(record)
@@ -107,6 +154,30 @@ class CandidateService:
             return self._view(store.append(self.db, store.candidates, identity, identity, current["revision"] + 1,
                 {**store.body(current), "manual_stage": stage,
                  "event": "MANUAL_SUBMIT_PROGRESS" if state == "SUBMITTING" else "MANUAL_SUBMIT_RESULT"}, self.clock()))
+
+    def claim_management_delivery(self, identity, revision, plan):
+        """Existing candidate journal is the IPC outbox, never a position ledger."""
+        with write(self.db):
+            current = store.get(self.db, store.candidates, identity)
+            stage = current.get("manual_stage") or {}
+            prior = stage.get("management_delivery") or {}
+            require(current["revision"] == revision and stage.get("submission")
+                    and stage["submission"].get("native_intent_id") == plan["strategy_id"], "STALE_MANAGEMENT_SELECTION")
+            require(prior.get("state") not in {"DISPATCHING", "UNKNOWN"}, "MANAGEMENT_DELIVERY_UNKNOWN")
+            return self._view(store.append(self.db, store.candidates, identity, identity, revision + 1,
+                {**store.body(current), "event": "MANAGEMENT_DELIVERY_CLAIMED", "manual_stage": {
+                    **stage, "management_delivery": {"state": "DISPATCHING", "plan": plan}}}, self.clock()))
+
+    def finish_management_delivery(self, identity, request_id, state, *, receipt=None, reason=None):
+        require(state in {"APPLIED", "UNKNOWN", "REJECTED"}, "INVALID_MANAGEMENT_DELIVERY_STATE")
+        with write(self.db):
+            current = store.get(self.db, store.candidates, identity)
+            stage = current["manual_stage"]
+            delivery = stage["management_delivery"]
+            require(delivery["plan"]["request_id"] == request_id, "MANAGEMENT_DELIVERY_ID_MISMATCH")
+            return self._view(store.append(self.db, store.candidates, identity, identity, current["revision"] + 1,
+                {**store.body(current), "event": "MANAGEMENT_DELIVERY_RESULT", "manual_stage": {**stage,
+                    "management_delivery": {**delivery, "state": state, "receipt": receipt, "reason": reason}}}, self.clock()))
 
     def send_staged(self, identity, *, expected_revision, expected_digest):
         """Explicit modal confirmation only. A durable latch admits one Native chain.
@@ -123,6 +194,8 @@ class CandidateService:
                 return record  # Includes in-flight/UNKNOWN. Never another control call.
             require(record["revision"] == expected_revision and record["digest"] == expected_digest, "STALE_STAGE_SELECTION")
             require(record["state"] == "ACTIVE", "STAGE_NOT_SENDABLE")
+            window = record["stage_validity"]
+            require(window["state"] == "CURRENT", window["reason"])
             self._research_order_current(record["raw"])
         try:
             status = self.control({"operation": "status"})
@@ -130,17 +203,21 @@ class CandidateService:
             self._stage_not_attempted(identity, pin, exc)
         connection = status.get("connection") if isinstance(status, dict) else None
         admission = connection.get("foreground_admission") if isinstance(connection, dict) else None
-        waitable = (isinstance(admission, dict) and
-            admission.get("contract") == "omi.execution.admission.v1" and admission.get("state") == "WAITABLE")
+        admitted = (admission.get("state") in {"READY", "WAITABLE"}
+            if isinstance(admission, dict) and admission.get("contract") == "omi.execution.admission.v1"
+            else isinstance(connection, dict) and connection.get("ready") is True)
         ready = (isinstance(status, dict) and status.get("broker_session") == "CONNECTED" and
             status.get("session_date_matches") is True and
-            ("connection" not in status or isinstance(connection, dict) and (connection.get("ready") is True or waitable)) and
+            ("connection" not in status or admitted) and
             status.get("trade_date") == self.clock().astimezone(TAIPEI).date().isoformat())
         if record["raw"].get("market") == "US":
             ready = isinstance(status, dict) and status.get("broker_session") == "CONNECTED"
         if not ready:
             self._stage_not_attempted(identity, pin, ControlUnavailable("EXECUTOR_NOT_READY"))
         order = record["raw"]
+        management = (order.get("protection") or {}).get("research_management")
+        if management and management["contract"] not in status.get("research_management_contracts", []):
+            self._stage_not_attempted(identity, pin, ControlUnavailable("EXECUTOR_RESEARCH_MANAGEMENT_NOT_LOADED"))
         if order.get("market") == "US" or order.get("protection") is not None:
             return self._send_research_stage(identity, record, pin)
         token = digest(["manual_stage", identity, pin])
@@ -153,6 +230,9 @@ class CandidateService:
             current = store.get(self.db, store.candidates, identity)
             require(current["revision"] == expected_revision and current["digest"] == expected_digest and
                     current["state"] == "ACTIVE", "STALE_STAGE_SELECTION")
+            window = self._stage_window(current)
+            require(window["state"] == "CURRENT", window["reason"])
+            require(window["market_date"] == status["trade_date"], "STAGE_DECISION_EXPIRED")
             submission = {"pin": pin, "native_intent_id": token, "draft": draft, "phase": "DRAFT"}
             store.append(self.db, store.candidates, identity, identity, current["revision"] + 1,
                 {**store.body(current), "event": "MANUAL_SUBMIT_CLAIMED",
@@ -182,11 +262,13 @@ class CandidateService:
             link = {**link, "digest": native_digest}
             phase = "CONFIRM"
             self._stage_progress(identity, pin, state="SUBMITTING", phase=phase, native=link)
-            receipt = command(self.control, ["confirm", link["review_id"], "--expected-revision",
+            receipt = self._dispatch_stage(identity, pin, window, ["confirm", link["review_id"], "--expected-revision",
                 str(link["review_revision"]), "--expected-digest", native_digest])
             require(matches(receipt) and receipt.get("review_id") == link["review_id"] and
                     receipt.get("state") == "EXECUTION" and isinstance(receipt.get("execution"), dict),
                     "NATIVE_STAGE_RESPONSE_MISMATCH")
+        except StageDecisionExpired:
+            raise
         except ControlRejected:
             self._stage_progress(identity, pin, state="SUBMISSION_REJECTED", phase=phase, error="EXECUTOR_COMMAND_REJECTED")
             raise ControlRejected("EXECUTOR_COMMAND_REJECTED") from None
@@ -216,15 +298,20 @@ class CandidateService:
             require(current["revision"] == pin["revision"] and current["digest"] == pin["digest"]
                     and current["state"] == "ACTIVE", "STALE_STAGE_SELECTION")
             self._research_order_current(current["raw"])
+            window = self._stage_window(current)
+            require(window["state"] == "CURRENT" and window["market_date"] == record["stage_validity"]["market_date"],
+                    window["reason"] if window["state"] != "CURRENT" else "STAGE_DECISION_EXPIRED")
             submission = {"pin": pin, "phase": "CONFIRM", "native_intent_id": digest(["desk", selection])}
             store.append(self.db, store.candidates, identity, identity, current["revision"] + 1,
                 {**store.body(current), "event": "MANUAL_SUBMIT_CLAIMED", "manual_stage": {
                     **current["manual_stage"], "state": "SUBMITTING", "submission": submission}}, self.clock())
         try:
-            receipt = command(self.control, ["desk-submit", "--order-json", json.dumps(record["raw"], allow_nan=False),
+            receipt = self._dispatch_stage(identity, pin, window, ["desk-submit", "--order-json", json.dumps(record["raw"], allow_nan=False),
                 "--selection-json", json.dumps(selection)])
             execution = receipt.get("execution") or {}
             require(receipt.get("state") == "EXECUTION" and bool(execution.get("execution_id")), "NATIVE_STAGE_RESPONSE_MISMATCH")
+        except StageDecisionExpired:
+            raise
         except ControlRejected as exc:
             self._stage_progress(identity, pin, state="SUBMISSION_REJECTED", phase="CONFIRM", error=str(exc))
             raise
@@ -233,6 +320,8 @@ class CandidateService:
             raise ControlUnavailable("EXECUTOR_RESPONSE_UNKNOWN") from None
         state = {"ACCEPTED": "SUBMITTED", "PARTIALLY_FILLED": "SUBMITTED", "FILLED": "SUBMITTED",
             "PENDING": "SUBMISSION_PENDING", "REJECTED": "SUBMISSION_REJECTED", "CANCELLED": "SUBMISSION_CANCELLED"}.get(execution.get("state"), "SUBMISSION_UNKNOWN")
+        from .exit_plan_service import deliver_order_protection_market
+        receipt = deliver_order_protection_market(self.db, receipt, record["raw"], control=self.control, now=self.clock())
         return self._stage_progress(identity, pin, state=state, phase="RESULT", receipt=receipt,
             native={"review_id": receipt["review_id"], "execution_id": execution["execution_id"], "market": record["raw"].get("market", "TW")})
 
@@ -296,6 +385,8 @@ class CandidateService:
                     order = ManualStageOrder.model_validate(raw).canonical()
                     require(order["client_intent_id"] == old["manual_stage"]["client_intent_id"], "STAGE_IDENTITY_IMMUTABLE")
                     require(order.get("research_proposal") == old["raw"].get("research_proposal"), "RESEARCH_PROVENANCE_IMMUTABLE")
+                    require((order.get("protection") or {}).get("research_management") ==
+                            (old["raw"].get("protection") or {}).get("research_management"), "RESEARCH_MANAGEMENT_IMMUTABLE")
                     value["raw"] = order
                 else:
                     value["state"] = {"pause": "PAUSED", "resume": "ACTIVE", "cancel": "CANCELLED"}[operation]

@@ -2867,9 +2867,11 @@ def _compact_to_required_core(
     compact_status_dimensions = deepcopy(
         _dict(evidence.get("status_dimensions"))
     )
+    requested_close = evidence.get("requested_close")
     evidence.clear()
     evidence.update(
         {
+            **({"requested_close": requested_close} if requested_close else {}),
             "data": deepcopy(required_core),
             "capability_status": compact_status,
             "quality": compact_quality,
@@ -4068,6 +4070,61 @@ def _rejected_envelope(
     return _fit_budget(canonical, selection=selection)
 
 
+def _resolve_requested_tw_close(data: dict, selection: dict, unavailable: list) -> dict:
+    """Choose the qualifying fact before readiness and fill planning see the selection."""
+    day = selection["close_trade_date"]
+    official_only = selection.get("official_close_required") is True
+    origins = _dict(selection.get("capability_origins"))
+    daily_required = _dict(origins.get("daily.ohlcv")).get("origin") == "explicit_required"
+    session = _dict(data.get("quote.session_close"))
+    daily = _dict(data.get("daily.ohlcv"))
+    points = _list(daily.get("points")) or _list(daily.get("bars"))
+    point = _dict(daily.get("latest_point")) or max(
+        (row for row in points if isinstance(row, dict)), key=series_point_sort_key, default={},
+    )
+    session_ok = (
+        not official_only and not daily_required
+        and session.get("available") is True and session.get("facts_usable") is True
+        and session.get("trade_date") == day and session.get("price") is not None
+    )
+    same_daily = str(series_point_time(point) or "")[:10] == day and not daily_latest_point_mismatch(daily, point)
+    official = point.get("official_final") is True and point.get("trading_scope") == "official_daily"
+    research = point.get("release_status") == "regular_research" and daily.get("research_usable") is True
+    daily_ok = same_daily and point.get("close") is not None and (official or (research and not official_only))
+    # Keep other-date observations out of this dated factual projection.
+    for key, matches in (("daily.ohlcv", daily_ok), ("quote.session_close", session.get("trade_date") == day)):
+        if not matches and key in (*selection["required"], *selection["optional"]):
+            data.pop(key, None)
+            if key not in unavailable:
+                unavailable.append(key)
+    chosen = "quote.session_close" if session_ok else "daily.ohlcv"
+    alternate = "daily.ohlcv" if session_ok else "quote.session_close"
+    supplemental = [alternate, "data.freshness"]
+    for capability in supplemental:
+        if capability not in selection["required"]:
+            continue
+        if _dict(origins.get(capability)).get("origin") == "explicit_required":
+            continue
+        selection["required"].remove(capability)
+        if capability not in selection["optional"]:
+            selection["optional"].append(capability)
+        _dict(origins.get(capability))["requested_as"] = "optional"
+    if not (session_ok or daily_ok):
+        return {"trade_date": day, "role": "unavailable"}
+    return {
+        "trade_date": day, "capability": chosen,
+        "role": "session_close" if session_ok else "official_daily" if official else "regular_research",
+        "close": session.get("price") if session_ok else point["close"],
+        "official_final": False if session_ok else official,
+        "volume_scope": session.get("volume_scope") if session_ok else point.get("trading_scope"),
+        "release_status": session.get("finalization") if session_ok else point.get("release_status"),
+        "event_time": session.get("event_time") if session_ok else series_point_time(point),
+        "volume_shares": session.get("session_cumulative_volume_shares") if session_ok else point.get("volume"),
+        "source": session.get("source") if session_ok else point.get("source"),
+        "raw_receipt_id": session.get("raw_receipt_id") if session_ok else point.get("raw_receipt_id"),
+    }
+
+
 def build(
     response: dict[str, Any],
     *,
@@ -4116,6 +4173,21 @@ def build(
     # Some capability owners intentionally return shallow views. All subsequent
     # quality reconciliation and consumer mutation must remain caller-isolated.
     projected_data = deepcopy(projected_data)
+    strict_day = selection.get("session_close_trade_date")
+    session = _dict(projected_data.get("quote.session_close"))
+    if strict_day and session.get("trade_date") != strict_day:
+        projected_data["quote.session_close"] = {
+            "status": "unavailable", "available": False, "price": None, "trade_date": None,
+            "facts_usable": False, "decision_usable": False, "research_usable": False,
+            "freshness": {"status": "unavailable", "expected_trade_date": strict_day},
+            "limitations": ["REQUESTED_SESSION_CLOSE_UNAVAILABLE"],
+        }
+        if "quote.session_close" not in unavailable:
+            unavailable.append("quote.session_close")
+    close_fact = _resolve_requested_tw_close(projected_data, selection, unavailable) if selection.get("close_trade_date") else None
+    if (strict_day and set(selection["required"]) - {"target.identity", "data.freshness"} == {"quote.session_close"}
+            and not _dict(projected_data.get("quote.session_close")).get("facts_usable")):
+        close_fact = {"trade_date": strict_day, "role": "unavailable", "capability": "quote.session_close"}
     _project_selected_freshness(
         canonical,
         selection=selection,
@@ -4159,6 +4231,8 @@ def build(
         if selection.get("output") in {"evidence_only", "decision_with_evidence"}
         else {}
     )
+    if close_fact:
+        evidence["requested_close"] = close_fact
     canonical["evidence"] = evidence
     execution = _dict(canonical.get("execution"))
     execution["selection"] = deepcopy(selection)
@@ -4393,6 +4467,8 @@ def build(
             summary_limit=max(3, len(_list(answer.get("summary")))) if answer.get("style") in {"selected_market_facts", "intraday_evidence_gap"} else 3,
         )
         canonical["answer"] = answer
+    if close_fact and selection.get("output") != "evidence_only":
+        canonical["answer"] = answer_composer.build_requested_close_answer(close_fact, preferences)
     canonical["transport_ok"] = True
     canonical["request_valid"] = True
     canonical["execution_completed"] = (

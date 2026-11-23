@@ -311,6 +311,7 @@ def canonical_yahoo_chart_payload(
 
     bars: list[BarObservation] = []
     minute_bars: dict[datetime, tuple[datetime, BarObservation]] = {}
+    future_event_count = 0
     skipped = 0
     extended_zero_volume_count = 0
     duplicate_minute_count = 0
@@ -322,6 +323,11 @@ def canonical_yahoo_chart_payload(
             )
         except (OSError, OverflowError, TypeError, ValueError):
             skipped += 1
+            continue
+        # Compare the original exchange tick before picking the latest tick for
+        # its minute. A future duplicate must not displace an observed price.
+        if interval == "1m" and provider_event_at > fetched_at:
+            future_event_count += 1
             continue
         start_at = (
             provider_event_at.replace(second=0, microsecond=0)
@@ -425,6 +431,7 @@ def canonical_yahoo_chart_payload(
     limitations = tuple(
         code
         for code, present in (
+            ("YAHOO_FUTURE_INTRADAY_EVENT_DEFERRED", future_event_count > 0),
             ("MALFORMED_BARS_SKIPPED", skipped > 0),
             (
                 "YAHOO_DUPLICATE_MINUTE_BARS_DEDUPLICATED",
@@ -456,7 +463,7 @@ def canonical_yahoo_chart_payload(
             currency=currency,
         ),
         bars=canonical_bars,
-        skipped_bar_count=skipped,
+        skipped_bar_count=skipped + future_event_count,
         limitations=limitations,
     )
 

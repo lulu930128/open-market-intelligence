@@ -72,6 +72,18 @@ def test_confirmed_missing_price_still_blocks():
     assert not value.decision_usable
 
 
+def test_missing_leading_sessions_block_full_seed_without_breaking_recent_window():
+    bars = _series()
+    history = bars.history.model_copy(update={"confirmed_missing_session_count": 179,
+                                              "requested_coverage_satisfied": False})
+    bars = bars.model_copy(update={"history": history})
+    value = TaiwanTechnicalService().calculate(bars, method_ids=frozenset({"volume_ma", "obv"}))
+    assert value.input_quality["history_coverage"]["missing_trading_day_count"] == 179
+    assert value.input_quality["decision_window"]["missing_trading_day_count"] == 0
+    assert value.availability.methods["volume_ma"].research_usable
+    assert not value.availability.methods["obv"].research_usable
+
+
 def test_unresolved_basis_preserves_numbers_and_explains_full_seed_dependency():
     bars = _series()
     raw = TaiwanTechnicalService().calculate(bars, response_limit=5)

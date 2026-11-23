@@ -103,7 +103,9 @@ def validate_period_state(state):
             "total_parsed_count": sum(row["parsed_count"] for row in results),
             "total_inserted_count": sum(row["inserted_count"] for row in results),
             "total_skipped_count": sum(row["skipped_count"] for row in results),
-            "fetched_month_count": sum(row["status"] == "success" for row in results),
+            "fetched_month_count": sum(row["external_call_count"] > 0 if "daily_receipts" in row
+                                       and "external_call_count" in row else row["status"] == "success"
+                                       for row in results),
             "skipped_existing_month_count": sum(row["status"] == "skipped_existing" for row in results),
         }
     elif "error_count" in totals:

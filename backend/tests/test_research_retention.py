@@ -23,7 +23,6 @@ def local(day, hour=9, minute=0):
 def known_calendar(monkeypatch):
     monkeypatch.setattr(calendar, "has_taiwan_calendar_year", lambda year: year == 2026)
     monkeypatch.setattr(calendar, "is_taiwan_trading_day", lambda day: day.weekday() < 5)
-    monkeypatch.setattr(maintenance, "_cursor", "")
 
 
 @pytest.fixture
@@ -35,8 +34,18 @@ def database(engine):
 def proposal(db, kind="observation", identifier="retention-test", at=None):
     at = at or local(13, 22)
     if kind == "observation":
-        return journal.create_observation(db, symbol="2330", evidence=evidence(),
-            strategy=ObservationStrategy(direction=1, thesis="Observation fixture"), creation_id=identifier, now=at)
+        from app.research.screening_contract import ScreeningSignal
+        basis = evidence().as_of_trade_date
+        signal = ScreeningSignal(family="range", research_category="CONSOLIDATION_UNDECIDED", direction=0,
+            settings_revision="fixture", event_id=identifier, state="watching", label=identifier,
+            basis_date=basis, anchor_start=basis, anchor_end=basis, rank_value=0, metrics={},
+            reason_codes=(), counter_evidence=())
+        item = evidence().items[0].model_copy(update={"source_ref":"research.stock_nomination.v1",
+            "snapshot_json":json.dumps({"request":{"nomination_origin":"OMI_SCREEN"}})})
+        frozen = evidence().model_copy(update={"items":(item,), "as_of_trade_date":signal.basis_date})
+        return journal.create_observation(db, symbol="2330", evidence=frozen,
+            strategy=ObservationStrategy(direction=signal.direction, screening=signal, thesis="Observation fixture"),
+            creation_id=identifier, now=at)
     return create(db, creation_id=identifier, now=at, effective_at=at,
         workflow_origin="PROGRAM_NOMINATION" if kind == "program" else "OMI_SCREEN",
         evidence=evidence().model_copy(update={"market": "US" if kind == "us" else "TW"}),
@@ -53,16 +62,17 @@ def rejection(db, version, ended=None, outcome="rejected", status="success", bin
     return job
 
 
-@pytest.mark.parametrize("ended,due", [(local(13, 23), local(16)), (local(14, 2), local(16)),
-    (local(16, 2), local(16)), (local(16, 9), local(17))])
-def test_rejected_expires_at_next_actual_open(database, ended, due):
+@pytest.mark.parametrize("outcome", [None, "watching", "rejected", "data_blocked"])
+def test_screen_exits_at_next_complete_close_without_review_dependency(database, outcome):
     with Session(database) as db:
         head = proposal(db)
-        rejection(db, head, ended)
+        if outcome:
+            rejection(db, head, outcome=outcome)
         db.commit()
-        before = retention.assess_retention(db, head, as_of=due - timedelta(microseconds=1))
-        assert before["status"] == "scheduled" and datetime.fromisoformat(before["expires_at"]) == due
-        assert retention.assess_retention(db, head, as_of=due)["status"] == "due"
+        expires = local(16,13,30)
+        before = retention.assess_retention(db,head,as_of=expires-timedelta(microseconds=1))
+        assert before["status"] == "scheduled" and datetime.fromisoformat(before["expires_at"]) == expires
+        assert retention.assess_retention(db,head,as_of=expires)["status"] == "due"
 
 
 @pytest.mark.parametrize("created,due", [(local(13, 22), local(18)), (local(16, 2), local(18)),
@@ -91,47 +101,6 @@ def test_unknown_cross_year_never_uses_weekday_fallback(database, monkeypatch):
         assert result["status"] == "blocked" and result["expires_at"] is None
 
 
-@pytest.mark.parametrize("outcome,status", [("data_blocked", "success"), ("rejected", "error"),
-    ("rejected", "running"), ("nominated", "success")])
-def test_only_proven_completed_rejection_is_expirable(database, outcome, status):
-    with Session(database) as db:
-        head = proposal(db)
-        rejection(db, head, outcome=outcome, status=status)
-        db.commit()
-        assert retention.assess_retention(db, head, as_of=local(19))["status"] == "retained"
-
-
-def test_wrong_evidence_binding_retains_observation(database):
-    with Session(database) as db:
-        head = proposal(db)
-        rejection(db, head, binding={"creation_id": head.creation_id, "evidence_hash": "wrong"})
-        db.commit()
-        assert retention.assess_retention(db, head, as_of=local(19))["reason"] == "REJECTION_PROVENANCE_MISMATCH"
-
-
-def test_future_completion_and_latest_unknown_outcome_do_not_delete(database):
-    with Session(database) as db:
-        head = proposal(db)
-        rejection(db, head, ended=local(19))
-        db.commit()
-        assert retention.assess_retention(db, head, as_of=local(18))["status"] == "blocked"
-        rejection(db, head, ended=local(19), outcome="data_blocked")
-        db.commit()
-        assert retention.assess_retention(db, head, as_of=local(25))["status"] == "retained"
-
-
-def test_malformed_receipt_is_preserved_with_visible_error(database):
-    with Session(database) as db:
-        head = proposal(db)
-        job = rejection(db, head)
-        job.result_json = '{broken'
-        db.commit()
-    result = maintenance.run_cycle(lambda: Session(database), now=local(19))
-    assert result["errors"] == 1 and result["deleted"] == 0
-    with Session(database) as db:
-        assert journal.proposal_at(db, creation_id=head.creation_id, decision_at=local(19)).deleted_at is None
-
-
 @pytest.mark.parametrize("kind", ["observation", "program"])
 def test_manual_ai_move_preserves_evidence_and_exempts_cleanup(database, monkeypatch, kind):
     with Session(database) as db:
@@ -158,10 +127,8 @@ def test_stale_cleanup_intent_cannot_delete_moved_head(database):
         moved = journal.move_proposal(db, creation_id=head.creation_id, expected_revision_id=head.revision_id,
             origin="AI_NOMINATION", now=local(16, 8))
         db.commit()
-        result = retention.expire_proposal(db, creation_id=head.creation_id,
-            expected_revision_id=head.revision_id, now=local(16))
-        db.commit()
-        assert result["status"] == "revision_changed"
+        result = maintenance.run_cycle(lambda: Session(database),now=local(18))
+        assert result["deleted"] == result["retired"] == 0
         assert journal.list_versions(db, creation_id=head.creation_id, as_of=local(16))[-1] == moved
 
 
@@ -172,18 +139,15 @@ def test_expiry_is_idempotent_historical_evidence_survives_and_lists_hide_it(dat
         db.commit()
     before = maintenance.run_cycle(lambda: Session(database), now=local(16, 8, 59))
     assert before["deleted"] == 0
-    result = maintenance.run_cycle(lambda: Session(database), now=local(16))
-    assert result["deleted"] == 1
-    assert maintenance.run_cycle(lambda: Session(database), now=local(17))["deleted"] == 0
+    result = maintenance.run_cycle(lambda: Session(database), now=local(16,13,30))
+    assert result["retired"] == 1 and result["deleted"] == 0
+    assert maintenance.run_cycle(lambda: Session(database), now=local(17))["retired"] == 0
     with Session(database) as db:
         versions = journal.list_versions(db, creation_id=head.creation_id, as_of=local(17))
-        assert len(versions) == 2 and versions[-1].deleted_at == local(16)
-        assert versions[-1].evidence_hash == head.evidence_hash
-        assert retention.REJECTED_POLICY in versions[-1].change_reason
-        assert journal.proposal_at(db, creation_id=head.creation_id, decision_at=local(16, 8)).revision == 1
+        assert versions == (head,)
+        assert journal.proposal_at(db, creation_id=head.creation_id, decision_at=local(17)) == head
         assert journal.list_proposal_heads(db, as_of=local(17), limit=20, offset=0) == ()
-        with pytest.raises(journal.ProposalDeletedError):
-            journal.proposal_at(db, creation_id=head.creation_id, decision_at=local(17))
+        assert journal.list_proposal_heads(db, as_of=local(16,13,29), limit=20, offset=0) == (head,)
 
 
 def test_bounded_keyset_cleanup_does_not_skip_after_deleting(database):
@@ -193,10 +157,10 @@ def test_bounded_keyset_cleanup_does_not_skip_after_deleting(database):
         proposal(db, "legacy", identifier="legacy")
         proposal(db, "us", identifier="us")
         db.commit()
-    results = [maintenance.run_cycle(lambda: Session(database), now=local(16), limit=1) for _ in range(5)]
-    assert sum(row["deleted"] for row in results) == 3
+    results = [maintenance.run_cycle(lambda: Session(database), now=local(16,14), limit=1) for _ in range(5)]
+    assert sum(row["retired"] for row in results) == 3
     with Session(database) as db:
-        assert {head.creation_id for head in journal.list_proposal_heads(db, as_of=local(16), limit=10, offset=0)} == {"legacy", "us"}
+        assert {head.creation_id for head in journal.list_proposal_heads(db, as_of=local(16,14), limit=10, offset=0)} == {"legacy", "us"}
 
 
 def test_offline_catchup_and_original_program_creation_time(database):
@@ -236,3 +200,35 @@ def test_retention_status_http_is_pure_and_does_not_open_database(monkeypatch):
     monkeypatch.setattr(maintenance, "_status", snapshot)
     result = OfflineClient(app).get(PREFIX + "/retention-status")
     assert result.status_code == 200 and result.body == snapshot
+
+
+def test_disjoint_history_and_later_adoption(database):
+    from app.research.candidate_store import candidates
+    with Session(database) as db, db.begin():
+        head = proposal(db)
+    factory = lambda: Session(database)
+    assert maintenance.run_cycle(factory, now=local(16, 14))["retired"] == 1
+    with Session(database) as db, db.begin():
+        db.execute(candidates.insert().values(id="adopted", candidate_id="adopted", revision=1,
+            payload=json.dumps({"raw":{"reference_notes":{"research_proposal":{"proposal_id":head.creation_id}}}}),
+            digest="fixture", recorded_at=local(16, 15).isoformat()))
+    with Session(database) as db:
+        assert journal.list_proposal_heads(db, as_of=local(16, 14), limit=20, offset=0) == ()
+        assert journal.list_proposal_heads(db, as_of=local(16, 15), limit=20, offset=0) == (head,)
+
+
+def test_us_thanksgiving_and_early_close(database):
+    from zoneinfo import ZoneInfo
+    from app.research.trade_proposal import EvidenceItem
+    zone = ZoneInfo("America/New_York")
+    wed = datetime(2026, 11, 25, 17, tzinfo=zone)
+    close = datetime(2026, 11, 27, 13, tzinfo=zone)
+    with Session(database) as db:
+        frozen = evidence().model_copy(update={"market":"US","items":(EvidenceItem(
+            source_ref="research.us_watchlist_nomination.v1", source_available_at=wed,received_at=wed,
+            data_revision="fixture",snapshot_json='{"request":{"nomination_origin":"OMI_SCREEN"}}'),), "cutoff":wed})
+        head=journal.create_observation(db,market="US",symbol="TEST",creation_id="short-session",now=wed,
+            evidence=frozen,strategy=ObservationStrategy(version="us.research.observation.v1",direction=1,thesis="test"))
+        before=retention.assess_retention(db,head,as_of=close-timedelta(microseconds=1))
+        assert before["status"]=="scheduled" and datetime.fromisoformat(before["expires_at"])==close
+        assert retention.assess_retention(db,head,as_of=close)["status"]=="due"

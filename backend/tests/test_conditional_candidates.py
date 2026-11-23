@@ -118,12 +118,12 @@ def test_research_revision_promote_existing_candidate_owner(setup, monkeypatch):
     from app.research import trade_journal as journal, trade_journal_http_service as service
     from app.research.trade_proposal import EvidenceItem, PaperTarget, content_hash
     from app.routers.research_trade_journal import router
-    from test_research_trade_journal import costs, evidence as journal_evidence, migration as journal_migration, strategy
+    from test_research_trade_journal import costs, evidence as journal_evidence, current_journal_schema, strategy
     from test_research_trade_journal_http import OfflineClient, PREFIX
 
     factory, candidate_owner, *unused = setup
     with factory.kw["bind"].begin() as connection, Operations.context(MigrationContext.configure(connection)):
-        journal_migration().upgrade()  # Both real 0094/0095 migrations, isolated DB only.
+        current_journal_schema(connection)
     monkeypatch.setattr(service, "utc_now", lambda: NOW)
     writes = []
     def owner(db):

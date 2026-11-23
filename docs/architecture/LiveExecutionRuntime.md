@@ -1,5 +1,28 @@
 # 每單人工執行接線（2026-11-06 current source）
 
+## KGI 同一連線的讀回與判讀
+
+TW 與 US 共用原 Native SDK lane。連線恢復會核對已綁定市場。例行 heartbeat 依市場視窗取報，策略 callback 與停損查詢只喚醒有需求的市場。已占滿數量的跨日出場保留 claim，由新證據或 heartbeat 再評估。前景命令保有 FIFO、期限與停損優先權。
+
+台股當日 OrderReport、ExecReport、get_trades 來自目前 SDK session。單日歷史明細由原帳戶的 `Account.BalanceStatement("D", day, day)` 取得，只用於日期、方向、股數與價格核對。明細缺少可直接關聯 OMI intent 的委託鍵。成交報表使用 MarketNo 識別成交；CNT 識別下單序號。Stage 查詢沿既有 intent 找出 Native execution，與初次提交收據一併呈現。
+
+台股零股行情會驗證 `.Odd` 與零股旗標，再以標準商品代碼連回策略。Native 保存 SDK 時間、callback 到達時間及有方向的時間差。現股出場除了庫存與 reservation，還取實際委託 lot 對應的 SALEQTY、AORDQTY 上限。完整批次、來源時間和全戶可賣權威各自保留資料限制。
+
+2026-11-16 source：`omi.mid-swing-management.v1` 沿原 CandidateService → desk-submit → StrategyRules／Journal 保存。
+研究原始版本與 paper holding clock 保留；Native 另以實際成交量與 ROD 委託交易日建立 inclusive observation clock，
+狀態讀回提供 `holding_monitor`。20／40 sessions 是觀察窗口，沒有隱含強制出場。
+`omi.screening-management.v2` 由 Backend 原 scheduler 的 `research_position_management` job 讀取 Canonical 完成日 K，
+沿原 `screening_management` 計算保本、entry ATR trailing、明訂收盤失效與可選 `time_exit_sessions`。
+只有 Native 真實第一段停利成交可啟用保本／trailing；成交成本由同一 Native fills 計算。
+Candidate revision 是唯一派送 outbox；claim 在 IPC 前落盤，UNKNOWN 只讀同一 request，沒有自動重送。
+Native 驗證策略 revision、position digest、研究參數、日線時序與單向收緊，記錄 `STRATEGY_MANAGEMENT_OBSERVED`。
+下一個市場交易日起由原 qualified Native tick／exit coordinator 運用生效規則；日線 delivery 本身不送撤單。
+日線缺漏不跨日補橋，修正資料不倒轉已觸發退出或放鬆已建立停損；實際行情與限價成交仍有既有條件。
+重啟重播同一 Journal，無新 position ledger、SDK session 或交易 Owner。
+現股分段出場可轉原生零股子單；信用整股限制仍由既有 command validator 執行。
+本機 Stage 不需要 Native；送單前使用已載入的 `research_management_contracts` 證明 Native 支援，
+缺失回原 NOT_ATTEMPTED receipt。Source／fake SDK 與正式 runtime 採用分開記錄於本次 exec plan。
+
 台股 Desk readback 對歷史 `BROKER_OBSERVATION` 採逐列解析；無法建立合法 broker identity 的資料保留原 Journal bytes，透過既有 `unparsed_reports` 回傳 `INVALID_JOURNAL_OBSERVATION` 與 Journal sequence，該來源標示 PARTIAL。它不產生委託／成交 identity，不改寫 ledger，也不隱藏其他有效紀錄；SDK 斷線仍在各來源顯示 UNAVAILABLE，歷史證據不冒充即時券商讀回。
 
 `desk-submit` 在原 Runtime 一次操作內完成持久化選定版本、preview、confirm 與 submit；MCP 使用者點按是此筆明確交易意圖，不另加 gate。Broker IO、SDK session、單據與 fills 仍由原 owner 管理。TW／US 共用操作面，US 使用既有子 context 與相同 SDK lane。
@@ -49,6 +72,8 @@ Launcher 正常重開的真 Windows 子程序測試重現 Native 在發布 READY
 ## Launcher 部署增量（2026-11-05，Source／隔離）
 
 常駐部署的正式 owner 改為既有 mutex-owning OMI desktop Launcher：其 `Omi.RuntimeControl.Controller` 內 execution component 只建立／持有固定 `execution_runtime.launch --connect --supervise`，不重啟 supervisor、不管理 SDK。原 launch supervisor 繼續獨占 Native crash 恢復，`ExecutionRuntime/KgiSessionOwner/Journal` 不變。
+
+Supervisor 異常退出後，原 Launcher 的交接可以讀取同一世代的復原收據。此收據由原 Supervisor bootstrap 在持有兩道 OS lease 時發佈，依據是已綁定的最後心跳、Native 原世代的正常停止收據，以及相關程序均已退出。此流程需要操作者明確執行，保留原失敗證據，操作見 [Native 復原](../../execution_runtime/NativeOperations.md#2026-11-05-source-交接入口)。
 
 既有同使用者 authenticated local pipe 提供固定 ExecutionStart／ExecutionStop／ExecutionStatus；短 client `scripts/omi-execution-control.ps1` 不啟動 Launcher 或程序樹，不取得遠端 HTTP/MCP authority。Start 冪等，保留原 SDK config bootstrap，策略 effects 關閉。Launcher 保留 spawn handle，另核對 `.venv` supervisor 及 `.venv-kgi` Native redirector 的 parent／birth／固定 interpreter image；READY 檔案、舊 PID 或過期 heartbeat 均不能宣稱服務在線。Launcher 的 RUNNING 只表示本代程序鏈，券商 connection 必須另讀原 Native status。
 
@@ -212,7 +237,7 @@ Crash 後，已持久化的 target 可根據新的 broker evidence 產生尚未 
 
 目前 executable strategy capability 為 CASH long＋LOCAL_SYNTHETIC SL／TP，Native price input 只收同 Session 的 qualified quote callback；沒有 broker-native stop 或信用反向 order mapping。明確新日 Session 採用原 Journal 時，舊策略可繼續訂閱／修訂／退出；immutable Entry 與 review 不改，child trade_date 使用當日，replay 依 claim 的台北日期重建驗證。舊日 ROD 餘量／UNKNOWN 不當成今日可撤單，也不因新 Session 自動重送。
 
-現股上限仍由原 KgiSessionOwner 讀 `Account.InventorySum(B)` 與 account order report，Runtime 使用既有 Journal reservations 做 account／symbol 層級扣抵，跨 Space 不分池。`max(NETQTY0,NETQTY9,0)` 沿用 OMI holdings 正規化，margin／short 不混入；這不是已證實的 sellable quantity。現有 SDK 沒有清楚的 SALEQTY deduction／as-of／完整性契約，因此保留 `UNVERIFIED` 與 `report_complete=false`，只派送不超過已知保守上限的部分。庫存 query／SDK send 串行，child effect 前再次查核；相同 broker key 的 pending sell 與 reservation 取較大佔用量而非重複加總。無完整數量單位或同 Symbol 疑義資料保留未知；無關 invalid row 逐列 quarantine，不令全帳戶不可用。沒有新 Ledger／position table 或 external_orders 推定持股。
+現股上限仍由原 KgiSessionOwner 讀 `Account.InventorySum(B)` 與 account order report，Runtime 使用既有 Journal reservations 做 account／symbol 層級扣抵，跨 Space 不分池。`max(NETQTY0,NETQTY9,0)` 沿用 OMI holdings 正規化，margin／short 不混入；這不是已證實的 sellable quantity。官方定義 SALEQTY／AORDQTY 為可出清／可下單餘額，Native readback 在同一 frame 分別呈現現股、融資與融券的數量；這不取代交易 reservations 或授權。SDK 無 as-of／完整批次契約，故保留 `complete=false`、`empty_confirmed=null`；UNVERIFIED 的 execution status scope 與 inventory_quality 分開。庫存 query／SDK send 串行，child effect 前再次查核；相同 broker key 的 pending sell 與 reservation 取較大佔用量而非重複加總。無完整數量單位或同 Symbol 疑義資料保留未知；無關 invalid row 逐列 quarantine，不令全帳戶不可用。沒有新 Ledger／position table 或 external_orders 推定持股。契約與盤中證據見[庫存修復紀錄](../exec-plans/active/kgi-broker-inventory-20261116/SDKContract.md)。
 
 `SUBMIT_NOT_SENT` 是原 Journal 新增的 pre-effect 證據，只有 SDK owner 在呼叫 create_order 前回報才能記錄；local REJECTED／NOT_SENT、0 SDK attempts，釋放該 reservation，但 immutable intent 不能重送。新 revision／operator request 才可建立下一 child；SDK exception 後 UNKNOWN 仍永久保留原 claim／reservation。verify 檢查 claim 順序、跨日日期、未送出證據與後續 claim 的數量守恆。Schema v1 不變；舊 reader 不可覆寫新事件。
 
@@ -221,6 +246,22 @@ Crash 後，已持久化的 target 可根據新的 broker evidence 產生尚未 
 觸發與成交分開顯示，LOCAL_LIMIT_ROD 不保證成交；`protected_quantity` 的 basis 為 strategy fill lineage，`protection_guaranteed=false`。真 broker fill finality、手機同時操作競態、跨日實盤成交／callback 與完整可賣語意仍未驗收，來源／測試／實機唯讀與 Live Order 分開。
 
 Constraint manifest 已對 pure strategy、client claim bypass 與 adapter→strategy import 加 guard；debt 仍空。原 M1/M2A manifests、shared reducer、KGI parser／session owner、schema 均未改。Source/Fake 測試及正式 Runtime／Native／Live／MCP 的分界見 [Phase 3 驗收](../exec-plans/active/live-execution-plane-20261029/Phase3-Acceptance.md)。
+
+## 優先停損與預掛停利（2026-11-17 Source）
+
+本節是已啟用 TW Strategy 的現行 source 行為，取代上方 Phase 3「TP 觸價才派送／已取消 child 永久保留全量／僅限價」的歷史描述。沒有另開 session、sender、position ledger 或 execution worker。
+
+- `protection.py` 僅依 Backend `omi.protection-market.v1` 與原 Journal facts 產生合法 child terms。Backend 保有交易日、價格上下限、tick size、時段及官方 instrument status 的決定權。正式 Native `Command.price_type=MARKET, price=None` 只映射 SDK `PriceType.MKT`；數字零不能表示送出的市價。SDK 回報「市價」token 可精確正規化，但成交價仍必須是正數。
+- 已授權 Strategy 的 TP 依實際 entry fills 與 targets fractions 預掛，合法時段開始由原 pump timer 喚醒。超過當日漲跌幅的 TP 等候，價格不偷改；其他合法腿可以先掛。Common 逐筆且有正式市價資格時使用 MKT；集合競價、零股或資格未知使用當日合法積極限價。Native 觀察到試撮／暫停旗標時不以該 tick 觸發 STOP，也不把既存 STOP 的 MKT 派進試撮。
+- 合格 STOP tick 在原 Journal 交易 commit 後持久化單向 STOP，已經 target=0 的 TP 亦可接手。新的 TP 在 claim 與 SDK effect 前重查。原 operation lane 的下一個空檔優先給 STOP；既有不可中斷 SDK 呼叫可造成等待，原因及耗時寫入 journal。
+- 原 coordinator 逐筆撤原 broker identity 的 Entry／TP。ACK／UNKNOWN 仍佔用該筆可能未成交量；Account D report、SDK terminal totals、原成交 identities 相符才釋放。每筆確認後先派已釋放股數，再處理下一筆；其他未知單不消耗已獨立證實可用的部分。原 claim／UNKNOWN 不重送；NOT_SENT 只可在新證據或 session 條件下建立可追溯的下一個 child。
+- STOP 的讀回不呼叫 `InventorySum`。已安裝 SDK 的 `get_trades`、`OrderReport`、`ExecReport` 均讀本機集合；需要時間的是 SDK effect、帳務庫存 IO、鎖與 Journal commit。未決 STOP 以 callback 立即喚醒，缺 callback 時每秒重讀既有回報集合，沒有任務總 timeout。一般 foreground admission 的 15 秒／4 人、pipe 的連線 slots 不適用於內部 STOP pump。
+- 同 session 庫存只是上限；增量減去後續成交，並扣除兩個 intent plane 與既有委託保留。已證實 terminal 的容量不因無關 query failure 被重新永久佔住。這不是跨手機／其他程式的原子庫存保證，`sellable_status=UNVERIFIED` 仍保留。
+- 訂閱由原 KGI owner 依持股、未成交策略／委託順序管理。實際額度不足時只釋放本 owner 的低優先訂閱；完成持倉釋放需求，重連按相同順序恢復。沒有自訂 subscription cap 或第二條行情連線。
+
+`PROTECTION_STOP_INTENT`、`PROTECTION_COORDINATION_STARTED`、`PROTECTION_CANCEL_RETURNED`、`CORROBORATED_SNAPSHOT`、`PROTECTION_SEND_STARTED`、`SDK_OPERATION_TIMING` 與 `QUERY_COMPLETED` 保留階段證據。Native 行情拒絕使用具體 reason code，例如 `PRICE_TIME_INVALID`、`PRICE_NOT_FORMAL_TRADE`；未保存的舊 raw tick 不能事後推定根因。
+
+Journal schema 沒有換表；新增事件與 MARKET child 必須由理解此契約的 reader replay。採用後不可直接退到只懂舊 Strategy events 的 binary，也不能刪 Journal 當 rollback。Backend 公開 HTTP／MCP 不接受 consumer 自填市場證據；正式 Runtime／券商 E2E 仍需另行授權及驗證。
 
 ## Phase 4：Order Desk 的 Source／Fake projection
 

@@ -1,18 +1,18 @@
-"""Pure retention assessment and an explicit append-only expiry command.
+"""Current active-list policy. Historical Journal reads have no dependency on these receipts."""
 
-The calendar owner supplies trading days/open times. Missing calendar or an
-unproven rejection retains the proposal; no GET, provider IO or repair occurs.
-The caller owns the transaction and the existing Journal CAS arbitrates moves.
-"""
-from datetime import datetime, time, timedelta, timezone
+from datetime import date, datetime, time
 import json
 
-from app.db.models import JobRun
-from app.market import trading_calendar as calendar
-from app.research import trade_journal as journal
-from app.research.trade_proposal import utc_text
+from sqlalchemy import func, literal_column, select
 
-REJECTED_POLICY = "tw.research.rejected.next_open.v1"
+from .candidate_store import candidates
+from .journal_projection import projection, retirements
+from .market_policy import market_timezone, session_close
+from app.market import trading_calendar as calendar
+from datetime import timedelta
+from .trade_proposal import utc_text
+
+
 PROGRAM_POLICY = "tw.research.program.two_full_sessions.v1"
 
 
@@ -22,6 +22,7 @@ def opening_after(anchor: datetime, count: int, *, market="TW") -> datetime | No
     if market == "US":
         from app.us_market import trading_calendar as us_calendar
         from app.market.calendar_status import build_us_calendar_status
+
         zone, open_time = us_calendar.US_MARKET_TIMEZONE, us_calendar.US_SESSION_OPEN_TIME
         is_trading = us_calendar.is_us_trading_day
         verified = set(build_us_calendar_status(anchor)["calendar_verified_years"])
@@ -44,62 +45,139 @@ def opening_after(anchor: datetime, count: int, *, market="TW") -> datetime | No
     return None
 
 
-def assess_retention(db, version, *, as_of: datetime) -> dict:
-    utc_text(as_of)
-    origin = journal.workflow_origin(version)
+ADOPTION_PATHS = ("$.raw.reference_notes.research_proposal.proposal_id", "$.raw.research_proposal.creation_id")
+
+
+def _candidate_links(as_of, creation_id=None):
+    links = []
+    for path in ADOPTION_PATHS:
+        key = func.json_extract(candidates.c.payload, literal_column(f"'{path}'"))
+        links.append(
+            select(key).where(
+                key.is_not(None) if creation_id is None else key == creation_id,
+                func.julianday(candidates.c.recorded_at) <= func.julianday(utc_text(as_of)),
+            )
+        )
+    return links[0].union_all(links[1])
+
+
+def retirement_visible(heads, as_of):
+    """Later explicit adoption/upgrade can restore visibility, including as-of pages."""
+    children = projection.alias("upgraded")
+    upgraded = (
+        select(children.c.revision_id)
+        .where(
+            children.c.source_id == heads.c.creation_id,
+            children.c.source_hash == func.json_extract(heads.c.summary_json, "$.evidence_hash"),
+            children.c.recorded_at <= utc_text(as_of),
+        )
+        .correlate(heads)
+        .exists()
+    )
+    adopted = heads.c.creation_id.in_(_candidate_links(as_of))
+    return (
+        select(retirements.c.revision_id)
+        .where(
+            retirements.c.revision_id == heads.c.revision_id,
+            retirements.c.retired_at <= utc_text(as_of),
+            ~upgraded,
+            ~adopted,
+        )
+        .correlate(heads)
+        .exists()
+    )
+
+
+def assessment(db, head, original, *, as_of):
+    fields = json.loads(head.fields)
     retained = {"status": "retained", "expires_at": None}
-    if version.deleted_at is not None or version.market not in {"TW", "US"}:
+    if fields[4]:
+        return {**retained, "status": "deleted"}
+    origin, market = head.origin, head.market
+    if origin not in ("OMI_SCREEN", "PROGRAM_NOMINATION"):
         return retained
-    if origin == "PROGRAM_NOMINATION":
-        original = journal.list_versions(db, creation_id=version.creation_id, as_of=as_of)[0]
-        if getattr(original.strategy, "management", None) is not None:
-            anchor = datetime.combine(original.planned_trade_dates[-1], time(23, 59), calendar.TAIWAN_TZ)
-            expires = opening_after(anchor, 1, market=version.market)
-            return {"policy": "tw.research.program.observation_window.v2", "anchor_at": anchor.isoformat(),
-                "expires_at": expires.isoformat() if expires else None,
-                "status": "blocked" if expires is None else "due" if as_of >= expires else "scheduled",
-                **({"reason": "TRADING_CALENDAR_UNVERIFIED"} if expires is None else {})}
-        anchor, count, policy = original.recorded_at, 3, PROGRAM_POLICY
-    elif origin == "OMI_SCREEN" and version.contract_version == "research.observation.v1":
-        job = db.query(JobRun).filter(JobRun.job_type == f"{version.market.lower()}.program_nomination",
-            JobRun.target == version.creation_id).order_by(JobRun.id.desc()).first()
-        if job is None or job.status != "success" or job.ended_at is None:
-            return retained
-        result = json.loads(job.result_json or "null")
-        request = json.loads(job.request_json or "null")
-        if not isinstance(result, dict) or result.get("status") != "rejected":
-            return retained
-        binding = {"creation_id": version.creation_id, "evidence_hash": version.evidence_hash}
-        if request != binding or result.get("observation_source") != binding:
-            return {**retained, "status": "blocked", "reason": "REJECTION_PROVENANCE_MISMATCH"}
-        # SQLite returns naive UTC for DateTime(timezone=True); Journal dates
-        # are already aware. The job completion, not its creation, starts TTL.
-        anchor = job.ended_at.replace(tzinfo=timezone.utc) if job.ended_at.tzinfo is None else job.ended_at
-        count, policy = 1, REJECTED_POLICY
+    if db.scalar(_candidate_links(as_of, head.creation_id).limit(1)):
+        return {**retained, "reason": "CANDIDATE_ADOPTED"}
+    anchor = datetime.fromisoformat(original.recorded_at)
+    zone = market_timezone(market)
+    if origin == "OMI_SCREEN":
+        evidence_hash = json.loads(head.summary_json)["evidence_hash"]
+        upgraded = (
+            select(projection.c.revision_id)
+            .where(
+                projection.c.source_id == head.creation_id,
+                projection.c.source_hash == evidence_hash,
+                projection.c.recorded_at <= utc_text(as_of),
+            )
+            .limit(1)
+        )
+        if db.scalar(upgraded):
+            return {**retained, "reason": "UPGRADED_OBSERVATION"}
+        original_fields = json.loads(original.fields)
+        if not original_fields[17]:
+            return {**retained, "status": "blocked", "reason": "AUTOMATIC_ORIGIN_UNVERIFIED"}
+        if original.mid_swing:
+            if not original_fields[18] or not original_fields[19]:
+                return {**retained, "status": "blocked", "reason": "FROZEN_WINDOW_UNVERIFIED"}
+            end = session_close(market, date.fromisoformat(original_fields[18]))
+            if as_of <= end:
+                return {**retained, "reason": "ACTIVE_MID_SWING_WINDOW"}
+        policy = f"{market.lower()}.research.screen.next_complete_close.v2"
+        opening = opening_after(anchor, 1, market=market)
+        expires = session_close(market, opening.date()) if opening else None
+    elif original.managed_until:
+        anchor = datetime.combine(date.fromisoformat(original.managed_until), time.max, zone)
+        policy = f"{market.lower()}.research.program.observation_window.v2"
+        expires = opening_after(anchor, 1, market=market)
     else:
-        return retained
-    if anchor > as_of:
-        return {**retained, "status": "blocked", "reason": "FUTURE_RETENTION_ANCHOR"}
-    policy = policy.replace("tw.", f"{version.market.lower()}.", 1)
-    expires = opening_after(anchor, count, market=version.market)
-    result = {"policy": policy, "anchor_at": anchor.isoformat(),
-              "expires_at": expires.isoformat() if expires else None}
-    if expires is None:
-        return {**result, "status": "blocked", "reason": "TRADING_CALENDAR_UNVERIFIED"}
-    return {**result, "status": "due" if as_of >= expires else "scheduled"}
+        policy = PROGRAM_POLICY.replace("tw.", market.lower() + ".", 1)
+        expires = opening_after(anchor, 3, market=market)
+    return {
+        "policy": policy,
+        "anchor_at": anchor.isoformat(),
+        "expires_at": expires.isoformat() if expires else None,
+        "status": "blocked" if expires is None else "due" if as_of >= expires else "scheduled",
+        **({"reason": "TRADING_CALENDAR_UNVERIFIED"} if expires is None else {}),
+    }
 
 
-def expire_proposal(db, *, creation_id: str, expected_revision_id: str, now: datetime) -> dict:
-    """Re-read classification and the head in the mutation transaction."""
-    versions = journal.list_versions(db, creation_id=creation_id, as_of=now)
-    if not versions or versions[-1].deleted_at is not None:
-        return {"status": "already_absent"}
-    head = versions[-1]
-    if head.revision_id != expected_revision_id:
-        return {"status": "revision_changed"}
-    decision = assess_retention(db, head, as_of=now)
+def expire_head(db, head, *, now):
+    """Caller holds the Journal writer reservation and selected this current revision."""
+    from . import trade_journal
+
+    original = (
+        head
+        if head.revision == 1
+        else db.execute(
+            select(projection).where(projection.c.creation_id == head.creation_id, projection.c.revision == 1)
+        ).one()
+    )
+    decision = assessment(db, head, original, as_of=now)
     if decision["status"] != "due":
         return decision
-    deleted = journal.delete_proposal(db, creation_id=creation_id, expected_revision_id=head.revision_id,
-        now=now, change_reason=f"Automatic retention: {decision['policy']}; due {decision['expires_at']}")
-    return {**decision, "status": "deleted", "creation_id": creation_id, "revision_id": deleted.revision_id}
+    if head.origin == "OMI_SCREEN":
+        db.execute(
+            retirements.insert().values(
+                revision_id=head.revision_id,
+                retired_at=utc_text(now),
+                expires_at=decision["expires_at"],
+                policy=decision["policy"],
+            )
+        )
+        return {**decision, "status": "retired"}
+    marker = trade_journal.delete_proposal(
+        db,
+        creation_id=head.creation_id,
+        expected_revision_id=head.revision_id,
+        now=now,
+        change_reason=f"Automatic retention: {decision['policy']}; due {decision['expires_at']}",
+    )
+    return {**decision, "status": "deleted", "revision_id": marker.revision_id}
+
+
+def assess_retention(db, version, *, as_of):
+    head = db.execute(select(projection).where(projection.c.revision_id == version.revision_id)).one()
+    original = db.execute(
+        select(projection).where(projection.c.creation_id == version.creation_id, projection.c.revision == 1)
+    ).one()
+    return assessment(db, head, original, as_of=as_of)

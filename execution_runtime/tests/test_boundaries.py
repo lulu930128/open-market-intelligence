@@ -35,6 +35,9 @@ class BoundaryTests(unittest.TestCase):
 
     def test_negative_owner_imports_and_calls(self):
         for target, source in (("execution_runtime/application.py", "runtime._submit_engine(command)"),
+                               ("execution_runtime/protection.py", "db.connect()"),
+                               ("execution_runtime/protection.py", "from execution_runtime.kgi import KgiSessionOwner"),
+                               ("execution_runtime/kgi.py", "import execution_runtime.protection"),
                                ("execution_runtime/application.py", "runtime._claim_command(con, command, {})"),
                                ("execution_runtime/strategy.py", "db.connect()"),
                                ("execution_runtime/strategy.py", "from execution_runtime.storage import Journal"),

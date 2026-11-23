@@ -4,6 +4,7 @@ from __future__ import annotations
 from typing import Any, Literal
 
 from pydantic import AwareDatetime, Field
+from app.research.journal_projection import ProposalSummaryRead
 from app.research.market_policy import ResearchMarket
 from app.research.screening_contract import ScreeningSignal
 
@@ -60,6 +61,8 @@ class ProposalDeleteRead(FrozenInput):
 
 
 class ProposalRead(FrozenInput):
+    program_analysis_supported: bool = False
+    program_analysis: dict[str, Any] | None = Field(default=None, exclude_if=lambda value: value is None)
     workflow_origin: Literal["USER_NOMINATION", "AI_NOMINATION", "PROGRAM_NOMINATION", "OMI_SCREEN"] | None = None
     currency: Literal["TWD", "USD"] = "TWD"
     promotion_supported: bool = True
@@ -78,6 +81,8 @@ class RevisionListRead(FrozenInput):
 
 
 class ProposalListRead(FrozenInput):
+    right_preparation_supported: Literal[True] = True
+    event_subtype_filter_supported: Literal[True] = True
     as_of: AwareDatetime
     items: tuple[ProposalRead, ...]
     limit: int
@@ -85,32 +90,34 @@ class ProposalListRead(FrozenInput):
     has_more: bool
 
 
-class ProposalSummaryRead(FrozenInput):
-    creation_id: str
-    revision_id: str
-    revision: int
-    market: ResearchMarket
-    symbol: str
-    stock_name: str | None
-    direction: Literal["long", "short", "neutral"]
-    screening: ScreeningSignal | None = None
-    status: Literal["proposed", "scheduled"]
-    workflow_origin: Literal["USER_NOMINATION", "AI_NOMINATION", "PROGRAM_NOMINATION", "OMI_SCREEN"] | None
-    as_of_trade_date: str
-    cutoff: AwareDatetime
-    recorded_at: AwareDatetime
-    effective_at: AwareDatetime
-    assessment_status: str | None
-    reason_codes: tuple[str, ...]
-    evidence_hash: str
-
-
 class ProposalSummaryListRead(FrozenInput):
+    right_preparation_supported: Literal[True] = True
+    event_subtype_filter_supported: Literal[True] = True
     projection: Literal["research.proposal_list.summary.v1"] = "research.proposal_list.summary.v1"
     evidence_included: Literal[False] = False
     execution_ready: Literal[False] = False
     as_of: AwareDatetime
     items: tuple[ProposalSummaryRead, ...]
+    limit: int
+    offset: int
+    has_more: bool
+
+
+class StockProposalGroupRead(FrozenInput):
+    market: ResearchMarket
+    symbol: str
+    stock_name: str | None
+    scenarios: tuple[ProposalSummaryRead, ...]
+
+
+class StockProposalGroupListRead(FrozenInput):
+    right_preparation_supported: Literal[True] = True
+    event_subtype_filter_supported: Literal[True] = True
+    projection: Literal["research.proposal_list.stock_grouped_summary.v1"] = "research.proposal_list.stock_grouped_summary.v1"
+    evidence_included: Literal[False] = False
+    execution_ready: Literal[False] = False
+    as_of: AwareDatetime
+    items: tuple[StockProposalGroupRead, ...]
     limit: int
     offset: int
     has_more: bool

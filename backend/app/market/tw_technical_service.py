@@ -422,8 +422,12 @@ def _input_quality(
     if interval in {"1d", "1w", "1mo"} and not bars.expected_sessions:
         reasons.append("TW_TECHNICAL_EXPECTED_SESSIONS_UNKNOWN")
     history_missing, history_ordered = continuity(completed)
-    if not completed and bars.history.confirmed_missing_session_count is not None:
-        history_missing = bars.history.confirmed_missing_session_count
+    if (not completed or interval == "1d") and bars.history.confirmed_missing_session_count is not None:
+        # A full-seed method also depends on the confirmed sessions preceding
+        # the first selectable bar in the requested history.
+        history_missing = max(history_missing, bars.history.confirmed_missing_session_count)
+    if interval == "1d" and bars.history.calendar_unknown_day_count is not None:
+        history_unknown = max(history_unknown, bars.history.calendar_unknown_day_count)
     window_missing, window_ordered = continuity(window)
     component_known = True
     if interval in {"1w", "1mo"}:

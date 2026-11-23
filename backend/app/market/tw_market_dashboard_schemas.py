@@ -343,6 +343,13 @@ class TaiwanDashboardIntradayChartPointRead(BaseModel):
     is_partial: bool = False
     finalized: bool = False
     indicator_eligible: bool | None = None
+    bar_type: str | None = None
+    display_eligible: bool | None = None
+    price_semantics: str | None = None
+    market_event: str | None = None
+    provider: str | None = None
+    source: str | None = None
+    evidence_event_time: datetime | None = None
 
 
 class TaiwanDashboardSeriesCoverageRead(BaseModel):

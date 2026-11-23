@@ -54,8 +54,17 @@ invocation 接受正式 `-UpdateRequestId <UUID>`，仍核對 Parent PID／creat
 換版不強制執行完整 DB backup、restore-copy、全庫 hash／quick_check。DB 已在動態
 Alembic head 時不執行 migration；known-behind 才使用原 transaction 升級，未知 revision
 明確拒絕。Worker 回報 `COMMITTED` 或 `NOT_NEEDED / AT_HEAD`，不能將後者冒稱已執行升級。
-Migration SQL 保留有限 cooperative 預算；失敗保留 receipt，不自動重試。獨立 backup
-工具及歷史 backup／partial 保留，但不再綁為每次換版的必經步驟，也不宣稱完成全庫健康檢查。
+Migration SQL 保留有限 cooperative 預算，失敗保留 receipt。0107 保留既有 Research
+Journal payload，交易內建立投影與索引，無還原點需求。需要還原點的 revision 可宣告適用條件及唯讀驗證。
+`Invoke-OwnedSchemaUpgrade` 經原 Launcher 確認 Backend 正常退出。私有 `ApplyStopped`
+取得原 schema.lock 及 SQLite writer lease 後，由既有 online backup 工具以獨立 read-only
+connection 備份至正式 DB 同層的 `backups/<db>.<operation UUID>.sqlite`。備份、讀回與
+整批 migration 共享同一段 writer exclusion。備份工具依 SQLite logical pages 與所在磁碟容量檢查，
+完成 quick_check、schema 核對及整檔 SHA-256，再以 hard link 發佈同一份檔案。
+`BACKUP`、`RESTORE_VERIFY`、`BACKUP_VERIFIED` 記錄在原 worker receipt。
+備份或讀回失敗會保留原 DB、具名失敗階段及已發佈的還原原件。worker 正常返回失敗時會移除
+它獨佔建立的未發佈 partial。非預期 process exit 必須按原 UUID 核對檔案與 writer 狀態。
+還原須由原 owner 協調停寫，保存故障原件及其 WAL，核對後續有效寫入並驗證還原原件的 SHA-256。
 
 `Status.update_operation` 與既有 public ApplyUpdate receipt 分別呈現 source adoption、
 schema maintenance、Backend readiness；新 Launcher 已載入不等於 Backend ready。

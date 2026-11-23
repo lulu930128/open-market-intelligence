@@ -6,12 +6,13 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.db.models import MarketDailyPrice, MarketDailyPriceLineage, RawFetchResult, SourceRegistry, StockMaster
+from app.db.models import MarketDailyPrice, MarketDailyPriceLineage, RawFetchResult, StockMaster
 from app.market import backfill
 from app.market.price_map_snapshot_repository import read_input_revisions
 from app.market.trading_calendar import is_taiwan_trading_day
-from app.sources.defaults import TWSE_DAILY_TRADING_SOURCE_NAME, TPEX_DAILY_QUOTES_SOURCE_NAME
+from app.market.providers import tpex
 from test_tw_price_map_screening import sessions
+from test_tw_history_gap_only import offline_share_report, seed_share_source
 from test_tw_corporate_required_scope import cache
 from r1d_test_support import isolated_job_lifecycle  # noqa: F401
 
@@ -27,19 +28,19 @@ def ranged(sessions, cache, monkeypatch, request):
     gaps = {date(2025, 12, 3), date(2025, 12, 5), date(2026, 2, 3)} if across_year else GAPS
     days = [start + timedelta(days=i) for i in range((end - start).days + 1)
             if is_taiwan_trading_day(start + timedelta(days=i))]
-    source_name = TWSE_DAILY_TRADING_SOURCE_NAME if venue == "TWSE" else TPEX_DAILY_QUOTES_SOURCE_NAME
     with sessions() as db:
-        source = SourceRegistry(source_name=source_name, source_type="official", category="market", reliability_level="official")
-        db.add(source); db.flush()
+        source = seed_share_source(db, venue)
         raw = RawFetchResult(source_id=source.id, fetched_at=datetime(2026, 9, 1, tzinfo=timezone.utc),
-            status_code=200, content_hash="range-original", raw_text="{}", parser_version="fixture")
+            status_code=200, content_hash="range-original", raw_text="{}",
+            parser_version="twse_stock_day_v1" if venue == "TWSE" else "tpex_dated_daily_quotes.v1")
         db.add(raw); db.flush()
         db.add(StockMaster(stock_id="1102", market=venue, instrument_type="stock", is_active=True))
         for i, day in enumerate(days):
             if day not in gaps:
                 row = MarketDailyPrice(id=100+i, stock_id="1102", source_id=source.id, raw_result_id=raw.id,
                     trade_date=day, open_price=100, high_price=102, low_price=99, close_price=101,
-                    trade_volume=100000, trade_value=10000000, transaction_count=100)
+                    trade_volume=100000, trade_value=10000000, transaction_count=100,
+                    official=True, authority="exchange", finalization="final", release_status="released")
                 db.add(row); db.flush()
                 db.add(MarketDailyPriceLineage(daily_price_id=row.id, raw_result_id=raw.id,
                     evidence_kind="acquired", source_interval="1d", lineage_digest=f"original-{day}"))
@@ -47,7 +48,7 @@ def ranged(sessions, cache, monkeypatch, request):
     calls, null_dates, zero_dates = [], set(), set()
     def http(url, **kwargs):
         from urllib.parse import parse_qs, urlparse
-        value = parse_qs(urlparse(url).query)["date"][0] if venue == "TWSE" else kwargs["data"]["date"]
+        value = parse_qs(urlparse(url).query)["date"][0] if venue == "TWSE" else kwargs["params"]["date"]
         month = int(value[4:6]) if venue == "TWSE" else int(value.split("/")[1])
         calls.append(month)
         rows = [[f"{day.year - 1911}/{day.month:02}/{day.day:02}",
@@ -55,13 +56,12 @@ def ranged(sessions, cache, monkeypatch, request):
                  *(["--"] * 4 if day in null_dates else ["100", "102", "99", "101"]), "0",
                  "0" if day in zero_dates else "100"]
                 for day in days if day.month == month]
-        payload = {"stat": "OK", "data": rows} if venue == "TWSE" else {"stat": "ok", "tables": [{"data": rows}]}
-        return SimpleNamespace(text=json.dumps(payload), headers={}, status_code=200, ok=True)
+        return offline_share_report(venue, rows, url=url, params=kwargs.get("params"))
     monkeypatch.setattr(backfill, "http_get", http)
-    monkeypatch.setattr(backfill, "http_post", http)
+    monkeypatch.setattr("app.market.providers.tpex.get_response", http)
     monkeypatch.setattr(backfill, "expected_daily_price_date", lambda: end)
     owner = backfill.backfill_twse_stock_day if venue == "TWSE" else backfill.backfill_tpex_trading_stock
-    return SimpleNamespace(sessions=sessions, owner=owner, calls=calls, null_dates=null_dates, days=days,
+    return SimpleNamespace(sessions=sessions, owner=owner, venue=venue, calls=calls, null_dates=null_dates, days=days,
                            start=start, end=end, gaps=gaps, zero_dates=zero_dates)
 
 
@@ -88,18 +88,19 @@ def test_three_month_range_skips_complete_month_and_replay_has_zero_io_or_churn(
         assert result["remaining_dates"] == [] and result["remaining_months"] == []
         db.expire_all()
         assert all(stored(db)[day] == value for day, value in before.items())
-        assert read_input_revisions(db, ["1102"])["1102"] == revision + 3
+        repaired_revision = read_input_revisions(db, ["1102"])["1102"]
+        assert repaired_revision > revision
         before = stored(db)
         replay = run(ranged, db)
         assert replay["fetched_month_count"] == replay["inserted_count"] == 0
         assert stored(db) == before
-        assert read_input_revisions(db, ["1102"])["1102"] == revision + 3
-        assert db.query(RawFetchResult).count() == 3
+        assert read_input_revisions(db, ["1102"])["1102"] == repaired_revision
+        assert db.query(RawFetchResult).count() == 1 + len(ranged.calls)
         record_property("range_receipt", json.dumps({"fixture_only": True,
             "elapsed_seconds": elapsed, "provider_months": ranged.calls, "preserved_rows": len(before) - 3,
             "revision_before": revision, "revision_after": read_input_revisions(db, ["1102"])["1102"],
             "first": result, "replay": replay}, default=str))
-    assert ranged.calls == [6, 8]
+    assert ranged.calls == ([6, 8] if ranged.venue == "TWSE" else [6, 6, 8])
     assert [m["repair_dates"] for m in result["months"] if m["raw_result_id"]] == [
         ["2026-06-03", "2026-06-05"], ["2026-08-19"]]
 
@@ -113,9 +114,10 @@ def test_complete_range_fetches_more_than_two_missing_months_once(ranged):
         receipt = run(ranged, db)
         assert receipt["status"] == "success" and receipt["inserted_count"] == 4
         assert receipt["remaining_dates"] == receipt["remaining_months"] == []
-        assert ranged.calls == [6, 7, 8]
+        expected_calls = [6, 7, 8] if ranged.venue == "TWSE" else [6, 6, 7, 8]
+        assert ranged.calls == expected_calls
         replay = run(ranged, db)
-        assert replay["fetched_month_count"] == 0 and ranged.calls == [6, 7, 8]
+        assert replay["fetched_month_count"] == 0 and ranged.calls == expected_calls
 
 
 def test_bounded_range_cursor_survives_new_session_and_json_cold_restart(ranged):
@@ -130,7 +132,7 @@ def test_bounded_range_cursor_survives_new_session_and_json_cold_restart(ranged)
         assert second["remaining_months"] == []
         from app.jobs.resumption import _validate_period_identity
         _validate_period_identity("twse_price_month", second["resume_state"]["identity"])
-    assert ranged.calls == [6, 8]
+    assert ranged.calls == ([6, 8] if ranged.venue == "TWSE" else [6, 6, 8])
 
 
 @pytest.mark.parametrize("year_boundary", [True])
@@ -141,7 +143,7 @@ def test_cross_year_range_skips_complete_january(ranged, year_boundary):
         assert receipt["status"] == "success" and receipt["inserted_count"] == 3, receipt
         db.expire_all()
         assert all(stored(db)[day] == value for day, value in before.items())
-    assert ranged.calls == [12, 2]
+    assert ranged.calls == ([12, 2] if ranged.venue == "TWSE" else [12, 12, 2])
 
 
 @pytest.mark.parametrize("zero_activity", [False, True])
@@ -153,12 +155,14 @@ def test_official_missing_prices_are_blockers_and_are_not_refetched_forever(rang
         result = run(ranged, db)
         assert result["status"] == "partial"
         reason = "PRICE_BASIS_EVENT_COVERAGE_REQUIRED" if zero_activity else "ALTERNATE_OFFICIAL_PRICE_REQUIRED"
+        if ranged.venue == "TPEX":
+            reason = "DATED_REPORT_NO_QUALIFIED_TARGET"
         assert any(reason in b["reasons"] for b in result["blocked"])
         revision = read_input_revisions(db, ["1102"])["1102"]
         replay = run(ranged, db)
         assert replay["fetched_month_count"] == 0
         assert read_input_revisions(db, ["1102"])["1102"] == revision
-    assert ranged.calls == [6, 8]
+    assert ranged.calls == ([6, 8] if ranged.venue == "TWSE" else [6, 6, 8])
 
 
 @pytest.mark.parametrize("budget", [1, 2])
@@ -179,7 +183,8 @@ def test_mid_swing_same_job_range_attempts_resume_across_sessions(ranged, monkey
                             raw_result_id=raw.id, listed_date=START))
         db.commit()
     job_ids = []
-    for _ in range(2 if budget == 1 else 1):
+    required_calls = 2 if ranged.venue == "TWSE" else 3
+    for _ in range((required_calls + budget - 1) // budget):
         with ranged.sessions() as db:
             admitted = repair.admit_taiwan_historical_input_repair(db, stock_id="1102", basis=END,
                 input_revision=read_input_revisions(db, ["1102"])["1102"], now=now,
@@ -190,7 +195,7 @@ def test_mid_swing_same_job_range_attempts_resume_across_sessions(ranged, monkey
             result = repair.repair_taiwan_historical_input_job_step(db, admitted["job_id"], clock=lambda: now)
             jobs.complete_job(db, admitted["job_id"], result=result)
             assert result["dispatch"]["charged_operations"] <= budget
-    assert len(set(job_ids)) == 1 and ranged.calls == [8, 6]
+    assert len(set(job_ids)) == 1 and ranged.calls == ([8, 6] if ranged.venue == "TWSE" else [8, 6, 6])
     assert result["remaining"]["dates"] == {}
     assert result["status"] == "partial"  # Short listing history never fakes 60 weekly bars.
     assert result["range_checkpoint"]["state"]["completed"] >= 1
@@ -198,7 +203,7 @@ def test_mid_swing_same_job_range_attempts_resume_across_sessions(ranged, monkey
         assert db.query(JobRun).count() == 1
         attempts = json.loads(db.get(JobRun, job_ids[0]).result_json)["attempts"]
         assert set(attempts) == {"2026-06:daily_backfill", "2026-08:daily_backfill"}
-        assert all(a["count"] == 1 for a in attempts.values())
+        assert sum(a["count"] for a in attempts.values()) == required_calls
         assert all(a["count"] == 1 for month in attempts.values() for a in month["date_attempts"].values())
         assert len(stored(db)) == len(ranged.days)
 
@@ -249,13 +254,13 @@ def test_mid_swing_process_loss_retains_first_raw_and_second_claim(ranged, monke
     monkeypatch.setattr(jobs, "submit_job_task", Mock())
     monkeypatch.setattr(readiness, "instrument_event_history_supported", lambda venue: False)
     now = datetime(2026, 11, 13, tzinfo=timezone.utc)
-    real = backfill.http_get if ranged.owner is backfill.backfill_twse_stock_day else backfill.http_post
+    real = backfill.http_get if ranged.venue == "TWSE" else tpex.get_response
     def lose_process(*args, **kw):
         if ranged.calls:
             raise SystemExit("isolated cold process loss")
         return real(*args, **kw)
     monkeypatch.setattr(backfill, "http_get", lose_process)
-    monkeypatch.setattr(backfill, "http_post", lose_process)
+    monkeypatch.setattr(tpex, "get_response", lose_process)
     with ranged.sessions() as db:
         raw = db.query(RawFetchResult).one()
         db.add(StockProfile(stock_id="1102", market=db.query(StockMaster).one().market,
@@ -275,15 +280,15 @@ def test_mid_swing_process_loss_retains_first_raw_and_second_claim(ranged, monke
         assert repair._next_step(plan, saved, now) is None
         before = stored(db)
         monkeypatch.setattr(backfill, "http_get", real)
-        monkeypatch.setattr(backfill, "http_post", real)
+        monkeypatch.setattr(tpex, "get_response", real)
         out = repair.repair_taiwan_historical_input_job_step(db, admitted["job_id"],
             clock=lambda: now + timedelta(hours=7))
         assert out["remaining"]["dates"] == {}
-        assert out["attempts"]["2026-06:daily_backfill"]["count"] == 2
+        assert out["attempts"]["2026-06:daily_backfill"]["count"] == (2 if ranged.venue == "TWSE" else 3)
         db.expire_all()
         assert all(stored(db)[day] == value for day, value in before.items())
         assert db.query(JobRun).count() == 1
-    assert ranged.calls == [8, 6]
+    assert ranged.calls == ([8, 6] if ranged.venue == "TWSE" else [8, 6, 6])
 
 
 @pytest.mark.parametrize("venue", ["twse", "tpex"])
@@ -331,12 +336,12 @@ def test_original_jobservice_range_recovers_in_new_process_without_refetch(range
     monkeypatch.setattr(service.settings, "job_worker_max_concurrency", 1)
     venue = "twse" if ranged.owner is backfill.backfill_twse_stock_day else "tpex"
     task = getattr(backfill_tasks, f"run_{venue}_daily_price_job")
-    real = backfill.http_get if venue == "twse" else backfill.http_post
+    real = backfill.http_get if venue == "twse" else tpex.get_response
     def pause_after_acquisition(*args, **kw):
         result = real(*args, **kw)
         service.request_job_pause()
         return result
-    monkeypatch.setattr(backfill, "http_get" if venue == "twse" else "http_post", pause_after_acquisition)
+    monkeypatch.setattr(backfill if venue == "twse" else tpex, "http_get" if venue == "twse" else "get_response", pause_after_acquisition)
     try:
         with Session(engine) as db:
             job = service.create_job(db, job_type=f"market.{venue}_daily_price_backfill", target="1102")
@@ -349,7 +354,7 @@ def test_original_jobservice_range_recovers_in_new_process_without_refetch(range
             obligation = service.read_paused_job_obligations(db)[job_id]
             assert obligation["checkpoint"]["state"]["completed"] == 1
             assert len(stored(db)) == len(ranged.days) - 1
-        assert ranged.calls == [6]
+        assert ranged.calls == ([6] if venue == "twse" else [6, 6])
         child = '''
 import sys, json
 from pathlib import Path
@@ -362,6 +367,8 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 from app.jobs import service
 from app.market import backfill, tw_corporate_events
+from app.market.providers import tpex
+from test_tw_history_gap_only import offline_share_report
 from app.db.models import JobRun, MarketDailyPrice, RawFetchResult
 from test_job_cooperative_quiescence import wait_idle
 engine = create_engine(sys.argv[1])
@@ -371,12 +378,11 @@ tw_corporate_events.read_taiwan_corporate_event_cache = lambda **kw: tw_corporat
 backfill.expected_daily_price_date = lambda: date(2026, 8, 31)
 calls = []
 def http(url, **kw):
-    assert ('date=20260801' in url) if sys.argv[2] == 'twse' else kw['data']['date'] == '2026/08/01'
+    assert ('date=20260801' in url) if sys.argv[2] == 'twse' else kw['params']['date'] == '2026/08/19'
     calls.append(8)
     rows = [['115/08/19', '100000', '10000000', '100', '102', '99', '101', '0', '100']]
-    data = {'stat': 'OK', 'data': rows} if sys.argv[2] == 'twse' else {'stat': 'ok', 'tables': [{'data': rows}]}
-    return SimpleNamespace(text=json.dumps(data), headers={}, status_code=200, ok=True)
-backfill.http_get = backfill.http_post = http
+    return offline_share_report(sys.argv[2].upper(), rows, url=url, params=kw.get('params'))
+backfill.http_get = tpex.get_response = http
 with Session(engine) as db:
     assert service.recover_paused_jobs(db) == 1
 wait_idle(timeout=30)
@@ -385,7 +391,7 @@ with Session(engine) as db:
     assert job.id == int(sys.argv[3]) and job.status == 'success', job.error_message
     result = json.loads(job.result_json)
     assert result['inserted_count'] == 3 and result['status'] == 'success', result
-    assert db.query(RawFetchResult).count() == 3
+    assert db.query(RawFetchResult).count() == (3 if sys.argv[2] == 'twse' else 4)
 assert calls == [8], calls
 service.shutdown_job_executor(wait=True)
 print(json.dumps({'job_id': job.id, 'calls': calls, 'inserted_count': result['inserted_count']}))

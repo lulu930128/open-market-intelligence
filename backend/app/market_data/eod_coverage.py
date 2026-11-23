@@ -36,7 +36,7 @@ from app.market_data.registry import ExpectedStatePolicy, RefreshBounds
 from app.observability.provider_http import provider_http_failure
 from app.pipelines.fetch_pipeline import refresh_source
 from app.sources.defaults import (
-    TPEX_DAILY_QUOTES_SOURCE_NAME,
+    TPEX_DAILY_CLOSE_QUOTES_SOURCE_NAME,
     TWSE_DAILY_TRADING_SOURCE_NAME,
 )
 from app.sources.service import get_source_by_name
@@ -107,6 +107,8 @@ class CoverageComputation:
     missing_symbols: frozenset[str]
     ineligible_members: tuple[IneligibleUniverseMember, ...] = ()
     qualification_reasons: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    monthly_repair_symbols: tuple[str, ...] = ()
+    exhausted_official_reports: dict[str, dict] = field(default_factory=dict)
     provider_diagnostics: tuple[dict[str, Any], ...] = ()
     published_breadth: dict[str, bool] = field(default_factory=dict)
     etf_coverage: CoverageComputation | None = None
@@ -262,6 +264,7 @@ class CoverageComputation:
             **({"etf_coverage": self.etf_detail(), "collection_postcondition_met": self.postcondition_met}
                if self.etf_coverage is not None else {}),
             "provider_diagnostics": list(self.provider_diagnostics),
+            "exhausted_official_reports": self.exhausted_official_reports,
             "observed_ratio": (self.current_count + self.partial_count) / denominator,
             "venue_breakdown": venue_breakdown,
             "current_sample": sorted(self.current_symbols)[:10],
@@ -541,6 +544,8 @@ def compute_eod_coverage(
         current_symbols=current,
         qualification_reasons=qualification_reasons,
         provider_diagnostics=provider_diagnostics,
+        monthly_repair_symbols=tuple(qualification.get("monthly_repair_symbols", ())) if normalized == "TW" else (),
+        exhausted_official_reports=qualification.get("exhausted_official_reports", {}) if normalized == "TW" else {},
         published_breadth=published_breadth,
         etf_coverage=etf_coverage,
         partial_symbols=partial,
@@ -854,6 +859,10 @@ def should_enqueue_eod_reconcile(
         if retry_at_callback is not None:
             retry_at_callback(next_retry_at)
         return False
+    if normalized == "TW" and computation.exhausted_official_reports and not (
+            _tw_unresolved_venues(computation) or computation.missing_published_venues):
+        return row.repair_status != "source_exhausted" or _decode_detail(row.detail_json).get(
+            "exhausted_official_reports") != computation.exhausted_official_reports
     return row.status != computation.status or not computation.postcondition_met
 
 
@@ -903,7 +912,7 @@ def _tw_unresolved_venues(computation: CoverageComputation) -> set[str]:
     return {
         member.venue
         for member in computation.collection_members
-        if member.symbol in unresolved
+        if member.symbol in unresolved and member.symbol not in computation.exhausted_official_reports
     }
 
 
@@ -976,7 +985,7 @@ def _repair_tw_eod(
 ) -> dict[str, Any]:
     source_by_venue = (
         ("TWSE", TWSE_DAILY_TRADING_SOURCE_NAME),
-        ("TPEX", TPEX_DAILY_QUOTES_SOURCE_NAME),
+        ("TPEX", TPEX_DAILY_CLOSE_QUOTES_SOURCE_NAME),
     )
     unresolved_venues = _tw_unresolved_venues(computation)
     priority_set = set(priority_symbols()) if priority_symbols else set()
@@ -1047,6 +1056,8 @@ def _repair_tw_eod(
                     timeout_seconds=min(30, remaining_seconds),
                     max_external_calls=reserved_calls,
                     route_state=route_states.get(venue, {}),
+                    **({"monthly_repair_symbols": computation.monthly_repair_symbols}
+                       if venue == "TWSE" and computation.monthly_repair_symbols else {}),
                 )
                 actual_calls = result.get("external_call_count")
                 if type(actual_calls) is not int or not 0 <= actual_calls <= reserved_calls:
@@ -1118,6 +1129,7 @@ def _repair_tw_eod(
                 "data_quality_status": result.get("data_quality_status"),
                 "raw_result_id": result.get("raw_result_id"),
                 "raw_result_ids": result.get("raw_result_ids") or [],
+                "monthly_results": result.get("monthly_results") or [],
                 "route_continuation": result.get("route_continuation"),
                 "fetched_at": _iso_temporal(result.get("fetched_at")),
                 "is_duplicate": result.get("is_duplicate"),
@@ -1200,7 +1212,12 @@ def _repair_tw_eod(
                                  "external_call_budget_used": calls_used}},
     )
     complete = refreshed.postcondition_met
-    final_status = "complete" if complete else ("error" if errors and not results else "partial")
+    exhausted = bool(refreshed.exhausted_official_reports) and not (
+        _tw_unresolved_venues(refreshed) or refreshed.missing_published_venues)
+    pending_months = (not errors and not refreshed_row.next_retry_at and bool(refreshed.monthly_repair_symbols)
+                      and (refreshed.current_count > computation.current_count
+                           or refreshed.monthly_repair_symbols != computation.monthly_repair_symbols))
+    final_status = "complete" if complete else "source_exhausted" if exhausted else ("error" if errors and not results else "partial")
     _update_repair_state(
         db,
         refreshed_row,
@@ -1208,12 +1225,14 @@ def _repair_tw_eod(
         repair_provider="twse+tpex",
         job_id=job_id,
         consecutive_error_count=0 if complete else refreshed_row.consecutive_error_count,
-        next_retry_at=None if complete else (refreshed_row.next_retry_at or utc_now() + timedelta(seconds=max(60, error_backoff_seconds))),
+        next_retry_at=None if complete or exhausted or pending_months else (
+            refreshed_row.next_retry_at or utc_now() + timedelta(seconds=max(60, error_backoff_seconds))),
         mark_success=complete,
     )
     return {
-        "status": "completed" if complete else "partial",
+        "status": "completed" if complete else "source_exhausted" if exhausted else "partial",
         "postcondition_met": complete,
+        "continuation_required": bool(pending_months and not (complete or exhausted)),
         "market": "TW",
         **_lifecycle_result(refreshed),
         **_result_coverage_counts(refreshed_row),

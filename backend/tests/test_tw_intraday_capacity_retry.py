@@ -97,6 +97,50 @@ def queued(env, monkeypatch, **kwargs):
     return job_id
 
 
+def test_one_blocked_background_task_does_not_stop_another_selected_stock(env):
+    entered, release = Event(), Event()
+    def slow(job_id):
+        entered.set()
+        assert release.wait(10)
+    jobs.submit_job_task(slow, -100, execution_lane="market_background")
+    try:
+        assert entered.wait(2)
+        job_id = enqueue(env, stock_id="2409")
+        def finished():
+            with env.factory() as db:
+                return db.get(JobRun, job_id).status == "success"
+        wait_for(finished)
+        assert not release.is_set()
+        assert env.acquisitions == ["2409"]
+        # The original bound remains two; this is not unbounded fan-out.
+        assert jobs.MARKET_BACKGROUND_MAX_IN_FLIGHT == 2
+    finally:
+        release.set()
+
+
+@pytest.mark.parametrize("clock", [NOW, NOW.replace(hour=13, minute=29)])
+def test_history_yields_to_due_current_jobs_then_reuses_same_id_in_session(env, monkeypatch, clock):
+    env.clock[0] = clock
+    old_id = queued(env, monkeypatch, consumer="completed_session_repair")
+    current_ids = [queued(env, monkeypatch, stock_id=s) for s in ("2317", "0050")]
+    with env.factory() as db:
+        old = db.get(JobRun, old_id)
+        original = old.request_json
+        assert not demand._dispatch(db, old, clock)
+        assert old.status == "queued" and json.loads(old.result_json)["external_call_budget_used"] == 0
+        assert demand.dispatch_due_materializations(db, requested_at=clock, limit=2) == 2
+    wait_for(lambda: not jobs._pending_tasks)
+    assert set(env.acquisitions) == {"2317", "0050"}
+    with env.factory() as db:
+        assert all(db.get(JobRun, i).status == "success" for i in current_ids)
+        assert demand.dispatch_due_materializations(db, requested_at=clock) == 1
+    wait_for(lambda: not jobs._pending_tasks)
+    with env.factory() as db:
+        job = db.get(JobRun, old_id)
+        assert job.status == "success" and job.request_json == original
+        assert json.loads(job.result_json)["external_call_count"] == 1
+
+
 @pytest.mark.parametrize("consumer,lane", [("scheduler", "market_background"),
     ("completed_session", "market_completed"), ("viewer", "market_interactive")])
 def test_full_real_lane_defers_same_job_then_dispatches_once(env, consumer, lane):
@@ -189,7 +233,11 @@ def test_background_refusals_do_not_starve_independent_completed_lane(env, monke
     env.fill("market_background")
     with env.factory() as db:
         assert demand.dispatch_due_materializations(db, requested_at=NOW, limit=1) == 1
-    wait_for(lambda: env.acquisitions == ["0050"])
+    def committed():
+        with env.factory() as db:
+            return db.get(JobRun, completed).status == "success"
+    wait_for(committed)
+    assert env.acquisitions == ["0050"]
     with env.factory() as db:
         assert db.get(JobRun, completed).status == "success"
         assert db.query(JobRun).filter(JobRun.status == "queued").count() == 4
@@ -200,8 +248,8 @@ def test_two_scheduler_admissions_keep_refused_jobs_queued_without_sqlite_conten
     env.fill("market_background")
     barrier = Barrier(2)
     original = scheduler._background_slots
-    def slots(db):
-        value = original(db)
+    def slots(db, **kwargs):
+        value = original(db, **kwargs)
         barrier.wait(timeout=5)
         return value
     monkeypatch.setattr(scheduler, "_background_slots", slots)
@@ -280,3 +328,33 @@ def test_expired_stale_queued_reader_cannot_terminalize_another_running_claim(en
         assert not demand._dispatch(stale, old, NOW + timedelta(seconds=21))
         owner.expire_all()
         assert owner.get(JobRun, job_id).status == "running"
+
+
+def test_cold_market_hours_history_drains_same_jobs_with_spare_capacity(env, monkeypatch):
+    first = queued(env, monkeypatch, consumer="completed_session_repair")
+    with env.factory() as db:
+        original = db.get(JobRun, first)
+        for n in range(71):
+            symbol = str(6000 + n)
+            db.add(StockMaster(stock_id=symbol, market="TWSE", instrument_type="stock", is_active=True))
+            request = dict(json.loads(original.request_json), stock_id=symbol)
+            db.add(JobRun(job_type=original.job_type, status="queued", target=demand._target(request),
+                          request_json=json.dumps(request), result_json=original.result_json))
+        db.commit()
+        ids = {job.id for job in db.query(JobRun)}
+    # A younger normal-ingestion job has a different executor, even behind
+    # more than one page of repair demand.
+    completed = queued(env, monkeypatch, stock_id="0050", consumer="completed_session")
+    with env.factory() as db:
+        assert completed in [job.id for job in demand._due_materialization_jobs(db, NOW)[:2]]
+    ids.add(completed)
+    for _ in range(len(ids)):
+        with env.factory() as db:
+            if not db.query(JobRun).filter_by(status="queued").count():
+                break
+            assert demand.dispatch_due_materializations(db, requested_at=env.clock[0], limit=2) >= 1
+        wait_for(lambda: not jobs._pending_tasks)
+        env.clock[0] += timedelta(seconds=1)
+    with env.factory() as db:
+        assert {job.id for job in db.query(JobRun).filter_by(status="success")} == ids
+    assert len(set(env.acquisitions)) == len(env.acquisitions) == 73

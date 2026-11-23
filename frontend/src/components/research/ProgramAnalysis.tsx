@@ -3,9 +3,12 @@
 import { useEffect, useState } from "react";
 import { fetchJson, requestJson } from "@/lib/api";
 import styles from "./ResearchCandidates.module.css";
+import type { PriceResearch } from "@/types/researchTrade";
+import { PriceResearchView } from "./LeftReversalEvidence";
 
 type Receipt = { id: number; status: string; error_message?: string | null; result?: {
   status: string; reason_codes?: string[]; proposal_refs?: { creation_id: string }[];
+  price_research?: PriceResearch | null;
   price_map?: { status: string; currency: string; reference_price: number; basis_date: string;
     zones: { side: string; lower: number; upper: number; evidence_count: number }[] };
 } | null };
@@ -14,7 +17,7 @@ const labels: Record<string, string> = { queued: "等待分析", running: "分�
   nominated: "已完成，列入程式提名", rejected: "已駁回：進出場分析未達標",
   data_blocked: "分析所需資料尚未齊全", error: "分析失敗", success: "分析已結束" };
 
-export default function ProgramAnalysis({ id, revision, onOpen }: { id: string; revision: string; onOpen: (id: string) => void }) {
+export default function ProgramAnalysis({ id, revision, onOpen, historical = false }: { id: string; revision: string; onOpen: (id: string) => void; historical?: boolean }) {
   const [receipt, setReceipt] = useState<Receipt | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -44,9 +47,11 @@ export default function ProgramAnalysis({ id, revision, onOpen }: { id: string; 
   }
   const status = receipt?.status === "success" ? receipt.result?.status ?? receipt.status : receipt?.status;
   return <div className={styles.monitor}>
+    {historical && <p>歷史觀察保留當時證據；請由現行分類產生新觀察後分析。</p>}
     <p role="status">{status ? labels[status] ?? status : "等待詳細分析"}</p>
     {receipt?.result?.reason_codes?.length ? <p className={styles.muted}>{receipt.result.reason_codes.join("、")}</p> : null}
     {receipt?.error_message && <p role="alert">{receipt.error_message}</p>}
+    {receipt?.result?.price_research && <PriceResearchView value={receipt.result.price_research} />}
     {receipt?.result?.price_map?.status === "ready" && <details><summary>Price Map 價格區間 · {receipt.result.price_map.currency}</summary>
       <p>基準日 {receipt.result.price_map.basis_date} · 參考價 {receipt.result.price_map.reference_price}</p>
       <div className={styles.tableScroll}><table><thead><tr><th>區間</th><th>下緣</th><th>上緣</th><th>證據數</th></tr></thead><tbody>
@@ -54,7 +59,7 @@ export default function ProgramAnalysis({ id, revision, onOpen }: { id: string; 
           <td>{zone.lower.toFixed(4)}</td><td>{zone.upper.toFixed(4)}</td><td>{zone.evidence_count}</td></tr>)}
       </tbody></table></div></details>}
     <div className={styles.actions}>
-      {!receipt && <button disabled={busy} onClick={() => void start()}>{busy ? "送出中…" : "做詳細進出場分析"}</button>}
+      {!receipt && !historical && <button disabled={busy} onClick={() => void start()}>{busy ? "送出中…" : "做詳細進出場分析"}</button>}
       <button disabled={busy} onClick={() => setRefresh(value => value + 1)}>重新讀取分析狀態</button>
       {receipt?.result?.proposal_refs?.map(ref => <button key={ref.creation_id} onClick={() => onOpen(ref.creation_id)}>查看程式提名</button>)}
     </div>

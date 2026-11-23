@@ -1,4 +1,4 @@
-.page { color: var(--omi-color-text); background: var(--omi-color-canvas); min-height: 100vh; padding: 24px; font: 14px/1.6 "Segoe UI", "Microsoft JhengHei", sans-serif; max-width: 1200px; margin: auto; }
+.page { color: var(--omi-color-text); background: var(--omi-color-canvas); min-height: 100vh; padding: 24px; font: 14px/1.6 "Segoe UI", "Microsoft JhengHei", sans-serif; width: 100%; max-width: 1200px; margin: auto; }
 .page * { box-sizing: border-box; }
 .header { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 16px; }
 .page h1 { font-size: 26px; margin: 0; }
@@ -11,7 +11,7 @@
 .page input, .page select, .page button { font: inherit; color: inherit; background: var(--omi-color-surface); border: 1px solid var(--omi-color-border); border-radius: 5px; padding: 8px 12px; min-height: 40px; }
 .page button { cursor: pointer; }
 .page button:hover:enabled { background: var(--omi-color-info-soft); }
-.page button:disabled, .page fieldset:disabled { opacity: .55; cursor: not-allowed; }
+.page :is(button, input, select):disabled { opacity: .55; cursor: not-allowed; }
 .page :is(button, input, select, a, summary):focus-visible { outline: 3px solid var(--omi-color-info); outline-offset: 3px; }
 .legForm { display: grid; grid-template-columns: minmax(100px, 240px) minmax(80px, 160px); gap: 12px; margin: 12px 0; }
 .notice { padding: 12px; border-left: 3px solid var(--omi-color-warning); background: var(--omi-color-warning-soft); color: var(--omi-color-warning-strong); }

@@ -41,9 +41,11 @@ def inventory_session(sdk, state, *, day=DAY, guarded=True):
         state["reads"] = state.get("reads", 0) + 1
         if state.get("error"):
             raise TimeoutError("sanitized")
-        rows = state.get("rows", [{"Symbol": "TEST", "NETQTY0": state.get("total", 100),
-                                   "NETQTY9": state.get("odd", 0)}])
-        return Frame(rows, {"Symbol", "NETQTY0", "NETQTY9"})
+        total, odd = state.get("total", 100), state.get("odd", 0)
+        rows = state.get("rows", [{"Symbol": "TEST", "NETQTY0": total, "NETQTY9": odd,
+            "SALEQTY0": total, "AORDQTY0": total, "SALEQTY9": max(total, odd),
+            "AORDQTY9": state.get("odd_orderable", max(total, odd))}])
+        return Frame(rows, set(rows[0]) if rows else {"Symbol", "NETQTY0", "NETQTY9"})
 
     sdk.Account.InventorySum = holdings
     return lambda: replace(sdk.binding(), trade_date=day, current_day=lambda: day,
@@ -139,6 +141,13 @@ class CarryoverInventoryTests(unittest.TestCase):
         idle(self.runtime)
         self.assertTrue(self.runtime.verify())
         self.assertEqual(len(sdk.broker.attempts), 1)
+
+    def test_zero_orderable_odd_lot_caps_a_positive_holding(self):
+        sdk, state = FakeSession(), {"total": 150, "odd": 150, "odd_orderable": 0}
+        self.open(sdk, inventory_session(sdk, state))
+        with self.runtime._journal.connection(readonly=True) as con:
+            self.assertEqual(self.runtime._cash_exit_view(con, "TEST", lot="Odd")["executable_quantity"], 0)
+            self.assertEqual(self.runtime._cash_exit_view(con, "TEST", lot="Common")["broker_lot_upper_bound"], 150)
 
     def test_mobile_sale_and_two_spaces_share_inventory_ceiling(self):
         sdk, state = FakeSession(), {"total": 100}

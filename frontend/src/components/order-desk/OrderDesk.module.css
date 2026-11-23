@@ -56,8 +56,6 @@
 .formGrid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 12px; }
 .formGrid label { font-size: 12px; color: var(--desk-muted); }
 .formGrid input { margin-top: 4px; }
-.desk .primary { color: var(--omi-color-text-inverse); background: var(--omi-color-info-strong); border-color: var(--omi-color-info-strong); }
-.desk .primary:hover:enabled { background: var(--omi-color-info); color: white; }
 .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
 .hint { color: var(--desk-muted); font-size: 12px; margin-top: 8px !important; }
 .notice { color: var(--omi-color-warning-strong); background: var(--omi-color-warning-soft); border-left: 2px solid var(--omi-color-warning); padding: 9px 12px; margin-top: 10px !important; font-size: 12px; overflow-wrap: anywhere; }

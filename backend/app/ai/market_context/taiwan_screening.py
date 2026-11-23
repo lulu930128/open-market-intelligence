@@ -23,8 +23,6 @@ SCREENING_CAPABILITIES = frozenset(
         "screening.coverage",
         "screening.intraday",
         "screening.price_map",
-        "screening.swing",
-        "screening.swing_discovery",
         "research.trade_setup",
         "research.trade_eligibility",
         "market.hot_groups",
@@ -197,7 +195,7 @@ def read_tw_screening_context(
     warnings: list[str] = []
     source_refs: list[dict[str, Any]] = []
     as_of_values: list[Any] = []
-    for capability in ("screening.swing", "screening.swing_discovery", "research.trade_setup", "research.trade_eligibility"):
+    for capability in ("research.trade_setup", "research.trade_eligibility"):
         if capability not in requested_capabilities:
             continue
         payload = read_research_capability(db, capability, capability_parameters.get(capability) or {})
@@ -334,9 +332,7 @@ def read_tw_screening_context(
             "as_of": as_of,
         },
     }
-    for capability, slot in (("screening.swing", "screening_swing"),
-                             ("screening.swing_discovery", "screening_swing_discovery"),
-                             ("research.trade_setup", "research_trade_setup"),
+    for capability, slot in (("research.trade_setup", "research_trade_setup"),
                              ("research.trade_eligibility", "research_trade_eligibility")):
         if capability in freshness_by_capability:
             slots[slot] = _slot(capability=capability, payload_ref=capability,

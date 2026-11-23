@@ -1,9 +1,11 @@
 from datetime import date, timedelta
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from app.db.session import get_db
+from app.db.write_coordination import is_sqlite_locked_error
 from app.jobs import backfill_tasks, service as job_service
 from app.jobs.schemas import JobRunRead
 from app.market.indices import (
@@ -74,19 +76,32 @@ def get_taiwan_market_volume_state(
 def queue_indices_summary_refresh(
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
+    trade_date: date | None = None,
 ):
     del background_tasks
     request = {"scope": "tw_market_indices"}
-    job, _created = job_service.enqueue_job(
-        db=db,
-        job_type="market.index_summary_refresh",
-        target="all",
-        request=request,
-        progress_total=1,
-        message="Queued.",
-        task=backfill_tasks.run_market_index_summary_refresh_job,
-        reuse_success_within_seconds=45,
-    )
+    if trade_date is not None:
+        request["trade_date"] = trade_date.isoformat()
+    try:
+        job, _created = job_service.enqueue_job(
+            db=db,
+            job_type="market.index_summary_refresh",
+            target="all",
+            request=request,
+            progress_total=1,
+            message="Queued.",
+            task=backfill_tasks.run_market_index_summary_refresh_job,
+            task_args=(trade_date,) if trade_date else (),
+            reuse_success_within_seconds=45,
+        )
+    except OperationalError as error:
+        if not is_sqlite_locked_error(error.orig):
+            raise
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"code": "SQLITE_WRITE_BUSY", "message": "Could not confirm job admission.",
+                    "request": request},
+        ) from error
     return job_service.serialize_job(job)
 
 

@@ -1,6 +1,6 @@
 """Broker execution values, separate from M1 synthetic admission contracts."""
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 import hashlib
@@ -78,13 +78,14 @@ class Command:
     symbol: str
     action: str
     quantity: int  # shares throughout the execution application
-    price: str
+    price: str | None
     condition: str = "CASH"
     lot: str = "Odd"
     shares_per_unit: int = 1
     space_id: str = "USER_SPACE"
     strategy_id: str | None = None  # opaque lineage, never strategy rules
     revision: int | None = None
+    price_type: str = "LIMIT"
 
     @property
     def execution_id(self) -> str:
@@ -101,15 +102,20 @@ class Command:
             integer(self.revision, positive=True)
         integer(self.quantity, positive=True)
         integer(self.shares_per_unit, positive=True)
-        require(self.lot in {"Odd", "Common"}, "UNSUPPORTED_LOT")
-        require(self.lot != "Odd" or self.shares_per_unit == 1, "ODD_UNIT_MISMATCH")
+        require(self.lot in {"Odd", "Common", "Odd_AfterMarket"}, "UNSUPPORTED_LOT")
+        require(self.lot not in {"Odd", "Odd_AfterMarket"} or self.shares_per_unit == 1, "ODD_UNIT_MISMATCH")
         require(self.quantity % self.shares_per_unit == 0, "QUANTITY_UNIT_MISMATCH")
         require(self.action in {"Buy", "Sell"}, "UNSUPPORTED_ACTION")
         require(self.condition in {"CASH", "MARGIN", "CASH_SELLING", "SHORT_SELLING"},
                 "UNSUPPORTED_CONDITION")
         require(self.condition == "CASH" or self.lot == "Common", "UNSUPPORTED_CREDIT_LOT")
         require(self.condition != "CASH_SELLING" or self.action == "Sell", "UNQUALIFIED_SHORT_SIDE")
-        require(type(self.price) is str and decimal(self.price) > 0, "INVALID_LIMIT_PRICE")
+        require(self.price_type in {"LIMIT", "MARKET"}, "UNSUPPORTED_PRICE_TYPE")
+        if self.price_type == "MARKET":
+            require(self.price is None and self.lot == "Common" and self.shares_per_unit == 1000,
+                "INVALID_MARKET_ORDER")
+        else:
+            require(type(self.price) is str and decimal(self.price) > 0, "INVALID_LIMIT_PRICE")
 
 
 @dataclass(frozen=True)
@@ -145,9 +151,23 @@ class Observation:
     channel: str | None = None
     cumulative: int | None = None
     broker_status: str | None = None
+    price_type: str | None = None
+    market_fill_id: str | None = field(default=None, kw_only=True)
+    order_sequence_only: bool = field(default=False, kw_only=True)
+
+    @property
+    def fill_key(self):
+        return "market:" + self.market_fill_id if self.market_fill_id else self.seqno
 
     def payload(self) -> dict:
-        return asdict(self)
+        result = asdict(self)
+        if self.price_type is None:
+            result.pop("price_type")
+        if self.market_fill_id is None:
+            result.pop("market_fill_id")
+        if not self.order_sequence_only:
+            result.pop("order_sequence_only")
+        return result
 
     @property
     def event_id(self) -> str:
@@ -175,6 +195,8 @@ def command_from(payload: dict):
 def command_payload(command):
     """Keep legacy US command bytes stable when no protection was attached."""
     result = asdict(command)
+    if isinstance(command, Command) and command.price_type == "LIMIT":
+        result.pop("price_type")  # Preserve pre-existing intent/review digests.
     if result.get("market") == "US" and result.get("strategy_id") is None:
         result.pop("strategy_id", None)
         result.pop("revision", None)
@@ -212,6 +234,9 @@ class SourceRead:
     status: str
     row_count: int | None = None
     reason: str | None = None
+    scope: str | None = None
+    input_count: int | None = None
+    quarantined_count: int | None = None
 
 
 @dataclass(frozen=True)

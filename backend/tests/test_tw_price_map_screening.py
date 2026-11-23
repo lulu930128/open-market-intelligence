@@ -730,3 +730,26 @@ def test_source_health_updates_do_not_invalidate_geometry_but_source_semantics_d
         db.commit()
         assert read_input_revisions(db, ["2330"])["2330"] > stable
         assert "SNAPSHOT_REVISION_STALE" in scan(db)["missing"]
+
+def test_busy_publication_preserves_existing_lease_for_next_turn(sessions, monkeypatch):
+    from sqlite3 import OperationalError as Busy
+    from sqlalchemy.exc import OperationalError
+    from app.jobs import taiwan_price_map_snapshot_scheduler as producer
+
+    now = [NOW]
+    with sessions() as db:
+        seed(db, 1)
+    options = dict(session_factory=sessions, stock_ids=("2330",), timeframes=("daily",),
+                   clock=lambda: now[0], builder=lambda **_: payload(), allow_historical_repair=False)
+    with monkeypatch.context() as patch:
+        def busy(*args, **kwargs):
+            raise OperationalError("publish", (), Busy("database is locked"))
+        patch.setattr(producer, "publish_price_map_snapshot", busy)
+        result = producer.produce_taiwan_price_map_snapshots(**options)
+        assert result["failed"] == 1 and result["published"] == 0
+    with sessions() as db:
+        row = db.get(TaiwanPriceMapSnapshot, ("2330", "daily"))
+        assert row.status == "building" and row.error_code is None
+    assert producer.produce_taiwan_price_map_snapshots(**options)["attempted"] == 0
+    now[0] += timedelta(minutes=6)
+    assert producer.produce_taiwan_price_map_snapshots(**options)["published"] == 1

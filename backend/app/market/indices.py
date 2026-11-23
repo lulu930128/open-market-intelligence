@@ -603,7 +603,8 @@ def _breadth_status_contract(index_payload: dict) -> dict:
     unknown_count = _as_int(breadth.get("unknown_count")) or 0
     missing_count = _as_int(breadth.get("missing_count")) or 0
     is_partial = bool(
-        warnings
+        raw_status in {"stale", "partial", "missing", "indicative"}
+        or warnings
         or unknown_count > 0
         or missing_count > 0
         or (source and "partial" in source)

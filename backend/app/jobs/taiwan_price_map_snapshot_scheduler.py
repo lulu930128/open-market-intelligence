@@ -10,10 +10,11 @@ from math import isfinite
 from time import monotonic
 from typing import Any, Callable
 
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 
 from app.config import settings
 from app.db.session import SessionLocal
+from app.db.write_coordination import is_sqlite_locked_error
 from app.db.models import TaiwanPriceMapSnapshot
 from app.market.price_map_snapshot_repository import (
     read_price_map_universe, snapshot_storage_available, read_price_map_external_revision,
@@ -206,11 +207,19 @@ def produce_taiwan_price_map_snapshots(*, session_factory: Callable = SessionLoc
                 continue  # Another process claimed this primary key.
             logger.exception("Price Map snapshot failed stock=%s timeframe=%s", stock_id, timeframe)
             report["failed"] += 1
-            if token is not None:
-                with session_factory() as db:
-                    fail_price_map_snapshot(db, stock_id=stock_id, timeframe=timeframe,
-                        token=token, now=clock(), error_code=type(exc).__name__)
-                    db.commit()
+            # Publication rolled back. A busy writer can leave its committed
+            # claim for lease recovery without contending again to record BUSY.
+            if token is not None and not (isinstance(exc, OperationalError) and is_sqlite_locked_error(exc)):
+                try:
+                    with session_factory() as db:
+                        fail_price_map_snapshot(db, stock_id=stock_id, timeframe=timeframe,
+                            token=token, now=clock(), error_code=type(exc).__name__)
+                        db.commit()
+                except OperationalError as record_error:
+                    if not is_sqlite_locked_error(record_error):
+                        raise
+                    logger.warning("Price Map failure receipt busy, claim awaits lease expiry stock=%s timeframe=%s",
+                                   stock_id, timeframe)
     logger.info("Price Map bounded production: %s", report)
     return report
 

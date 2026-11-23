@@ -19,6 +19,7 @@ from sqlalchemy.orm import Session, load_only
 from app.config import settings
 from app.db.models import JobRun, utc_now
 from app.db.session import SessionLocal
+from app.db.write_coordination import run_with_sqlite_write_retry
 from app.jobs.cooperative import JobPaused, JobStopToken, current_job_stop
 from app.jobs.resumption import QUEUED_TASKS, RESUME_KEY, describe, validate
 from app.utils.backfill_checkpoint import BackfillContextChanged
@@ -1051,7 +1052,10 @@ def submit_job_task(task: JobTask, job_id: int, *task_args: Any,
             else:
                 executor = _materialization_executors.get(execution_lane)
                 if executor is None:
-                    workers = settings.taiwan_completed_materialization_concurrency if execution_lane == "market_completed" else 1
+                    workers = (settings.taiwan_completed_materialization_concurrency
+                               if execution_lane == "market_completed"
+                               else MARKET_BACKGROUND_MAX_IN_FLIGHT
+                               if execution_lane == "market_background" else 1)
                     executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix=f"omi-{execution_lane}")
                     _materialization_executors[execution_lane] = executor
             # Only source identifiers are retained, never arguments or repr(task).
@@ -1475,7 +1479,7 @@ def fail_job(
     return job
 
 
-def run_tracked_job(job_id: int, worker: JobWorker) -> None:
+def run_tracked_job(job_id: int, worker: JobWorker, *, expected_job_type: str | None = None) -> None:
     db = SessionLocal()
 
     def progress(
@@ -1492,16 +1496,23 @@ def run_tracked_job(job_id: int, worker: JobWorker) -> None:
         )
 
     try:
+        if expected_job_type is not None:
+            bound = db.get(JobRun, job_id)
+            if bound is None or bound.job_type != expected_job_type:
+                logger.error("Worker identity mismatch job=%s expected=%s", job_id, expected_job_type)
+                return
         start_job(db, job_id, message="Job started.")
         result = worker(db, progress)
         complete_job(db, job_id, result=result)
     except BackfillContextChanged:
         raise
     except JobExecutionError as exc:
-        fail_job(db, job_id, error_message=str(exc), result=exc.result)
+        message, failed_result = str(exc), exc.result
+        run_with_sqlite_write_retry(db, lambda: fail_job(db, job_id, error_message=message, result=failed_result))
         logger.warning("Tracked job %s failed its outcome contract: %s", job_id, exc)
     except Exception as exc:
-        fail_job(db, job_id, error_message=str(exc))
+        message = str(exc)
+        run_with_sqlite_write_retry(db, lambda: fail_job(db, job_id, error_message=message))
         logger.exception("Tracked job %s failed.", job_id)
     finally:
         try:

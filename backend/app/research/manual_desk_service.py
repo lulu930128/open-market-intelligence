@@ -2,7 +2,7 @@
 
 No SDK import, local order store, account discovery, login, or submit primitive.
 """
-from .candidate_control import ControlRejected, command, request_control
+from .candidate_control import ControlRejected, ControlUnavailable, command, request_control
 from .candidate_service import CandidateService
 import json
 
@@ -12,13 +12,45 @@ class ManualDeskService:
         self.db, self.control = db, control
 
     def status(self):
-        return self.control({"operation": "status"})
+        from app.jobs.position_management import management_status
+        return {**self.control({"operation": "status"}), "research_position_management": management_status()}
 
     def draft(self, value):
         return CandidateService(self.db, control=self.control).create(value, owner_id="MCP", manual_stage=True)
 
     def staged(self, identity=None, *, after="", limit=100):
-        return CandidateService(self.db, control=self.control).staged(identity, after=after, limit=limit)
+        value = CandidateService(self.db, control=self.control).staged(identity, after=after, limit=limit)
+        records = [value] if identity is not None else value
+        by_market = {}
+        for record in records:
+            submission = record["manual_stage"].get("submission") or {}
+            intent = submission.get("native_intent_id")
+            if intent:
+                by_market.setdefault(record["raw"].get("market", "TW"), []).append((intent, record))
+        for market, entries in by_market.items():
+            for start in range(0, len(entries), 100):
+                batch = entries[start:start + 100]
+                try:
+                    resolved = command(self.control, ["desk-stage-executions", "--market", market,
+                        "--intents", json.dumps([key for key, _ in batch])])
+                except ControlUnavailable:
+                    resolved = None
+                for intent, record in batch:
+                    stage = record["manual_stage"]
+                    order = resolved.get(intent) if isinstance(resolved, dict) else None
+                    expected = (stage["submission"].get("native") or {}).get("execution_id")
+                    matched = isinstance(order, dict) and order.get("intent_id") == intent and bool(
+                        order.get("execution_id")) and expected in {None, order["execution_id"]}
+                    record["native_readback"] = {"status": "OBSERVED" if matched else "UNKNOWN",
+                        "execution": order if matched else None}
+                    if matched:
+                        state = {"ACCEPTED": "SUBMITTED", "PARTIALLY_FILLED": "SUBMITTED", "FILLED": "SUBMITTED",
+                            "PENDING": "SUBMISSION_PENDING", "REJECTED": "SUBMISSION_REJECTED",
+                            "CANCELLED": "SUBMISSION_CANCELLED"}.get(order.get("state"), "SUBMISSION_UNKNOWN")
+                        record["manual_stage"] = {**stage, "recorded_state": stage["state"], "state": state}
+                        if record["state"] == "ACTIVE":
+                            record["lifecycle"] = state
+        return value
 
     def send_staged(self, identity, *, expected_revision, expected_digest):
         return CandidateService(self.db, control=self.control).send_staged(identity,
@@ -54,6 +86,10 @@ class ManualDeskService:
         return command(self.control, ["desk-cancel", "--market", market, "--execution-id", identity])
 
     def protection(self, identity, *, market, rules, request_id, expected_revision):
-        return command(self.control, ["desk-protection", "--market", market, "--execution-id", identity,
+        receipt = command(self.control, ["desk-protection", "--market", market, "--execution-id", identity,
             "--rules-json", json.dumps(rules, allow_nan=False), "--request-id", request_id,
             "--expected-revision", str(expected_revision)])
+        from .exit_plan_service import deliver_order_protection_market
+        order = receipt.get("command") or {}
+        return deliver_order_protection_market(self.db, receipt,
+            {**order, "market": market, "protection": rules}, control=self.control)

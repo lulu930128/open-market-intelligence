@@ -4,10 +4,13 @@ from collections import defaultdict
 from copy import deepcopy
 from datetime import date, datetime, time, timedelta, timezone
 import json
+import logging
+from time import monotonic
 from statistics import median
 from math import isfinite
 from typing import Any
 
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from app.db.models import TaiwanMarketMinuteState, utc_now
@@ -20,7 +23,7 @@ from app.market.trading_calendar import (
 SUPPORTED_MARKETS = {"TWSE", "TPEX"}
 INDEX_ID_BY_MARKET = {"TWSE": "TAIEX", "TPEX": "TPEX"}
 TAIWAN_SESSION_CLOSE = time(13, 30)
-MARKET_MINUTE_CALCULATION_VERSION = "tw.market.minute_state.derived.v4"
+MARKET_MINUTE_CALCULATION_VERSION = "tw.market.minute_state.derived.v5"
 VOLUME_COMPARISON_VERSION = "tw.market.volume_comparison.v1"
 
 
@@ -231,7 +234,7 @@ def _market_minute_component_lineage(
     *,
     item: dict[str, Any],
     breadth: dict[str, Any],
-) -> dict[str, Any]:
+) -> list[dict[str, Any]]:
     current_core = (
         item.get("current_data_core")
         if isinstance(item.get("current_data_core"), dict)
@@ -245,104 +248,43 @@ def _market_minute_component_lineage(
         else item
     )
     breadth_component = (
-        current_core.get("breadth")
+        breadth if breadth.get("raw_result_id") or breadth.get("lineage") else current_core.get("breadth")
         if isinstance(current_core.get("breadth"), dict)
         else breadth
     )
-    component_inputs = (
-        ("index_snapshot", index_component, _as_float(item.get("close")) is not None),
-        ("market_trade_value", item.get("trade_value_observation"),
-         isinstance(item.get("trade_value_observation"), dict) and item["trade_value_observation"].get("trade_value") is not None),
-        (
-            "market_breadth",
-            breadth_component,
-            any(
-                breadth.get(field) is not None
-                for field in (
-                    "advance_count",
-                    "decline_count",
-                    "unchanged_count",
-                    "trade_value",
-                )
-            ),
-        ),
-    )
-    components: list[dict[str, Any]] = []
-    event_times: list[datetime] = []
-    required_domains: list[str] = []
-    for domain, component, required in component_inputs:
-        if required:
-            required_domains.append(domain)
+    components = []
+    for domain, component in (("index_snapshot", index_component),
+                              ("market_trade_value", item.get("trade_value_observation")),
+                              ("market_breadth", breadth_component)):
         if not isinstance(component, dict):
             continue
-        raw_result_id = component.get("raw_result_id")
-        event_value = component.get("as_of") or component.get("snapshot_as_of")
+        lineage = component.get("lineage")
+        lineage = lineage if isinstance(lineage, dict) else {}
+        raw_result_id = lineage.get("raw_receipt_id") or component.get("raw_result_id")
+        event_value = lineage.get("event_at") or component.get("as_of") or component.get("snapshot_as_of")
         event_at = _as_taiwan_datetime(event_value, naive_is_local=True)
-        if event_at is not None:
-            event_times.append(event_at)
+        fetched_at = _as_taiwan_datetime(lineage.get("fetched_at"))
         components.append(
             {
                 "domain": domain,
-                "provider": component.get("provider"),
-                "source": component.get("source"),
+                "provider": lineage.get("provider") or component.get("provider"),
+                "source": lineage.get("source") or component.get("source"),
                 "raw_result_id": raw_result_id,
+                "official": component.get("official") is True or component.get("official_flag") is True,
+                "official_final": component.get("finalization") == "official_final",
+                "facts_usable": (component.get("resolved_health") or {}).get("facts_usable"),
+                "scope": component.get("scope") or (breadth.get("scope") if domain == "market_breadth" else None),
+                "fetched_at": fetched_at.isoformat() if fetched_at else None,
                 "event_at": event_at.isoformat() if event_at is not None else None,
             }
         )
-    raw_result_ids = list(
-        dict.fromkeys(
-            str(component["raw_result_id"])
-            for component in components
-            if component.get("raw_result_id")
-        )
-    )
-    component_by_domain = {component["domain"]: component for component in components}
-    lineage_complete = bool(required_domains) and all(
-        component_by_domain.get(domain, {}).get("raw_result_id")
-        and component_by_domain.get(domain, {}).get("provider")
-        and component_by_domain.get(domain, {}).get("source")
-        and component_by_domain.get(domain, {}).get("event_at")
-        for domain in required_domains
-    )
-    time_skew_seconds = (
-        int((max(event_times) - min(event_times)).total_seconds())
-        if event_times
-        else None
-    )
-    return {
-        "components": components,
-        "raw_result_ids": raw_result_ids,
-        "event_times": [value.isoformat() for value in event_times],
-        "time_skew_seconds": time_skew_seconds,
-        "lineage_complete": lineage_complete,
-    }
-
-
-def _minute_at_for_payload(
-    *,
-    payload: dict[str, Any],
-    trade_date: date,
-    finalized: bool,
-    now: datetime | None,
-) -> datetime:
-    observed_at = (
-        _as_taiwan_datetime(payload.get("as_of"))
-        or _as_taiwan_datetime(now)
-        or datetime.now(TAIWAN_TZ)
-    )
-    # Finalization does not change the observation clock. A 13:32 estimate is
-    # comparable only to another 13:32 observation, never a synthetic 13:30.
-    return observed_at.replace(second=0, microsecond=0)
+    return components
 
 
 def _validated_quality_status(
     *,
     raw_status: str,
     breadth: dict[str, Any],
-    cumulative_trade_value: int | None,
-    previous_trade_value: int | None,
-    out_of_order: bool,
-    finalized: bool,
 ) -> str:
     if raw_status != "ready":
         return raw_status
@@ -368,17 +310,6 @@ def _validated_quality_status(
     )
     if total_count is not None and categorized_count > total_count:
         return "invalid_value"
-    if cumulative_trade_value is not None and cumulative_trade_value < 0:
-        return "invalid_value"
-    if (
-        not finalized
-        and cumulative_trade_value is not None
-        and previous_trade_value is not None
-        and cumulative_trade_value < previous_trade_value
-    ):
-        return "invalid_value"
-    if out_of_order and not finalized:
-        return "out_of_order"
     return "ready"
 
 
@@ -386,7 +317,6 @@ def _trade_value_quality_status(
     *,
     cumulative_trade_value: int | None,
     previous_trade_value: int | None,
-    out_of_order: bool,
     finalized: bool,
     is_estimate: bool,
 ) -> str:
@@ -400,8 +330,6 @@ def _trade_value_quality_status(
         and cumulative_trade_value < previous_trade_value
     ):
         return "invalid_value"
-    if out_of_order and not finalized:
-        return "out_of_order"
     return "estimated" if is_estimate else "ready"
 
 
@@ -430,12 +358,16 @@ def _eligible_session_trade_value(
     # a newer breadth receipt cannot lend its clock to an older official value.
     components = {
         component["domain"]: component
-        for component in _market_minute_component_lineage(item=item, breadth=breadth)["components"]
+        for component in _market_minute_component_lineage(item=item, breadth=breadth)
     }
     candidates = ((item.get("trade_value_observation") or {}, "market_trade_value", "market_trade_value"),
                   (item, "index_snapshot", "market_index_summary"),
                   (breadth, "market_breadth", "breadth"))
-    candidates = sorted(candidates, key=lambda candidate: candidate[0].get("trade_value_is_estimate") is True)
+    # Compare only candidates that subsequently pass the identity/time checks.
+    candidates = sorted(candidates, key=lambda candidate: (
+        candidate[0].get("trade_value_is_estimate") is True,
+        not (candidate[0].get("official_flag") is True or candidate[0].get("official") is True),
+    ))
     for candidate, domain, source in candidates:
         value = _as_int(candidate.get("trade_value"))
         estimate = candidate.get("trade_value_is_estimate")
@@ -447,6 +379,7 @@ def _eligible_session_trade_value(
         candidate_at = _as_taiwan_datetime(candidate_event, naive_is_local=True)
         if (
             value is None
+            or component.get("facts_usable") is False
             or not (estimate is True or official and (estimate is None or estimate is False)
                     or _vendor_reported_trade_value(candidate))
             or candidate.get("market") != item.get("market")
@@ -486,59 +419,336 @@ def _eligible_session_trade_value(
     }
 
 
-def persist_taiwan_market_minute_state(
+def _minute_items(payload, now, skipped):
+    """Keep each selected observation on its exchange clock, including late receipts."""
+    for item in payload.get("indices") or ():
+        if not isinstance(item, dict):
+            skipped.append("invalid_index_item")
+            continue
+        item = dict(item)
+        for key in ("breadth", "trade_value_observation", "current_data_core"):
+            if not isinstance(item.get(key), dict):
+                if item.get(key) is not None:
+                    skipped.append(f"{item.get('index_id')}:{key}:malformed")
+                item[key] = {}
+        breadth, amount, core = (item[k] for k in ("breadth", "trade_value_observation", "current_data_core"))
+        quote = core.get("index")
+        if isinstance(quote, dict) and "close" in quote:
+            # The headline Resolver may select a daily close or an intraday bar.
+            # Only the Canonical index projection owns this receipt.
+            change = _as_float(quote.get("change"))
+            previous = _as_float(quote.get("previous_close"))
+            item.update(close=quote["close"], change=change,
+                        change_pct=100 * change / previous if previous and change is not None else None,
+                        as_of=quote.get("as_of"), time=quote.get("trade_date"),
+                        source=quote.get("source"), trade_value=None)
+
+        selected = {c["domain"]: c for c in _market_minute_component_lineage(
+            item=item, breadth=breadth)}
+        fallback = _as_taiwan_datetime(payload.get("as_of"), naive_is_local=True) or _as_taiwan_datetime(now)
+        groups = defaultdict(set)
+        for domain, fields, available in (
+            ("index_snapshot", item, item.get("close") is not None or item.get("trade_value") is not None and not amount),
+            ("market_breadth", breadth, bool(breadth)),
+            ("market_trade_value", amount, amount.get("trade_value") is not None),
+        ):
+            if not available:
+                continue
+            component = selected.get(domain, {})
+            event = _as_taiwan_datetime(component.get("event_at"))
+            declared = _as_taiwan_datetime(fields.get("as_of") or fields.get("snapshot_as_of"), naive_is_local=True)
+            venue = fields.get("market")
+            declared_date = _as_trade_date(fields.get("trade_date") or fields.get("time"))
+            if (venue and venue != item.get("market") or declared_date and event and declared_date != event.date()
+                    or event and declared and declared != event):
+                skipped.append(f"{item.get('index_id')}:{domain}:component_identity_mismatch")
+                continue
+            clock = event or declared or fallback
+            if clock and (declared_date is None or clock.date() == declared_date):
+                groups[clock.replace(second=0, microsecond=0)].add(domain)
+            else:
+                skipped.append(f"{item.get('index_id')}:{domain}:missing_or_invalid_clock")
+        for minute, domains in sorted(groups.items()):
+            local = dict(item)
+            local_core = dict(core)
+            if "index_snapshot" not in domains:
+                local.update(close=None, change=None, change_pct=None, trade_value=None, estimated_trade_value=None)
+                local_core["index"] = {}
+            if "market_breadth" not in domains:
+                local.update(breadth={}, breadth_status={"status": "missing"})
+                local_core["breadth"] = {}
+            if "market_trade_value" not in domains:
+                local.pop("trade_value_observation", None)
+                if amount:
+                    local["trade_value"] = None
+            local["current_data_core"] = local_core
+            yield minute, local
+
+
+_QUOTE_FIELDS = ("index_value", "index_change", "index_change_pct", "quote_quality_status")
+_BREADTH_FIELDS = (
+    "breadth_status", "breadth_scope", "breadth_session_phase", "breadth_contract_version",
+    "breadth_decision_usable", "breadth_is_provisional", "breadth_snapshot_as_of",
+    "breadth_oldest_price_as_of", "breadth_newest_price_as_of", "advance_count",
+    "decline_count", "unchanged_count", "total_count", "limit_up_count", "limit_down_count",
+    "unknown_count", "missing_count", "source", "source_url", "source_category", "official_flag",
+)
+_AMOUNT_FIELDS = (
+    "trade_value_quality_status", "cumulative_trade_value", "estimated_full_day_trade_value",
+    "trade_value_semantics", "trade_value_confidence", "trade_value_is_estimate",
+)
+
+
+def _role_rank(role, row, component, minute):
+    event = _as_taiwan_datetime(component.get("event_at"))
+    aligned = event is not None and event.replace(second=0, microsecond=0) == minute
+    traced = aligned and all(component.get(k) for k in ("provider", "source", "raw_result_id"))
+    if role == "index_snapshot":
+        available = row.index_value is not None
+        qualified = row.quote_quality_status == "ready"
+        authority = (int(component.get("official") is True),
+                     sum(value is not None for value in (row.index_change, row.index_change_pct)))
+    elif role == "market_breadth":
+        available = row.total_count is not None or row.advance_count is not None
+        qualified = row.breadth_status == "ready" and bool(row.breadth_scope)
+        authority = (int(component.get("official_final") is True), int(bool(row.breadth_decision_usable)),
+                     sum(getattr(row, k) is not None for k in ("advance_count", "decline_count", "unchanged_count", "total_count")))
+    else:
+        available = row.cumulative_trade_value is not None
+        evidence = _row_trade_value_evidence(row)
+        qualified = row.trade_value_quality_status in {"ready", "estimated"}
+        authority = (_trade_value_qualification(evidence)["decision_usable"],
+                     {"official": 3, "vendor_reported": 2, "estimated": 1}.get(_component_trade_value_authority(evidence), 0))
+    return (available, bool(traced), qualified and component.get("facts_usable") is not False, authority)
+
+
+def _component_for_role(parts, role):
+    if role == "amount":
+        return next((part for part in parts if part.get("owns_trade_value")), {})
+    return next((part for part in parts if part.get("domain") == role and not part.get("amount_only")), {})
+
+
+def _receipt_revision(component):
+    tail = str(component.get("raw_result_id") or "").removeprefix("raw_fetch_result:")
+    return int(tail) if tail.isdecimal() else -1
+
+
+def _retention_reason(role, existing, old, incoming, new, minute):
+    old_event = _as_taiwan_datetime(old.get("event_at"))
+    if old_event and old_event.replace(second=0, microsecond=0) != minute:
+        return None
+    # v4 could attach the headline value to a different observation's receipt.
+    # Rehydrate a matching receipt before comparing legacy completeness.
+    legacy = existing.calculation_version != MARKET_MINUTE_CALCULATION_VERSION or old.get("legacy_unverified")
+    if legacy and new.get("raw_result_id") and all(
+        new.get(k) == old.get(k) for k in ("provider", "source", "event_at", "raw_result_id")
+    ):
+        return None
+    if legacy and role != "amount":
+        old = {**old, "facts_usable": False}
+    previous = _role_rank(role, existing, old, minute)
+    current = _role_rank(role, incoming, new, minute)
+    old_scope = existing.breadth_scope if role == "market_breadth" else old.get("scope")
+    new_scope = incoming.breadth_scope if role == "market_breadth" else new.get("scope")
+    official_upgrade = new.get("official_final") is True and not old.get("official_final")
+    if role == "amount":
+        official_upgrade = (_component_trade_value_authority(_row_trade_value_evidence(incoming)) == "official"
+                            and _component_trade_value_authority(_row_trade_value_evidence(existing)) != "official")
+    if previous[0] and previous[1] and current[0] and old_scope and new_scope != old_scope and not official_upgrade:
+        return "incomparable_scope"
+    if current != previous:
+        return "lower_quality" if current < previous else None
+    if role == "amount" and current[0] and _row_comparison_identity(existing) != _row_comparison_identity(incoming):
+        return "incomparable_scope"
+    new_event, old_event = new.get("event_at") or "", old.get("event_at") or ""
+    if new_event != old_event:
+        return "older_event" if new_event < old_event else None
+    if (new.get("provider"), new.get("source")) != (old.get("provider"), old.get("source")):
+        return "different_source_at_same_event"
+    if old.get("fetched_at") and new.get("fetched_at") and old["fetched_at"] != new["fetched_at"]:
+        return "older_receipt" if new["fetched_at"] < old["fetched_at"] else None
+    return "retained_revision" if _receipt_revision(new) <= _receipt_revision(old) else None
+
+
+def _minute_quality(quote, breadth, amount, complete):
+    statuses = {quote, breadth, amount}
+    if statuses == {"ready"} and complete:
+        return "ready"
+    if amount in {"invalid_value", "out_of_order"}:
+        return amount
+    return "partial" if statuses & {"ready", "estimated", "partial"} else "missing"
+
+
+def _merge_minute(existing, values, components, minute, finalized):
+    incoming = TaiwanMarketMinuteState(**values)
+    old_components = json.loads(existing.component_sources_json or "[]") if existing else []
+    chosen = []
+    reasons = []
+    complete = True
+    for role, fields in (("index_snapshot", _QUOTE_FIELDS), ("market_breadth", _BREADTH_FIELDS),
+                         ("amount", _AMOUNT_FIELDS)):
+        selected = _component_for_role(components, role)
+        if existing:
+            old = _component_for_role(old_components, role)
+            reason = _retention_reason(role, existing, old, incoming, selected, minute)
+            if reason:
+                selected = old
+                if existing.calculation_version != MARKET_MINUTE_CALCULATION_VERSION and role != "amount":
+                    selected = {**old, "legacy_unverified": True, "facts_usable": False}
+                values.update({key: getattr(existing, key) for key in fields})
+                if selected.get("legacy_unverified"):
+                    if role == "index_snapshot" and values["index_value"] is not None:
+                        values["quote_quality_status"] = "partial"
+                    if role == "market_breadth":
+                        if values["breadth_status"] == "ready":
+                            values["breadth_status"] = "partial"
+                        values["breadth_decision_usable"] = False
+                        values["official_flag"] = False
+                reasons.append(f"{role}:{reason}")
+        present = values[{"index_snapshot": "index_value", "market_breadth": "total_count",
+                          "amount": "cumulative_trade_value"}[role]] is not None
+        if role == "market_breadth":
+            present = present or values["advance_count"] is not None
+        if present:
+            event = _as_taiwan_datetime(selected.get("event_at"))
+            complete = complete and bool(event and event.replace(second=0, microsecond=0) == minute
+                and all(selected.get(k) for k in ("provider", "source", "raw_result_id")))
+            if selected:
+                part = dict(selected)
+                part.pop("amount_only", None)
+                part.pop("trade_value_evidence", None)
+                part["owns_trade_value"] = False
+                if role == "amount":
+                    match = next((p for p in chosen if p == part), None)
+                    if match is None:
+                        part["amount_only"] = True
+                        chosen.append(part)
+                    else:
+                        part = match
+                    part.update(owns_trade_value=True, trade_value_evidence=selected.get("trade_value_evidence", {}))
+                else:
+                    chosen.append(part)
+    complete = bool(chosen) and complete
+    usable = all(part.get("facts_usable") is not False for part in chosen)
+    status = _minute_quality(values["quote_quality_status"], values["breadth_status"],
+                             values["trade_value_quality_status"], complete and usable)
+    events = [p["event_at"] for p in chosen if p.get("event_at")]
+    clocks = [_as_taiwan_datetime(e) for e in events]
+    ids = list(dict.fromkeys(str(p["raw_result_id"]) for p in chosen if p.get("raw_result_id")))
+    def encode(items):
+        return json.dumps(items, ensure_ascii=False, separators=(",", ":"), default=str)
+    is_final = finalized or existing is not None and existing.session_status in {"final", "final_partial"}
+    values.update(component_sources_json=encode(chosen), component_raw_result_ids_json=encode(ids),
+                  component_event_times_json=encode(events), lineage_complete=complete, quality_status=status,
+                  component_time_skew_seconds=int((max(clocks)-min(clocks)).total_seconds()) if clocks else None,
+                  session_status=("final" if values["official_flag"] else "final_partial") if is_final else "provisional")
+    return reasons
+
+
+def _comparable_amount(row, prior):
+    return (prior is not None and prior.cumulative_trade_value is not None
+            and _row_trade_value_source_identity(row) == _row_trade_value_source_identity(prior)
+            and _row_comparison_identity(row) == _row_comparison_identity(prior))
+
+
+def _amount_status_with_prior(row, prior, finalized):
+    return _trade_value_quality_status(
+        cumulative_trade_value=row.cumulative_trade_value,
+        previous_trade_value=prior.cumulative_trade_value if _comparable_amount(row, prior) else None,
+        finalized=finalized, is_estimate=row.trade_value_is_estimate,
+    )
+
+
+def _recheck_following_minute(db, series, row):
+    # The immediate successor is the only row whose predecessor changed.
+    following = series.filter(TaiwanMarketMinuteState.minute_at > row.minute_at).order_by(
+        TaiwanMarketMinuteState.minute_at.asc()).first()
+    if (following is None or following.calculation_version != MARKET_MINUTE_CALCULATION_VERSION
+            or following.trade_value_quality_status not in {"estimated", "ready", "invalid_value"}):
+        return
+    status = _amount_status_with_prior(following, row, following.session_status != "provisional")
+    if status != following.trade_value_quality_status:
+        following.trade_value_quality_status = status
+        following.quality_status = _minute_quality(
+            following.quote_quality_status, following.breadth_status, status, following.lineage_complete)
+        following.updated_at = utc_now()
+        db.flush([following])
+
+
+def replay_busy_minute_transaction(db, publish):
+    """Retry the detached acquisition once after SQLite's normal busy wait."""
+    try:
+        return publish()
+    except OperationalError as error:
+        if (getattr(error.orig, "sqlite_errorcode", 0) or 0) & 255 not in {5, 6}:
+            raise
+        logging.getLogger(__name__).warning("Replaying minute transaction after SQLite writer contention: %s", error.orig)
+        db.rollback()
+        return publish()
+
+
+def persist_taiwan_market_minute_state(db: Session, *, payload, finalized=False, now=None):
+    """Publish a standalone acquisition after its canonical transaction."""
+    def publish():
+        result = stage_taiwan_market_minute_state(db, payload=payload, finalized=finalized, now=now)
+        started = monotonic()
+        db.commit()
+        result["commit_ms"] = round((monotonic() - started) * 1000, 3)
+        return result
+
+    try:
+        return replay_busy_minute_transaction(db, publish)
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            logging.getLogger(__name__).exception("Could not roll back minute publication")
+            db.close()
+        raise
+
+
+def stage_taiwan_market_minute_state(
     db: Session,
     *,
     payload: dict[str, Any],
     finalized: bool = False,
     now: datetime | None = None,
-    commit: bool = True,
 ) -> dict[str, Any]:
     inserted_count = 0
     updated_count = 0
     skipped: list[str] = []
     persisted: list[dict[str, Any]] = []
 
-    for item in payload.get("indices") or []:
-        if not isinstance(item, dict):
-            continue
+    unchanged_count = 0
+    projected = list(_minute_items(payload, now, skipped))
+    started = monotonic()
+    connection = db.connection()
+    if connection.dialect.name == "sqlite":
+        if not connection.connection.driver_connection.in_transaction:
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
+        else:
+            # Upgrade a borrowed deferred transaction before reading precedence.
+            connection.exec_driver_sql("UPDATE taiwan_market_minute_state SET id=id WHERE 0")
+    admitted = monotonic()
+    for minute_at, item in projected:
         market = str(item.get("market") or "").upper()
         index_id = str(item.get("index_id") or INDEX_ID_BY_MARKET.get(market) or "").upper()
-        if market not in SUPPORTED_MARKETS or not index_id:
+        if INDEX_ID_BY_MARKET.get(market) != index_id:
+            skipped.append(f"{market}:{index_id}:unsupported_identity")
             continue
         breadth = (
             item.get("breadth")
             if isinstance(item.get("breadth"), dict)
             else {}
         )
-        trade_date = _as_trade_date(
-            payload.get("as_of")
-            or item.get("time")
-            or breadth.get("trade_date")
-        )
-        if trade_date is None:
-            skipped.append(f"{index_id}:missing_trade_date")
-            continue
-        breadth_date_mismatch = bool(
-            breadth and _as_trade_date(breadth.get("trade_date")) != trade_date
-        )
-        if breadth_date_mismatch:
-            # Retain original component lineage, but never relabel yesterday's
-            # directional counts as today's independent official turnover.
-            breadth = {}
-        minute_at = _minute_at_for_payload(
-            payload=payload,
-            trade_date=trade_date,
-            finalized=finalized,
-            now=now,
-        )
+        trade_date = minute_at.date()
         breadth_status = (
             item.get("breadth_status")
             if isinstance(item.get("breadth_status"), dict)
             else {}
         )
         raw_quality_status = (
-            "missing" if breadth_date_mismatch else str(breadth_status.get("status") or "unknown")
+            str(breadth_status.get("status") or "unknown")
         )
         breadth_scope = str(breadth.get("scope") or "") or None
         breadth_session_phase = str(
@@ -571,72 +781,35 @@ def persist_taiwan_market_minute_state(
             else "index_snapshot"
         )
         value_component = next(
-            (component for component in component_lineage["components"]
+            (component for component in component_lineage
              if component["domain"] == value_domain), {}
         )
         value_event_at = _as_taiwan_datetime(value_component.get("event_at"))
         if value_event_at is not None and cumulative_trade_value is not None:
             minute_at = value_event_at.replace(second=0, microsecond=0)
-        existing = (
-            db.query(TaiwanMarketMinuteState)
-            .filter(TaiwanMarketMinuteState.market == market)
-            .filter(TaiwanMarketMinuteState.index_id == index_id)
-            .filter(TaiwanMarketMinuteState.minute_at == minute_at)
-            .first()
-        )
-        latest_prior = (
-            db.query(TaiwanMarketMinuteState)
-            .filter(TaiwanMarketMinuteState.market == market)
-            .filter(TaiwanMarketMinuteState.index_id == index_id)
-            .filter(TaiwanMarketMinuteState.trade_date == trade_date)
-            .filter(TaiwanMarketMinuteState.minute_at < minute_at)
-            .order_by(TaiwanMarketMinuteState.minute_at.desc())
-            .first()
-        )
-        latest_any = (
-            db.query(TaiwanMarketMinuteState)
-            .filter(TaiwanMarketMinuteState.market == market)
-            .filter(TaiwanMarketMinuteState.index_id == index_id)
-            .filter(TaiwanMarketMinuteState.trade_date == trade_date)
-            .order_by(TaiwanMarketMinuteState.minute_at.desc())
-            .first()
-        )
-        previous_values = [
-            row.cumulative_trade_value for row in (existing, latest_prior)
-            if row is not None and row.cumulative_trade_value is not None
-            and row.trade_value_is_estimate == trade_value_contract["is_estimate"]
-            and row.trade_value_semantics == trade_value_contract["semantics"]
-            and _row_trade_value_source_identity(row) == (
-                value_component.get("provider"), value_component.get("source")
-            )
-        ]
-        previous_trade_value = max(previous_values) if previous_values else None
-        out_of_order = (
-            existing is None
-            and latest_any is not None
-            and _row_minute_at(latest_any) > minute_at
-        )
+        series = db.query(TaiwanMarketMinuteState).filter_by(market=market, index_id=index_id, trade_date=trade_date)
+        existing = db.query(TaiwanMarketMinuteState).filter_by(
+            market=market, index_id=index_id, minute_at=minute_at).populate_existing().first()
         breadth_quality_status = _validated_quality_status(
             raw_status=raw_quality_status,
             breadth=breadth,
-            cumulative_trade_value=cumulative_trade_value,
-            previous_trade_value=previous_trade_value,
-            out_of_order=out_of_order,
-            finalized=finalized,
         )
-        quote_quality_status = (
-            "ready" if _as_float(item.get("close")) is not None else "missing"
-        )
+        quote_component = next((c for c in component_lineage if c["domain"] == "index_snapshot"), {})
+        quote_quality_status = ("missing" if _as_float(item.get("close")) is None else
+                                "partial" if quote_component.get("facts_usable") is False else "ready")
+        breadth_component = next((c for c in component_lineage if c["domain"] == "market_breadth"), {})
+        if breadth_quality_status == "ready" and (
+            breadth_component.get("facts_usable") is False or not breadth_scope or
+            any(_as_int(breadth.get(k)) is None for k in ("advance_count", "decline_count", "unchanged_count", "total_count"))
+        ):
+            breadth_quality_status = "partial"
         trade_value_is_estimate = bool(trade_value_contract["is_estimate"])
         trade_value_quality_status = _trade_value_quality_status(
-            cumulative_trade_value=cumulative_trade_value,
-            previous_trade_value=previous_trade_value,
-            out_of_order=out_of_order,
-            finalized=finalized,
-            is_estimate=trade_value_is_estimate,
+            cumulative_trade_value=cumulative_trade_value, previous_trade_value=None,
+            finalized=finalized, is_estimate=trade_value_is_estimate,
         )
-        for component in component_lineage["components"]:
-            component["owns_trade_value"] = component["domain"] == value_domain
+        for component in component_lineage:
+            component["owns_trade_value"] = component["domain"] == value_domain and cumulative_trade_value is not None
             if component["owns_trade_value"]:
                 value_evidence = (breadth if value_domain == "market_breadth" else
                     item.get("trade_value_observation") if value_domain == "market_trade_value" else item)
@@ -664,45 +837,19 @@ def persist_taiwan_market_minute_state(
             or value_event_at.replace(second=0, microsecond=0) != minute_at
         ):
             trade_value_quality_status = "component_time_mismatch"
-        component_statuses = {
-            quote_quality_status,
-            breadth_quality_status,
-            trade_value_quality_status,
-        }
-        if component_statuses <= {"ready"}:
-            quality_status = "ready"
-        elif trade_value_quality_status in {
-            "invalid_value",
-            "out_of_order",
-        }:
-            quality_status = trade_value_quality_status
-        elif component_statuses & {"ready", "estimated"}:
-            quality_status = "partial"
-        else:
-            quality_status = "missing"
-        if quality_status == "ready" and not component_lineage["lineage_complete"]:
-            quality_status = "partial"
         official_flag = (
             breadth_quality_status == "ready"
-            and breadth_scope == "full_market"
-        )
-        session_status = (
-            "final"
-            if finalized and official_flag
-            else "final_partial"
-            if finalized
-            else "provisional"
+            and (breadth.get("official_flag") is True or breadth.get("finalization") == "official_final")
         )
         values = {
             "market": market,
             "index_id": index_id,
             "trade_date": trade_date,
             "minute_at": minute_at,
-            "session_status": session_status,
             "breadth_session_phase": breadth_session_phase,
             "breadth_contract_version": breadth_contract_version,
             "breadth_decision_usable": bool(
-                breadth_decision_usable and component_lineage["lineage_complete"]
+                breadth_decision_usable and breadth_quality_status == "ready" and breadth_component.get("raw_result_id")
             ),
             "breadth_is_provisional": breadth_is_provisional,
             "breadth_snapshot_as_of": _as_taiwan_datetime(
@@ -721,7 +868,6 @@ def persist_taiwan_market_minute_state(
             "breadth_status": breadth_quality_status,
             "breadth_scope": breadth_scope,
             "trade_value_quality_status": trade_value_quality_status,
-            "quality_status": quality_status,
             "index_value": _as_float(item.get("close")),
             "index_change": _as_float(item.get("change")),
             "index_change_pct": _as_float(item.get("change_pct")),
@@ -743,67 +889,111 @@ def persist_taiwan_market_minute_state(
             "source_url": breadth.get("source_url") or item.get("source_url"),
             "official_flag": official_flag,
             "derived_flag": True,
-            "component_raw_result_ids_json": json.dumps(
-                component_lineage["raw_result_ids"],
-                ensure_ascii=False,
-                separators=(",", ":"),
-            ),
             "component_sources_json": json.dumps(
-                component_lineage["components"],
+                component_lineage,
                 ensure_ascii=False,
-                separators=(",", ":"),
+                separators=(",", ":"), default=str,
             ),
-            "component_event_times_json": json.dumps(
-                component_lineage["event_times"],
-                ensure_ascii=False,
-                separators=(",", ":"),
-            ),
-            "component_time_skew_seconds": component_lineage["time_skew_seconds"],
             "calculation_version": MARKET_MINUTE_CALCULATION_VERSION,
-            "lineage_complete": component_lineage["lineage_complete"],
             "updated_at": utc_now(),
         }
+        if trade_value_quality_status in {"ready", "estimated"}:
+            prior = series.filter(TaiwanMarketMinuteState.minute_at < minute_at).order_by(
+                TaiwanMarketMinuteState.minute_at.desc()).first()
+            values["trade_value_quality_status"] = _amount_status_with_prior(
+                TaiwanMarketMinuteState(**values), prior, finalized)
+        old_amount = None if existing is None else (
+            existing.cumulative_trade_value, _row_comparison_identity(existing), _row_trade_value_source_identity(existing))
+        compatible = existing if existing is not None and existing.trade_date == trade_date else None
+        reasons = _merge_minute(compatible, values, component_lineage, minute_at, finalized)
         row = existing
         if row is None:
             row = TaiwanMarketMinuteState(**values)
             db.add(row)
+            db.flush([row])
             inserted_count += 1
         else:
+            changes = {}
             for key, value in values.items():
-                setattr(row, key, value)
-            updated_count += 1
-        persisted.append(
-            {
-                "market": market,
-                "index_id": index_id,
-                "trade_date": trade_date.isoformat(),
-                "minute_at": minute_at.isoformat(),
-                "session_status": session_status,
-                "breadth_session_phase": breadth_session_phase,
-                "breadth_contract_version": breadth_contract_version,
-                "breadth_decision_usable": breadth_decision_usable,
-                "quote_quality_status": quote_quality_status,
-                "breadth_status": breadth_quality_status,
-                "trade_value_quality_status": trade_value_quality_status,
-                "quality_status": quality_status,
-                "component_raw_result_ids": component_lineage["raw_result_ids"],
-                "component_time_skew_seconds": component_lineage[
-                    "time_skew_seconds"
-                ],
-                "calculation_version": MARKET_MINUTE_CALCULATION_VERSION,
-                "lineage_complete": component_lineage["lineage_complete"],
-            }
-        )
+                if key == "updated_at":
+                    continue
+                saved = getattr(row, key)
+                if isinstance(saved, datetime) and saved.tzinfo is None and isinstance(value, datetime):
+                    value = value.replace(tzinfo=None)
+                if value != saved:
+                    changes[key] = value
+            if changes:
+                for key, value in changes.items():
+                    setattr(row, key, value)
+                row.updated_at = utc_now()
+                db.flush([row])
+                updated_count += 1
+            else:
+                unchanged_count += 1
+        if existing is None or old_amount != (
+            row.cumulative_trade_value, _row_comparison_identity(row), _row_trade_value_source_identity(row)
+        ):
+            _recheck_following_minute(db, series, row)
+        persisted.append({
+            **{key: getattr(row, key) for key in (
+                "market", "index_id", "session_status", "breadth_session_phase", "breadth_contract_version",
+                "breadth_decision_usable", "quote_quality_status", "breadth_status", "trade_value_quality_status",
+                "quality_status", "component_time_skew_seconds", "calculation_version", "lineage_complete")},
+            "trade_date": trade_date.isoformat(), "minute_at": minute_at.isoformat(),
+            "component_raw_result_ids": json.loads(row.component_raw_result_ids_json),
+            "retained": reasons,
+        })
 
-    if commit and (inserted_count or updated_count):
-        db.commit()
     return {
         "kind": "taiwan_market_minute_state_persist",
+        "outcome": "no_eligible_evidence" if not persisted else "partial" if skipped else "published",
+        "write_admission_ms": round((admitted - started) * 1000, 3),
+        "stage_ms": round((monotonic() - admitted) * 1000, 3),
         "inserted_count": inserted_count,
         "updated_count": updated_count,
+        "unchanged_count": unchanged_count,
         "skipped": skipped,
         "rows": persisted,
     }
+
+
+def reconcile_taiwan_market_minutes(db: Session, *, trade_date: date, as_of: datetime) -> dict:
+    """Rebuild one session from visible Canonical receipts; commit bounded batches."""
+    from app.market.tw_current_market_platform import build_taiwan_market_minute_replay
+
+    if trade_date > as_of.astimezone(TAIWAN_TZ).date():
+        raise ValueError("Cannot replay a future Taiwan session")
+    replay = build_taiwan_market_minute_replay(db, trade_date=trade_date, as_of=as_of)
+    payload = replay.pop("payload")
+    indices = payload["indices"]
+    counts = dict(inserted_count=0, updated_count=0, unchanged_count=0)
+    keys = set()
+    skipped = []
+    # Limit SQLite write-lock duration only. Every item is visited in this run.
+    for start in range(0, len(indices), 32):
+        result = persist_taiwan_market_minute_state(db, payload={**payload, "indices": indices[start:start+32]}, now=as_of)
+        for name in counts:
+            counts[name] += result[name]
+        skipped.extend(result["skipped"])
+        keys.update((row["market"], row["index_id"], datetime.fromisoformat(row["minute_at"]).replace(tzinfo=None))
+                    for row in result["rows"])
+    stored = {
+        (row.market, row.index_id, row.minute_at.replace(tzinfo=None))
+        for row in db.query(TaiwanMarketMinuteState).filter_by(
+            trade_date=trade_date, calculation_version=MARKET_MINUTE_CALCULATION_VERSION).populate_existing()
+        if minute_has_aligned_evidence(row)
+    }
+    if len(keys) != replay["minute_keys"]:
+        raise RuntimeError(f"Expected {replay['minute_keys']} market minute keys, published {len(keys)}; {skipped[:5]}")
+    if keys - stored:
+        raise RuntimeError(f"Market minute replay readback missing {len(keys - stored)} keys")
+    status = "partial" if skipped or replay["rejections"] or not keys else "success"
+    verified_by_market = {market: sum(key[0] == market for key in keys) for market in sorted(SUPPORTED_MARKETS)}
+    regular_keys = {market: sum(key[0] == market and time(9) <= key[2].time() <= TAIWAN_SESSION_CLOSE
+                                for key in keys) for market in sorted(SUPPORTED_MARKETS)}
+    return {**replay, **counts, "verified_keys": len(keys), "verified_by_market": verified_by_market,
+            "verified_0900_to_1330": regular_keys, "skipped": skipped, "status": status,
+            "trade_date": trade_date.isoformat()}
 
 
 def _row_minute_at(row: TaiwanMarketMinuteState) -> datetime:
@@ -811,6 +1001,20 @@ def _row_minute_at(row: TaiwanMarketMinuteState) -> datetime:
         row.trade_date,
         time.min,
         tzinfo=TAIWAN_TZ,
+    )
+
+
+def minute_has_aligned_evidence(row: TaiwanMarketMinuteState) -> bool:
+    try:
+        parts = json.loads(row.component_sources_json or "[]")
+    except (TypeError, ValueError):
+        return False
+    minute = _row_minute_at(row)
+    return isinstance(parts, list) and any(
+        isinstance(part, dict) and all(part.get(k) for k in ("source", "provider", "raw_result_id"))
+        and (event := _as_taiwan_datetime(part.get("event_at"))) is not None
+        and event.replace(second=0, microsecond=0) == minute
+        for part in parts
     )
 
 
@@ -836,8 +1040,15 @@ def _has_usable_trade_value(row: TaiwanMarketMinuteState) -> bool:
         component = next((item for item in components if item.get("owns_trade_value") is True), None)
         if component is None:
             component = next((item for item in components if item.get("domain") == domain), {})
+        if component.get("facts_usable") is False:
+            return False
+        # For a shared breadth + amount receipt, stored scope must agree.
+        if component.get("domain") == "market_breadth" and not component.get("amount_only"):
+            evidence_scope = (component.get("trade_value_evidence") or {}).get("scope")
+            if evidence_scope and evidence_scope != row.breadth_scope:
+                return False
         if not row.lineage_complete and not (
-            component.get("owns_trade_value") is True and component.get("domain") == "index_snapshot"
+            component.get("owns_trade_value") is True and component.get("domain") in {"index_snapshot", "market_trade_value"}
         ):
             return False
         event_at = _as_taiwan_datetime(component.get("event_at"))

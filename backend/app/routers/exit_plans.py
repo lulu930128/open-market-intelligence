@@ -8,6 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
 from app.db.session import get_db
+from app.jobs.exit_plan_scheduler import exit_plan_cycle_status
 from app.research.candidate_control import ControlRejected, ControlUnavailable
 from app.research.exit_plan_service import ExitPlanService
 
@@ -55,7 +56,7 @@ def invoke(db, method, *args, **kwargs):
 
 @router.get("")
 def list_plans():
-    return invoke(None, "list")
+    return {**invoke(None, "list"), "scheduler": exit_plan_cycle_status()}
 
 
 @router.post("", status_code=201)

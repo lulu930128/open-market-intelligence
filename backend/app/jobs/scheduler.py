@@ -47,6 +47,7 @@ from app.jobs.taiwan_session_close_scheduler import (
 )
 from app.jobs.taiwan_price_map_snapshot_scheduler import add_taiwan_price_map_snapshot_jobs
 from app.jobs.candidate_monitor import add_candidate_monitor_job
+from app.jobs.position_management import add_position_management_job
 from app.jobs.research_retention import add_research_retention_job
 from app.jobs.exit_plan_scheduler import add_exit_plan_job
 from app.jobs.us_intraday_materializer_scheduler import (
@@ -79,7 +80,10 @@ from app.market.broker_branch_behavior import (
     BROKER_BRANCH_BEHAVIOR_METHODOLOGY_V0,
 )
 from app.market.market_chips import normalize_market_chip_index_ids
-from app.market.taiwan_market_state import persist_taiwan_market_minute_state
+from app.market.taiwan_market_state import (
+    persist_taiwan_market_minute_state, stage_taiwan_market_minute_state, replay_busy_minute_transaction,
+    reconcile_taiwan_market_minutes,
+)
 from app.market.tw_bar_materialization_transaction import (
     TaiwanBarMaterializationTransaction,
 )
@@ -1416,15 +1420,22 @@ def _begin_taiwan_summary_timing(db, lane, started_at, started):
     return trace
 
 
+def _minute_publication_logger():
+    # The owned server configures stderr after importing this module and sets
+    # Uvicorn's parent logger to WARNING. Keep fast successes in the same log.
+    event_logger = logging.getLogger("uvicorn.error.omi.tw_market_minute")
+    event_logger.setLevel(logging.INFO)
+    return event_logger
+
+
 def _log_taiwan_summary_timing(db, trace):
     trace["wall_ms"] = round((monotonic() - trace.pop("_started")) * 1000, 3)
     trace["finished_at"] = datetime.now(_timezone()).isoformat()
     trace.pop("phase", None)
     db.info.pop("tw_summary_phase_timing", None)
-    # Index cadence is 5s. Keep ordinary rounds at DEBUG; slow/error rounds
-    # emit one bounded record, never one record per candidate or SQL statement.
-    log = logger.warning if trace["status"] == "error" or trace["wall_ms"] >= 5000 else logger.debug
-    log("Taiwan summary invocation timing=%s", json.dumps(trace, separators=(",", ":")))
+    # One record per invocation lets operators verify consecutive natural ticks.
+    level = logging.WARNING if trace["status"] == "error" or trace["wall_ms"] >= 5000 else logging.INFO
+    _minute_publication_logger().log(level, "Taiwan summary invocation timing=%s", json.dumps(trace, separators=(",", ":")))
 
 
 def collect_taiwan_market_index_summary() -> None:
@@ -1437,6 +1448,15 @@ def collect_taiwan_market_index_summary() -> None:
     try:
         with current_market_summary_phase(db, "current_refresh"):
             payload = refresh_current_market_index_snapshots(db=db)
+        observed_at = datetime.now(_timezone())
+        with current_market_summary_phase(db, "minute_state_persist"):
+            persistence = persist_taiwan_market_minute_state(
+                db,
+                payload=payload,
+                finalized=False,
+                now=observed_at,
+            )
+        timing["counts"]["minute_rows"] = persistence.get("inserted_count", 0) + persistence.get("updated_count", 0)
         trade_date = taiwan_presentation_session(now)["trade_date"]
         materialized_count = 0
         for index_id in ("TAIEX", "TPEX"):
@@ -1445,7 +1465,7 @@ def collect_taiwan_market_index_summary() -> None:
                     db,
                     index_id=index_id,
                     trade_date=trade_date,
-                    as_of=now,
+                    as_of=observed_at,
                 )
             timing["counts"][index_id] = {
                 "candidates": len(batch.candidates),
@@ -1464,16 +1484,10 @@ def collect_taiwan_market_index_summary() -> None:
             materialized_count += (
                 summary.observations_written + summary.observations_unchanged
             )
-        with current_market_summary_phase(db, "minute_state_persist"):
-            persistence = persist_taiwan_market_minute_state(
-                db,
-                payload=payload,
-                finalized=False,
-                now=now,
-            )
-        timing["counts"]["minute_rows"] = persistence.get("inserted_count", 0) + persistence.get("updated_count", 0)
         timing["counts"]["indices"] = len(payload.get("indices") or [])
-        timing["status"] = "success"
+        timing["minute_publication"] = {key: persistence[key] for key in (
+            "outcome", "unchanged_count", "write_admission_ms", "stage_ms", "commit_ms") if key in persistence}
+        timing["status"] = "partial" if persistence.get("outcome") in {"no_eligible_evidence", "partial"} else "success"
         logger.debug(
             "Taiwan market index summary cache refreshed as_of=%s indices=%s "
             "minute_rows=%s base_1m_candidates=%s.",
@@ -1485,6 +1499,7 @@ def collect_taiwan_market_index_summary() -> None:
     except Exception:
         db.rollback()
         logger.exception("Taiwan market index summary cache refresh failed.")
+        raise
     finally:
         try:
             with current_market_summary_phase(db, "session_close"):
@@ -1506,31 +1521,35 @@ def collect_taiwan_market_breadth_summary() -> None:
         # Sequential venue IO can take most of a cadence. Derived freshness
         # must use completion time, never the pre-acquisition scheduler tick.
         observed_at = datetime.now(_timezone())
-        with current_market_summary_phase(db, "minute_state_persist"):
-            persistence = persist_taiwan_market_minute_state(
-                db,
-                payload=payload,
-                finalized=False,
-                now=observed_at,
-                commit=False,
-            )
-        with current_market_summary_phase(db, "stock_state_persist"):
-            stock_state_persistence = persist_taiwan_intraday_stock_states(
-                db,
-                rows=attach_current_market_lineage_to_stock_rows(
-                    summary=payload,
-                    db=db,
-                ),
-                now=observed_at,
-                commit=False,
-            )
-        # These two derived views describe the same acquisition. A stock-state
-        # failure must not publish only the market-minute half of this update.
-        with current_market_summary_phase(db, "derived_state_commit"):
-            db.commit()
+        stock_rows = attach_current_market_lineage_to_stock_rows(summary=payload, db=db)
+
+        def publish_acquisition():
+            with current_market_summary_phase(db, "minute_state_persist"):
+                persistence = stage_taiwan_market_minute_state(
+                    db,
+                    payload=payload,
+                    finalized=False,
+                    now=observed_at,
+                )
+            with current_market_summary_phase(db, "stock_state_persist"):
+                stock_state_persistence = persist_taiwan_intraday_stock_states(
+                    db,
+                    rows=stock_rows,
+                    now=observed_at,
+                    commit=False,
+                )
+            # These two derived views describe the same acquisition. A stock-state
+            # failure must not publish only the market-minute half of this update.
+            with current_market_summary_phase(db, "derived_state_commit"):
+                db.commit()
+            return persistence, stock_state_persistence
+
+        persistence, stock_state_persistence = replay_busy_minute_transaction(db, publish_acquisition)
         timing["counts"].update(minute_rows=persistence.get("inserted_count", 0) + persistence.get("updated_count", 0),
             stock_state_rows=stock_state_persistence.get("inserted_count", 0) + stock_state_persistence.get("updated_count", 0))
-        timing["status"] = "success"
+        timing["minute_publication"] = {key: persistence[key] for key in (
+            "outcome", "unchanged_count", "write_admission_ms", "stage_ms", "commit_ms") if key in persistence}
+        timing["status"] = "partial" if persistence.get("outcome") in {"no_eligible_evidence", "partial"} else "success"
         logger.debug(
             "Taiwan market breadth cache refreshed as_of=%s minute_rows=%s "
             "stock_state_rows=%s.",
@@ -1543,6 +1562,7 @@ def collect_taiwan_market_breadth_summary() -> None:
     except Exception:
         db.rollback()
         logger.exception("Taiwan market breadth cache refresh failed.")
+        raise
     finally:
         try:
             with current_market_summary_phase(db, "session_close"):
@@ -1721,6 +1741,10 @@ def reconcile_taiwan_market_index_summary(
     local_now = now or datetime.now(_timezone())
     db = SessionLocal()
     try:
+        # A qualified daily close may coexist with missing derived minutes.
+        if market_index_summary_needs_reconciliation(None, now=local_now, allow_late=allow_late):
+            replay = reconcile_taiwan_market_minutes(db, trade_date=local_now.date(), as_of=local_now)
+            _minute_publication_logger().info("Taiwan market minute reconciliation %s", replay)
         cached_payload = get_market_index_summary(db=db)
         if not market_index_summary_needs_reconciliation(
             cached_payload,
@@ -1760,6 +1784,7 @@ def reconcile_taiwan_market_index_summary(
     except Exception:
         db.rollback()
         logger.exception("Taiwan market index summary post-close reconciliation failed.")
+        raise
     finally:
         db.close()
 
@@ -2903,9 +2928,8 @@ def _taiwan_swing_source_versions(basis, stock_ids, *, timeframes=("daily",), in
     for row in headers:
         snapshots.setdefault(row[0], []).append(tuple(row[1:]))
     common = (str(basis), get_technical_analysis_parameters().revision, read_price_map_external_revision(), PREFILTER_POLICY)
-    if "weekly" in timeframes:
-        from app.jobs.taiwan_historical_input_repair import MID_SWING_READINESS_POLICY
-        common += (MID_SWING_READINESS_POLICY,)
+    from app.jobs.taiwan_historical_input_repair import MID_SWING_READINESS_POLICY
+    common += (MID_SWING_READINESS_POLICY,)
     return {symbol: sha256(json.dumps((common, generations.get(symbol, 0), snapshots.get(symbol)),
         default=str).encode()).hexdigest() for symbol in stock_ids}
 
@@ -2961,7 +2985,7 @@ def _taiwan_swing_retryable(error):
 def _taiwan_swing_pending(item):
     if item["reason"] == "CURRENT_OFFICIAL_DAILY_NOT_QUALIFIED":
         return True  # Readiness polling does not spend a detailed-research attempt.
-    return item.get("research_attempts", 0) < 2 and (
+    return (
         item.get("operation_pending", False) or item.get("retryable", False)
         or item.get("lifecycle_pending", False)
         or item.get("detail_pending", False)
@@ -3020,15 +3044,27 @@ def _probe_taiwan_swing_versions(state, basis, now, *, source_versions=None):
         if revision == item.get("input_revision"):
             continue
         item.update(quality_status="unknown", eod_qualified=None)  # New version is not yet qualified.
-        if item["research_attempts"] >= 2:
-            item.update(version_recheck_reason="SOURCE_CHANGED_DAILY_LIMIT", source_change_pending=False,
-                        next_action="DAILY_RESEARCH_LIMIT_WAIT_NEXT_BASIS")
-            report["daily_limit"].append(symbol)
-        else:
-            item.update(source_change_pending=True, version_recheck_reason="SOURCE_VERSION_CHANGED",
-                        next_check_at=now.isoformat(), next_action="REEVALUATE_CHANGED_SOURCE")
-            report["changed"].append(symbol)
+        item.update(source_change_pending=True, version_recheck_reason="SOURCE_VERSION_CHANGED",
+                    next_check_at=now.isoformat(), next_action="REEVALUATE_CHANGED_SOURCE")
+        report["changed"].append(symbol)
     state["version_probe_cursor"] = cursor
+
+
+def _checkpoint_observation_assessment(assessment):
+    """Completed checkpoint projection; frozen Journal evidence is never edited."""
+    if not assessment or assessment.get("checkpoint_projection"):
+        return assessment
+    from app.research.trade_proposal import content_hash
+    quality = {}
+    for period, value in assessment.get("input_quality", {}).items():
+        if isinstance(value, dict) and isinstance(value.get("day_states"), list):
+            quality[period] = {key: item for key, item in value.items() if key != "day_states"}
+            quality[period].update(day_states_count=len(value["day_states"]), day_states_included=False)
+        else:
+            quality[period] = value
+    return {**assessment, "input_quality": quality,
+            "checkpoint_projection": "completed_assessment_without_day_states.v1",
+            "full_assessment_hash": content_hash(assessment)}
 
 
 def _project_taiwan_swing_progress(state, now):
@@ -3114,31 +3150,39 @@ def _project_taiwan_swing_progress(state, now):
                     else "not_needed" if scan_complete and not eligible else "sampled" if evaluated else "not_evaluated"),
                 detail_not_attempted=sum(item.get("research_attempts", 0) == 0 for item in eligible),
                 observation_qualified=sum(bool((item.get("observation_assessment") or {}).get("qualified_directions")) for item in eligible))
-    # Workflow completion and evidence quality are independent. Stable results
-    # remain readable in deferred without becoming an eternal work queue.
-    state["status"] = "in_progress" if not scan_complete else "waiting_data" if pending else "completed"
+    eligible = [item for item in values if item.get("prefilter_passed") is True]
+    remaining = [item for item in eligible if not item.get("research_evaluated")
+                 or item.get("source_change_pending") or item.get("detail_pending") or item.get("retryable")]
+    runnable = [item for item in remaining if item.get("detail_pending") or item.get("retryable")
+                or item.get("source_change_pending")]
+    complete = scan_complete and not remaining and not pending
+    state["sample_only"] = not complete
+    state["progress"].update(sample_only=not complete, eligible_detail_remaining=len(remaining),
+        eligible_detail_total=len(eligible), research_work_complete=complete,
+        research_status="evaluated" if complete else "in_progress" if runnable else "waiting_data")
+    # A terminal input blocker can be explained without calling it evaluated.
+    # Unknown or unavailable preparation retains an explicit unresolved count.
+    state["status"] = "in_progress" if not scan_complete or runnable else "waiting_data" if pending or remaining else "completed"
+
 
 
 _taiwan_swing_research_lock = Lock()
 
 
-def run_taiwan_swing_research(*, now: datetime | None = None) -> dict:
-    """Retained explicit Daily entry point; never registered automatically."""
-    return _run_locked_taiwan_swing_research(now=now, strategy_profile="daily")
 
 
 def run_taiwan_mid_swing_research(*, now: datetime | None = None) -> dict:
     """Automatic research only; sizing is hypothetical, never an order."""
-    return _run_locked_taiwan_swing_research(now=now, strategy_profile="mid_swing")
+    return _run_locked_taiwan_swing_research(now=now)
 
 
-def _run_locked_taiwan_swing_research(*, now, strategy_profile):
+def _run_locked_taiwan_swing_research(*, now):
     # APScheduler max_instances protects its job; this also protects explicit
     # callers sharing the same process/checkpoint owner. No takeover or wait.
     if not _taiwan_swing_research_lock.acquire(blocking=False):
         return {"status": "DEFER", "reason": "RESEARCH_IN_FLIGHT", "execution_ready": False}
     try:
-        return _run_taiwan_swing_research(now=now, strategy_profile=strategy_profile)
+        return _run_taiwan_swing_research(now=now)
     finally:
         _taiwan_swing_research_lock.release()
 
@@ -3172,8 +3216,104 @@ def _taiwan_mid_swing_request_inputs():
         entry_validity_sessions=settings.taiwan_mid_swing_research_entry_validity_sessions)
 
 
-def _run_taiwan_swing_research(*, now, strategy_profile):
-    """One released-day bounded batch, with profile-separated continuation."""
+def _checkpoint_screening_policy(state):
+    """Recover only an exact stored revision, never today's settings as a guess."""
+    from app.research.screening_frozen_settings import parse_frozen_settings
+    revision = state.get("observation_settings_revision")
+    raw = state.get("frozen_observation_settings")
+    if raw is None:
+        for item in state.get("deferred", {}).values():
+            assessment = item.get("observation_assessment") or {}
+            if revision and assessment.get("settings_revision") == revision:
+                raw = assessment.get("settings")
+                if raw is not None:
+                    break
+    if not revision or raw is None:
+        raise ValueError("CHECKPOINT_FROZEN_SETTINGS_UNAVAILABLE")
+    return parse_frozen_settings(raw, expected_revision=revision)
+
+
+def _detach_archived_screening_assessments(directory, basis, state, revision):
+    """Keep obsolete full payloads in their verified archive, not every current save."""
+    pending = {symbol: assessment for symbol, item in state["deferred"].items()
+        if isinstance(assessment := item.get("observation_assessment"), dict)
+        and assessment.get("settings_revision") not in (None, revision)}
+    detached = 0
+    if not pending:
+        return detached
+    for path in sorted((directory / "previous-settings").glob(f"{basis}-*.json")):
+        try:
+            archived = json.loads(path.read_text(encoding="utf-8"))
+            entries = archived["deferred"]
+            if archived["basis_trade_date"] != str(basis) or not isinstance(entries, dict):
+                continue
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            logger.warning("Research checkpoint archive unreadable: %s (%s)", path.name, type(error).__name__)
+            continue
+        for symbol, assessment in list(pending.items()):
+            entry = entries.get(symbol)
+            if not isinstance(entry, dict) or entry.get("observation_assessment") != assessment:
+                continue  # No exact preserved copy: retain the only full result.
+            item = state["deferred"][symbol]
+            item["prior_assessment_checkpoint"] = {
+                "path": path.relative_to(directory).as_posix(), "symbol": symbol,
+                "settings_revision": assessment["settings_revision"],
+            }
+            item.pop("observation_assessment")
+            pending.pop(symbol)
+            detached += 1
+        if not pending:
+            break
+    return detached
+
+
+def _select_taiwan_research_checkpoint(directory, current_basis, now):
+    """Alternate current work and one durable historical checkpoint, under the owner lock.
+
+    The small cursor stores scheduling hints only. The selected checkpoint is
+    re-read and remains the sole work/evidence authority. At most one old large
+    checkpoint is loaded per slot; a failed/blocked day cannot starve other days.
+    """
+    cursor_path = directory / "basis-rotation.json"
+    rotation = json.loads(cursor_path.read_text(encoding="utf-8")) if cursor_path.exists() else {}
+    if rotation.get("last_slot_at") == now.replace(second=0, microsecond=0).isoformat():
+        return None  # Duplicate timer entry cannot consume a second historical slot.
+    candidates = sorted([p for p in directory.glob("????-??-??.json") if p.stem < str(current_basis)]
+        + list((directory / "previous-settings").glob("*.json")))
+    if not candidates:
+        return None
+    selected = None
+    if rotation.get("next_historical") and candidates and (directory / f"{current_basis}.json").exists():
+        after = rotation.get("after_path", "")
+        eligible = [p for p in candidates if p.relative_to(directory).as_posix() > after]
+        path = eligible[0] if eligible else candidates[0]
+        key = path.relative_to(directory).as_posix()
+        rotation["after_path"] = key
+        try:
+            state = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(state, dict):
+                raise ValueError("CHECKPOINT_FORMAT_INVALID")
+            basis = date.fromisoformat(state["basis_trade_date"])
+            if (basis <= current_basis and state.get("version") == "tw.observation.rotation.v1"
+                    and state.get("status") != "completed"):
+                policy = _checkpoint_screening_policy(state)
+                contract = state["research_contract"]
+                if not isinstance(contract, dict):
+                    raise ValueError("CHECKPOINT_RESEARCH_CONTRACT_UNAVAILABLE")
+                from app.market.tw_swing_prefilter import SwingDiscoveryRequest
+                SwingDiscoveryRequest(as_of_trade_date=basis, requested_at=now,
+                    **{k: v for k, v in contract.items() if k != "strategy_version"})
+                selected = (path, state, policy)
+                rotation.pop("blocked", None)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            rotation["blocked"] = {"checkpoint": key, "reason": str(error), "observed_at": now.isoformat()}
+    rotation.update(next_historical=selected is None, last_slot_at=now.replace(second=0, microsecond=0).isoformat())
+    _write_taiwan_swing_checkpoint(cursor_path, rotation)
+    return selected
+
+
+def _run_taiwan_swing_research(*, now):
+    """One released-day batch for current strategy observations, using the existing checkpoint owner."""
     from bisect import bisect_right
     from time import monotonic
     from app.market.taiwan_rules import taiwan_daily_price_release_at
@@ -3182,66 +3322,63 @@ def _run_taiwan_swing_research(*, now, strategy_profile):
     from app.market.tw_swing_prefilter import SwingDiscoveryRequest, build_tw_swing_discovery_snapshot, swing_preparation_candidate
     from app.market.tw_swing_prefilter import observation_preparation_candidate
     from app.research import observation_screening
-    from app.research.stock_nomination import discover_trade_proposals
-    from app.jobs.tw_technical_input_readiness import repair_taiwan_middle_gaps
     from app.jobs.taiwan_historical_input_repair import (
         prepare_taiwan_mid_swing_history, read_due_mid_swing_history_repairs, read_mid_swing_repaired_handoff)
     from app.market.price_map_snapshot_repository import read_input_revisions
     from app.jobs.taiwan_price_map_snapshot_scheduler import produce_taiwan_price_map_snapshots
 
     now = (now or datetime.now(TAIWAN_TZ)).astimezone(TAIWAN_TZ)
-    is_mid = strategy_profile == "mid_swing"
-    basis = _taiwan_mid_swing_trade_basis(now) if is_mid else now.date()
+    basis = _taiwan_mid_swing_trade_basis(now)
     if (not all(has_taiwan_calendar_year(year) for year in range(basis.year, now.year + 1))
             or not is_taiwan_trading_day(basis)):
         return {"status": "NO_SESSION", "basis_trade_date": str(basis), "reason": "NO_VERIFIED_TRADING_SESSION"}
     if now < taiwan_daily_price_release_at(basis):
         return {"status": "WAIT_RELEASE", "basis_trade_date": str(basis), "next_action": "WAIT_OFFICIAL_RELEASE"}
-    closed_day_continuation = (is_mid and settings.taiwan_mid_swing_closed_day_continuation
-                               and not is_taiwan_trading_day(now.date()))
-    if is_mid and not closed_day_continuation and time(7, 30) < now.time() < time(15, 45):
+    closed_day_continuation = (settings.taiwan_mid_swing_closed_day_continuation and (not is_taiwan_trading_day(now.date())))
+    if not closed_day_continuation and time(7, 30) < now.time() < time(15, 45):
         return {"status": "DEFER", "basis_trade_date": str(basis), "reason": "OUTSIDE_RESEARCH_WINDOW"}
     if latest_completed_taiwan_session_date(now) != basis:
         return {"status": "WAIT_DATA", "basis_trade_date": str(basis), "reason": "LATEST_COMPLETED_SESSION_NOT_TODAY"}
-    if is_mid:
-        from app.jobs.service import require_job_admission, JobAdmissionClosed
-        try:
-            require_job_admission()
-        except JobAdmissionClosed:
-            # Closed lifecycle cannot perform preparation. Preserve the exact
-            # checkpoint and let its successor's normal tick resume it.
-            return {"status": "DEFER", "reason": "JOB_ADMISSION_CLOSED", "basis_trade_date": str(basis)}
-    request_inputs = _taiwan_mid_swing_request_inputs() if is_mid else {}
-    screening_policy = None
-    if is_mid:
-        with SessionLocal() as db:
-            screening_policy = getattr(observation_screening.read_settings(db), "screening", None)
-        if screening_policy is not None:
-            request_inputs["minimum_turnover_twd"] = screening_policy.minimum_turnover_twd
-    timeframes = ("daily", "weekly") if is_mid and screening_policy is None else ("daily",)
-    source_versions = (lambda basis, ids: _taiwan_swing_source_versions(basis, ids,
-        timeframes=timeframes, include_snapshot_headers=False)) if is_mid else _taiwan_swing_source_versions
-    directory = PROJECT_ROOT / "data" / "tw_swing_discovery_checkpoint"
+    from app.jobs.service import require_job_admission, JobAdmissionClosed
+    try:
+        require_job_admission()
+    except JobAdmissionClosed:
+        # Closed lifecycle cannot perform preparation. Preserve the exact
+        # checkpoint and let its successor's normal tick resume it.
+        return {"status": "DEFER", "reason": "JOB_ADMISSION_CLOSED", "basis_trade_date": str(basis)}
+    current_basis = basis
+    directory = PROJECT_ROOT / "data" / "tw_swing_discovery_checkpoint" / "mid_swing"
+    historical = _select_taiwan_research_checkpoint(directory, current_basis, now)
+    request_inputs = _taiwan_mid_swing_request_inputs()
+    with SessionLocal() as db:
+        observation_policy = observation_screening.read_settings(db)
+    if historical:
+        historical_path, historical_state, observation_policy = historical
+        basis = date.fromisoformat(historical_state["basis_trade_date"])
+        if not has_taiwan_calendar_year(basis.year) or not is_taiwan_trading_day(basis):
+            return {"status": "BLOCKED", "basis_trade_date": str(basis), "reason": "NO_VERIFIED_TRADING_SESSION"}
+        request_inputs = {k: v for k, v in historical_state["research_contract"].items() if k != "strategy_version"}
+    screening_policy = observation_policy.screening
+    request_inputs["minimum_turnover_twd"] = screening_policy.minimum_turnover_twd
+    timeframes = ("daily",)
+    source_versions = lambda basis, ids: _taiwan_swing_source_versions(basis, ids,
+        timeframes=timeframes, include_snapshot_headers=False)
     contract = None
-    if is_mid:
-        from app.research.mid_swing import STRATEGY_VERSION
-        directory = directory / "mid_swing"
-        # Reuse the typed request's canonical serialization, never an untyped
-        # second sizing contract. Changing it mid-session requires next basis.
-        configured_request = SwingDiscoveryRequest(as_of_trade_date=basis, requested_at=now, **request_inputs)
-        contract = {"strategy_version": STRATEGY_VERSION, **configured_request.model_dump(mode="json",
-            include={"strategy_profile", "horizon_sessions", "risk", "entry_validity_sessions"})}
-    version = "tw.observation.rotation.v1" if is_mid else "tw.swing.rotation.v1"
-    path = directory / f"{basis}.json"
-    previous = json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
-    if (is_mid and previous and previous.get("version") == "tw.mid_swing.rotation.v1"
-            and previous.get("basis_trade_date") == str(basis) and previous.get("strategy_profile") == "mid_swing"):
+    from app.research.mid_swing import STRATEGY_VERSION
+    # Reuse the typed request's canonical serialization, never an untyped
+    # second sizing contract. Changing it mid-session requires next basis.
+    configured_request = SwingDiscoveryRequest(as_of_trade_date=basis, requested_at=now, **request_inputs)
+    contract = {"strategy_version": STRATEGY_VERSION, **configured_request.model_dump(mode="json",
+        include={"strategy_profile", "horizon_sessions", "risk", "entry_validity_sessions"})}
+    version = "tw.observation.rotation.v1"
+    path = historical_path if historical else directory / f"{basis}.json"
+    previous = historical_state if historical else json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+    if (previous and previous.get('version') == 'tw.mid_swing.rotation.v1' and (previous.get('basis_trade_date') == str(basis)) and (previous.get('strategy_profile') == 'mid_swing')):
         retired = directory / "retired"
         retired.mkdir(parents=True, exist_ok=True)
         path.replace(retired / f"{basis}-{datetime.now(TAIWAN_TZ).strftime('%H%M%S%f')}.json")
         previous = None
-    if previous and (previous.get("basis_trade_date") != str(basis) or is_mid and (
-            previous.get("version") != version or previous.get("research_contract") != contract)):
+    if previous and (previous.get('basis_trade_date') != str(basis) or (previous.get('version') != version or previous.get('research_contract') != contract)):
         return {"status": "BLOCKED", "basis_trade_date": str(basis),
                 "reason": "CHECKPOINT_CONTRACT_MISMATCH", "next_action": "REVIEW_CHECKPOINT_OR_WAIT_NEXT_BASIS"}
     if previous and previous.get("version") == version:
@@ -3256,22 +3393,20 @@ def _run_taiwan_swing_research(*, now, strategy_profile):
         carried = {}
         if older:
             old = json.loads(older[-1].read_text(encoding="utf-8"))
-            if not is_mid or (old.get("version") == version and old.get("research_contract") == contract
-                              and old.get("basis_trade_date") == older[-1].stem):
+            if old.get('version') == version and old.get('research_contract') == contract and (old.get('basis_trade_date') == older[-1].stem):
                 old_ids, old_cursor = old.get("universe_stock_ids", []), old.get("cursor", 0)
                 if old_ids and old_cursor:
                     rotation_after = old_ids[min(old_cursor, len(old_ids)) - 1]
-                if is_mid:
-                    repair_rotation_after = old.get("repair_cursor_stock", "")
-                    detail_offset = old.get("detail_cursor", old_cursor) % len(old_ids) if old_ids else 0
-                    for symbol in old_ids[detail_offset:] + old_ids[:detail_offset]:
-                        item = old.get("deferred", {}).get(symbol, {})
-                        if (not item.get("research_evaluated") or _taiwan_swing_pending(item)) and symbol in universe:
-                            carried[symbol] = {"reason": "UNFINISHED_BATCH", "research_attempts": 0,
-                                "detail_pending": True, "prior_basis": {"basis_trade_date": old["basis_trade_date"],
-                                    **{key: item.get(key) for key in ("reason", "research_attempts", "repair", "proposal_refs")}},
-                                "repair": item.get("repair", {})}
-                old.update(status="ROLLED_OVER", next_basis=str(basis), next_action="REMAINING_SYMBOLS_ROTATE_ON_NEW_BASIS")
+                repair_rotation_after = old.get("repair_cursor_stock", "")
+                detail_offset = old.get("detail_cursor", old_cursor) % len(old_ids) if old_ids else 0
+                for symbol in old_ids[detail_offset:] + old_ids[:detail_offset]:
+                    item = old.get("deferred", {}).get(symbol, {})
+                    if (not item.get("research_evaluated") or _taiwan_swing_pending(item)) and symbol in universe:
+                        carried[symbol] = {"reason": "UNFINISHED_BATCH", "research_attempts": 0,
+                            "detail_pending": True, "prior_basis": {"basis_trade_date": old["basis_trade_date"],
+                                **{key: item.get(key) for key in ("reason", "research_attempts", "repair", "proposal_refs")}},
+                            "repair": item.get("repair", {})}
+                old.update(next_basis=str(basis), next_action="CONTINUE_ORIGINAL_BASIS_IN_ROTATION")
                 _write_taiwan_swing_checkpoint(older[-1], old)
         offset = bisect_right(universe, rotation_after) if rotation_after else 0
         universe = universe[offset:] + universe[:offset]
@@ -3281,42 +3416,57 @@ def _run_taiwan_swing_research(*, now, strategy_profile):
             "universe_stock_ids": universe, "cursor": 0, "recheck_cursor": 0,
             "checked_symbols": [], "completed_symbols": [], "deferred": carried, "repair_attempts": {}, "errors": [],
             "rotation_after": rotation_after, "status": "in_progress", "sample_only": True}
-        if is_mid:
-            state.update(strategy_profile="mid_swing", research_contract=contract, research_only=True,
-                         repair_cursor_stock=repair_rotation_after)
+        state.update(strategy_profile="mid_swing", research_contract=contract, research_only=True,
+                     repair_cursor_stock=repair_rotation_after)
         if previous:
             state["legacy_checkpoint"] = previous
     interval = settings.taiwan_swing_research_interval_minutes
     if state.get("last_tick_at") and now < datetime.fromisoformat(state["last_tick_at"]).replace(second=0, microsecond=0) + timedelta(minutes=interval):
         return {"status": "DEFER", "reason": "NEXT_SCHEDULER_WINDOW", "basis_trade_date": str(basis)}
-    if is_mid:
-        from app.jobs.taiwan_historical_input_repair import MID_SWING_READINESS_POLICY
-        if state.get("readiness_policy") != MID_SWING_READINESS_POLICY:
-            # Revisit stable old-policy results through the bounded header probe;
-            # retain the main cursor, evidence, repair ledger and attempt caps.
-            state.update(readiness_policy=MID_SWING_READINESS_POLICY, version_probe_cursor=0)
+    from app.jobs.taiwan_historical_input_repair import MID_SWING_READINESS_POLICY
+    if state.get("readiness_policy") != MID_SWING_READINESS_POLICY:
+        # Revisit stable old-policy results through the bounded header probe;
+        # retain the main cursor, evidence, repair ledger and attempt caps.
+        state.update(readiness_policy=MID_SWING_READINESS_POLICY, version_probe_cursor=0)
     size = settings.taiwan_swing_research_batch_size
     ids, deferred = state["universe_stock_ids"], state["deferred"]
-    if is_mid:
-        with SessionLocal() as db:
-            observation_revision = observation_screening.read_settings(db).revision
-        if state.get("observation_settings_revision") != observation_revision:
-            for item in deferred.values():
-                if screening_policy is not None or item.get("prefilter_passed") is True:
-                    item.update(research_attempts=0, research_evaluated=False, detail_pending=True,
-                                source_change_pending=True, next_check_at=None, reason="DETAIL_PENDING")
-            state["observation_settings_revision"] = observation_revision
+    observation_revision = observation_policy.revision
+    if state.get("observation_settings_revision") != observation_revision:
+        if state.get("observation_settings_revision") and state.get("deferred"):
+            preserved = directory / "previous-settings" / f"{basis}-{state['observation_settings_revision']}.json"
+            if not preserved.exists():
+                # Preserve unfinished original settings before current-policy
+                # reevaluation; it receives its own turn in this same owner.
+                _write_taiwan_swing_checkpoint(preserved, state)
+        for item in deferred.values():
+            if screening_policy is not None or item.get("prefilter_passed") is True:
+                item.update(research_attempts=0, research_evaluated=False, detail_pending=True,
+                            source_change_pending=True, next_check_at=None, reason="DETAIL_PENDING")
+        state["observation_settings_revision"] = observation_revision
+    state["frozen_observation_settings"] = observation_policy.model_dump(mode="json")
+    state["research_evaluation_context"] = {
+        "mode": "historical_reconstruction" if historical else "current_basis",
+        "basis_trade_date": str(basis), "knowledge_cutoff": now.isoformat(),
+        "settings_revision": observation_revision,
+        "limitation": "CURRENT_CACHE_KNOWLEDGE_NOT_ORIGINAL_RECEIPT_TIME_BACKTEST" if historical else None,
+    }
+    if not historical:
+        state["archived_assessments_detached"] = _detach_archived_screening_assessments(
+            directory, basis, state, observation_revision)
     stable = {"RESEARCH_EVALUATED", "DATA_BLOCKED", "NO_SETUP", "QUALITY_BLOCKED"}
     for symbol, item in deferred.items():
         item.setdefault("research_evaluated", symbol in state["completed_symbols"] and item["reason"] in stable)
-        if (is_mid and item["reason"].startswith("JobAdmissionClosed:")
-                and not item["research_evaluated"] and item.get("research_attempts", 0) < 2):
+        if item.get("research_evaluated") and item.get("observation_assessment"):
+            item["observation_assessment"] = _checkpoint_observation_assessment(item["observation_assessment"])
+        if item['reason'].startswith('JobAdmissionClosed:') and not item['research_evaluated']:
             # Additive migration for the known old catch, retaining reason,
             # attempts, Job ID and source revision. Other errors stay terminal.
             item.update(lifecycle_pending=True, detail_pending=True, operation_pending=True)
-        if is_mid and not item.get("research_evaluated") and item["reason"] in {
-                "RESEARCH_SAMPLE_ONLY", "UNFINISHED_BATCH", "TICK_TIME_BUDGET"}:
+        if not item.get('research_evaluated') and item['reason'] in {'RESEARCH_SAMPLE_ONLY', 'UNFINISHED_BATCH', 'TICK_TIME_BUDGET'}:
             item["detail_pending"] = True
+        if (item.get("reason", "").startswith("OperationalError:(sqlite3.OperationalError) database is locked")
+                and not item.get("research_evaluated")):
+            item.update(retryable=True, detail_pending=True, operation_pending=False)
         # Preserve readable R1 checkpoints without inventing EOD qualification
         # from checked_symbols or treating every textual error as transient.
         if "retryable" not in item:
@@ -3333,8 +3483,6 @@ def _run_taiwan_swing_research(*, now, strategy_profile):
         required_snapshots=0, snapshot_pending=0, research_started=0, research_completed=0)
 
     def measured(stage, operation, *args, **kwargs):
-        if not is_mid:
-            return operation(*args, **kwargs)
         started = perf_counter()
         row = performance["stages"].setdefault(stage, {"calls": 0, "elapsed_seconds": 0.0})
         row["calls"] += 1
@@ -3349,11 +3497,12 @@ def _run_taiwan_swing_research(*, now, strategy_profile):
             row["elapsed_seconds"] = round(row["elapsed_seconds"] + perf_counter() - started, 6)
 
     deadline = monotonic() + settings.taiwan_swing_research_time_budget_seconds
-    measured("version_probe", _probe_taiwan_swing_versions, state, basis, now, source_versions=source_versions)
+    if not historical:
+        measured("version_probe", _probe_taiwan_swing_versions, state, basis, now, source_versions=source_versions)
     offset = state["recheck_cursor"] % len(ids) if ids else 0
     primary = state["cursor"] < len(ids)
     handoff = None
-    if is_mid and deferred:
+    if deferred:
         with SessionLocal() as db:
             handoff = measured("job_selection", read_mid_swing_repaired_handoff, db, records=deferred,
                 after_stock=state.get("repair_handoff_cursor_stock", ""))
@@ -3363,7 +3512,7 @@ def _run_taiwan_swing_research(*, now, strategy_profile):
             "job_id": handoff["job_id"], "status": "pending", "observed_at": now.isoformat()}
         state["repair_handoff_cursor_stock"] = handoff["stock_id"]
     repair_priority = []
-    if is_mid and deferred and settings.taiwan_swing_research_external_calls > 0:
+    if deferred and settings.taiwan_swing_research_external_calls > 0:
         with SessionLocal() as db:
             probe = measured("job_selection", read_due_mid_swing_history_repairs, db, stock_ids=[s for s in ids if s in deferred],
                 now=now, after_stock=state.get("repair_cursor_stock", ""))
@@ -3374,7 +3523,7 @@ def _run_taiwan_swing_research(*, now, strategy_profile):
             # first 50 rows could hide an executable 51st obligation forever.
             state["repair_cursor_stock"] = probe["after_stock"]
     due = [s for s in ids[offset:] + ids[:offset] if s in deferred and _taiwan_swing_due(deferred[s], now)
-           and (not primary or s not in ids[state["cursor"]:state["cursor"] + size])][:(min(10, size) if primary or not is_mid else size)]
+           and (not primary or s not in ids[state["cursor"]:state["cursor"] + size])][:(min(10, size) if primary else size)]
     due = list(dict.fromkeys([*handoff_priority, *repair_priority, *due]))[:min(10, size) if primary else size]
     detail_due = {s for s in due if deferred[s].get("retryable") or deferred[s].get("operation_pending")
                   or deferred[s].get("source_change_pending")
@@ -3405,24 +3554,24 @@ def _run_taiwan_swing_research(*, now, strategy_profile):
     # Complete one stock's required history in the existing serialized lane.
     # The research tick only admits work; its short deadline does not truncate
     # the worker after one or two months. Zero external calls still disables IO.
-    batch_steps = settings.taiwan_mid_swing_history_external_calls if is_mid else 1
+    batch_steps = settings.taiwan_mid_swing_history_external_calls
     save()
-    budget = {"remaining_calls": (batch_steps if is_mid and settings.taiwan_swing_research_external_calls > 0
+    budget = {"remaining_calls": (batch_steps if settings.taiwan_swing_research_external_calls > 0
                                   else settings.taiwan_swing_research_external_calls),
               "batch_steps": batch_steps,
               "deadline": deadline}
     tick = {"status": "WAIT_DATA", "basis_trade_date": str(basis), "selected": selected,
             "created": 0, "deduplicated": 0, "data_blocked": 0, "sample_only": True, "execution_ready": False}
-    if is_mid:
-        tick.update(strategy_profile="mid_swing", research_only=True, research_contract=contract, performance=performance)
+    tick.update(strategy_profile="mid_swing", research_only=True, research_contract=contract, performance=performance)
+    tick["research_evaluation_context"] = state["research_evaluation_context"]
     try:
-        if is_mid and monotonic() < budget["deadline"]:
+        if monotonic() < budget['deadline']:
             # Inspect recovery before detailed scans consume the shared time
             # budget. Otherwise a busy universe can starve repaired observations.
             try:
                 from app.jobs.tw_program_nomination import resume_ready_analyses
                 with SessionLocal() as db:
-                    recovery_policy = observation_screening.read_settings(db)
+                    recovery_policy = observation_policy
                     if recovery_policy.automatic_analysis and recovery_policy.screening.quality is not None:
                         recovery = resume_ready_analyses(db, basis=basis,
                             after_id=state.get("program_analysis_recovery_cursor", 0),
@@ -3434,8 +3583,8 @@ def _run_taiwan_swing_research(*, now, strategy_profile):
                 state["program_analysis_recovery_error"] = type(error).__name__ + ":" + str(error)[:300]
                 logger.exception("Bounded program analysis recovery failed")
         if not selected:
-            tick.update(status="DEFER", reason="DAILY_RESEARCH_LIMIT_OR_EMPTY_UNIVERSE")
-            state["next_action"] = "NEXT_BASIS_OR_REVIEW_REMAINING_LIMITS"
+            tick.update(status="DEFER", reason="NO_DUE_RESEARCH_ITEMS")
+            state["next_action"] = "WAIT_DEPENDENCY_OR_NEXT_SCHEDULER_WINDOW"
             return tick
         versions = measured("source_versions", source_versions, basis, selected) if selected else {}
         repair_results = {}
@@ -3473,7 +3622,7 @@ def _run_taiwan_swing_research(*, now, strategy_profile):
             return tick
         tick["qualified"] = len(ready)
         request = SwingDiscoveryRequest(as_of_trade_date=basis, requested_at=now, stock_ids=tuple(ready),
-            batch_size=size, max_batches=1, top_n=size if is_mid else settings.taiwan_swing_research_detail_symbols, **request_inputs)
+            batch_size=size, max_batches=1, top_n=size, **request_inputs)
         with SessionLocal() as db:
             cheap = measured("prefilter", build_tw_swing_discovery_snapshot, db, request=request, with_detail=False)
         state["checkpoint"] = cheap.checkpoint.model_dump(mode="json")
@@ -3484,41 +3633,36 @@ def _run_taiwan_swing_research(*, now, strategy_profile):
                 deferred[row.stock_id]["quality_status"] = "partial"
         cheap_rows = {row.stock_id: row for row in cheap.checkpoint.rows}
         stage_counts["prefilter_rows"] = len(cheap_rows)
-        if is_mid:
-            for symbol in ready:
-                row = cheap_rows.get(symbol)
-                needs_detail = observation_preparation_candidate(row, request.minimum_turnover_twd)
-                deferred[symbol]["prefilter_passed"] = needs_detail
-                if not needs_detail:
-                    deferred[symbol].update(reason="PREFILTER_EXCLUDED", operation_pending=False,
-                        detail_pending=False, source_change_pending=False, retryable=False,
-                        next_check_at=None, reason_codes=[reason.value for reason in row.reason_codes] if row else ["PREFILTER_ROW_MISSING"])
-                    deferred[symbol].pop("lifecycle_pending", None)
-                    continue
-                deferred[symbol]["detail_pending"] = needs_detail and not deferred[symbol].get("research_evaluated", False)
-                if deferred[symbol]["detail_pending"]:
-                    deferred[symbol]["reason"] = "DETAIL_PENDING"
-                elif not needs_detail and (deferred[symbol].get("source_change_pending")
-                                          or deferred[symbol].get("lifecycle_pending")):
-                    deferred[symbol].pop("lifecycle_pending", None)
-                    deferred[symbol].update(reason="MID_SWING_INPUT_BLOCKED", source_change_pending=False,
-                        retryable=False, input_revision=versions[symbol], version_recheck_reason="SOURCE_VERSION_REEVALUATED",
-                        reason_codes=[reason.value for reason in row.reason_codes] if row is not None else ["PREFILTER_ROW_MISSING"])
-        detail_candidates = [s for s in dict.fromkeys([*(s for s in ready if s in detail_due), *cheap.top_stock_ids, *gaps])
-                             if deferred[s]["research_attempts"] < 2]
+        for symbol in ready:
+            row = cheap_rows.get(symbol)
+            needs_detail = observation_preparation_candidate(row, request.minimum_turnover_twd)
+            deferred[symbol]["prefilter_passed"] = needs_detail
+            if not needs_detail:
+                deferred[symbol].update(reason="PREFILTER_EXCLUDED", operation_pending=False,
+                    detail_pending=False, source_change_pending=False, retryable=False,
+                    next_check_at=None, reason_codes=[reason.value for reason in row.reason_codes] if row else ["PREFILTER_ROW_MISSING"])
+                deferred[symbol].pop("lifecycle_pending", None)
+                continue
+            deferred[symbol]["detail_pending"] = needs_detail and not deferred[symbol].get("research_evaluated", False)
+            if deferred[symbol]["detail_pending"]:
+                deferred[symbol]["reason"] = "DETAIL_PENDING"
+            elif not needs_detail and (deferred[symbol].get("source_change_pending")
+                                      or deferred[symbol].get("lifecycle_pending")):
+                deferred[symbol].pop("lifecycle_pending", None)
+                deferred[symbol].update(reason="MID_SWING_INPUT_BLOCKED", source_change_pending=False,
+                    retryable=False, input_revision=versions[symbol], version_recheck_reason="SOURCE_VERSION_REEVALUATED",
+                    reason_codes=[reason.value for reason in row.reason_codes] if row is not None else ["PREFILTER_ROW_MISSING"])
         # Genuine eligible inputs take the bounded detail slots first. Gaps still
         # use the same repair/checkpoint path when slots remain or inputs change.
         detail_offset = state.get("detail_cursor", 0) % len(ids) if ids else 0
-        if is_mid:
-            detail_candidates = [s for s in ids[detail_offset:] + ids[:detail_offset]
-                if s in cheap_rows and observation_preparation_candidate(cheap_rows[s], request.minimum_turnover_twd)
-                and deferred[s]["research_attempts"] < 2
-                and (not deferred[s].get("research_evaluated") or s in detail_due)]
+        detail_candidates = [s for s in ids[detail_offset:] + ids[:detail_offset]
+            if s in cheap_rows and observation_preparation_candidate(cheap_rows[s], request.minimum_turnover_twd)
+            and (not deferred[s].get("research_evaluated") or s in detail_due)]
         shortlist = sorted(detail_candidates, key=lambda s: (
             s not in handoff_priority,
             getattr(cheap_rows[s], "status", "eligible") != "eligible",
             not getattr(cheap_rows[s], "daily_usable", True),
-        ))[:size if is_mid else settings.taiwan_swing_research_detail_symbols]
+        ))[:size]
         stage_counts.update(preparation_candidates=len(detail_candidates), shortlisted=len(shortlist))
         markets = {row.stock_id: row.market for row in cheap.checkpoint.rows}
         tick["status"] = "partial"
@@ -3526,40 +3670,40 @@ def _run_taiwan_swing_research(*, now, strategy_profile):
             if monotonic() >= budget["deadline"]:
                 deferred[symbol]["reason"] = "TICK_TIME_BUDGET"
                 break
-            if is_mid:
-                state["detail_cursor"] = (ids.index(symbol) + 1) % len(ids)
-            if not is_mid:
-                deferred[symbol]["research_attempts"] += 1
+            state["detail_cursor"] = (ids.index(symbol) + 1) % len(ids)
             deferred[symbol].update(reason="UNFINISHED_BATCH", operation_pending=True, retryable=False)
             save()
             try:
-                if is_mid and _taiwan_mid_swing_trade_basis(datetime.now(TAIWAN_TZ)) != basis:
+                if _taiwan_mid_swing_trade_basis(datetime.now(TAIWAN_TZ)) != current_basis:
                     deferred[symbol].update(reason="BASIS_ROLLED_OVER", operation_pending=False)
                     break
-                if is_mid and symbol not in repair_results:
+                if symbol not in repair_results:
                     with SessionLocal() as db:
                         input_revision = read_input_revisions(db, [symbol]).get(symbol, 0)
                 screening_assessment = None
                 if screening_policy is not None:
                     with SessionLocal() as db:
-                        screening_assessment = measured("technical_score", observation_screening.evaluate_observation, db,
-                            stock_id=symbol, basis=basis, cutoff=datetime.now(TAIWAN_TZ))
+                        saved_assessment = deferred[symbol].get("observation_assessment")
+                        if saved_assessment and not saved_assessment.get("checkpoint_projection"):
+                            screening_assessment = measured("resume_inputs", observation_screening.reusable_observation_assessment, db,
+                                assessment=saved_assessment, stock_id=symbol, basis=basis, cutoff=datetime.now(TAIWAN_TZ),
+                                **({"frozen_policy": observation_policy} if historical else {}))
+                        if screening_assessment is None:
+                            screening_assessment = measured("technical_score", observation_screening.evaluate_observation, db,
+                                stock_id=symbol, basis=basis, cutoff=datetime.now(TAIWAN_TZ),
+                                **({"frozen_policy": observation_policy} if historical else {}))
                 with SessionLocal() as db:
                     if screening_assessment is not None and screening_assessment["decision_usable"]:
                         # Daily screens do not wait for unrelated weekly preparation.
                         repair = {"status": "ready", "canonical_read_observed": True, "repair_scope": "screening_daily"}
-                    elif is_mid:
+                    else:
                         repair = repair_results.get(symbol) or measured("history_prepare", prepare_taiwan_mid_swing_history, db, stock_id=symbol, basis=basis,
                             input_revision=input_revision, now=datetime.now(TAIWAN_TZ),
                             budget={"remaining_calls": 0, "deadline": budget["deadline"]} if symbol in handoff_priority else budget,
-                            persist=save)
-                    else:
-                        repair = repair_taiwan_middle_gaps(db, stock_id=symbol, market=markets[symbol], basis=basis,
-                            cutoff=datetime.now(TAIWAN_TZ), attempts=state["repair_attempts"], budget=budget, persist=save,
-                            clock=lambda: datetime.now(TAIWAN_TZ))
+                            persist=save, repair_scope="screening_daily")
                 deferred[symbol]["repair"] = repair
                 deferred[symbol].pop("lifecycle_pending", None)
-                if is_mid and repair.get("pending"):
+                if repair.get('pending'):
                     stage_counts["history_pending"] += 1
                     if symbol in handoff_priority and repair.get("canonical_read_observed"):
                         # Old-basis repaired is not today's readiness. Any new
@@ -3568,7 +3712,7 @@ def _run_taiwan_swing_research(*, now, strategy_profile):
                     deferred[symbol].update(reason="MID_SWING_HISTORY_REPAIR_PENDING", operation_pending=True,
                                             quality_status="partial", repair_next_check_at=repair.get("next_retry_at"))
                     continue
-                if is_mid and repair.get("status") == "not_repairable" and repair.get("blocked"):
+                if repair.get('status') == 'not_repairable' and repair.get('blocked'):
                     deferred[symbol].update(reason="MID_SWING_HISTORY_BLOCKED", detail_pending=False,
                         operation_pending=False, quality_status="partial", source_change_pending=False,
                         retryable=False, input_revision=versions[symbol], version_recheck_reason="SOURCE_VERSION_REEVALUATED",
@@ -3576,87 +3720,67 @@ def _run_taiwan_swing_research(*, now, strategy_profile):
                         next_action="REVIEW_CANONICAL_BLOCKERS_OR_CHANGED_SOURCE")
                     continue
                 deferred[symbol].pop("repair_next_check_at", None)
-                if monotonic() >= budget["deadline"]:
-                    deferred[symbol]["reason"] = "TICK_TIME_BUDGET"
-                    continue
-                if is_mid and _taiwan_mid_swing_trade_basis(datetime.now(TAIWAN_TZ)) != basis:
+                if _taiwan_mid_swing_trade_basis(datetime.now(TAIWAN_TZ)) != current_basis:
                     deferred[symbol].update(reason="BASIS_ROLLED_OVER", operation_pending=False)
                     break
-                if is_mid and budget["deadline"] - monotonic() < 1:
-                    deferred[symbol]["reason"] = "TICK_TIME_BUDGET"
+                if screening_assessment is not None and screening_assessment["decision_usable"]:
+                    assessment = screening_assessment
+                else:
+                    with SessionLocal() as db:
+                        assessment = measured("technical_score", observation_screening.evaluate_observation, db,
+                            stock_id=symbol, basis=basis, cutoff=datetime.now(TAIWAN_TZ),
+                            **({"frozen_policy": observation_policy} if historical else {}))
+                if historical:
+                    assessment = {**assessment, "research_evaluation_context": state["research_evaluation_context"]}
+                deferred[symbol]["observation_assessment"] = assessment
+                stage_counts["technical_scored"] = stage_counts.get("technical_scored", 0) + 1
+                observation_screening.observation_directions(assessment, cheap_rows[symbol].allowed_directions)
+                if not assessment["qualified_directions"]:
+                    usable = assessment["decision_usable"]
+                    deferred[symbol].update(reason="NO_SETUP" if usable else "DATA_BLOCKED",
+                        research_attempts=deferred[symbol]["research_attempts"] + 1,
+                        research_evaluated=True, detail_outcome="valid_no_setup" if usable else "data_blocked",
+                        detail_data_unknown=not usable, quality_status="complete" if usable else "partial",
+                        detail_pending=False, operation_pending=False, source_change_pending=False,
+                        retryable=False, next_check_at=None, evaluated_at=datetime.now(TAIWAN_TZ).isoformat(),
+                        reason_codes=assessment["missing"] or ["SCREENING_NO_MATCH"])
+                    if deferred[symbol].get("repair_handoff", {}).get("status") == "pending":
+                        deferred[symbol]["repair_handoff"]["status"] = "completed"
+                    stage_counts["research_started"] += 1
+                    stage_counts["research_completed"] += 1
+                    tick["data_blocked"] += int(not usable)
+                    deferred[symbol]["observation_assessment"] = _checkpoint_observation_assessment(assessment)
+                    save()
                     continue
-                if is_mid:
-                    if screening_assessment is not None and screening_assessment["decision_usable"]:
-                        assessment = screening_assessment
-                    else:
-                        with SessionLocal() as db:
-                            assessment = measured("technical_score", observation_screening.evaluate_observation, db,
-                                stock_id=symbol, basis=basis, cutoff=datetime.now(TAIWAN_TZ))
-                    deferred[symbol]["observation_assessment"] = assessment
-                    stage_counts["technical_scored"] = stage_counts.get("technical_scored", 0) + 1
-                    allowed_directions = set(cheap_rows[symbol].allowed_directions)
-                    assessment["qualified_directions"] = [side for side in assessment["qualified_directions"]
-                        if side in allowed_directions or side == "neutral" and allowed_directions]
-                    if not assessment["qualified_directions"]:
-                        usable = assessment["decision_usable"]
-                        deferred[symbol].update(reason="NO_SETUP" if usable else "DATA_BLOCKED",
-                            research_attempts=deferred[symbol]["research_attempts"] + 1,
-                            research_evaluated=True, detail_outcome="valid_no_setup" if usable else "data_blocked",
-                            detail_data_unknown=not usable, quality_status="complete" if usable else "partial",
-                            detail_pending=False, operation_pending=False, source_change_pending=False,
-                            retryable=False, next_check_at=None, evaluated_at=datetime.now(TAIWAN_TZ).isoformat(),
-                            reason_codes=assessment["missing"] or ["SCREENING_NO_MATCH" if screening_policy is not None else "TECHNICAL_SCORE_BELOW_THRESHOLD"])
-                        if deferred[symbol].get("repair_handoff", {}).get("status") == "pending":
-                            deferred[symbol]["repair_handoff"]["status"] = "completed"
-                        stage_counts["research_started"] += 1
-                        stage_counts["research_completed"] += 1
-                        tick["data_blocked"] += int(not usable)
-                        save()
-                        continue
                 producer = {"status": "not_required_for_observation"}
-                if not is_mid:
-                    stage_counts["required_snapshots"] += 1
-                    producer = measured("required_snapshots", produce_taiwan_price_map_snapshots, stock_ids=(symbol,),
-                        timeframes=timeframes, batch_size=len(timeframes),
-                        time_budget_seconds=max(1, min(45, budget["deadline"] - monotonic())))
-                    versions[symbol] = measured("source_versions", source_versions, basis, (symbol,))[symbol]
                 # Observation evidence is independent of Price Map publication.
                 cutoff = datetime.now(TAIWAN_TZ)
-                if is_mid and _taiwan_mid_swing_trade_basis(cutoff) != basis:
+                if _taiwan_mid_swing_trade_basis(cutoff) != current_basis:
                     deferred[symbol].update(reason="BASIS_ROLLED_OVER", operation_pending=False)
                     break
-                if is_mid:
-                    # Refresh the exact cheap evidence AFTER preparation, using
-                    # the real publication cutoff. Preparation eligibility never
-                    # substitutes final research qualification.
-                    with SessionLocal() as db:
-                        refreshed = measured("prefilter", build_tw_swing_discovery_snapshot, db, request=request.model_copy(update={
-                            "stock_ids": (symbol,), "requested_at": cutoff, "top_n": 1}), with_detail=False)
-                    rows = {row.stock_id: row for row in refreshed.checkpoint.rows}
-                    row = rows.get(symbol)
-                    if not observation_preparation_candidate(row, request.minimum_turnover_twd):
-                        deferred[symbol].update(reason="MID_SWING_INPUT_BLOCKED", detail_pending=False,
-                            quality_status="partial", operation_pending=False, source_change_pending=False,
-                            retryable=False, input_revision=versions[symbol], version_recheck_reason="SOURCE_VERSION_REEVALUATED",
-                            reason_codes=[r.value for r in row.reason_codes] if row is not None else ["PREFILTER_ROW_MISSING"])
-                        continue
-                    if monotonic() >= budget["deadline"]:
-                        deferred[symbol].update(reason="TICK_TIME_BUDGET", detail_pending=True, operation_pending=False)
-                        break
+                with SessionLocal() as db:
+                    refreshed = measured("prefilter", build_tw_swing_discovery_snapshot, db, request=request.model_copy(update={
+                        "stock_ids": (symbol,), "requested_at": cutoff, "top_n": 1}), with_detail=False)
+                rows = {row.stock_id: row for row in refreshed.checkpoint.rows}
+                row = rows.get(symbol)
+                if not observation_preparation_candidate(row, request.minimum_turnover_twd):
+                    deferred[symbol].update(reason="MID_SWING_INPUT_BLOCKED", detail_pending=False,
+                        quality_status="partial", operation_pending=False, source_change_pending=False,
+                        retryable=False, input_revision=versions[symbol], version_recheck_reason="SOURCE_VERSION_REEVALUATED",
+                        reason_codes=[r.value for r in row.reason_codes] if row is not None else ["PREFILTER_ROW_MISSING"])
+                    continue
+                # Finish the already computed symbol; the deadline gates the
+                # next symbol, not disposal of this immutable assessment.
                 detail = request.model_copy(update={"stock_ids": (symbol,), "requested_at": cutoff, "top_n": 1})
                 stage_counts["research_started"] += 1
-                if is_mid:
-                    deferred[symbol]["research_attempts"] += 1
-                    save()
+                deferred[symbol]["research_attempts"] += 1
+                save()
                 with SessionLocal() as db:
-                    if is_mid:
-                        result = measured("research", observation_screening.save_observation, db,
-                            stock_id=symbol, basis=basis, cutoff=cutoff, assessment=assessment,
-                            directions=tuple(row.allowed_directions))
-                        result.setdefault("mid_swing_coverage", {"complete": True, "considered": 1, "data_unknown": 0,
-                            "stock_outcomes": {symbol: "valid_completed"}, "qualified": len(result["candidates"])})
-                    else:
-                        result = measured("research", discover_trade_proposals, db, detail)
+                    result = measured("research", observation_screening.save_observation, db,
+                        stock_id=symbol, basis=basis, cutoff=cutoff, assessment=assessment,
+                        directions=observation_screening.observation_directions(assessment, row.allowed_directions))
+                    result.setdefault("mid_swing_coverage", {"complete": True, "considered": 1, "data_unknown": 0,
+                        "stock_outcomes": {symbol: "valid_completed"}, "qualified": len(result["candidates"])})
                 stage_counts["research_completed"] += 1
                 state["last_batch"].update(cutoff=cutoff.isoformat(), producer=producer)
                 for key in ("created", "deduplicated", "data_blocked"):
@@ -3665,7 +3789,7 @@ def _run_taiwan_swing_research(*, now, strategy_profile):
                          "revision_id": r["proposal"]["proposal"]["revision_id"]}
                         for r in result["candidates"] if r.get("proposal")]
                 state["last_batch"]["proposal_refs"].extend(refs)
-                if is_mid and refs:
+                if refs:
                     item = deferred[symbol]
                     previous_ids = {ref["creation_id"] for ref in item.get("observation_refs", [])}
                     current_ids = {ref["creation_id"] for ref in refs}
@@ -3677,18 +3801,17 @@ def _run_taiwan_swing_research(*, now, strategy_profile):
                 codes = sorted({reason for row in result["candidates"] for reason in row.get("reason_codes", [])})
                 no_setup = not refs and (not result["candidates"] or bool(codes) and set(codes) <= {"NO_SETUP", "NO_QUALIFIED_DIRECTION_SETUP"})
                 quality = result.get("coverage", {}).get("quality_status")
-                if is_mid:
-                    coverage = result.get("mid_swing_coverage", {})
-                    deferred[symbol]["mid_swing_coverage"] = coverage
-                    quality = ("complete" if coverage.get("complete") is True and coverage.get("considered", 0) > 0
-                               else "unknown" if coverage.get("data_unknown", 0) else "partial")
-                    outcome = coverage.get("stock_outcomes", {}).get(symbol, "data_blocked")
-                    deferred[symbol].update(detail_outcome=outcome,
-                        detail_data_unknown=bool(coverage.get("stock_data_unknown", coverage.get("data_unknown"))) or not coverage.get("considered"),
-                        detail_pending=False, proposal_refs=refs,
-                        proposals_created=deferred[symbol].get("proposals_created", 0) + result["created"],
-                        proposals_deduplicated=deferred[symbol].get("proposals_deduplicated", 0) + result["deduplicated"])
-                    no_setup = outcome == "valid_no_setup"
+                coverage = result.get("mid_swing_coverage", {})
+                deferred[symbol]["mid_swing_coverage"] = coverage
+                quality = ("complete" if coverage.get("complete") is True and coverage.get("considered", 0) > 0
+                           else "unknown" if coverage.get("data_unknown", 0) else "partial")
+                outcome = coverage.get("stock_outcomes", {}).get(symbol, "data_blocked")
+                deferred[symbol].update(detail_outcome=outcome,
+                    detail_data_unknown=bool(coverage.get("stock_data_unknown", coverage.get("data_unknown"))) or not coverage.get("considered"),
+                    detail_pending=False, proposal_refs=refs,
+                    proposals_created=deferred[symbol].get("proposals_created", 0) + result["created"],
+                    proposals_deduplicated=deferred[symbol].get("proposals_deduplicated", 0) + result["deduplicated"])
+                no_setup = outcome == "valid_no_setup"
                 if quality not in {"complete", "partial", "unknown"}:
                     quality = "complete" if result.get("status") == "ready" else "partial" if result["data_blocked"] else "unknown"
                 if deferred[symbol].get("source_change_pending"):
@@ -3697,32 +3820,40 @@ def _run_taiwan_swing_research(*, now, strategy_profile):
                     reason_codes=codes, research_evaluated=True, quality_status=quality,
                     evaluated_at=cutoff.isoformat(), operation_pending=False, retryable=False, next_check_at=None,
                     source_change_pending=False)
-                if is_mid and deferred[symbol].get("repair_handoff", {}).get("status") == "pending":
+                deferred[symbol]["observation_assessment"] = _checkpoint_observation_assessment(assessment)
+                if deferred[symbol].get('repair_handoff', {}).get('status') == 'pending':
                     deferred[symbol]["repair_handoff"].update(status="completed", evaluated_at=cutoff.isoformat(),
                         input_revision=versions[symbol])
-                if is_mid and deferred[symbol]["detail_outcome"] == "data_blocked":
+                if deferred[symbol]['detail_outcome'] == 'data_blocked':
                     deferred[symbol]["reason"] = "DATA_BLOCKED"
             except Exception as error:
-                if is_mid and isinstance(error, ValueError) and str(error) in {
-                    "OBSERVATION_INPUT_REVISION_CHANGED", "OBSERVATION_PRICE_MAP_STALE", "OBSERVATION_PRICE_MAP_NOT_USABLE"}:
+                if isinstance(error, ValueError) and str(error) in {'OBSERVATION_INPUT_REVISION_CHANGED', 'OBSERVATION_PRICE_MAP_STALE', 'OBSERVATION_PRICE_MAP_NOT_USABLE'}:
                     deferred[symbol].update(reason="MID_SWING_SNAPSHOT_PENDING", detail_pending=True,
                         operation_pending=True, quality_status="partial", reason_codes=[str(error)],
                         research_attempts=max(0, deferred[symbol]["research_attempts"] - 1))
                     save()
                     continue
+                from app.research.trade_journal import write_contention
+                if write_contention(error):
+                    deferred[symbol].update(reason="RESEARCH_JOURNAL_WRITE_BUSY", retryable=True,
+                        detail_pending=True, operation_pending=False, quality_status="partial",
+                        write_failures=deferred[symbol].get("write_failures", 0) + 1,
+                        last_write_error=str(error.orig), research_attempts=deferred[symbol]["research_attempts"])
+                    state["errors"].append({"stock_id": symbol, "reason": "RESEARCH_JOURNAL_WRITE_BUSY"})
+                    save()
+                    continue
                 deferred[symbol]["reason"] = type(error).__name__ + ":" + str(error)[:300]
-                interrupted = is_mid and _taiwan_swing_admission_interrupted(deferred[symbol], error)
+                interrupted = _taiwan_swing_admission_interrupted(deferred[symbol], error)
                 if not interrupted:
                     deferred[symbol].update(operation_pending=False, retryable=_taiwan_swing_retryable(error), quality_status="partial")
-                    if is_mid:
-                        deferred[symbol].update(detail_pending=False, detail_outcome="data_blocked", detail_data_unknown=True)
+                    deferred[symbol].update(detail_pending=False, detail_outcome="data_blocked", detail_data_unknown=True)
                 state["errors"].append({"stock_id": symbol, "reason": deferred[symbol]["reason"]})
                 logger.exception("Taiwan rolling research symbol failed symbol=%s", symbol)
                 if interrupted:
                     break  # Respect the closed lifecycle; unvisited claims remain pending.
-            if deferred[symbol]["research_attempts"] >= 2:
-                deferred[symbol]["next_action"] = "DAILY_RESEARCH_LIMIT_WAIT_NEXT_BASIS"
             save()
+        if shortlist:
+            state["recheck_cursor"] = state.get("detail_cursor", state["recheck_cursor"])
         # Record the version sampled for this attempt, not a later write that
         # arrives after evaluation and must remain visible to the next probe.
         for symbol in ready:
@@ -3738,10 +3869,10 @@ def _run_taiwan_swing_research(*, now, strategy_profile):
         state["errors"].append({"stock_ids": selected, "reason": reason})
         for symbol in selected:
             deferred[symbol]["reason"] = reason
-            if not (is_mid and _taiwan_swing_admission_interrupted(deferred[symbol], error)):
+            if not _taiwan_swing_admission_interrupted(deferred[symbol], error):
                 deferred[symbol].update(operation_pending=False, retryable=_taiwan_swing_retryable(error),
                     quality_status="partial", detail_pending=False,
-                    research_attempts=deferred[symbol]["research_attempts"] if is_mid else min(2, deferred[symbol]["research_attempts"] + 1))
+                    research_attempts=deferred[symbol]["research_attempts"])
         state["next_action"] = "SKIP_FAILED_BATCH_CONTINUE_CURSOR"
         logger.exception("Taiwan rolling research batch failed basis=%s", basis)
     finally:
@@ -3755,8 +3886,6 @@ def _run_taiwan_swing_research(*, now, strategy_profile):
             if item["reason"] == "TICK_TIME_BUDGET":
                 item["operation_pending"] = False
                 item.pop("lifecycle_pending", None)  # Admission recovered; deadline still remains pending.
-            if item.get("source_change_pending") and item["research_attempts"] >= 2:
-                item.update(source_change_pending=False, version_recheck_reason="SOURCE_CHANGED_DAILY_LIMIT")
             pending = _taiwan_swing_pending(item)
             repair_check = item.get("repair_next_check_at")
             item["next_check_at"] = (max((next_check, repair_check), key=datetime.fromisoformat)
@@ -3769,45 +3898,40 @@ def _run_taiwan_swing_research(*, now, strategy_profile):
                 item["next_action"] = "REVIEW_CANONICAL_BLOCKERS_OR_CHANGED_SOURCE"
             if item.get("version_recheck_reason") == "SOURCE_CHANGED_DAILY_LIMIT":
                 item["next_action"] = "DAILY_RESEARCH_LIMIT_WAIT_NEXT_BASIS"
-        if is_mid:
-            from app.jobs.tw_program_nomination import enqueue_analysis
-            with SessionLocal() as db:
-                automatic_analysis = observation_screening.read_settings(db).automatic_analysis
-            pending_analyses = [item for item in deferred.values() if item.get("program_analysis_pending")]
-            # Queue the qualified batch durably. JobService owns the two-slot
-            # capacity; a timer-side two-item cap would waste completed capacity
-            # and leave observations behind at the next session rollover.
-            for item in pending_analyses[:settings.taiwan_swing_research_batch_size] if automatic_analysis else ():
-                try:
-                    receipts = []
-                    for ref in item["observation_refs"]:
-                        with SessionLocal() as db:
-                            receipts.append(enqueue_analysis(db, ref["creation_id"], ref["revision_id"])["id"])
-                    item.update(program_analysis_pending=False, program_analysis_jobs=receipts)
-                    item.pop("program_analysis_error", None)
-                except Exception as error:
-                    item["program_analysis_error"] = type(error).__name__ + ":" + str(error)[:300]
-                    logger.exception("Program analysis admission failed; observation remains saved")
+        from app.jobs.tw_program_nomination import enqueue_analysis
+        with SessionLocal() as db:
+            automatic_analysis = observation_policy.automatic_analysis
+        pending_analyses = [item for item in deferred.values() if item.get("program_analysis_pending")]
+        # Queue the qualified batch durably. JobService owns the two-slot
+        # capacity; a timer-side two-item cap would waste completed capacity
+        # and leave observations behind at the next session rollover.
+        for item in pending_analyses[:settings.taiwan_swing_research_batch_size] if automatic_analysis else ():
+            try:
+                receipts = []
+                for ref in item["observation_refs"]:
+                    with SessionLocal() as db:
+                        receipts.append(enqueue_analysis(db, ref["creation_id"], ref["revision_id"])["id"])
+                item.update(program_analysis_pending=False, program_analysis_jobs=receipts)
+                item.pop("program_analysis_error", None)
+            except Exception as error:
+                item["program_analysis_error"] = type(error).__name__ + ":" + str(error)[:300]
+                logger.exception("Program analysis admission failed; observation remains saved")
         _project_taiwan_swing_progress(state, now)
+        tick["sample_only"] = state["sample_only"]
         tick["progress"] = state["progress"]
         tick["workflow_status"] = state["status"]
         tick["scan_status"], tick["quality_status"] = state["scan_status"], state["quality_status"]
         if tick["status"] == "partial" and state["status"] == "completed" and state["quality_status"] == "complete":
             tick["status"] = "completed"
         state["last_batch"]["status"] = tick["status"]
-        if is_mid:
-            performance["elapsed_seconds"] = round(perf_counter() - performance_started, 6)
-            performance["budget_seconds"] = settings.taiwan_swing_research_time_budget_seconds
-            performance["deadline_reached"] = monotonic() >= budget["deadline"]
+        performance["elapsed_seconds"] = round(perf_counter() - performance_started, 6)
+        performance["budget_seconds"] = settings.taiwan_swing_research_time_budget_seconds
+        performance["deadline_reached"] = monotonic() >= budget["deadline"]
         state["last_result"] = tick
         save()
     return tick
 
 
-def _add_taiwan_swing_research_job(scheduler: Any) -> bool:
-    # The legacy switch cannot resurrect automatic Daily nominations. Kept as
-    # an explicit no-op for callers; the Daily function/API remain available.
-    return False
 
 
 def _add_taiwan_mid_swing_research_job(scheduler: Any) -> bool:
@@ -4057,6 +4181,7 @@ def start_scheduler() -> Any | None:
         scheduler
     )
     add_candidate_monitor_job(scheduler)
+    add_position_management_job(scheduler)
     add_research_retention_job(scheduler)
     add_exit_plan_job(scheduler)
     scheduler.start()

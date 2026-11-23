@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import datetime, time, timedelta
 from decimal import Decimal
 import inspect
+import json
 from unittest.mock import MagicMock, patch
 from zoneinfo import ZoneInfo
 
@@ -454,6 +455,48 @@ def test_refresh_persists_then_rereads_quote_and_intraday_candidates() -> None:
     )
     assert unchanged_quote.result.persistence.observations_written == 0
     invalidate_quote_cache.assert_called_once_with("AAPL")
+
+
+@pytest.mark.parametrize("second", [0, 16, 59])
+def test_yahoo_future_tick_does_not_replace_observed_minute(second):
+    # The receipt clock can use a different civil date and timezone from the exchange.
+    receipt = datetime(2026, 11, 21, 1, 33, second, tzinfo=ZoneInfo("Asia/Taipei"))
+    payload = _yahoo_bars_payload(receipt, count=3)
+    timestamps = [int(receipt.timestamp()) + delta for delta in (-60, 0, 1)]
+    payload["chart"]["result"][0]["timestamp"] = timestamps
+    with _db() as db:
+        platform = USIntradayMarketPlatform(db, acquisition=USIntradayAcquisitionExecutor(
+            fetchers={YAHOO_INTRADAY_RESOURCE_ID: lambda *_: (payload, "https://query.example.invalid/AAPL")},
+            clock=lambda: receipt))
+        output = platform.refresh_intraday_bars(symbol="AAPL", bars=100, now=receipt, max_provider_calls=1)
+        assert output.result.persistence.committed
+        assert "YAHOO_FUTURE_INTRADAY_EVENT_DEFERRED" in output.result.acquisition.limitations
+        bars = sorted(output.result.resolved.bars, key=lambda bar: bar.start_at)
+        assert [bar.finalization for bar in bars] == [BarFinalization.FINAL, BarFinalization.PROVISIONAL]
+        assert [int(bar.lineage.event_at.timestamp()) for bar in bars] == timestamps[:2]
+        assert all(bar.lineage.cache_hit and bar.lineage.fetched_at == receipt for bar in bars)
+        raw = db.query(RawFetchResult).one()
+        assert json.loads(raw.raw_text)["chart"]["result"][0]["timestamp"] == timestamps
+
+
+def test_future_only_yahoo_receipt_can_be_replayed_after_minute_closes():
+    received = datetime(2026, 11, 20, 14, 33, 16, tzinfo=UTC)
+    clock = [received]
+    payload = _yahoo_bars_payload(received, count=1, age_seconds=-1)
+    with _db() as db:
+        platform = USIntradayMarketPlatform(db, acquisition=USIntradayAcquisitionExecutor(
+            fetchers={YAHOO_INTRADAY_RESOURCE_ID: lambda *_: (payload, "https://query.example.invalid/AAPL")},
+            clock=lambda: clock[0]))
+        earlier = platform.refresh_intraday_bars(symbol="AAPL", bars=100, now=received, max_provider_calls=1)
+        assert not earlier.result.resolved.bars and not earlier.postcondition_satisfied
+        assert db.query(MarketIntradayBar).count() == 0 and db.query(RawFetchResult).count() == 1
+        clock[0] = received.replace(minute=34, second=0)
+        later = platform.refresh_intraday_bars(symbol="AAPL", bars=100, now=clock[0], max_provider_calls=1)
+        bar, = later.result.resolved.bars
+        assert bar.finalization is BarFinalization.FINAL
+        assert bar.lineage.event_at == received + timedelta(seconds=1)
+        assert bar.lineage.fetched_at == clock[0]
+        assert db.query(RawFetchResult).one().fetched_at == received.replace(tzinfo=None)
 
 
 def test_us_quote_projection_exposes_backend_owned_session_date_relation() -> None:

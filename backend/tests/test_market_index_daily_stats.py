@@ -1214,6 +1214,9 @@ class MarketIndexDailyStatTests(unittest.TestCase):
         }
         with (
             patch.object(job_scheduler, "SessionLocal", return_value=db),
+            patch.object(job_scheduler, "reconcile_taiwan_market_minutes", return_value={}),
+            patch.object(job_scheduler, "_reconcile_taiwan_index_daily_bars", return_value=[]),
+            patch.object(job_scheduler, "persist_taiwan_market_minute_state", return_value={}),
             patch.object(
                 job_scheduler,
                 "get_market_index_summary",

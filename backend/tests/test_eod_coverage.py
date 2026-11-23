@@ -28,7 +28,7 @@ from app.market_data.eod_coverage import (
 )
 from app.jobs import eod_coverage as eod_coverage_jobs
 from app.jobs import service as job_service
-from app.sources.defaults import TPEX_DAILY_QUOTES_SOURCE_NAME, TWSE_DAILY_TRADING_SOURCE_NAME
+from app.sources.defaults import TPEX_DAILY_CLOSE_QUOTES_SOURCE_NAME, TPEX_DAILY_QUOTES_SOURCE_NAME, TWSE_DAILY_TRADING_SOURCE_NAME
 from app.observability.provider_http import (
     ProviderHttpError,
     ProviderHttpFailure,
@@ -67,7 +67,8 @@ def _source_and_raw(db: Session, source_name: str = TWSE_DAILY_TRADING_SOURCE_NA
     )
     db.add(source)
     db.flush()
-    raw = RawFetchResult(source_id=source.id, raw_text="[]", content_hash="coverage-fixture",
+    raw = RawFetchResult(source_id=source.id, raw_text="[]", content_hash="coverage-fixture", status_code=200,
+                         parser_version=("tpex_mainboard_daily_close_quotes.v1" if source_name == TPEX_DAILY_CLOSE_QUOTES_SOURCE_NAME else "twse_stock_day_all.v2"),
                          fetched_at=datetime(2026, 8, 25, 8, tzinfo=timezone.utc))
     db.add(raw)
     db.flush()
@@ -141,6 +142,7 @@ def test_tw_coverage_partitions_current_partial_stale_and_missing(db: Session) -
     db.add_all(
         [
             MarketDailyPrice(
+                official=True, authority="exchange", finalization="final", release_status="released", trade_volume=100,
                 source_id=source.id,
                 raw_result_id=raw.id,
                 stock_id="1101",
@@ -148,6 +150,7 @@ def test_tw_coverage_partitions_current_partial_stale_and_missing(db: Session) -
                 close_price=50,
             open_price=50, high_price=50, low_price=50,),
             MarketDailyPrice(
+                official=True, authority="exchange", finalization="final", release_status="released", trade_volume=100,
                 source_id=source.id,
                 raw_result_id=raw.id,
                 stock_id="1102",
@@ -155,6 +158,7 @@ def test_tw_coverage_partitions_current_partial_stale_and_missing(db: Session) -
                 close_price=None,
             ),
             MarketDailyPrice(
+                official=True, authority="exchange", finalization="final", release_status="released", trade_volume=100,
                 source_id=source.id,
                 raw_result_id=raw.id,
                 stock_id="5501",
@@ -686,12 +690,13 @@ def test_twse_parser_uses_expected_trade_date_for_dateless_weekend_payload(db: S
 
 def test_tw_healthy_lifecycle_performs_zero_provider_calls(db: Session) -> None:
     source, raw = _source_and_raw(db)
-    tpex_source, tpex_raw = _source_and_raw(db, TPEX_DAILY_QUOTES_SOURCE_NAME)
+    tpex_source, tpex_raw = _source_and_raw(db, TPEX_DAILY_CLOSE_QUOTES_SOURCE_NAME)
     db.add_all(
         [
             StockMaster(stock_id="2330", market="TWSE", instrument_type="stock"),
             StockMaster(stock_id="6488", market="TPEX", instrument_type="stock"),
             MarketDailyPrice(
+                official=True, authority="exchange", finalization="final", release_status="released", trade_volume=100,
                 source_id=source.id,
                 raw_result_id=raw.id,
                 stock_id="2330",
@@ -699,6 +704,7 @@ def test_tw_healthy_lifecycle_performs_zero_provider_calls(db: Session) -> None:
                 close_price=100,
             open_price=100, high_price=100, low_price=100,),
             MarketDailyPrice(
+                official=True, authority="exchange", finalization="final", release_status="released", trade_volume=100,
                 source_id=tpex_source.id,
                 raw_result_id=tpex_raw.id,
                 stock_id="6488",
@@ -738,7 +744,7 @@ def test_tw_lifecycle_repairs_only_unresolved_venue_then_rereads_coverage(
 ) -> None:
     source, raw = _source_and_raw(db)
     tpex_source = SourceRegistry(
-        source_name=TPEX_DAILY_QUOTES_SOURCE_NAME,
+        source_name=TPEX_DAILY_CLOSE_QUOTES_SOURCE_NAME,
         reliability_level="official",
         parser_type="tpex_daily_quotes",
         source_type="api",
@@ -753,6 +759,7 @@ def test_tw_lifecycle_repairs_only_unresolved_venue_then_rereads_coverage(
             StockMaster(stock_id="2330", market="TWSE", instrument_type="stock"),
             StockMaster(stock_id="6488", market="TPEX", instrument_type="stock"),
             MarketDailyPrice(
+                official=True, authority="exchange", finalization="final", release_status="released", trade_volume=100,
                 source_id=source.id,
                 raw_result_id=raw.id,
                 stock_id="2330",
@@ -772,12 +779,13 @@ def test_tw_lifecycle_repairs_only_unresolved_venue_then_rereads_coverage(
             source_id=source_id,
             fetched_at=datetime(2026, 8, 25, tzinfo=timezone.utc),
             raw_text="[]",
-            content_hash="tpex-lifecycle-fixture",
+            content_hash="tpex-lifecycle-fixture", status_code=200, parser_version="tpex_mainboard_daily_close_quotes.v1",
         )
         db.add(receipt)
         db.flush()
         db.add(
             MarketDailyPrice(
+                official=True, authority="exchange", finalization="final", release_status="released", trade_volume=100,
                 source_id=source_id,
                 raw_result_id=receipt.id,
                 stock_id="6488",
@@ -818,7 +826,8 @@ def test_tw_lifecycle_repairs_only_unresolved_venue_then_rereads_coverage(
     assert result["attempted_count"] == 1
     assert result["checkpoint"]["current_count"] == 2
     assert result["dataset_health"]["status"] == "healthy"
-    assert result["dataset_lifecycle"]["refresh_bounds"]["max_calls"] == 2
+    from app.market_data.eod_coverage import eod_reconcile_bounds
+    assert result["dataset_lifecycle"]["refresh_bounds"]["max_calls"] == eod_reconcile_bounds("TW").max_calls
 
 
 def test_tw_transport_success_with_previous_date_payload_is_not_repair_success(
@@ -826,7 +835,7 @@ def test_tw_transport_success_with_previous_date_payload_is_not_repair_success(
 ) -> None:
     source, raw = _source_and_raw(db)
     tpex_source = SourceRegistry(
-        source_name=TPEX_DAILY_QUOTES_SOURCE_NAME,
+        source_name=TPEX_DAILY_CLOSE_QUOTES_SOURCE_NAME,
         source_type="api",
         category="market_data",
         endpoint_url="https://example.test/tpex",
@@ -1032,7 +1041,7 @@ def test_published_failure_preserves_daily_and_backs_off_same_job(db, monkeypatc
 def test_existing_job_two_call_budget_defers_only_missing_companion(db, monkeypatch):
     from app.market.daily_ohlcv_platform import refresh_taiwan_official_daily_venue
     from app.market.daily_ohlcv_acquisition import TaiwanOfficialDailyAcquisitionExecutor
-    from app.market.providers.tw_official_daily import TPEX_DAILY_RESOURCE_ID, TPEX_HIGHLIGHT_RESOURCE_ID, TWSE_RWD_DAILY_RESOURCE_ID
+    from app.market.providers.tw_official_daily import TPEX_DAILY_RESOURCE_ID, TPEX_DAILY_CLOSE_RESOURCE_ID, TPEX_HIGHLIGHT_RESOURCE_ID, TWSE_RWD_DAILY_RESOURCE_ID
     from test_tpex_published_breadth import DAY, NOW, RAW, FakeResponse, _fixture
     from test_tw_published_breadth import payload
     db.add_all([StockMaster(stock_id="3711", market="TWSE", instrument_type="stock", is_active=True),
@@ -1042,24 +1051,24 @@ def test_existing_job_two_call_budget_defers_only_missing_companion(db, monkeypa
     tpex = _fixture("tpex_mainboard_quotes_excerpt_20260825.json")["payload"]
     tpex["date"] = DAY.strftime("%Y%m%d")
     fetchers = {resource: Mock(return_value=FakeResponse(text=json.dumps(raw))) for resource, raw in [
-        (TWSE_RWD_DAILY_RESOURCE_ID, twse), (TPEX_DAILY_RESOURCE_ID, tpex), (TPEX_HIGHLIGHT_RESOURCE_ID, json.loads(RAW))]}
+        (TWSE_RWD_DAILY_RESOURCE_ID, twse), (TPEX_DAILY_RESOURCE_ID, tpex), (TPEX_DAILY_CLOSE_RESOURCE_ID, tpex), (TPEX_HIGHLIGHT_RESOURCE_ID, json.loads(RAW))]}
     executor = TaiwanOfficialDailyAcquisitionExecutor(fetchers=fetchers, clock=lambda: NOW, monotonic=lambda: 0.0)
     def refresh(**kwargs):
         return refresh_taiwan_official_daily_venue(**kwargs, requested_at=NOW, acquisition=executor)
     monkeypatch.setattr("app.market_data.eod_coverage.utc_now", lambda: NOW)
     monkeypatch.setattr("app.market_data.eod_coverage.taiwan_bulk_eod_refresh_window", lambda **_: (True, None, "test"))
-    result = reconcile_eod_coverage(db, market="TW", expected_trade_date=DAY,
+    result = reconcile_eod_coverage(db, market="TW", max_symbols=2, expected_trade_date=DAY,
         taiwan_daily_qualifier=qualify_taiwan_eod_universe, taiwan_venue_refresher=refresh, error_backoff_seconds=60)
     assert result["external_call_budget_used"] == 2
-    assert result["checkpoint"]["current_count"] == 2
+    assert result["checkpoint"]["current_count"] == 1
     assert result["missing_published_venues"] == ["TPEX"]
     assert not result["postcondition_met"]
     assert fetchers[TPEX_HIGHLIGHT_RESOURCE_ID].call_count == 0
     monkeypatch.setattr("app.market_data.eod_coverage.utc_now", lambda: NOW + timedelta(seconds=61))
-    result = reconcile_eod_coverage(db, market="TW", expected_trade_date=DAY,
+    result = reconcile_eod_coverage(db, market="TW", max_symbols=2, expected_trade_date=DAY,
         taiwan_daily_qualifier=qualify_taiwan_eod_universe, taiwan_venue_refresher=refresh)
     assert result["postcondition_met"]
-    assert result["external_call_budget_used"] == 1
+    assert result["external_call_budget_used"] == 2
     assert all(fetch.call_count == 1 for fetch in fetchers.values())
     assert not should_enqueue_eod_reconcile(db, market="TW", expected_trade_date=DAY, now=NOW + timedelta(seconds=61),
         taiwan_daily_qualifier=qualify_taiwan_eod_universe)
@@ -1078,7 +1087,7 @@ def test_tw_job_remaining_runtime_controls_next_venue(db, monkeypatch, duration,
         return {"external_call_count": 1, "fetch_status": "error", "parse_status": "error"}
     monkeypatch.setattr("app.market_data.eod_coverage.monotonic", lambda: tick[0])
     monkeypatch.setattr("app.market_data.eod_coverage.taiwan_bulk_eod_refresh_window", lambda **_: (True, None, "test"))
-    result = reconcile_eod_coverage(db, market="TW", expected_trade_date=EXPECTED, max_runtime_seconds=10,
+    result = reconcile_eod_coverage(db, market="TW", max_symbols=2, expected_trade_date=EXPECTED, max_runtime_seconds=10,
         taiwan_daily_qualifier=qualify_taiwan_eod_universe, taiwan_venue_refresher=refresh)
     assert [item["timeout_seconds"] for item in received] == expected_timeouts
     assert [item["max_external_calls"] for item in received] == [1, 1][:len(expected_timeouts)]
@@ -1098,7 +1107,7 @@ def test_tw_call_budget_reserves_each_venue_before_fallback_and_rotates(db, monk
     monkeypatch.setattr("app.market_data.eod_coverage.utc_now", lambda: now[0])
     monkeypatch.setattr("app.market_data.eod_coverage.taiwan_bulk_eod_refresh_window", lambda **_: (True, None, "test"))
     for _ in range(2):
-        result = reconcile_eod_coverage(db, market="TW", expected_trade_date=EXPECTED,
+        result = reconcile_eod_coverage(db, market="TW", max_symbols=2, expected_trade_date=EXPECTED,
             taiwan_daily_qualifier=qualify_taiwan_eod_universe, taiwan_venue_refresher=refresh, error_backoff_seconds=60,
             priority_symbols=lambda: ("2330",))
         assert result["external_call_budget_used"] == 2

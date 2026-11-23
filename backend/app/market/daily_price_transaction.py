@@ -23,6 +23,7 @@ from app.db.models import (
     TaiwanIssuedSharesDaily,
     TaiwanPublishedBreadthSnapshot,
 )
+from app.market.daily_ohlcv_acquisition import StoredDailyReceipt
 from app.market.tw_bar_contracts import TAIEX_OFFICIAL_DAILY_SOURCE
 from app.market.tw_issued_shares import parse_tpex_issued_shares_payload
 from app.market.taiwan_rules import (
@@ -193,6 +194,13 @@ class TaiwanOfficialDailyTransaction:
         receipt: RawFetchReceiptV1,
     ) -> RawFetchResult:
         fetched_at = receipt.fetched_at.astimezone(timezone.utc)
+        if isinstance(receipt, StoredDailyReceipt):
+            existing = self._db.get(RawFetchResult, receipt.raw_result_id)
+            if (existing is None or existing.source_id != source.id or existing.content_hash != receipt.content_hash
+                    or existing.parser_version != receipt.parser_version or existing.raw_text != receipt.raw_text
+                    or existing.fetched_at.replace(tzinfo=timezone.utc) != fetched_at):
+                raise ValueError("Stored daily receipt identity changed")
+            return existing
         raw = RawFetchResult(
             source_id=source.id,
             fetched_at=fetched_at,
@@ -277,7 +285,7 @@ class TaiwanOfficialDailyTransaction:
             }))
             self._db.flush()
 
-    def _upsert_bar(
+    def upsert_official_bar(
         self,
         observation: BarObservation,
         *,
@@ -307,6 +315,12 @@ class TaiwanOfficialDailyTransaction:
             .filter(MarketDailyPrice.trade_date == trade_date)
             .first()
         )
+        if row is not None and row.raw_result_id is not None and row.raw_result_id != raw.id:
+            previous = self._db.get(RawFetchResult, row.raw_result_id)
+            if (previous is not None and previous.parser_version == raw.parser_version
+                    and previous.fetched_at.replace(tzinfo=timezone.utc) > raw.fetched_at.replace(tzinfo=timezone.utc)
+                    and row.release_status == "released" and row.official is True):
+                return "unchanged"
         incoming = {
             "source_id": source.id,
             "raw_result_id": raw.id,
@@ -433,7 +447,7 @@ class TaiwanOfficialDailyTransaction:
                 raw = self._raw_receipt(source, receipt)
                 receipts_by_source[key] = (source, raw)
                 raw_ids.append(raw.id)
-                if receipt.source == TPEX_DAILY_QUOTES_SOURCE_NAME and not receipt.error_message:
+                if receipt.source == TPEX_DAILY_QUOTES_SOURCE_NAME and not receipt.error_message and not isinstance(receipt, StoredDailyReceipt):
                     _upsert_tpex_issued_shares(
                         self._db,
                         source=source,
@@ -452,7 +466,7 @@ class TaiwanOfficialDailyTransaction:
                         "canonical observation has no matching raw provider/source receipt"
                     )
                 source, raw = source_raw
-                outcome = self._upsert_bar(
+                outcome = self.upsert_official_bar(
                     observation,
                     source=source,
                     raw=raw,
@@ -514,6 +528,8 @@ class TaiwanOfficialDailyTransaction:
                         limitations.append(issue)
                     else:
                         observations_by_source[key] = 1
+                if isinstance(receipt, StoredDailyReceipt):
+                    continue
                 self._quality_check(
                     source=source,
                     raw=raw,
@@ -529,7 +545,7 @@ class TaiwanOfficialDailyTransaction:
         return PersistenceSummary(
             attempted=True,
             committed=True,
-            receipts_written=len(acquisition.receipts),
+            receipts_written=sum(not isinstance(r, StoredDailyReceipt) for r in acquisition.receipts),
             observations_written=written,
             observations_inserted=inserted,
             observations_updated=updated,

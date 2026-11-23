@@ -16,6 +16,7 @@ from app.observability.provider_http import provider_http_failure
 from app.market.index_parsers import as_float, as_int, parse_trade_date, regular_stock_code
 from app.market.providers import http_get, twse_mis
 from app.market.providers.tw_current_market import CurrentMarketProviderPayload
+from app.market.providers.twse_mis_canonical import published_price_bounds
 from app.market.providers.twse_mis_breadth_evidence import (
     bounded_fetch, original_message_evidence, distribution,
     AcquisitionDeadlineExceeded, AcquisitionInFlight, reset_io_slots,
@@ -156,6 +157,7 @@ def _classify_message(
         limit_down = None
     if limit_up is not None and limit_down is not None and limit_up < limit_down:
         limit_up = limit_down = None
+    bounds = published_price_bounds(message)
     return {
         "code": code,
         "market": market,
@@ -171,6 +173,7 @@ def _classify_message(
         "low_price": as_float(message.get("l")),
         "cumulative_volume_lots": cumulative_volume,
         "estimated_trade_value": estimated_trade_value,
+        "published_bounds": bounds.model_dump(mode="json") if bounds else None,
         "direction": direction,
         "is_limit_up": (
             latest_price >= limit_up
@@ -591,6 +594,14 @@ def _build_payload(
                     "price_as_of": row["price_as_of"], "has_actual_trade": True,
                     "current_price_verified": True,
                     "lineage": row.get("price_lineage"),
+                    "published_bounds": (
+                        prior_states.get(str(row["code"]), {}).get("published_bounds")
+                        if row.get("price_source") == "session_cache" else row.get("published_bounds")
+                    ),
+                    "published_bounds_at": (
+                        prior_states.get(str(row["code"]), {}).get("published_bounds_at")
+                        if row.get("price_source") == "session_cache" else row["as_of"] if row.get("published_bounds") else None
+                    ),
                     "previous_close": (
                         prior_states.get(str(row["code"]), {}).get("previous_close")
                         if row.get("price_source") == "session_cache" else row.get("previous_close")

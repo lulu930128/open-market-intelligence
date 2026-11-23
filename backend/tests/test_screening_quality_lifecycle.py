@@ -18,7 +18,8 @@ def observation(db, identity, *, day=0, sign=1, event="event", settings="config"
         "cutoff": DECISION + timedelta(days=day)})
     signal = setup_fixture()[1].model_copy(update={"basis_date": frozen.as_of_trade_date,
         "anchor_start": DECISION.date(), "anchor_end": DECISION.date(),
-        "event_id": event, "settings_revision": settings, "direction": sign})
+        "event_id": event, "settings_revision": settings, "direction": sign, "research_category": "LEFT_LONG" if sign == 1 else "LEFT_SHORT"})
+    frozen = frozen.model_copy(update={"items": (frozen.items[0].model_copy(update={"snapshot_json": json.dumps({"observation": {"settings": {"screening": {"version": 4}}}})}),)})
     return journal.create_observation(db, symbol="2330", evidence=frozen, creation_id=identity,
         now=DECISION + timedelta(days=day), strategy=ObservationStrategy(version="tw.research.observation.v2",
             direction=sign, screening=signal, thesis="fixture"))

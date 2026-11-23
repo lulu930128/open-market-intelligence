@@ -12,7 +12,7 @@ from decimal import Decimal
 from enum import Enum
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class Market(str, Enum):
@@ -302,18 +302,21 @@ def _validate_positive_prices(values: dict[str, Decimal | None]) -> None:
             raise ValueError(f"{field_name} must be positive when present")
 
 
-class SessionPriceLimits(CanonicalModel):
-    """Published per-instrument session bounds; never inferred from last close."""
-    trade_date: date
+class PublishedPriceBounds(CanonicalModel):
     lower: Decimal = Field(gt=0)
     upper: Decimal = Field(gt=0)
-    lineage: SourceLineage
 
     @model_validator(mode="after")
     def _ordered(self):
         if self.lower > self.upper:
             raise ValueError("session price bounds are reversed")
         return self
+
+
+class SessionPriceLimits(PublishedPriceBounds):
+    """Published per-instrument session bounds; never inferred from last close."""
+    trade_date: date
+    lineage: SourceLineage
 
 
 class QuoteObservation(CanonicalModel):
@@ -616,6 +619,9 @@ class BreadthPriceState(CanonicalModel):
     price_as_of: datetime
     has_actual_trade: Literal[True] = True
     lineage: SourceLineage
+    # Bounds carried by this very receipt, including its original date and lineage.
+    published_bounds: PublishedPriceBounds | None = None
+    published_bounds_at: AwareDatetime | None = None
     previous_close: Decimal | None = Field(default=None, gt=0)
     cumulative_volume_lots: int | None = Field(default=None, ge=0)
     # False when retained without current-price qualification. True also allows

@@ -7,6 +7,7 @@ from app.runtime_admission import OwnedWorkThread as Thread
 from time import perf_counter
 from typing import Any
 
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.ai import agentic_common, agentic_policy, progress_events
@@ -22,6 +23,9 @@ from app.jp_market import service as jp_market_service
 from app.jp_market.sources import normalize_jp_symbol
 from app.kr_market import service as kr_market_service
 from app.kr_market.sources import normalize_kr_index_id, normalize_kr_symbol
+from app.db.write_coordination import is_sqlite_locked_error
+from app.market.daily_ohlcv_platform import TaiwanDailyRefreshDateUnavailable, refresh_taiwan_official_daily
+from app.market.taiwan_rules import expected_daily_price_date
 from app.market import stock_selection_refresh
 from app.market.cross_market import refresh as cross_market_refresh
 from app.us_market import service as us_market_service
@@ -89,8 +93,8 @@ def _background_job_request(tool_name: str, args: dict[str, Any]) -> dict[str, A
             {str(provider).strip().lower() for provider in providers if str(provider).strip()}
         ),
         "date_range": {
-            "from": args.get("from_date") or args.get("start_date"),
-            "to": args.get("to_date") or args.get("end_date"),
+            "from": args.get("from_date") or args.get("start_date") or (args.get("trade_date") if tool_name == "tw.refresh_daily_price" else None),
+            "to": args.get("to_date") or args.get("end_date") or (args.get("trade_date") if tool_name == "tw.refresh_daily_price" else None),
         },
         "include_today": args.get("include_today"),
         **({"market_data_params": {
@@ -268,6 +272,10 @@ def _compact_result(value: Any) -> dict[str, Any]:
         "series_id",
         "trade_date",
         "daily_price_date",
+        "postcondition_met",
+        "external_call_count",
+        "provider_attempts",
+        "limitations",
         "institutional_trade_date",
         "margin_trade_date",
         "fetched_count",
@@ -607,6 +615,26 @@ def _execute_tool(
             sleep_seconds=sleep_seconds,
             should_cancel=cancel_event.is_set if cancel_event is not None else None,
         )
+
+    if tool_name == "tw.refresh_daily_price":
+        trade_date = date.fromisoformat(args["trade_date"]) if args.get("trade_date") else expected_daily_price_date()
+        try:
+            daily = refresh_taiwan_official_daily(
+                db, stock_id=stock_id, trade_date=trade_date,
+                max_external_calls=args.get("max_external_calls", 1),
+            )
+        except TaiwanDailyRefreshDateUnavailable as exc:
+            return {"status": "failed", "error_message": str(exc), "external_call_count": 0,
+                    "trade_date": trade_date.isoformat(), "postcondition_met": False}
+        return {
+            "status": "success" if daily.postcondition_satisfied else "failed",
+            "trade_date": trade_date.isoformat(),
+            "postcondition_met": daily.postcondition_satisfied,
+            "external_call_count": daily.acquisition.external_calls,
+            "limitations": list(daily.limitations),
+            "error_message": None if daily.postcondition_satisfied else ", ".join(daily.limitations),
+            "provider_attempts": [attempt.model_dump(mode="json") for attempt in daily.acquisition.resource_attempts],
+        }
 
     if tool_name in TW_GRANULAR_TOOL_STEPS:
         sleep_seconds = agentic_common._safe_float(
@@ -1112,6 +1140,8 @@ def execute_tool_plan(
             continue
 
         args = step.get("args") if isinstance(step.get("args"), dict) else {}
+        if tool_name == "tw.refresh_daily_price" and not args.get("trade_date"):
+            args = {**args, "trade_date": expected_daily_price_date().isoformat()}
         key = (
             tool_name,
             tuple(sorted((str(k), str(v)) for k, v in args.items())),
@@ -1234,13 +1264,23 @@ def execute_tool_plan(
 
         tracking_job_id: int | None = None
         repair_priority = None
-        if definition.external_fetch and settings.enable_market_refresh_priority:
-            priority_market = "TW" if tool_name.startswith("tw.") else "US" if tool_name.startswith("us.") else None
-            priority_symbol = args.get("stock_id") if priority_market == "TW" else args.get("symbol")
-            if priority_market and priority_symbol:
-                repair_priority = request_market_refresh_priority(
-                    db, market=priority_market, symbol=str(priority_symbol),
-                )
+        try:
+            if definition.external_fetch and settings.enable_market_refresh_priority:
+                priority_market = "TW" if tool_name.startswith("tw.") else "US" if tool_name.startswith("us.") else None
+                priority_symbol = args.get("stock_id") if priority_market == "TW" else args.get("symbol")
+                if priority_market and priority_symbol:
+                    repair_priority = request_market_refresh_priority(
+                        db, market=priority_market, symbol=str(priority_symbol),
+                    )
+        except OperationalError as exc:
+            db.rollback()
+            if not is_sqlite_locked_error(exc):
+                raise
+            reason = "LOCAL_WRITER_BUSY_BEFORE_PROVIDER_DISPATCH"
+            runs.append(_empty_tool_run(step=step, definition=definition, status="blocked", error=reason))
+            warnings.append(reason)
+            break
+
         if definition.external_fetch:
             background_request = _background_job_request(tool_name, args)
             background_target = str(
@@ -1310,7 +1350,10 @@ def execute_tool_plan(
 
         started_at = agentic_common._now()
         started_tick = perf_counter()
-        if definition.external_fetch:
+        if tool_name == "tw.refresh_daily_price":
+            args = {**args, "max_external_calls": min(2, budget["max_external_fetches"] - external_fetches)}
+            external_fetches += args["max_external_calls"]
+        elif definition.external_fetch:
             external_fetches += 1
 
         _emit_tool_progress(

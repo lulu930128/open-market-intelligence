@@ -431,3 +431,17 @@ Exchange-calendar cache schema v1 可附帶 `year_receipts`，逐年保留 provi
 - 以 `current` 自動推導 live 或 official final。
 - 讓 frontend、MCP 或 AI consumer 自行依時間決定 release／finalization。
 - Official reconciliation 完成後覆寫原始 session-close authority、event time 或 session status。
+
+## 台股衍生市場分鐘發布與重播
+
+`taiwan_market_state` 依台北 event minute 分別選取指數、方向家數與累計成交額。每組數值與其來源、scope、原 receipt 和事件時間一起比較。Canonical 指數 projection 提供該 receipt 的價格。官方發布的廣度使用選中 lane 自身的 lineage。獨立成交額使用自己的時間及資格。舊衍生列在同鍵重新投影時，可用同一 Canonical receipt 修正錯配的 headline。未能重新核實的舊價格或廣度維持限制。成交額更正時，同交易日的下一筆分鐘也要重新檢查可比性與累計值。
+
+獨立發布由 `persist_taiwan_market_minute_state` 擁有 commit/rollback。廣度排程先取得並核對個股 companions，再以 `stage_taiwan_market_minute_state` 和原個股 writer 共用一次 commit。SQLite 寫入資格在讀取同鍵之前取得，相同交易內的重複鍵可見。暫時鎖衝突由原 owner rollback 後重播同一份取得結果一次，持續失敗保留錯誤。未知提交結果可用同一 receipt 重播及讀回。GET 繼續唯讀。
+
+盤後 reconciliation 與帶 `trade_date` 的既有 `POST /api/market/indices/summary/refresh-job` 能從指定交易日、截止時間前已保存的合格證據重建分鐘。逐批提交後核對事件分鐘與 lineage；可得的資料量決定工作量，來源沒有事件的分鐘保留空缺。盤後讀回包含來源列數、拒絕原因、實際新增、更正及已驗證的市場鍵數。Base-1m 繼續使用自己的 transaction，以分頁讀取來源與批次比對目標保留開盤依賴與歷史修訂。
+
+廣度的 typed coverage counts 與成交額語意可由原 receipt 核對。通過核對的 metadata 不降低方向家數資格，格式錯誤、實際缺報與來源的 partial、stale 或 indicative 狀態仍對 Consumer 可見。來源健康時鐘與錯誤訊息也不改變已保存股票分 K 的版本。Alembic `20261120_0105` 收窄既有 intraday revision trigger，使來源身分或設定實際更動時才依 OLD/NEW 關聯使股票版本失效。它不更新歷史 bar 或既有 generation 值。
+
+### 台股完整日量與歷史資格
+
+股票與 ETF 的官方最終日量必須有同交易日、已發布的交易所證據，並涵蓋完整成交範圍且精確至股。一般交易範圍、以張編製的月表、發布資格缺失的舊資料可以保留其原始證據。可選來源與 parser 由既有 daily provider contract 定義。缺少合格交易日會進入歷史缺口；完整 seed 的判定須包含計算區間前端。盤後 EOD 的逐來源修補終態與合格日線覆蓋獨立計算，無合格報價的股票仍計入 eligible 母體。逐日原始收據及來源能力支持的不可補原因留在原 checkpoint。

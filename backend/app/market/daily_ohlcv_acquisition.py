@@ -5,9 +5,11 @@ from __future__ import annotations
 import hashlib
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timezone
-from typing import Any, Protocol
+from typing import Annotated, Any, Protocol
+
+from pydantic import StringConstraints
 
 from app.market.providers import tpex, twse
 from app.market.providers.tw_official_daily import (
@@ -25,6 +27,7 @@ from app.market.providers.tw_official_daily import (
     parse_twse_official_daily_payload,
     parser_version_for_resource,
     source_name_for_resource,
+    satisfies_daily_volume_request,
 )
 from app.market_data.contracts import (
     BarFinalization,
@@ -59,6 +62,15 @@ class HttpResponseLike(Protocol):
     text: str
     headers: Mapping[str, str]
     url: Any
+
+
+class OfficialDailyReceipt(RawFetchReceiptV1):
+    # Hash and persistence refer to the same original response text, including its newline.
+    raw_text: Annotated[str, StringConstraints(strip_whitespace=False, max_length=20_000_000)] | None = None
+
+
+class StoredDailyReceipt(OfficialDailyReceipt):
+    raw_result_id: int
 
 
 RouteFetcher = Callable[[ProviderResourceRouteV2], HttpResponseLike]
@@ -165,7 +177,9 @@ class TaiwanOfficialDailyAcquisitionExecutor:
         fetchers: Mapping[str, RouteFetcher] | None = None,
         clock: Callable[[], datetime] | None = None,
         monotonic: Callable[[], float] = time.monotonic,
+        stored_receipt: Callable[[ProviderResourceRouteV2, date], StoredDailyReceipt | None] | None = None,
     ) -> None:
+        self._stored_receipt = stored_receipt
         self._fetchers = dict(fetchers or {})
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._monotonic = monotonic
@@ -198,6 +212,12 @@ class TaiwanOfficialDailyAcquisitionExecutor:
                     operational=OperationalStatus.DEGRADED, freshness=EvidenceFreshness.MISSING,
                     detail_code="OFFICIAL_AGGREGATE_NOT_RELEASED"),
                 limitations=("OFFICIAL_AGGREGATE_NOT_RELEASED",), success=False, external_calls=0)
+        if self._stored_receipt and trade_date and instruments and not published_only:
+            stored = self._stored_receipt(route, trade_date)
+            if stored is not None:
+                parsed = self._parse_receipt(route, stored, instruments, trade_date, False)
+                if parsed.bars or "DATED_REPORT_NO_QUALIFIED_TARGET" in parsed.limitations:
+                    return replace(parsed, external_calls=0)
         try:
             response = self._fetch(route, trade_date=trade_date)
         except Exception as exc:
@@ -223,7 +243,7 @@ class TaiwanOfficialDailyAcquisitionExecutor:
         content_hash = hashlib.sha256(raw_text.encode("utf-8")).hexdigest()
         fetched_at = self._clock()
         status_code = int(response.status_code)
-        receipt = RawFetchReceiptV1(
+        receipt = OfficialDailyReceipt(
             provider=route.provider_key,
             source=source_name_for_resource(route.resource_id),
             resource_id=route.resource_id,
@@ -259,6 +279,11 @@ class TaiwanOfficialDailyAcquisitionExecutor:
                 success=False,
             )
 
+        return self._parse_receipt(route, receipt, instruments, trade_date, published_only)
+
+    def _parse_receipt(self, route, receipt, instruments, trade_date, published_only):
+        raw_text = receipt.raw_text
+        fetched_at = receipt.fetched_at
         try:
             if route.resource_id == TPEX_HIGHLIGHT_RESOURCE_ID or published_only:
                 parser = (parse_tpex_published_breadth if route.resource_id == TPEX_HIGHLIGHT_RESOURCE_ID
@@ -280,7 +305,7 @@ class TaiwanOfficialDailyAcquisitionExecutor:
                     target_symbols=target_symbols,
                 )
             elif route.resource_id == TPEX_DATED_DAILY_RESOURCE_ID:
-                parsed = parse_tpex_dated_daily_payload(raw_text, target_symbols=target_symbols)
+                parsed = parse_tpex_dated_daily_payload(raw_text, target_symbols=target_symbols, expected_date=trade_date)
             elif route.resource_id in {TPEX_DAILY_RESOURCE_ID, TPEX_DAILY_CLOSE_RESOURCE_ID}:
                 parsed = parse_tpex_official_daily_payload(
                     raw_text,
@@ -312,6 +337,10 @@ class TaiwanOfficialDailyAcquisitionExecutor:
             limitations = _unique(
                 (
                     *tuple(issue.reason_code for issue in parsed.issues),
+                    *(("DATED_REPORT_NO_QUALIFIED_TARGET",) if route.resource_id == TPEX_DATED_DAILY_RESOURCE_ID
+                      and trade_date and parsed.input_row_count and not date_records
+                      and all(issue.reason_code in {"TARGET_SYMBOL_NOT_FOUND", "REQUIRED_OHLC_MISSING"}
+                              for issue in parsed.issues) else ()),
                     *(limitation for bar in bars for limitation in bar.limitations),
                     *(("DAILY_REGULAR_SCOPE_UNVERIFIED",) if unqualified_early else ()),
                     *(("OFFICIAL_PAYLOAD_PREDATES_EXPECTED_DATE",)
@@ -455,7 +484,8 @@ class TaiwanOfficialDailyAcquisitionExecutor:
                 receipts.append(outcome.receipt)
             bars.extend(outcome.bars)
             for bar in outcome.bars:
-                remaining_instruments.pop(bar.instrument.symbol, None)
+                if satisfies_daily_volume_request(bar):
+                    remaining_instruments.pop(bar.instrument.symbol, None)
             health.append(outcome.health)
             limitations.extend(route.limitations)
             limitations.extend(outcome.limitations)

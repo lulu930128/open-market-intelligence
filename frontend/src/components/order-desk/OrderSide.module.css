@@ -1,0 +1,70 @@
+.buy {
+  --order-accent: var(--omi-color-order-buy-accent);
+  --order-soft: var(--omi-color-order-buy-soft);
+  --order-solid: var(--omi-color-order-buy-solid);
+}
+
+.sell {
+  --order-accent: var(--omi-color-order-sell-accent);
+  --order-soft: var(--omi-color-order-sell-soft);
+  --order-solid: var(--omi-color-order-sell-solid);
+  --order-icon-direction: -1;
+}
+
+.direction, .value {
+  color: var(--order-accent);
+}
+
+.direction {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35em;
+  font-weight: 650;
+}
+
+.direction::before, button.action::before {
+  content: "";
+  display: inline-block;
+  width: 0.95em;
+  height: 0.95em;
+  flex: none;
+  background: currentColor;
+  clip-path: polygon(0 41%, 64% 41%, 43% 20%, 55% 8%, 96% 50%, 55% 92%, 43% 80%, 64% 59%, 0 59%);
+  transform: scaleX(var(--order-icon-direction, 1));
+  vertical-align: -0.1em;
+}
+
+button.action::before { margin-inline-end: 0.4em; }
+
+.summary {
+  padding: 10px 12px;
+  border-inline-start: 3px solid var(--order-accent);
+  border-radius: 6px;
+  background: var(--order-soft);
+}
+
+button.action:is(.buy, .sell) {
+  border-color: var(--order-accent);
+  background: var(--order-solid);
+  color: var(--omi-color-order-solid-text);
+  font-weight: 650;
+}
+
+button.action:is(.buy, .sell):hover:enabled {
+  border-color: var(--order-accent);
+  background: color-mix(in srgb, var(--order-solid) 88%, black);
+}
+
+button.action:is(.buy, .sell):focus-visible {
+  outline-color: var(--order-accent);
+}
+
+button.action:is(.buy, .sell):disabled {
+  border-color: var(--order-accent);
+  border-style: dashed;
+  background: var(--order-soft);
+  color: var(--order-accent);
+  opacity: 1;
+}
+
+button.action:is(.buy, .sell)[aria-busy="true"]:disabled { cursor: wait; }

@@ -93,6 +93,21 @@ def test_narrow_scope_does_not_execute_supplemental_readers(db, dependencies, ca
     assert "score_model" not in result["data"]["analysis"]
 
 
+@pytest.mark.parametrize("status,expected", [("current", []), ("stale", ["tw.refresh_daily_price"])])
+def test_selected_daily_chart_gap_reaches_command_planner(db, dependencies, status, expected):
+    from app.ai.agentic_planning import plan_tw_stock_tools
+
+    dependencies.market_service.list_stock_ohlc_chart_data.return_value["freshness_status"] = status
+    result = read(db, dependencies, ["daily.ohlcv"], trade_date="2026-09-29")
+    plan, _ = plan_tw_stock_tools(
+        question="日 K", stock_id="2328", target={}, gaps=result["freshness"],
+        requested_capabilities=("daily.ohlcv",), budget={"max_calls": 1},
+        trade_date="2026-09-29", can_call_llm=False,
+    )
+    assert [step["tool"] for step in plan["tool_plan"]] == expected
+    dependencies.acquire_taiwan_quote_evidence.assert_not_called()
+
+
 def test_wide_request_aggregates_once_and_deduplicates_dependencies(db, dependencies):
     selected = ["daily.ohlcv", "technical.indicators", "technical.swings", "chips.institutional", "chips.margin",
                 "fundamentals.revenue", "fundamentals.financials"]

@@ -32,7 +32,7 @@ from app.market_data.registry import DATASET_REGISTRY, evaluate_dataset_health
 from app.market_data.eod_coverage import TW_DATASET_ID, TW_SCOPE_KEY
 from app.sources.defaults import (
     TPEX_DAILY_CLOSE_QUOTES_SOURCE_NAME,
-    TPEX_DAILY_QUOTES_SOURCE_NAME,
+    TPEX_DATED_DAILY_QUOTES_SOURCE_NAME,
     TWSE_DAILY_TRADING_SOURCE_NAME,
     TWSE_RWD_DAILY_TRADING_SOURCE_NAME,
 )
@@ -66,7 +66,7 @@ def _canonical_daily_filter():
         ),
         and_(
             func.upper(StockMaster.market) == "TPEX",
-            SourceRegistry.source_name.in_((TPEX_DAILY_QUOTES_SOURCE_NAME, TPEX_DAILY_CLOSE_QUOTES_SOURCE_NAME)),
+            SourceRegistry.source_name.in_((TPEX_DATED_DAILY_QUOTES_SOURCE_NAME, TPEX_DAILY_CLOSE_QUOTES_SOURCE_NAME)),
         ),
     )
 

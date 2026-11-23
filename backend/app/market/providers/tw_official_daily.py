@@ -72,6 +72,23 @@ TWSE_RWD_DAILY_PARSER_VERSION = "twse_mi_index_allbut0999.v2"
 TPEX_DAILY_PARSER_VERSION = "tpex_mainboard_quotes.v2"
 TPEX_DAILY_CLOSE_PARSER_VERSION = "tpex_mainboard_daily_close_quotes.v1"
 TPEX_DATED_DAILY_PARSER_VERSION = "tpex_dated_daily_quotes.v1"
+# Source identity alone is insufficient: the monthly backfill shares registry
+# entries with snapshots but its TPEx volume is rounded to whole lots.
+FULL_SHARE_CONTRACTS = {
+    TWSE_RWD_DAILY_TRADING_SOURCE_NAME: (TWSE_RWD_DAILY_PARSER_VERSION,),
+    TWSE_DAILY_TRADING_SOURCE_NAME: (TWSE_DAILY_PARSER_VERSION, "twse_stock_day_v1"),
+    TPEX_DAILY_CLOSE_QUOTES_SOURCE_NAME: (TPEX_DAILY_CLOSE_PARSER_VERSION,),
+    TPEX_DATED_DAILY_QUOTES_SOURCE_NAME: (TPEX_DATED_DAILY_PARSER_VERSION,),
+}
+TPEX_MAINBOARD_SCOPE = "tpex_mainboard_reported"
+
+def satisfies_daily_volume_request(bar: BarObservation) -> bool:
+    return bar.volume is not None and (
+        "OFFICIAL_FINAL_PENDING" in bar.limitations
+        or (bar.derivation_kind is None and bar.lineage.raw_contract_version
+            in FULL_SHARE_CONTRACTS.get(bar.lineage.source, ()))
+    )
+
 _EMPTY_VALUES = {"", "-", "--", "nan", "null", "none"}
 
 
@@ -289,7 +306,7 @@ def _integer(value: Any) -> int | None:
     normalized = _text(value)
     if normalized is None:
         return None
-    match = re.search(r"-?\d+", normalized.replace(",", "").replace(" ", ""))
+    match = re.fullmatch(r"-?\d+", normalized.replace(",", "").strip())
     return int(match.group()) if match else None
 
 
@@ -392,6 +409,12 @@ def parse_twse_official_daily_payload(
     for row in payload:
         if not isinstance(row, dict):
             issues["ROW_NOT_OBJECT"] += 1
+            continue
+        if any(primary not in row and alias not in row for primary, alias in (
+                ("OpeningPrice", "open_price"), ("HighestPrice", "high_price"),
+                ("LowestPrice", "low_price"), ("ClosingPrice", "close_price"),
+                ("TradeVolume", "trade_volume"))):
+            issues["ROW_INVALID_SHAPE"] += 1
             continue
         symbol = _text(row.get("Code") or row.get("code") or row.get("證券代號"))
         if target_symbols is not None and symbol not in target_symbols:
@@ -509,6 +532,7 @@ def parse_twse_rwd_official_daily_payload(
         for table in payload.get("tables", [])
     )
     field_index = {name: index for index, name in enumerate(fields)}
+    last_ohlcv_column = max(field_index[name] for name in ("開盤價", "最高價", "最低價", "收盤價", "成交股數"))
     issues: Counter[str] = Counter()
     rejected_rows: list[OfficialDailyRejectedRow] = []
     records: list[OfficialDailyRecord] = []
@@ -520,7 +544,7 @@ def parse_twse_rwd_official_daily_payload(
         return row[index] if index < len(row) else None
 
     for row in rows:
-        if not isinstance(row, list):
+        if not isinstance(row, list) or len(row) <= last_ohlcv_column:
             issues["ROW_INVALID_SHAPE"] += 1
             continue
         symbol = _text(value(row, "證券代號"))
@@ -585,7 +609,7 @@ def _first_tpex_table(payload: dict[str, Any]) -> list[Any]:
 
 
 def parse_tpex_dated_daily_payload(
-    raw_text: str, *, target_symbols: frozenset[str] | None = None,
+    raw_text: str, *, target_symbols: frozenset[str] | None = None, expected_date: date | None = None,
 ) -> OfficialDailyParseResult:
     """Qualify the dated website's table before the existing OHLCV conversion."""
     payload = json.loads(_repair_text(raw_text).lstrip("\ufeff").strip())
@@ -593,11 +617,14 @@ def parse_tpex_dated_daily_payload(
         raise ValueError("TPEx dated daily payload status is not OK")
     tables = payload.get("tables", [])
     expected_fields = ["代號", "名稱", "收盤", "漲跌", "開盤", "最高", "最低", "均價", "成交股數", "成交金額(元)", "成交筆數"]
-    table = tables[0] if tables and isinstance(tables[0], dict) else {}
+    table = tables[0] if isinstance(tables, list) and tables and isinstance(tables[0], dict) else {}
+    fields = table.get("fields")
     payload_date = _date(payload.get("date"))
-    if (table.get("fields", [])[:11] != expected_fields or payload_date is None
+    if (not isinstance(fields, list) or fields[:11] != expected_fields or payload_date is None
             or _date(table.get("date")) != payload_date or not isinstance(table.get("data"), list)):
         raise ValueError("TPEx dated daily schema/date mismatch")
+    if expected_date is not None and payload_date != expected_date:
+        raise ValueError("TPEx dated daily report did not match requested session")
     return parse_tpex_official_daily_payload(raw_text, target_symbols=target_symbols)
 
 
@@ -618,6 +645,9 @@ def parse_tpex_official_daily_payload(
     seen: set[tuple[str, date]] = set()
     for row in rows:
         if isinstance(row, dict):
+            if not {"Open", "High", "Low", "Close", "TradingShares"}.issubset(row):
+                issues["ROW_INVALID_SHAPE"] += 1
+                continue
             symbol = _text(row.get("SecuritiesCompanyCode"))
             values = {
                 "trade_date": _date(row.get("Date")) or payload_date,
@@ -632,6 +662,9 @@ def parse_tpex_official_daily_payload(
                 "price_change": _decimal(row.get("Change")),
             }
         elif isinstance(row, list):
+            if len(row) < 9:
+                issues["ROW_INVALID_SHAPE"] += 1
+                continue
             def value(index: int) -> Any:
                 return row[index] if index < len(row) else None
 
@@ -741,7 +774,8 @@ def official_daily_record_to_bar(
         # FINAL describes the completed regular bucket; release qualification
         # below remains research-only until a new post-release acquisition.
         finalization=BarFinalization.FINAL if not early or regular_research else BarFinalization.PROVISIONAL,
-        derivation_kind=TAIWAN_DAILY_REGULAR_SCOPE if record.trading_scope == "regular_session" else None,
+        derivation_kind=(TPEX_MAINBOARD_SCOPE if source == TPEX_DAILY_QUOTES_SOURCE_NAME
+                         else TAIWAN_DAILY_REGULAR_SCOPE if record.trading_scope == "regular_session" else None),
         limitations=TAIWAN_DAILY_REGULAR_LIMITATIONS if regular_research else (
             TAIWAN_DAILY_REGULAR_LIMITATIONS[-1:] if record.trading_scope == "regular_session" else ()
         ),

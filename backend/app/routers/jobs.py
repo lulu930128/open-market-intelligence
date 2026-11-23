@@ -196,7 +196,7 @@ def _retry_config(job: Any) -> tuple[Any, tuple[Any, ...], dict[str, Any]]:
     if job_type == "market.index_summary_refresh":
         return (
             backfill_tasks.run_market_index_summary_refresh_job,
-            (),
+            (_parse_date(request["trade_date"]),) if request.get("trade_date") else (),
             request,
         )
 

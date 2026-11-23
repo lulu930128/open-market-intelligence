@@ -23,6 +23,7 @@ from app.market_data.contracts import (
     EvidenceFreshness,
     MarketBreadthObservation,
     MarketIndexObservation,
+    MarketTradeValueObservation,
     MarketSession,
     ObservationState,
     QuoteObservation,
@@ -63,6 +64,7 @@ ObservationT = TypeVar(
     AuctionObservation,
     MarketBreadthObservation,
     MarketIndexObservation,
+    MarketTradeValueObservation,
     TradingStatusObservation,
 )
 MAX_CANDIDATE_SUMMARIES = 8
@@ -534,6 +536,16 @@ def resolve_market_breadth(
         health=health,
         candidates=summaries,
     )
+
+
+def resolve_market_trade_value(
+    candidates: Sequence[ResolutionCandidate[MarketTradeValueObservation]],
+    *, requirement: DataRequirementV2,
+) -> tuple[MarketTradeValueObservation | None, ResolvedEvidenceHealth]:
+    selected, health, _ = _resolve(candidates, policy=requirement.realtime_policy,
+        requirement=requirement, now=requirement.requested_at,
+        max_age=timedelta(seconds=requirement.freshness.max_age_seconds), official_first=True)
+    return selected, health
 
 
 def resolve_market_index(
@@ -1139,6 +1151,7 @@ __all__ = [
     "resolve_depth",
     "resolve_market_breadth",
     "resolve_market_index",
+    "resolve_market_trade_value",
     "resolve_quote",
     "resolve_trading_status",
 ]

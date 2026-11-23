@@ -18,7 +18,7 @@ class ConnectionWindows:
     def evaluate(self, now):
         instant(now)
         markets = {}
-        for market, start, end in (("TW", time(8, 25), time(13, 35)),
+        for market, start, end in (("TW", time(8, 25), time(14, 35)),
                                    ("US", time(9, 20), time(16, 5))):
             local = now.astimezone(self._zones[market])
             weekday = local.weekday() < 5

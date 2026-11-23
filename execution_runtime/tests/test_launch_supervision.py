@@ -64,6 +64,63 @@ class StartupReceiptTests(unittest.TestCase):
                 spawn.return_value.terminate.assert_not_called()
 
 
+class SupervisorReconciliationTests(unittest.TestCase):
+    def test_only_bound_clean_native_exit_reconciles_failed_supervisor(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            startup, child = uuid4().hex, uuid4().hex
+            owner = Mock(pid=10, created="1234", alive=Mock(return_value=True))
+            heartbeat = {"startup_id": startup, "owner_pid": 10, "owner_created": "1234",
+                         "supervisor_pid": 11, "child_launcher_pid": 12, "pid": 13,
+                         "child_startup_id": child}
+            (root / "supervisor-status.json").write_text(json.dumps(heartbeat), encoding="utf-8")
+            failure = {"status": "BLOCKED", "code": "SUPERVISOR_FAILED_CHECK_OWNER"}
+            record_startup(root, startup, failure)  # The deployed legacy receipt lacks owner metadata.
+            target = root / f"startup-{startup}.json"
+            original = read_receipt(target)
+            native = {"status": "STOPPED", "reason": "OPERATOR_STOP", "owner_released": True, "pid": 13}
+            record_startup(root, child, native)
+            exited = Mock(return_value=True)
+            lease = OwnerLease(root / "native-session")
+            lease.acquire()
+            try:
+                with self.assertRaises(RuntimeError):
+                    launch.reconcile_stopped_supervisor(root, startup, owner, exited=exited)
+            finally:
+                lease.release()
+            for change in ({"status": "STOPPING"}, {"owner_released": False}, {"pid": 99},
+                           {"reason": None}):
+                with self.subTest(change=change):
+                    record_startup(root, child, {**native, **change})
+                    with self.assertRaisesRegex(RuntimeError, "NATIVE_EXIT_UNVERIFIED"):
+                        launch.reconcile_stopped_supervisor(root, startup, owner, exited=exited)
+            record_startup(root, child, native)
+            with self.assertRaisesRegex(RuntimeError, "NATIVE_EXIT_UNVERIFIED"):
+                launch.reconcile_stopped_supervisor(root, startup, owner, exited=lambda pid: pid != 13)
+            with self.assertRaisesRegex(RuntimeError, "SUPERVISOR_IDENTITY_UNVERIFIED"):
+                launch.reconcile_stopped_supervisor(root, startup, Mock(pid=10, created="999"), exited=exited)
+            self.assertEqual(read_receipt(target), original)
+            result = launch.reconcile_stopped_supervisor(root, startup, owner, exited=exited)
+            self.assertEqual(result, read_receipt(target))
+            self.assertEqual(result["prior_failure"], original)
+            self.assertEqual((result["status"], result["reason"], result["owner_pid"]),
+                             ("STOPPED", "SUPERVISOR_EXIT_RECONCILED", 10))
+            self.assertEqual(launch.reconcile_stopped_supervisor(root, startup, owner, exited=exited), result)
+            self.assertEqual(read_receipt(root / "supervisor-status.json"), heartbeat)
+
+    def test_failure_receipt_keeps_owner_and_omits_exception_message(self):
+        with TemporaryDirectory() as directory:
+            root, startup = Path(directory), uuid4().hex
+            try:
+                raise OSError(13, "synthetic private exception text")
+            except OSError as error:
+                launch.record_supervisor_failure(root, startup, Mock(pid=10, created="1234"), error)
+            result = read_receipt(root / f"startup-{startup}.json")
+            self.assertEqual((result["owner_pid"], result["owner_created"], result["errno"]), (10, "1234", 13))
+            self.assertEqual(result["failure_function"], self._testMethodName)
+            self.assertNotIn("synthetic private exception text", str(result))
+
+
 @unittest.skipUnless(os.name == "nt", "Windows process/pipe")
 class SupervisionTests(unittest.TestCase):
     def test_same_child_waiting_ready_blocked_receipts_are_forwarded_without_new_owner(self):

@@ -11,7 +11,7 @@ import unittest
 
 from execution_runtime.application import ExecutionApplication
 from execution_runtime.cli import run
-from execution_runtime.contracts import BrokerKey, digest
+from execution_runtime.contracts import BrokerKey, digest, command_payload
 from execution_runtime.review import Draft, draft_from
 from execution_runtime.runtime import ExecutionRuntime
 from .fake_sdk import ACCOUNT, DAY, NOW, FakeBroker, FakeSession, command
@@ -54,7 +54,7 @@ class ReviewTests(unittest.TestCase):
         for draft in (user, agent):
             preview = self.preview(draft)
             value = preview["snapshot"]
-            self.assertEqual(value["draft"], asdict(draft))
+            self.assertEqual(value["draft"], {**asdict(draft), "command": command_payload(draft.command)})
             self.assertEqual(value["review_revision"], 1)
             self.assertEqual(value["previewed_at"], NOW.isoformat())
             self.assertEqual(value["digest"], digest({k: v for k, v in value.items() if k != "digest"}))

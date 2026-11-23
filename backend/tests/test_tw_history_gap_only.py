@@ -11,7 +11,7 @@ from app.db.models import (
 from app.jobs import tw_technical_input_readiness as readiness
 from app.market import backfill
 from app.market.price_map_snapshot_repository import read_input_revisions
-from app.sources.defaults import TPEX_DAILY_QUOTES_SOURCE_NAME, TWSE_DAILY_TRADING_SOURCE_NAME
+from app.sources.defaults import TPEX_DAILY_QUOTES_SOURCE_NAME, TPEX_DATED_DAILY_QUOTES_SOURCE_NAME, TWSE_DAILY_TRADING_SOURCE_NAME
 from test_tw_price_map_screening import sessions
 from test_tw_corporate_required_scope import cache, write, provider
 
@@ -20,15 +20,41 @@ DAYS = tuple(date(2026, 8, day) for day in (17, 18, 19))
 BASIS = date(2026, 9, 11)
 
 
+def offline_share_report(market, rows, *, url, params=None):
+    """Adapt synthetic month observations to each official transport's real units and schema."""
+    from urllib.parse import urlencode
+    if market == "TWSE":
+        payload = {"stat": "OK", "fields": list(backfill._TWSE_MONTH_FIELDS),
+                   "title": "1102 fixture", "data": rows}
+    else:
+        day = datetime.strptime(params["date"], "%Y/%m/%d").date()
+        label = f"{day.year - 1911}/{day.month:02}/{day.day:02}"
+        items = [["1102", "fixture", r[6], r[7], *r[3:6], "--", r[1], r[2], r[8]]
+                 for r in rows if r[0] == label]
+        fields = ["代號", "名稱", "收盤", "漲跌", "開盤", "最高", "最低", "均價", "成交股數", "成交金額(元)", "成交筆數"]
+        stamp = day.strftime("%Y%m%d")
+        payload = {"stat": "ok", "date": stamp, "tables": [{"date": stamp, "fields": fields, "data": items}]}
+        url += "?" + urlencode(params)
+    return SimpleNamespace(url=url, text=json.dumps(payload), headers={"content-type": "application/json"},
+                           status_code=200, ok=True)
+
+
+def seed_share_source(db, market):
+    name = TWSE_DAILY_TRADING_SOURCE_NAME if market == "TWSE" else TPEX_DATED_DAILY_QUOTES_SOURCE_NAME
+    if market == "TPEX":
+        db.add(SourceRegistry(source_name=TPEX_DAILY_QUOTES_SOURCE_NAME, source_type="official",
+                              category="market", reliability_level="official"))
+    source = SourceRegistry(source_name=name, source_type="official", category="market", reliability_level="official")
+    db.add(source)
+    db.flush()
+    return source
+
 @pytest.fixture(params=["TWSE", "TPEX"])
 def official(sessions, monkeypatch, request):
     market = request.param
-    source_name = TWSE_DAILY_TRADING_SOURCE_NAME if market == "TWSE" else TPEX_DAILY_QUOTES_SOURCE_NAME
-    parser = "twse_stock_day_v1" if market == "TWSE" else "tpex_trading_stock_v1"
+    parser = "twse_stock_day_v1" if market == "TWSE" else "tpex_dated_daily_quotes.v1"
     with sessions() as db:
-        source = SourceRegistry(source_name=source_name, source_type="official", category="market", reliability_level="official")
-        db.add(source)
-        db.flush()
+        source = seed_share_source(db, market)
         raw = RawFetchResult(source_id=source.id, fetched_at=datetime(2026, 9, 1, tzinfo=timezone.utc),
             url="https://www.twse.com.tw/fixture" if market == "TWSE" else "https://www.tpex.org.tw/fixture",
             method="GET", status_code=200, content_hash="original", parser_version=parser, raw_text="{}")
@@ -37,7 +63,8 @@ def official(sessions, monkeypatch, request):
         db.add(StockMaster(stock_id="1102", stock_name="fixture", market=market, instrument_type="stock", is_active=True))
         middle = MarketDailyPrice(id=100, source_id=source.id, raw_result_id=raw.id,
             stock_id="1102", trade_date=DAYS[1], open_price=100, high_price=102, low_price=99,
-            close_price=101, trade_volume=100000, trade_value=10000000, transaction_count=100)
+            close_price=101, trade_volume=100000, trade_value=10000000, transaction_count=100,
+            authority="exchange", official=True, finalization="final", release_status="released")
         db.add(middle)
         db.flush()
         db.add(MarketDailyPriceLineage(daily_price_id=middle.id, raw_result_id=raw.id,
@@ -47,10 +74,9 @@ def official(sessions, monkeypatch, request):
     body = [[f"115/08/{day.day:02}", "100000", "10000000", "100", "102", "99", "101", "0", "100"] for day in DAYS]
     def http(url, **kwargs):
         calls.append((url, kwargs))
-        payload = {"stat": "OK", "data": body} if market == "TWSE" else {"stat": "ok", "tables": [{"data": body}]}
-        return SimpleNamespace(text=json.dumps(payload), headers={"content-type": "application/json"}, status_code=200, ok=True)
+        return offline_share_report(market, body, url=url, params=kwargs.get("params"))
     monkeypatch.setattr(backfill, "http_get", http)
-    monkeypatch.setattr(backfill, "http_post", http)
+    monkeypatch.setattr("app.market.providers.tpex.get_response", http)
     monkeypatch.setattr(backfill, "expected_daily_price_date", lambda: BASIS)
     return SimpleNamespace(sessions=sessions, calls=calls, body=body, market=market)
 
@@ -74,12 +100,12 @@ def test_exact_gap_repair_preserves_middle_identity_lineage_and_revision(officia
         db.expire_all()
         assert identity(db) == before
         assert receipt["months"][0]["inserted_count"] == 2
-        assert receipt["months"][0]["out_of_scope_count"] == 1
+        assert receipt["months"][0]["out_of_scope_count"] == (1 if official.market == "TWSE" else 0)
         assert receipt["months"][0]["preserved_count"] == 0
-        assert read_input_revisions(db, ["1102"])["1102"] == revision + 2
+        assert read_input_revisions(db, ["1102"])["1102"] > revision
         assert db.query(MarketDailyPrice).filter_by(stock_id="1102").count() == 3
-        assert db.query(RawFetchResult).count() == 2
-    assert len(official.calls) == 1
+        assert db.query(RawFetchResult).count() == 1 + len(official.calls)
+    assert len(official.calls) == (1 if official.market == "TWSE" else 2)
 
 
 def test_replayed_gap_scope_keeps_valid_rows_and_revision(official):
@@ -108,15 +134,14 @@ def test_missing_ohlc_stays_missing_and_bad_row_can_be_repaired(official):
         db.expire_all()
         assert receipt["months"][0]["inserted_count"] == 1
         assert db.query(MarketDailyPrice).filter_by(stock_id="1102", trade_date=DAYS[0]).one().open_price == 100
-        # A genuine official '--' is retained as missing, never a fabricated bar.
-        row = db.query(MarketDailyPrice).filter_by(stock_id="1102", trade_date=DAYS[2]).one()
-        row.close_price = None
-        db.commit()
-        official.body[2][3:7] = ["--"] * 4
-        run_step(db)
-        db.expire_all()
-        row = db.query(MarketDailyPrice).filter_by(stock_id="1102", trade_date=DAYS[2]).one()
-        assert row.close_price is None and row.open_price is None
+        # On a genuinely missing session the source's '--' creates no selectable price.
+        absent = date(2026, 8, 20)
+        official.body.append(["115/08/20", "0", "0", *(["--"] * 4), "0", "0"])
+        readiness.execute_taiwan_historical_input_step(db, stock_id="1102", basis=BASIS,
+            operation="daily_backfill", days=[absent.isoformat()])
+        from app.market.daily_ohlcv_platform import read_taiwan_official_daily
+        selected = read_taiwan_official_daily(db, stock_id="1102", from_date=absent, to_date=absent, limit=1)
+        assert not selected.resolved.bars
 
 
 @pytest.mark.parametrize("dates,skip", [
@@ -138,7 +163,10 @@ def test_explicit_range_backfill_keeps_its_correction_semantics(official):
         db.expire_all()
         assert identity(db) != before
         assert receipt["months"][0]["inserted_count"] == 3
-        assert "repair_dates" not in receipt["months"][0]
+        if official.market == "TPEX":
+            assert receipt["months"][0]["repair_dates"] == [str(day) for day in DAYS]
+        else:
+            assert "repair_dates" not in receipt["months"][0]
 
 
 @pytest.mark.parametrize("cross_month", [False, True])
@@ -153,11 +181,11 @@ def test_cold_gap_job_to_real_daily_weekly_snapshots_and_mid_swing_no_setup(sess
     from app.research.stock_nomination import StockNomination, create_nominations, _mid_swing_research_coverage
     from alembic.migration import MigrationContext
     from alembic.operations import Operations
-    from test_research_trade_journal import migration
+    from test_research_trade_journal import current_journal_schema
 
     with sessions.kw["bind"].begin() as connection:
         with Operations.context(MigrationContext.configure(connection)):
-            migration().upgrade()
+            current_journal_schema(connection)
 
     now = datetime(2026, 9, 14, 10, tzinfo=TAIWAN_TZ)
     receipt_time = now - timedelta(minutes=5)
@@ -194,7 +222,8 @@ def test_cold_gap_job_to_real_daily_weekly_snapshots_and_mid_swing_no_setup(sess
             if day not in gaps:
                 db.add(MarketDailyPrice(source_id=source.id, raw_result_id=raw.id, stock_id="1102", trade_date=day,
                     open_price=100, high_price=102, low_price=99, close_price=100,
-                    trade_volume=100000, trade_value=10000000, transaction_count=100))
+                    trade_volume=100000, trade_value=10000000, transaction_count=100,
+                    official=True, authority="exchange", finalization="final", release_status="released"))
         db.commit()
     def produce():
         return produce_taiwan_price_map_snapshots(session_factory=sessions, clock=lambda: now,
@@ -209,9 +238,9 @@ def test_cold_gap_job_to_real_daily_weekly_snapshots_and_mid_swing_no_setup(sess
         from urllib.parse import parse_qs, urlparse
         calls.append(url)
         month = int(parse_qs(urlparse(url).query)["date"][0][4:6])
-        return SimpleNamespace(text=json.dumps({"stat": "OK", "data": [
+        return offline_share_report("TWSE", [
             [f"115/{day.month:02}/{day.day:02}", "100000", "10000000", "100", "102", "99", "100", "0", "100"]
-            for day in days if day.month == month and day.year == 2026]}), headers={"content-type": "application/json"}, status_code=200, ok=True)
+            for day in days if day.month == month and day.year == 2026], url=url)
     monkeypatch.setattr(backfill, "http_get", http)
     monkeypatch.setattr(readiness, "refresh_taiwan_instrument_event_history", lambda **kw: {"status": "unresolved"})
     monkeypatch.setattr(jobs, "submit_job_task", Mock())
