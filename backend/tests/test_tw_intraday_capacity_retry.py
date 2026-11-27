@@ -97,6 +97,77 @@ def queued(env, monkeypatch, **kwargs):
     return job_id
 
 
+def test_one_blocked_background_task_does_not_stop_another_selected_stock(env):
+    entered, release = Event(), Event()
+    def slow(job_id):
+        entered.set()
+        assert release.wait(10)
+    jobs.submit_job_task(slow, -100, execution_lane="market_background")
+    try:
+        assert entered.wait(2)
+        job_id = enqueue(env, stock_id="2409")
+        def finished():
+            with env.factory() as db:
+                return db.get(JobRun, job_id).status == "success"
+        wait_for(finished)
+        assert not release.is_set()
+        assert env.acquisitions == ["2409"]
+        # The original bound remains two; this is not unbounded fan-out.
+        assert jobs.MARKET_BACKGROUND_MAX_IN_FLIGHT == 2
+    finally:
+        release.set()
+
+
+def test_historical_retry_does_not_take_current_session_execution_slot(env):
+    job_id = enqueue(env, consumer="completed_session_repair")
+    with env.factory() as db:
+        job = db.get(JobRun, job_id)
+        original = job.request_json
+        assert job.status == "queued"
+        assert demand.dispatch_due_materializations(db, requested_at=NOW) == 0
+        assert json.loads(job.result_json)["external_call_budget_used"] == 0
+        env.clock[0] += timedelta(minutes=3)
+        demand.dispatch_due_materializations(db, requested_at=env.clock[0])
+        db.refresh(job)
+        assert job.status == "error" and job.request_json == original
+        assert job.error_message == "TW_INTRADAY_DEMAND_EXPIRED"
+    assert not env.acquisitions
+
+
+@pytest.mark.parametrize("clock", [NOW, NOW.replace(hour=13, minute=29)])
+def test_paused_queued_repairs_leave_capacity_for_due_current_symbols(env, clock):
+    env.clock[0] = clock
+    old_ids = [enqueue(env, stock_id=s, consumer="completed_session_repair")
+               for s in ("2330", "2409")]
+    with env.factory() as db:
+        original = {i: db.get(JobRun, i).request_json for i in old_ids}
+        assert scheduler._background_slots(db, now=clock) == 2
+        # A running repair still consumes real capacity, even in the pause window.
+        db.get(JobRun, old_ids[0]).status = "running"
+        db.commit()
+        assert scheduler._background_slots(db, now=clock) == 1
+        db.get(JobRun, old_ids[0]).status = "queued"
+        db.commit()
+    result = scheduler.collect_taiwan_intraday_bars(now=clock, session_factory=env.factory,
+        universe_resolver=lambda db: {"symbols": ["2317", "0050"]})
+    assert result["submitted_count"] == 2
+    wait_for(lambda: not jobs._pending_tasks)
+    assert set(env.acquisitions) == {"2317", "0050"}
+    with env.factory() as db:
+        assert all(db.get(JobRun, i).status == "queued" for i in old_ids)
+        assert all(db.get(JobRun, i).request_json == original[i] for i in old_ids)
+        if clock.hour == 13:
+            # Same unexpired jobs resume after the closing window; no new ID,
+            # budget reset or permanent starvation of the historical lane.
+            env.clock[0] = clock.replace(minute=30, second=10)
+            assert demand.dispatch_due_materializations(db, requested_at=env.clock[0]) == 2
+    wait_for(lambda: not jobs._pending_tasks)
+    if clock.hour == 13:
+        with env.factory() as db:
+            assert all(db.get(JobRun, i).status == "success" for i in old_ids)
+            assert all(db.get(JobRun, i).request_json == original[i] for i in old_ids)
+
+
 @pytest.mark.parametrize("consumer,lane", [("scheduler", "market_background"),
     ("completed_session", "market_completed"), ("viewer", "market_interactive")])
 def test_full_real_lane_defers_same_job_then_dispatches_once(env, consumer, lane):
@@ -200,8 +271,8 @@ def test_two_scheduler_admissions_keep_refused_jobs_queued_without_sqlite_conten
     env.fill("market_background")
     barrier = Barrier(2)
     original = scheduler._background_slots
-    def slots(db):
-        value = original(db)
+    def slots(db, **kwargs):
+        value = original(db, **kwargs)
         barrier.wait(timeout=5)
         return value
     monkeypatch.setattr(scheduler, "_background_slots", slots)

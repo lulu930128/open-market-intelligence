@@ -91,3 +91,72 @@ def test_backend_single_submit_cli_reaches_existing_native_owner(setup):
     protection = setup[2].desk_order("TW", execution["execution_id"])["protection"]
     assert protection["rules"]["enabled"] is True
     assert len(protection["rules"]["targets"]) == 2
+
+
+@pytest.mark.parametrize("horizon", [20, 40])
+@pytest.mark.parametrize("screening", [False, True])
+def test_mid_swing_stage_preserves_management_and_idempotent_readback(api, engine, monkeypatch, horizon, screening):
+    from test_mid_swing import make_version
+    from app.research import trade_journal
+    client, clock, _ = api
+    monkeypatch.setattr(research_order_service, "utc_now", lambda: clock["now"])
+    with engine.begin() as connection, Operations.context(MigrationContext.configure(connection)):
+        migration().upgrade()
+    with Session(engine) as db, db.begin():
+        extra = {}
+        if screening:
+            from app.research.screening_contract import ScreeningManagement, ScreeningSignal
+            extra = dict(management=ScreeningManagement(entry_atr=4.5862, trailing_atr=2.5),
+                screening=ScreeningSignal(policy="tw.screening.three_families.v2", family="reversal", settings_revision="fixture",
+                    event_id="fixture", direction=1, state="triggered", label="fixture", basis_date="2026-10-27",
+                    anchor_start="2026-10-20", anchor_end="2026-10-26", rank_value=3.8, metrics={},
+                    reason_codes=(), counter_evidence=(), plan_ready=True))
+        if screening:
+            from test_research_trade_journal import create, strategy
+            from app.research.trade_proposal import MidSwingWindow
+            version = create(db, horizon_sessions=horizon, mid_swing=MidSwingWindow(holding_sessions=horizon),
+                strategy=strategy(version="tw.screening.reversal.v2", **extra))
+        else:
+            version = make_version(db, horizon)
+        clock["now"] = version.recorded_at + timedelta(seconds=1)
+        version = trade_journal.move_proposal(db, creation_id=version.creation_id,
+            expected_revision_id=version.revision_id, origin="AI_NOMINATION", now=clock["now"])
+    request = {"expected_revision_id": version.revision_id, "client_intent_id": "mid-swing-local"}
+    path = PREFIX + "/ai/" + version.creation_id + "/stage"
+    staged = client.post(path, request)
+    assert staged.status_code == 201, staged.body
+    row = staged.body
+    assert row["manual_stage"]["submission"] is None
+    assert row["lifecycle"] == "STAGED"
+    raw = row["raw"]
+    assert raw["research_proposal"]["mid_swing"] == version.mid_swing.model_dump(mode="json")
+    assert raw["research_proposal"]["strategy"] == version.strategy.model_dump(mode="json")
+    assert raw["protection"]["research_management"]["holding_sessions"] == horizon
+    assert raw["protection"]["research_management"]["holding_clock"] == "actual_fill_inclusive"
+    if screening:
+        assert raw["protection"]["research_management"]["contract"] == "omi.screening-management.v2"
+        assert raw["protection"]["research_management"]["screening_management"] == version.strategy.management.model_dump(mode="json")
+    assert client.post(path, request).body == row
+    with Session(engine) as db:
+        assert CandidateService(db).staged(row["id"]) == {k:v for k,v in row.items()}
+    # An old Native process must never silently drop the frozen management.
+    # Readiness failure occurs before the submission latch or any command.
+    from app.research.candidate_control import SubmissionNotAttempted
+    from app.research.conditional_candidate import TAIPEI
+    calls = []
+    def old_native(value):
+        calls.append(value)
+        return {"broker_session": "CONNECTED", "session_date_matches": True,
+            "trade_date": clock["now"].astimezone(TAIPEI).date().isoformat()}
+    with Session(engine) as db:
+        with pytest.raises(SubmissionNotAttempted, match="EXECUTOR_RESEARCH_MANAGEMENT_NOT_LOADED") as caught:
+            CandidateService(db, clock=lambda: clock["now"], control=old_native).send_staged(row["id"],
+                expected_revision=row["revision"], expected_digest=row["digest"])
+        assert caught.value.attempt["native_command_started"] is False
+    assert calls == [{"operation": "status"}]
+    with Session(engine) as db:
+        assert CandidateService(db).staged(row["id"]) == row
+    with Session(engine) as db:
+        changed = {**raw, "protection": {**raw["protection"], "research_management": None}}
+        with pytest.raises(ValueError, match="RESEARCH_MANAGEMENT_IMMUTABLE"):
+            CandidateService(db).change(row["id"], expected_revision=1, operation="revise", raw=changed)

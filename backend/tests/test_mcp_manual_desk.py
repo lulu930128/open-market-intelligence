@@ -175,7 +175,8 @@ def native_review(desk):
     ("CASH", "Buy", "Odd", 123, 123), ("CASH", "Sell", "Odd", 123, 123),
     ("CASH", "Buy", "Common", 2000, 2), ("CASH", "Sell", "Common", 1000, 1),
     ("MARGIN", "Buy", "Common", 1000, 1), ("CASH_SELLING", "Sell", "Common", 1000, 1),
-    ("SHORT_SELLING", "Sell", "Common", 2000, 2)])
+    ("SHORT_SELLING", "Sell", "Common", 2000, 2),
+    ("MARGIN", "Sell", "Common", 1000, 1), ("SHORT_SELLING", "Buy", "Common", 1000, 1)])
 def test_fixed_draft_preview_confirm_mapping(desk, condition, action, lot, shares, broker_qty):
     client = desk.client
     result = client.post("/desk/draft", draft_body(condition=condition, action=action, lot=lot, quantity_shares=shares))
@@ -209,8 +210,8 @@ def test_fixed_draft_preview_confirm_mapping(desk, condition, action, lot, share
     {"client_intent_id": ""}, {"client_intent_id": "bad/id"}, {"symbol": "bad symbol"},
     {"quantity_shares": 0}, {"quantity_shares": True}, {"quantity_shares": 1.1},
     {"lot": "Common", "quantity_shares": 1500}, {"condition": "MARGIN"},
-    {"condition": "MARGIN", "lot": "Common", "quantity_shares": 1000, "action": "Sell"},
-    {"condition": "SHORT_SELLING", "lot": "Common", "quantity_shares": 1000},
+    {"condition": "MARGIN", "lot": "Common", "quantity_shares": 1000, "action": "Sell", "protection": {"enabled": True, "exit_limit_price": "50"}},
+    {"condition": "SHORT_SELLING", "lot": "Common", "quantity_shares": 1000, "protection": {"enabled": True, "exit_limit_price": "50"}},
     {"condition": "CASH_SELLING", "lot": "Common", "quantity_shares": 1000},
     {"price": "NaN"}, {"price": "0"}, {"source": "MCP"}, {"owner_id": "other"}, {"space_id": "AGENT_SPACE"}])
 def test_http_validation_before_native(desk, changes):

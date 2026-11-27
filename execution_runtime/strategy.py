@@ -6,16 +6,19 @@ rejection or UNKNOWN never makes an uncertain reservation reusable.
 """
 
 from dataclasses import asdict, dataclass, field, replace
-from datetime import timedelta, timezone
+from datetime import date, timedelta, timezone
 
 from execution.validation import identifier, integer, money, require
 from .contracts import Command, command_from, decimal, digest, encoded
 from .review import stamp
+from .research_management import validate_management, validate_plan, effective_rules
+from .protection import POLICY, command_for, occupied, validate_market
 
 
 STRATEGY_VERSION = 1
 KINDS = frozenset({"STRATEGY_CREATED", "STRATEGY_REVISED", "STRATEGY_EXIT_REQUESTED",
-                   "STRATEGY_PRICE_OBSERVED", "STRATEGY_EXIT_CLAIMED"})
+                   "STRATEGY_PRICE_OBSERVED", "STRATEGY_EXIT_CLAIMED", "STRATEGY_MANAGEMENT_OBSERVED",
+                   "STRATEGY_MARKET_OBSERVED"})
 CONSENT_POLICY = "MUTABLE_REDUCE_EXIT_V1_PROVISIONAL"
 
 
@@ -31,7 +34,21 @@ def price_trigger(rules, price):
     return "TAKE_PROFIT" if not rules.targets and rules.take_profit is not None and direction * (value - decimal(rules.take_profit)) >= 0 else None
 
 
-def trigger_target(rules, price, filled, unit=1):
+def holding_status(strategy, entry, now):
+    m = strategy.rules.research_management
+    if m is None:
+        return None
+    filled = entry["filled_shares"]
+    started = bool(filled)
+    return {"contract": m["contract"], "holding_clock": m["holding_clock"],
+        "state": "UNKNOWN" if filled is None else "WAITING_FILL" if not started else "HOLDING",
+        "first_fill_trade_date": strategy.entry.trade_date if started else None,
+        "observation_window_sessions": m["holding_sessions"], "observation_window_forces_exit": False,
+        "time_exit_sessions": (m.get("screening_management") or {}).get("time_exit_sessions"),
+        "stop_policy": m["stop_policy"], "research_structure_monitor": "SEPARATE_RESEARCH_OWNER"}
+
+
+def trigger_target(rules, price, filled, unit=1, *, entry_date=None, observed_at=None):
     reason = price_trigger(rules, price)
     if reason is None:
         return None, None
@@ -40,6 +57,16 @@ def trigger_target(rules, price, filled, unit=1):
         sold = int(decimal(filled) * fraction // unit) * unit
         return (reason, filled - sold) if sold else (None, None)
     return reason, 0
+
+
+def managed_trigger(strategy, price, filled, observed_at):
+    day = stamp(observed_at).astimezone(timezone(timedelta(hours=8))).date().isoformat()
+    rules = effective_rules(strategy, day)
+    reason, target = trigger_target(rules, price, filled, exit_unit(strategy.entry, rules))
+    state = strategy.management_state
+    if filled and reason != "STOP" and state and state["exit_reason"] and day >= state["effective_from"]:
+        return state["exit_reason"], 0
+    return reason, target
 
 
 @dataclass(frozen=True)
@@ -52,8 +79,12 @@ class StrategyRules:
     targets: tuple = ()
     stop_limit_price: str | None = None
     enabled: bool = False
+    research_management: dict | None = None
 
     def validate(self):
+        if self.research_management is not None:
+            validate_management(self.research_management)
+            require(self.stop_loss is not None, "RESEARCH_STOP_REQUIRED")
         require(self.protection_mode == "LOCAL_SYNTHETIC", "BROKER_NATIVE_PROTECTION_UNSUPPORTED")
         require(type(self.direction) is int and self.direction in {1, -1}, "INVALID_STRATEGY_DIRECTION")
         require(type(self.enabled) is bool, "INVALID_STRATEGY_ENABLED")
@@ -124,12 +155,20 @@ class Strategy:
     exits: tuple[Command, ...] = ()
     requests: dict = field(default_factory=dict)
     last_price_at: str | None = None
+    management_state: dict | None = None
+    exit_reasons: dict = field(default_factory=dict)
+    exit_policies: dict = field(default_factory=dict)
+    market: dict | None = None
+
+
+def exit_unit(entry, rules):
+    return 1 if rules.research_management and entry.condition == "CASH" else entry.shares_per_unit
 
 
 def exit_command(strategy, quantity, trade_date=None):
     """Deterministic child identity; all economic fields stay in the journal."""
     identity = "exit-" + digest([strategy.entry.execution_id, len(strategy.exits) + 1])
-    rules, reason = strategy.rules, strategy.exit_reason or ""
+    rules, reason = effective_rules(strategy, trade_date or strategy.entry.trade_date), strategy.exit_reason or ""
     price = rules.exit_limit_price
     if reason == "STOP" and rules.stop_limit_price is not None:
         price = rules.stop_limit_price
@@ -138,12 +177,18 @@ def exit_command(strategy, quantity, trade_date=None):
         if index < len(rules.targets):
             price = str(rules.targets[index]["limit_price"])
     mapping = {"condition": "CASH"} if strategy.entry.condition == "CASH_SELLING" else {}
+    if rules.research_management and strategy.entry.condition == "CASH" and quantity % strategy.entry.shares_per_unit:
+        mapping.update(lot="Odd", shares_per_unit=1)
     return replace(strategy.entry, request_id=identity, intent_id=identity,
                    action="Sell" if strategy.entry.action == "Buy" else "Buy", quantity=quantity, price=price, **mapping,
                    revision=strategy.revision, trade_date=trade_date or strategy.entry.trade_date)
 
 
 def _target(strategy, target, request_id, reason):
+    if strategy.exit_reason == "STOP":
+        return strategy
+    if reason == "STOP":
+        return replace(strategy, target_position=0, exit_owner=request_id, exit_reason=reason)
     if strategy.target_position is None or target < strategy.target_position:
         return replace(strategy, target_position=target, exit_owner=request_id, exit_reason=reason)
     return strategy
@@ -167,8 +212,11 @@ def replay(records, reviews):
             "STRATEGY_EXIT_REQUESTED": {"request_id", "target_position", "reason", "source_snapshot"},
             "STRATEGY_PRICE_OBSERVED": {"request_id", "symbol", "price", "source_snapshot"},
             "STRATEGY_EXIT_CLAIMED": {"command", "exit_owner", "target_position"},
+            "STRATEGY_MANAGEMENT_OBSERVED": {"request_id", "plan"},
+            "STRATEGY_MARKET_OBSERVED": {"market"},
         }[kind]
-        require(set(payload) - ({"filled_quantity"} if kind == "STRATEGY_PRICE_OBSERVED" else set()) == base | extras, "INVALID_STRATEGY_RECORD")
+        optional = {"filled_quantity"} if kind == "STRATEGY_PRICE_OBSERVED" else {"policy", "purpose", "market"} if kind == "STRATEGY_EXIT_CLAIMED" else set()
+        require(set(payload) - optional == base | extras, "INVALID_STRATEGY_RECORD")
         if "source_snapshot" in payload:
             validate_source(payload["source_snapshot"], occurred_at)
         if "rules" in payload:
@@ -199,6 +247,7 @@ def replay(records, reviews):
             require(request_id not in strategy.requests, "DUPLICATE_STRATEGY_REQUEST")
             strategy = replace(strategy, requests={**strategy.requests, request_id: (kind, payload)})
         if kind == "STRATEGY_REVISED":
+            require(rules.research_management == strategy.rules.research_management, "RESEARCH_MANAGEMENT_IMMUTABLE")
             require(rules.direction == (1 if strategy.entry.action == "Buy" else -1), "STRATEGY_DIRECTION_MISMATCH")
             strategy = replace(strategy, rules=rules, revision=revision, source_snapshot=payload["source_snapshot"])
         elif kind == "STRATEGY_EXIT_REQUESTED":
@@ -219,20 +268,47 @@ def replay(records, reviews):
             # strictly older ticks are ignored; request identity handles repeats.
             if strategy.last_price_at is None or stamp(observed_at) >= stamp(strategy.last_price_at):
                 price, rules = decimal(payload["price"]), strategy.rules
-                reason, target = trigger_target(rules, price, payload.get("filled_quantity", strategy.entry.quantity), strategy.entry.shares_per_unit)
+                reason, target = managed_trigger(strategy, price, payload.get("filled_quantity", strategy.entry.quantity), observed_at)
                 if reason:
                     strategy = _target(strategy, target, request_id, reason)
                 strategy = replace(strategy, last_price_at=observed_at)
+        elif kind == "STRATEGY_MARKET_OBSERVED":
+            validate_market(payload["market"], strategy.entry.symbol)
+            require(stamp(payload["market"]["evaluated_at"]) <= stamp(occurred_at), "PROTECTION_MARKET_FUTURE")
+            strategy = replace(strategy, market=payload["market"])
+        elif kind == "STRATEGY_MANAGEMENT_OBSERVED":
+            plan = payload["plan"]
+            require(request_id == plan["request_id"], "MANAGEMENT_REQUEST_MISMATCH")
+            validate_plan(strategy, plan, occurred_at)
+            # A correction is prospective; it cannot undo an already accepted
+            # exit decision or loosen a previously established protection.
+            previous = strategy.management_state
+            if previous and previous["exit_reason"]:
+                plan = {**plan, "exit_reason": previous["exit_reason"]}
+            strategy = replace(strategy, management_state=plan)
         else:
             command = command_from(payload["command"])
             command.validate()
             claim_day = stamp(occurred_at).astimezone(timezone.utc if getattr(command, "market", "TW") == "US" else timezone(timedelta(hours=8))).date().isoformat()
-            require(strategy.target_position is not None and payload["exit_owner"] == strategy.exit_owner
+            if payload.get("policy") == POLICY:
+                purpose = payload["purpose"]
+                require(purpose == strategy.exit_reason or purpose.startswith("TAKE_PROFIT")
+                    and strategy.exit_reason != "STOP" and strategy.rules.enabled, "STRATEGY_EXIT_PURPOSE_MISMATCH")
+                validate_market(payload["market"], strategy.entry.symbol)
+                expected_command = command_for(strategy, exit_command(strategy, command.quantity, command.trade_date),
+                    command.quantity, purpose, payload["market"], stamp(occurred_at))
+            else:
+                purpose = strategy.exit_reason or ""
+                expected_command = exit_command(strategy, command.quantity, command.trade_date)
+            require((strategy.target_position is not None or payload.get("policy") == POLICY)
+                    and payload["exit_owner"] == strategy.exit_owner
                     and payload["target_position"] == strategy.target_position and
                     strategy.entry.trade_date <= command.trade_date == claim_day and
-                    command == exit_command(strategy, command.quantity, command.trade_date),
+                    command == expected_command,
                     "STRATEGY_EXIT_CLAIM_MISMATCH")
-            strategy = replace(strategy, exits=(*strategy.exits, command))
+            strategy = replace(strategy, exits=(*strategy.exits, command),
+                exit_reasons={**strategy.exit_reasons, command.execution_id: purpose},
+                exit_policies={**strategy.exit_policies, command.execution_id: payload.get("policy")})
         strategies[sid] = replace(strategy, updated_at=occurred_at)
     return strategies
 
@@ -242,13 +318,14 @@ def quantities(strategy, entry, exits, trade_date=None):
     known = entry["filled_shares"] is not None and all(o["filled_shares"] is not None for o in exits)
     entered = entry["filled_shares"] if entry["filled_shares"] is not None else entry.get("confirmed_filled_shares", 0)
     exited = sum(o["filled_shares"] if o["filled_shares"] is not None else o.get("confirmed_filled_shares", 0) for o in exits)
-    committed = sum(c.quantity for c, o in zip(strategy.exits, exits) if o["submit_stage"] != "NOT_SENT")
+    committed = sum(occupied(c, o) if strategy.rules.enabled or strategy.exit_policies.get(c.execution_id) == POLICY else
+        (0 if o["submit_stage"] == "NOT_SENT" else c.quantity) for c, o in zip(strategy.exits, exits))
     require(0 <= exited <= committed <= entered, "STRATEGY_QUANTITY_CONFLICT")
     effective, reserved = entered - exited, committed - exited
     if entered == strategy.entry.quantity:
         remaining = 0
     elif entry["state"] in {"CANCELLED", "REJECTED"}:
-        remaining = None if entry["reconcile_required"] else 0
+        remaining = None if entry["reconcile_required"] and not entry.get("terminal_proven") else 0
     else:
         remaining = strategy.entry.quantity - entered
     prior_session = trade_date is not None and strategy.entry.trade_date < trade_date
@@ -257,18 +334,20 @@ def quantities(strategy, entry, exits, trade_date=None):
         # reports neither proves its final balance nor erases historical fills.
         remaining = None
     target = strategy.target_position
-    available = max(0, effective - reserved - target) if target is not None and known else 0
-    unresolved = entry["reconcile_required"] or any(o["reconcile_required"] for o in exits)
+    available = max(0, effective - reserved - target) if target is not None and entry["filled_shares"] is not None else 0
+    unresolved = (entry["reconcile_required"] and not entry.get("terminal_proven")) or any(
+        o["reconcile_required"] and not o.get("terminal_proven") for o in exits)
     if target is None:
         lifecycle = ("RECONCILING" if entry["state"] in {"UNKNOWN", "RECONCILING"} else
-                     "ENTRY_ACTIVE" if not entered else "ENTRY_PARTIAL" if remaining else "ACTIVE")
+                     "ENTRY_ACTIVE" if not entered else "CLOSED" if effective == 0 and remaining == 0 and reserved == 0 and not unresolved
+                     else "ENTRY_PARTIAL" if remaining else "ACTIVE")
     elif effective == 0 and remaining == 0 and reserved == 0 and not unresolved:
         lifecycle = "CLOSED"
     elif target > 0 and effective == target and remaining == 0 and reserved == 0 and not unresolved:
         lifecycle = "ACTIVE"
     else:
         lifecycle = "RECONCILING" if strategy.exits or entry["cancel_stage"] else "EXITING"
-    blocked = [o["execution_id"] for o in exits if o["state"] in
+    blocked = [o["execution_id"] for c, o in zip(strategy.exits, exits) if occupied(c, o) > (o["filled_shares"] or 0) and o["state"] in
                {"UNKNOWN", "REJECTED", "CANCELLED", "RECONCILING"} and (o["filled_shares"] is None or o["filled_shares"] < o["quantity"])
                and o["submit_stage"] != "NOT_SENT"]
     return {"state": lifecycle, "entry_filled": entered, "exit_filled": exited,
@@ -278,7 +357,7 @@ def quantities(strategy, entry, exits, trade_date=None):
             "entry_session": "PRIOR_SESSION" if prior_session else "CURRENT_SESSION",
             "entry_cancel_eligible": not prior_session,
             "position_basis": "BROKER_CUMULATIVE" if entry.get("fill_status") == "BROKER_CUMULATIVE" else "UNQUALIFIED" if not known else "STRATEGY_FILL_LINEAGE_NOT_ACCOUNT_INVENTORY",
-            "protection_guaranteed": False, "exit_order_type": "LOCAL_LIMIT_ROD",
+            "protection_guaranteed": False, "exit_order_type": "MARKET_WHEN_LEGAL_ELSE_AGGRESSIVE_LIMIT_ROD" if strategy.rules.enabled else "LOCAL_LIMIT_ROD",
             "exit_fill_guaranteed": False,
             "trigger_state": "TRIGGERED" if target is not None else "NOT_TRIGGERED",
             "exit_execution_state": "FILLED" if committed and exited == committed else

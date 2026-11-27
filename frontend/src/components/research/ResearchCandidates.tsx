@@ -3,17 +3,28 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import Link from "next/link";
 import { ApiError, fetchJson, requestJson } from "@/lib/api";
-import type { Direction, NominationResult, NominationSnapshot, ProposalSummaryList, ProposalPromotion, ProposalRead,
-  ProposalDeletion, ResearchMarket, ResearchMonitor, ResearchProposal, RevisionList, SetupEvaluation } from "@/types/researchTrade";
+import type { Direction, NominationResult, NominationSnapshot, ProposalSummary, ProposalPromotion, ProposalRead,
+  ProposalDeletion, ResearchMarket, ResearchMonitor, ResearchProposal, RevisionList, SetupEvaluation,
+  StockProposalGroup, StockProposalGroupList } from "@/types/researchTrade";
 import ObservationSettings, { factorNames } from "./ObservationSettings";
-import ScreeningEvidence, { screeningFamilies, screeningStates } from "./ScreeningEvidence";
+import ScreeningEvidence, { screeningFamilies, screeningStates, researchCategories } from "./ScreeningEvidence";
+import { ReversalReactionView } from "./LeftReversalEvidence";
+import { rightPhases } from "./RightTrendEvidence";
+import { consolidationPhases } from "./ConsolidationEvidence";
 import ProgramAnalysis from "./ProgramAnalysis";
 import USObservationScan from "./USObservationScan";
 import { buildDashboardHref } from "@/components/market-dashboard/selection/dashboardRoutes";
 import styles from "./ResearchCandidates.module.css";
+import { candidateStrategyFilter, strategyEventGroups, type CandidateDirection, type StrategyEventValue } from "./candidateStrategyFilter";
 
 const API = "/api/research/trade-proposals";
 const MARKET_MISMATCH = "後端回傳的市場與目前選擇不符，已停止顯示。請確認後端已載入更新，再重新讀取。";
+const GROUPED_PROJECTION = "research.proposal_list.stock_grouped_summary.v1";
+const GROUPED_UNAVAILABLE = "目前 Backend 未提供按股彙整的候選清單。請確認 Backend 版本，再重新讀取。";
+const PROPOSAL_MISMATCH = "後端回傳的提案與所選提案不符，已停止顯示。";
+const PAGE_SIZE = 20;
+const sideLabels = { long: "做多", short: "做空", neutral: "方向未明" };
+const stockKey = ({ market, symbol }: StockProposalGroup) => `${market}:${symbol}`;
 const origins: Record<string, string> = { USER_NOMINATION: "人工提名", AI_NOMINATION: "AI 提名", PROGRAM_NOMINATION: "程式提名", OMI_SCREEN: "盤後自動" };
 const states: Record<string, string> = { WAITING_PRICE: "等待價格", WAITING_CONFIRMATION: "等待確認",
   DATA_UNKNOWN: "資料未知", DATA_BLOCKED: "資料阻擋", WAITING_RESEARCH: "等待研究",
@@ -83,6 +94,29 @@ function MathRead({ value }: { value: SetupEvaluation | null | undefined }) {
   </dl>;
 }
 
+function StockHeading({ group }: { group: StockProposalGroup }) {
+  const directions = [...new Set(group.scenarios.map(item => sideLabels[item.direction]))];
+  return <>
+    <span className={styles.candidateHeading}><strong>{group.market === "US" ? group.symbol : group.stock_name ?? "名稱未提供"}</strong>
+      {group.market !== "US" && <span>{group.symbol}</span>}</span>
+    <span className={styles.candidateMeta}>{group.scenarios.length} 個情境 · {directions.join("／")}</span>
+  </>;
+}
+
+function ScenarioSummary({ item }: { item: ProposalSummary }) {
+  const signal = item.screening;
+  return <>
+    {signal?.event_subtype && <span className={styles.candidateMeta}>{item.direction === "long" ? "上拉觀察" : "蓄勢觀察"}</span>}
+    <span className={styles.candidateMeta}>{originLabel(item.workflow_origin ?? undefined)} · v{item.revision}</span>
+    {signal && <span className={styles.candidateMeta}>{signal.research_category ? researchCategories[signal.research_category] : screeningFamilies[signal.family]} · {signal.label}</span>}
+    {signal?.right_trend && <span className={styles.candidateMeta}>{rightPhases[signal.right_trend.phase] ?? signal.right_trend.phase} · 區間距離 {signal.right_trend.proximity_status === "valid" ? signal.right_trend.proximity_fraction?.toLocaleString("zh-TW", { maximumFractionDigits: 3 }) : "不參與排序"}</span>}
+    {signal?.consolidation && <span className={styles.candidateMeta}>{signal.consolidation.patterns.join(" ＋ ")} · {consolidationPhases[signal.consolidation.phase]} · {signal.plan_ready ? "待獨立交易方案檢查" : "僅供觀察"}</span>}
+    {!!signal?.market_structure?.related_event_ids.length && <span className={styles.candidateMeta}>共享市場結構 · 非獨立成功樣本</span>}
+    <span className={styles.candidateFooter}><Status value={item.status} /><span>證據日期 {item.as_of_trade_date}</span></span>
+    {item.assessment_status && item.assessment_status !== "qualified" && <span className={styles.assessment}>篩選評估：{signal ? screeningStates[signal.state] : item.assessment_status === "observation_qualified" ? "技術觀察合格" : states[item.assessment_status] ?? item.assessment_status}</span>}
+  </>;
+}
+
 export default function ResearchCandidates({ initialMarket, initialSelected, initialCutoff }: {
   initialMarket: ResearchMarket; initialSelected: string | null; initialCutoff: string;
 }) {
@@ -91,36 +125,70 @@ export default function ResearchCandidates({ initialMarket, initialSelected, ini
   const [direction, setDirection] = useState<Direction>("both");
   const [basis, setBasis] = useState("");
   const [cutoff, setCutoff] = useState(initialCutoff);
-  const [profile, setProfile] = useState<"daily" | "mid_swing">("daily");
-  const [horizon, setHorizon] = useState<10 | 15 | 20 | 40>(10);
+  const profile = market === "TW" ? "mid_swing" : "daily";
+  const [horizon, setHorizon] = useState<10 | 15 | 20 | 40>(20);
   const [riskBudget, setRiskBudget] = useState("10000");
   const [lotSize, setLotSize] = useState<1 | 1000>(1000);
-  const [list, setList] = useState<ProposalSummaryList | null>(null);
+  const [list, setList] = useState<StockProposalGroupList | null>(null);
   const [listError, setListError] = useState("");
   const [result, setResult] = useState<NominationResult | null>(null);
   const [submitError, setSubmitError] = useState("");
   const [busy, setBusy] = useState(false);
-  const [selected, setSelected] = useState<string | null>(initialSelected);
+  const [selectedStockKey, setSelectedStockKey] = useState<string | null>(null);
+  const [selectedCreationId, setSelectedCreationId] = useState<string | null>(null);
+  const [openedCreationId, setOpenedCreationId] = useState(initialSelected);
   const [origin, setOrigin] = useState("");
-  const [side, setSide] = useState("");
-  const [family, setFamily] = useState("");
+  const [side, setSide] = useState<CandidateDirection>("");
+  const [strategyEvent, setStrategyEvent] = useState<StrategyEventValue>("");
+  const [eventSubtypeSupported, setEventSubtypeSupported] = useState<boolean | null>(null);
   const [latestEvents, setLatestEvents] = useState(true);
   const [page, setPage] = useState(0);
   const [reload, setReload] = useState(0);
-  const reloadList = useCallback(() => { setList(null); setListError(""); setReload(n => n + 1); }, []);
+  const pageAsOf = useRef<string | null>(null);
+  const strategyFilter = candidateStrategyFilter(strategyEvent, market);
+  const filterDirection = strategyFilter?.direction ?? side;
+  function clearSelection() { setSelectedStockKey(null); setSelectedCreationId(null); setOpenedCreationId(null); }
+  function resetCandidateList() { pageAsOf.current = null; setList(null); setListError(""); clearSelection(); setPage(0); }
+  function openProposal(id: string) { clearSelection(); setOpenedCreationId(id); }
+  function selectScenario(group: StockProposalGroup, id: string) {
+    setOpenedCreationId(null); setSelectedStockKey(stockKey(group)); setSelectedCreationId(id);
+  }
+  const reloadList = useCallback(() => { pageAsOf.current = null; setList(null); setListError(""); setReload(n => n + 1); }, []);
   useEffect(() => {
     const controller = new AbortController();
-    fetchJson<ProposalSummaryList>(API, { view: "summary", limit: 20, offset: page * 20, market, latest_events: latestEvents, ...(origin ? { origin } : {}), ...(side ? { direction: side } : {}), ...(market === "TW" && family ? { screening_family: family } : {}) }, { signal: controller.signal })
+    fetchJson<StockProposalGroupList>(API, { view: "stock_grouped_summary", limit: PAGE_SIZE, offset: page * PAGE_SIZE, market, latest_events: latestEvents,
+      ...(pageAsOf.current ? { as_of: pageAsOf.current } : {}),
+      ...(origin ? { origin } : {}), ...(side && !strategyFilter?.direction ? { direction: side } : {}),
+      ...(strategyFilter ? { [strategyFilter.query[0]]: strategyFilter.query[1] } : {}) }, { signal: controller.signal })
       .then(value => {
         if (controller.signal.aborted) return;
-        if (value.projection !== "research.proposal_list.summary.v1" || value.items.some(item => item.market !== market)) throw new Error(MARKET_MISMATCH);
+        if (value.projection !== GROUPED_PROJECTION || !Array.isArray(value.items)
+          || value.items.some(group => !Array.isArray(group.scenarios) || !group.scenarios.length)) throw new Error(GROUPED_UNAVAILABLE);
+        if (value.items.some(group => group.market !== market
+          || group.scenarios.some(item => item.market !== market || item.symbol !== group.symbol))) throw new Error(MARKET_MISMATCH);
+        if (market === "TW") setEventSubtypeSupported(value.event_subtype_filter_supported === true);
+        if (strategyFilter?.query[0] === "event_subtype" && value.event_subtype_filter_supported !== true) {
+          setList(null);
+          setListError("目前 Backend 不支援所選特殊事件篩選，已停止顯示結果。請選擇其他策略，或重新讀取清單。");
+          return;
+        }
+        pageAsOf.current = value.as_of;
+        if (!value.items.length && page > 0) { setPage(page - 1); return; }
         setList(value); setListError("");
       })
-      .catch(error => { if (!controller.signal.aborted) { setList(null); setListError(errorText(error)); } });
+      .catch(error => {
+        if (controller.signal.aborted) return;
+        setList(null); setListError(error instanceof ApiError && error.status === 422 ? GROUPED_UNAVAILABLE : errorText(error));
+      });
     return () => controller.abort();
-  }, [page, reload, market, origin, side, family, latestEvents]);
+  }, [page, reload, market, origin, side, strategyFilter, latestEvents]);
   const visible = list?.items ?? [];
-  const selectedId = listError ? null : selected ?? visible[0]?.creation_id ?? null;
+  const selectedGroup = openedCreationId
+    ? visible.find(group => group.scenarios.some(item => item.creation_id === openedCreationId))
+    : visible.find(group => stockKey(group) === selectedStockKey) ?? visible[0];
+  const selectedScenario = selectedGroup?.scenarios.find(item => item.creation_id === selectedCreationId)
+    ?? selectedGroup?.scenarios[0];
+  const selectedId = list ? openedCreationId ?? selectedScenario?.creation_id : null;
   async function nominate(event: FormEvent<HTMLFormElement>) {
     event.preventDefault(); setSubmitError(""); setResult(null);
     const ids = stocks.trim().split(/[\s,，]+/).filter(Boolean);
@@ -135,7 +203,7 @@ export default function ResearchCandidates({ initialMarket, initialSelected, ini
       }) });
       setResult(response);
       const saved = response.scenarios.find(row => row.proposal)?.proposal;
-      if (saved) { setOrigin(""); setSide(""); setSelected(saved.proposal.creation_id); setPage(0); setReload(n => n + 1); }
+      if (saved) { setOrigin(""); setSide(""); setStrategyEvent(""); openProposal(saved.proposal.creation_id); setPage(0); reloadList(); }
     } catch (error) { setSubmitError(errorText(error)); } finally { setBusy(false); }
   }
   return <main className={styles.page}>
@@ -151,9 +219,7 @@ export default function ResearchCandidates({ initialMarket, initialSelected, ini
           <option value="both">多空都評估</option><option value="long">做多</option><option value="short">做空</option></select></label>
         <label>已完成日 K 截止日期<input required type="date" value={basis} onChange={e => setBasis(e.target.value)} /></label>
         <label>知識截止時間（台北）<input required type="datetime-local" value={cutoff} onChange={e => setCutoff(e.target.value)} /></label>
-        {market === "TW" && <label>研究策略<select value={profile} onChange={e => {
-          const value = e.target.value as "daily" | "mid_swing"; setProfile(value); setHorizon(value === "mid_swing" ? 20 : 10);
-        }}><option value="daily">日線策略</option><option value="mid_swing">Mid-Swing · 舊策略預留</option></select></label>}
+        {market === "TW" && <p>手動提名使用 Mid-Swing；三大策略七方向由下方分類觀察進入方案分析。</p>}
         <label>持有交易日<select value={horizon} onChange={e => setHorizon(Number(e.target.value) as 10 | 15 | 20 | 40)}>
           {(profile === "mid_swing" && market === "TW" ? [20, 40] : [10, 15]).map(value => <option key={value} value={value}>{value} 個交易日</option>)}</select></label>
         {profile === "mid_swing" && market === "TW" && <>
@@ -168,7 +234,7 @@ export default function ResearchCandidates({ initialMarket, initialSelected, ini
       {result && <div className={styles.result} aria-live="polite"><p>本次提名：{show(states[result.status] ?? result.status)}。缺資料的項目不會補造價位。</p>
         {result.scenarios.map((row, index) => <p key={`${row.stock_id}-${row.direction}-${index}`}>
           <strong>{row.proposal ? `${stockName(row.proposal)}（${row.stock_id}）` : row.stock_id} · {row.direction === "long" ? "做多" : row.direction === "short" ? "做空" : row.direction}</strong>　{states[row.status] ?? row.status}　{row.reason_codes.join("、")}
-          {row.proposal && <button type="button" onClick={() => setSelected(row.proposal!.proposal.creation_id)}>查看提案</button>}
+          {row.proposal && <button type="button" disabled={busy} onClick={() => openProposal(row.proposal!.proposal.creation_id)}>查看提案</button>}
         </p>)}<details><summary>本次資料覆蓋</summary><pre>{JSON.stringify(result.coverage, null, 2)}</pre></details></div>}
       </details>
     </section>
@@ -176,44 +242,73 @@ export default function ResearchCandidates({ initialMarket, initialSelected, ini
     {market === "US" && <USObservationScan onCompleted={reloadList} />}
     <div className={styles.workspace}>
       <section className={styles.panel} aria-labelledby="list-title"><h2 id="list-title">已保存候選</h2>
-        <div className={styles.toolbar}><label>市場<select disabled={busy} value={market} onChange={e => { setMarket(e.target.value as ResearchMarket); setProfile("daily"); setHorizon(10); setList(null); setSelected(null); setPage(0); setResult(null); setSubmitError(""); }}>
+        <div className={styles.candidateFilters}><label>市場<select disabled={busy} value={market} onChange={e => { setMarket(e.target.value as ResearchMarket); setHorizon(e.target.value === "TW" ? 20 : 10); resetCandidateList(); setResult(null); setSubmitError(""); }}>
           <option value="TW">台股</option><option value="US">美股</option></select></label>
-          <label>來源<select disabled={busy} value={origin} onChange={e => { setOrigin(e.target.value); setList(null); setSelected(null); setPage(0); }}>
+          <label>來源<select disabled={busy} value={origin} onChange={e => { setOrigin(e.target.value); resetCandidateList(); }}>
           <option value="">全部來源</option>{Object.entries(origins).map(([key, label]) => <option key={key} value={key}>{label}</option>)}</select></label>
-          <label>篩選方向<select disabled={busy} value={side} onChange={e => { setSide(e.target.value); setList(null); setSelected(null); setPage(0); }}><option value="">全部方向</option><option value="long">做多</option><option value="short">做空</option><option value="neutral">方向未明</option></select></label>
-          {market === "TW" && <label>篩選種類<select disabled={busy} value={family} onChange={e => { setFamily(e.target.value); setList(null); setSelected(null); setPage(0); }}>
-            <option value="">全部種類</option>{Object.entries(screeningFamilies).map(([key, label]) => <option key={key} value={key}>{label}</option>)}</select></label>}
+          {market === "TW" && <label className={styles.strategyFilter}>策略／事件<select disabled={busy} value={strategyEvent}
+            onChange={e => { setStrategyEvent(e.target.value as StrategyEventValue); setSide(""); resetCandidateList(); }}>
+            <option value="">全部候選</option>{strategyEventGroups.map(group => <optgroup key={group.label} label={group.label}>
+              {group.options.map(option => <option key={option.query[1]} value={option.query[1]}
+                disabled={option.query[0] === "event_subtype" && eventSubtypeSupported !== true}>{option.label}</option>)}
+            </optgroup>)}</select></label>}
         </div>
+        {market === "TW" && eventSubtypeSupported === false && <p className={styles.muted}>特殊事件篩選目前不可用。</p>}
+        <details><summary>進階篩選{filterDirection && ` · 方向：${filterDirection === "long" ? "做多" : filterDirection === "short" ? "做空" : "方向未明"}`}</summary>
+          <div className={styles.toolbar}><label>篩選方向<select disabled={busy || !!strategyFilter?.direction} value={filterDirection}
+            onChange={e => { setSide(e.target.value as CandidateDirection); resetCandidateList(); }}>
+            <option value="">全部方向</option><option value="long">做多</option><option value="short">做空</option><option value="neutral">方向未明</option></select></label></div>
+          {market === "TW" && <p className={styles.muted}>切換策略／事件會重設進階方向。指定做多、做空或方向未定時，方向由所選分類決定。</p>}
+        </details>
         {listError ? <p role="alert" className={styles.error}>{listError}</p> : !list ? <p role="status">讀取候選中…</p> : <>
           <label className={styles.check}><input type="checkbox" checked={latestEvents} disabled={busy}
-            onChange={event => { setLatestEvents(event.target.checked); setList(null); setSelected(null); setPage(0); }} />同一事件只顯示最新觀察</label>
+            onChange={event => { setLatestEvents(event.target.checked); resetCandidateList(); }} />同一事件只顯示最新觀察</label>
           {market === "TW" && <p className={styles.muted}>不同種類是各自有條件的假設，可能出現相反方向；同一檔股票共用曝險，不能當成分散持倉。取消勾選可查歷次觀察。</p>}
           <p className={styles.muted}>清單讀取：{time(list.as_of)}（台北）</p>
+          {list.right_preparation_supported && latestEvents && <p className={styles.muted}>右側盤後預備只列最近完成交易日的未採納研究，依有效區間距離排序；採納者保留。取消「同一事件只顯示最新觀察」可查凍結歷史。資料尚未到齊時可能暫無當日候選。</p>}
           {!visible.length ? <p>沒有符合條件的已保存提案。</p> : <ul className={styles.candidateList} aria-label="已保存研究候選">
-            {visible.map(item => { return <li key={item.creation_id}>
-              <button type="button" disabled={busy} className={styles.candidate} aria-pressed={selectedId === item.creation_id} onClick={() => setSelected(item.creation_id)}>
-                <span className={styles.candidateHeading}><strong>{item.market === "US" ? item.symbol : item.stock_name ?? "名稱未提供"}</strong><span className={styles.direction} data-direction={item.direction === "long" ? 1 : item.direction === "short" ? -1 : 0}>{item.direction === "long" ? "做多" : item.direction === "short" ? "做空" : "方向未明"}</span></span>
-                <span className={styles.candidateMeta}>{item.symbol} · {originLabel(item.workflow_origin ?? undefined)} · v{item.revision}</span>
-                {item.screening && <span className={styles.candidateMeta}>{screeningFamilies[item.screening.family]} · {item.screening.label}</span>}
-                <span className={styles.candidateFooter}><Status value={item.status} /><span>日線 {item.as_of_trade_date}</span></span>
-                {item.assessment_status && item.assessment_status !== "qualified" && <span className={styles.assessment}>篩選評估：{item.screening ? screeningStates[item.screening.state] : item.assessment_status === "observation_qualified" ? "技術觀察合格" : states[item.assessment_status] ?? item.assessment_status}</span>}
-              </button>
-            </li>; })}</ul>}
-          <div className={styles.toolbar}><button type="button" disabled={busy || page === 0} onClick={() => { setList(null); setSelected(null); setPage(n => n - 1); }}>上一頁</button>
-            <span>第 {page + 1} 頁</span><button type="button" disabled={busy || !list.has_more} onClick={() => { setList(null); setSelected(null); setPage(n => n + 1); }}>下一頁</button></div>
+            {visible.map(group => {
+              const first = group.scenarios[0];
+              const multiple = group.scenarios.length > 1;
+              const active = group === selectedGroup;
+              return <li key={stockKey(group)} className={styles.stockCard}>
+                <button type="button" disabled={busy} className={styles.candidate}
+                  aria-pressed={active}
+                  onClick={() => selectScenario(group, active && selectedId ? selectedId : first.creation_id)}>
+                  <StockHeading group={group} />{!multiple && <ScenarioSummary item={first} />}
+                </button>
+                {multiple && active && <ul className={styles.scenarioList} aria-label={`${group.symbol} 研究情境`}>
+                  {group.scenarios.map(item => <li key={item.creation_id}>
+                    <button type="button" disabled={busy} className={styles.candidate} aria-pressed={selectedId === item.creation_id}
+                      onClick={() => selectScenario(group, item.creation_id)}>
+                      <span className={styles.direction} data-direction={item.direction === "long" ? 1 : item.direction === "short" ? -1 : 0}>{sideLabels[item.direction]}</span>
+                      <ScenarioSummary item={item} />
+                    </button>
+                  </li>)}
+                </ul>}
+              </li>;
+            })}</ul>}
+          <div className={styles.toolbar}><button type="button" disabled={busy || page === 0} onClick={() => { setList(null); clearSelection(); setPage(n => n - 1); }}>上一頁</button>
+            <span>第 {page + 1} 頁</span><button type="button" disabled={busy || !list.has_more} onClick={() => { setList(null); clearSelection(); setPage(n => n + 1); }}>下一頁</button></div>
         </>}
       </section>
       {selectedId ? <ProposalDetail key={`${market}:${selectedId}`} id={selectedId} market={market}
-        onOpen={id => { setOrigin("PROGRAM_NOMINATION"); setSelected(id); setPage(0); reloadList(); }}
-        onBusyChange={setBusy} onSaved={() => { setPage(0); reloadList(); }}
-        onDeleted={() => { setSelected(null); if (visible.length === 1 && page > 0) setPage(page - 1); reloadList(); }} />
+        onOpen={id => { setOrigin("PROGRAM_NOMINATION"); setStrategyEvent(""); setSide(""); openProposal(id); setPage(0); reloadList(); }}
+        onBusyChange={setBusy} onSaved={() => {
+          if (selectedGroup) selectScenario(selectedGroup, selectedId);
+          else clearSelection();
+          reloadList();
+        }}
+        onPromoted={() => { pageAsOf.current = null; setReload(n => n + 1); }}
+        onDeleted={() => { setOpenedCreationId(null); setSelectedCreationId(null); reloadList(); }} />
         : <section className={styles.panel}><h2>研究內容</h2><p>選取已保存提案，查看價位、證據、歷史與監控。</p></section>}
     </div>
   </main>;
 }
 
-function ProposalDetail({ id, market, onSaved, onDeleted, onBusyChange, onOpen }: {
-  id: string; market: ResearchMarket; onSaved: () => void; onDeleted: () => void; onBusyChange: (busy: boolean) => void; onOpen: (id: string) => void;
+function ProposalDetail({ id, market, onSaved, onPromoted, onDeleted, onBusyChange, onOpen }: {
+  id: string; market: ResearchMarket; onSaved: () => void; onPromoted: () => void; onDeleted: () => void;
+  onBusyChange: (busy: boolean) => void; onOpen: (id: string) => void;
 }) {
   const [read, setRead] = useState<ProposalRead | null>(null);
   const [history, setHistory] = useState<RevisionList | null>(null);
@@ -255,6 +350,10 @@ function ProposalDetail({ id, market, onSaved, onDeleted, onBusyChange, onOpen }
           || (revisions.status === "fulfilled" && revisions.value.revisions.some(item => item.proposal.market !== market))) {
         setRead(null); setHistory(null); setError(MARKET_MISMATCH); return;
       }
+      if ((current.status === "fulfilled" && current.value.proposal.creation_id !== id)
+          || (revisions.status === "fulfilled" && revisions.value.revisions.some(item => item.proposal.creation_id !== id))) {
+        setRead(null); setHistory(null); setError(PROPOSAL_MISMATCH); return;
+      }
       if (revisions.status === "fulfilled" && revisions.value.revisions.length) {
         setRead(revisions.value.revisions[revisions.value.revisions.length - 1]);
       } else if (current.status === "fulfilled") setRead(current.value); else setError(errorText(current.reason));
@@ -287,13 +386,16 @@ function ProposalDetail({ id, market, onSaved, onDeleted, onBusyChange, onOpen }
     catch { setCopyMessage("複製失敗，可從下方證據區選取原始資料。"); }
   }
   async function promote() {
-    setPromoting(true); setPromotion(null); setPromotionError("");
+    setPromoting(true); onBusyChange(true); setPromotion(null); setPromotionError("");
     try {
-      setPromotion(await requestJson<ProposalPromotion>(`${API}/${p.creation_id}/promote`, {
+      const receipt = await requestJson<ProposalPromotion>(`${API}/${p.creation_id}/promote`, {
         method: "POST", body: JSON.stringify({ expected_revision_id: p.revision_id, owner_id: "omi-research-ui" }),
-      }));
+      });
+      if (receipt.creation_id !== p.creation_id || receipt.revision_id !== p.revision_id) throw new Error(PROPOSAL_MISMATCH);
+      setPromotion(receipt);
+      if (receipt.status === "PROMOTED") onPromoted();
     } catch (failure) { setPromotionError(errorText(failure)); }
-    finally { setPromoting(false); }
+    finally { setPromoting(false); onBusyChange(false); }
   }
   async function move() {
     setDeleting(true); onBusyChange(true); setDeleteError("");
@@ -327,7 +429,7 @@ function ProposalDetail({ id, market, onSaved, onDeleted, onBusyChange, onOpen }
   if (p.contract_version === "research.observation.v1") return <section className={styles.panel} aria-labelledby="detail-title">
     <h2 id="detail-title">{p.market === "US" ? p.symbol : `${stockName(read)} ${p.symbol}`} · {p.strategy.screening ? "分類觀察" : "技術觀察合格"}</h2>
     <p>{p.strategy.direction === 1 ? "多方" : p.strategy.direction === -1 ? "空方" : "方向未明"}觀察 · 日線基準 {p.evidence.as_of_trade_date} · {originLabel(read.workflow_origin)}</p>
-    <p>{p.strategy.screening ? "篩選事件已保存。" : "技術評分達標，交易結構待確認。"}此觀察未設定進場、停損、目標或股數。</p>
+    <p>{p.strategy.screening?.reversal_evidence ? "左側價格研究與當日證據已保存；各價格方案供研究，正式試單資格另行檢查。" : `${p.strategy.screening ? "篩選事件已保存。" : "技術評分達標，交易結構待確認。"}此觀察未設定進場、停損、目標或股數。`}</p>
     <p className={styles.muted}>{read.workflow_origin === "AI_NOMINATION"
       ? "已移至 AI 提名，不受自動到期清理。"
       : p.strategy.screening ? "各日觀察保留當時證據。未形成交易方案時持續保留，可手動移除。" : "詳細分析駁回後，於下一個交易日開盤自動移除；移至 AI 提名即可保留。"}</p>
@@ -341,7 +443,13 @@ function ProposalDetail({ id, market, onSaved, onDeleted, onBusyChange, onOpen }
       </tr>)}</tbody></table></div></>}
     <h3>詳細進出場分析</h3>
     <p className={styles.muted}>Price Map 與進出場分析另行處理，完成的交易結構列入「程式提名」；尚未形成結構時保留這筆觀察。新交易日與新參數會形成新的評估紀錄。</p>
-    <ProgramAnalysis id={id} revision={p.revision_id} onOpen={onOpen} />
+    <ProgramAnalysis id={id} revision={p.revision_id} onOpen={onOpen} historical={read.program_analysis_supported !== true} />
+    {p.strategy.screening?.reversal_evidence && <section aria-label="當前左側觀察反應">
+      <h3>最新完成日反應</h3><button disabled={monitorBusy} onClick={() => setMonitorTick(n => n + 1)}>讀取左側反應</button>
+      {monitorError && <p role="alert">{monitorError}</p>}
+      {monitor?.left_reaction && <ReversalReactionView value={monitor.left_reaction} />}
+      <p className={styles.muted}>最新重播與上述凍結證據分開，不改寫原價格方案。</p>
+    </section>}
     {Object.entries(source.price_maps ?? {}).map(([frame, map]) => <div key={frame}><strong>{frame === "daily" ? "日線" : "週線"}</strong>
       <dl className={styles.metrics}>{map.payload.zones?.map((zone, index) => <Field key={`${zone.tier_label}-${index}`} label={zone.tier_label}>
         <NumberValue value={zone.lower_bound} /> ～ <NumberValue value={zone.upper_bound} /></Field>)}</dl></div>)}
@@ -439,6 +547,8 @@ function ProposalDetail({ id, market, onSaved, onDeleted, onBusyChange, onOpen }
       {!monitor ? <p>{read.status === "scheduled" ? "此版本尚未生效；生效後可讀取該版本監控。" : monitorBusy ? "讀取監控證據中…" : "尚無監控結果"}</p> : <>
         {p.market === "US" && <p className={styles.muted}>美股監控依最新已完成日線收盤評估，不代表盤中觸發。</p>}
         <p className={styles.status}><Status value={monitor.status} /> <span className={styles.muted}>研究用途</span></p>
+        {monitor.left_reaction && <ReversalReactionView value={monitor.left_reaction} />}
+        {monitor.research_hypothesis_warning && <p className={styles.caveat}>原研究結構出現收盤失效警告；硬停損維持原方案，沒有自動擴大風險。</p>}
         <dl className={styles.metrics}><Field label="最後檢查（台北）">{time(monitor.checked_at)}</Field>
           <Field label="報價日期／時間">{show(monitor.quote.trade_date)} / {time(monitor.quote.quote_time)}</Field>
           <Field label="當前證據價格"><NumberValue value={monitor.quote.evidence?.value} digits={4} /></Field>

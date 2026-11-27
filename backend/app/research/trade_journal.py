@@ -9,7 +9,8 @@ from datetime import datetime, timezone
 import json
 from uuid import uuid4
 
-from sqlalchemy import Column, Integer, MetaData, String, Table, Text, UniqueConstraint, func, insert, select
+from sqlalchemy import Column, Integer, MetaData, String, Table, Text, UniqueConstraint, asc, case, desc, func, insert, literal_column, or_, select
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from app.research.market_policy import ResearchMarket, frozen_sessions
@@ -23,6 +24,25 @@ metadata = MetaData()
 
 class ProposalDeletedError(LookupError):
     """The proposal has been removed at the requested knowledge time."""
+
+
+def write_contention(error: BaseException) -> bool:
+    """Only SQLite BUSY/LOCKED is recoverable; never retry an arbitrary write."""
+    if not isinstance(error, OperationalError):
+        return False
+    code = getattr(error.orig, "sqlite_errorcode", None)
+    return (code & 255) in {5, 6} if isinstance(code, int) else str(error.orig).lower() in {
+        "database is locked", "database table is locked", "database is busy"}
+
+
+def reserve_write(db: Session) -> None:
+    """Caller owns a fresh transaction; reserve before validating and appending.
+
+    SQLite's busy timeout can wait at this boundary. It cannot repair a stale
+    read snapshot upgraded at INSERT. No computation/provider IO belongs here.
+    """
+    if db.get_bind().dialect.name == "sqlite":
+        db.connection().exec_driver_sql("BEGIN IMMEDIATE")
 
 
 proposal_versions = Table(
@@ -128,61 +148,127 @@ def workflow_origin(version: ProposalVersion) -> str | None:
     return None
 
 
-def list_proposal_heads(db: Session, *, as_of: datetime, limit: int, offset: int,
+_HEAD_FIELDS = (
+    "$.market", "$.symbol", "$.contract_version", "$.workflow_origin", "$.deleted_at",
+    "$.evidence.as_of_trade_date", "$.strategy.direction", "$.strategy.screening.right_trend.version",
+    "$.strategy.screening.right_trend.proximity_fraction", "$.strategy.screening.right_trend.proximity_status",
+    "$.strategy.screening.metrics.entry_mode", "$.strategy.screening.event_id", "$.strategy.screening.policy",
+    "$.strategy.screening.family", "$.strategy.screening.research_category", "$.strategy.screening.event_subtype",
+    "$.strategy.screening.settings_revision",
+)
+_HEAD_FIELD_PATHS = {path: f"$[{i}]" for i, path in enumerate(_HEAD_FIELDS)}
+
+
+def _compact_head_field(columns, path):
+    return func.json_extract(columns.fields, _HEAD_FIELD_PATHS[path])
+
+
+def _original_origin(payload):
+    evidence_items = func.json_each(payload, "$.evidence.items").table_valued("key", "value")
+    snapshot = func.json_extract(evidence_items.c.value, "$.snapshot_json")
+    return select(func.json_extract(snapshot, "$.request.nomination_origin")).select_from(evidence_items).where(
+        func.json_extract(evidence_items.c.value, "$.source_ref").in_(
+            ("research.stock_nomination.v1", "research.us_watchlist_nomination.v1"))).limit(1).scalar_subquery()
+
+
+def _proposal_heads_query(*, as_of: datetime,
                         market: ResearchMarket | None = None, origin: str | None = None,
                         direction: str | None = None, ai_scope: bool = False,
                         origins: tuple[str, ...] | None = None,
                         after_creation_id: str | None = None, symbol: str | None = None,
-                        screening_family: str | None = None, before_basis=None,
+                        screening_family: str | None = None, research_category: str | None = None, before_basis=None,
+                        event_subtype: str | None = None,
                         screening_settings_revision: str | None = None,
-                        observations_only: bool = False, latest_events: bool = False) -> tuple[ProposalVersion, ...]:
-    """Bounded latest-known revisions; scheduled heads remain visible."""
+                        observations_only: bool = False, latest_events: bool = False, compact: bool = False):
+    """Latest-known eligible revisions and their existing proposal priority."""
+    payload = proposal_versions.c.payload_json
+    # Identity fields never change in a revision. Restrict the head search by
+    # those fields, not mutable workflow/deletion, so historical heads cannot
+    # reappear after moves or tombstones. Literal paths match migration 0104.
+    identity = []
+    if market:
+        identity.append(func.json_extract(payload, literal_column("'$.market'")) == market)
+    if symbol:
+        identity.append(func.json_extract(payload, literal_column("'$.symbol'")) == symbol)
     heads = select(proposal_versions.c.creation_id,
                    func.max(proposal_versions.c.revision).label("revision")).where(
-        proposal_versions.c.recorded_at <= utc_text(as_of)).group_by(proposal_versions.c.creation_id).subquery()
+        proposal_versions.c.recorded_at <= utc_text(as_of), *identity).group_by(proposal_versions.c.creation_id).subquery()
     query = select(proposal_versions).join(heads,
         (proposal_versions.c.creation_id == heads.c.creation_id)
         & (proposal_versions.c.revision == heads.c.revision))
-    payload = proposal_versions.c.payload_json
+    source = proposal_versions
+    if compact:
+        # Both the event window and the eligibility filters read the same heads.
+        # Extract only scalar query keys in one pass over each frozen payload.
+        source = query.with_only_columns(
+            proposal_versions.c.revision_id, proposal_versions.c.creation_id, proposal_versions.c.recorded_at,
+            func.json_extract(payload, *_HEAD_FIELDS).label("fields"),
+        ).cte("proposal_heads").prefix_with("MATERIALIZED", dialect="sqlite")
+        query = select(source)
+
+    def field(path):
+        if compact:
+            return _compact_head_field(source.c, path)
+        return func.json_extract(payload, path)
+
+    right = field("$.strategy.screening.right_trend.version").is_not(None)
+    unadopted_right = right & (field("$.workflow_origin") == "OMI_SCREEN")
     # Filter after choosing the head, before pagination. An older visible
     # revision must never replace its terminal deletion event.
     if latest_events:
         # Collapse an event before direction filters and pagination: a newer
         # neutral/failed state must not expose an older directional trigger.
         # Non-screening rows remain separate. Observation and plan are distinct.
-        event = func.coalesce(func.json_extract(payload, "$.strategy.screening.event_id"),
-                              proposal_versions.c.creation_id)
-        keys = [func.json_extract(payload, path) for path in (
+        event = case((unadopted_right, field("$.strategy.screening.metrics.entry_mode")),
+            else_=func.coalesce(field("$.strategy.screening.event_id"), source.c.creation_id))
+        keys = [field(path) for path in (
             "$.market", "$.symbol", "$.contract_version", "$.workflow_origin",
-            "$.strategy.screening.policy", "$.strategy.screening.family", "$.strategy.screening.settings_revision")]
-        ranked = query.with_only_columns(proposal_versions.c.revision_id,
+            "$.strategy.screening.policy", "$.strategy.screening.family")]
+        keys.extend([case((unadopted_right, field("$.strategy.direction")), else_=None),
+            case((unadopted_right, None), else_=field("$.strategy.screening.settings_revision"))])
+        ranked = query.with_only_columns(source.c.revision_id,
             func.row_number().over(partition_by=[*keys, event], order_by=[
-                func.json_extract(payload, "$.evidence.as_of_trade_date").desc(),
-                proposal_versions.c.recorded_at.desc(), proposal_versions.c.creation_id]).label("event_rank")).subquery()
-        query = query.where(proposal_versions.c.revision_id.in_(
+                field("$.evidence.as_of_trade_date").desc(),
+                source.c.recorded_at.desc(), source.c.creation_id]).label("event_rank")).subquery()
+        query = query.where(source.c.revision_id.in_(
             select(ranked.c.revision_id).where(ranked.c.event_rank == 1)))
-    query = query.where(func.json_extract(payload, "$.deleted_at").is_(None))
+        from app.market.trading_calendar import has_taiwan_calendar_year, latest_completed_taiwan_session_date, TAIWAN_TZ
+        # Expected completed session is a view boundary, not an assertion that
+        # today's official data arrived. No replacement means an empty active
+        # view for this stock; old frozen evidence remains in the history API.
+        current_basis = latest_completed_taiwan_session_date(as_of)
+        if has_taiwan_calendar_year(current_basis.year) and has_taiwan_calendar_year(as_of.astimezone(TAIWAN_TZ).year):
+            query = query.where(or_(~unadopted_right,
+                field("$.evidence.as_of_trade_date") == str(current_basis)))
+    query = query.where(field("$.deleted_at").is_(None))
     if market:
-        query = query.where(func.json_extract(payload, "$.market") == market)
+        query = query.where(field("$.market") == market)
     if direction:
-        query = query.where(func.json_extract(payload, "$.strategy.direction") == {"long": 1, "short": -1, "neutral": 0}[direction])
+        query = query.where(field("$.strategy.direction") == {"long": 1, "short": -1, "neutral": 0}[direction])
     if symbol:
-        query = query.where(func.json_extract(payload, "$.symbol") == symbol)
+        query = query.where(field("$.symbol") == symbol)
     if screening_family:
-        query = query.where(func.json_extract(payload, "$.strategy.screening.family") == screening_family)
+        query = query.where(field("$.strategy.screening.family") == screening_family)
+    if research_category:
+        query = query.where(field("$.strategy.screening.research_category") == research_category)
+    if event_subtype:
+        subtype = field("$.strategy.screening.event_subtype")
+        query = query.where(field("$.strategy.screening.family") == "volume")
+        query = query.where(subtype.is_(None) if event_subtype == "volume_anomaly" else subtype == event_subtype)
     if before_basis:
-        query = query.where(func.json_extract(payload, "$.evidence.as_of_trade_date") < str(before_basis))
+        query = query.where(field("$.evidence.as_of_trade_date") < str(before_basis))
     if screening_settings_revision:
-        query = query.where(func.json_extract(payload, "$.strategy.screening.settings_revision") == screening_settings_revision)
+        query = query.where(field("$.strategy.screening.settings_revision") == screening_settings_revision)
     if observations_only:
-        query = query.where(func.json_extract(payload, "$.contract_version") == "research.observation.v1")
+        query = query.where(field("$.contract_version") == "research.observation.v1")
     if origin or origins or ai_scope:
-        evidence_items = func.json_each(payload, "$.evidence.items").table_valued("key", "value")
-        snapshot = func.json_extract(evidence_items.c.value, "$.snapshot_json")
-        original = select(func.json_extract(snapshot, "$.request.nomination_origin")).select_from(evidence_items).where(
-            func.json_extract(evidence_items.c.value, "$.source_ref").in_(
-                ("research.stock_nomination.v1", "research.us_watchlist_nomination.v1"))).limit(1).scalar_subquery()
-        category = func.coalesce(func.json_extract(payload, "$.workflow_origin"), original)
+        original = _original_origin(payload)
+        if compact:
+            # Only look up the original snapshot if the compact head has no
+            # explicit workflow origin. Never carry evidence through a sort.
+            original = select(original.correlate(proposal_versions)).select_from(proposal_versions).where(
+                proposal_versions.c.revision_id == source.c.revision_id).scalar_subquery()
+        category = func.coalesce(field("$.workflow_origin"), original)
         if origin:
             query = query.where(category == origin)
         if origins:
@@ -192,14 +278,88 @@ def list_proposal_heads(db: Session, *, as_of: datetime, limit: int, offset: int
     if after_creation_id is not None:
         # Maintenance uses a stable key, so deletion cannot shift an offset
         # past unseen heads. Public list ordering remains unchanged.
-        query = query.where(proposal_versions.c.creation_id > after_creation_id).order_by(proposal_versions.c.creation_id)
+        query = query.where(source.c.creation_id > after_creation_id)
+        priority = [(source.c.creation_id, asc)]
     elif before_basis:
-        query = query.order_by(func.json_extract(payload, "$.evidence.as_of_trade_date").desc(),
-                               proposal_versions.c.recorded_at.desc(), proposal_versions.c.creation_id)
+        priority = [(field("$.evidence.as_of_trade_date"), desc), (source.c.recorded_at, desc), (source.c.creation_id, asc)]
     else:
-        query = query.order_by(proposal_versions.c.recorded_at.desc(), proposal_versions.c.creation_id)
-    rows = db.execute(query.limit(limit).offset(offset)).all()
+        priority = []
+        if latest_events:
+            proximity = field("$.strategy.screening.right_trend.proximity_fraction")
+            valid = unadopted_right & (field("$.strategy.screening.right_trend.proximity_status") == "valid") & proximity.is_not(None)
+            priority.extend([(case((valid, 0), (unadopted_right, 2), else_=1), asc),
+                             (case((valid, proximity), else_=None), asc)])
+        priority.extend([(source.c.recorded_at, desc), (source.c.creation_id, asc)])
+    return query, priority
+
+
+def list_proposal_heads(db: Session, *, as_of: datetime, limit: int, offset: int,
+                        market: ResearchMarket | None = None, origin: str | None = None,
+                        direction: str | None = None, ai_scope: bool = False,
+                        origins: tuple[str, ...] | None = None,
+                        after_creation_id: str | None = None, symbol: str | None = None,
+                        screening_family: str | None = None, research_category: str | None = None, before_basis=None,
+                        event_subtype: str | None = None,
+                        screening_settings_revision: str | None = None,
+                        observations_only: bool = False, latest_events: bool = False) -> tuple[ProposalVersion, ...]:
+    """Bounded latest-known revisions; scheduled heads remain visible."""
+    query, priority = _proposal_heads_query(
+        as_of=as_of, market=market, origin=origin, direction=direction, ai_scope=ai_scope,
+        origins=origins, after_creation_id=after_creation_id, symbol=symbol, screening_family=screening_family,
+        research_category=research_category, before_basis=before_basis, event_subtype=event_subtype,
+        screening_settings_revision=screening_settings_revision, observations_only=observations_only,
+        latest_events=latest_events,
+    )
+    rows = db.execute(query.order_by(*(order(column) for column, order in priority)).limit(limit).offset(offset)).all()
     return tuple(_decode(row) for row in rows)
+
+
+def list_stock_proposal_heads(
+    db: Session, *, as_of: datetime, limit: int, offset: int,
+    market: ResearchMarket | None = None, origin: str | None = None, direction: str | None = None,
+    screening_family: str | None = None, research_category: str | None = None,
+    event_subtype: str | None = None, latest_events: bool = False,
+) -> tuple[tuple[tuple[ProposalVersion, ...], ...], bool]:
+    query, priority = _proposal_heads_query(
+        as_of=as_of, market=market, origin=origin, direction=direction, screening_family=screening_family,
+        research_category=research_category, event_subtype=event_subtype, latest_events=latest_events, compact=True,
+    )
+    heads = query.selected_columns
+    priorities = [(column.label(f"priority_{i}"), order) for i, (column, order) in enumerate(priority)]
+
+    def ordering(columns):
+        return [order(columns[column.name]) for column, order in priorities]
+
+    eligible = query.with_only_columns(
+        heads.revision_id,
+        func.coalesce(_compact_head_field(heads, "$.market"), "TW").label("market"),
+        _compact_head_field(heads, "$.symbol").label("symbol"),
+        *(column for column, _ in priorities),
+    ).cte("eligible_heads").prefix_with("MATERIALIZED", dialect="sqlite")
+    # Each stock is sorted by the highest-priority eligible scenario.
+    ranked = select(eligible, func.row_number().over(
+        partition_by=(eligible.c.market, eligible.c.symbol), order_by=ordering(eligible.c),
+    ).label("stock_candidate")).subquery()
+    stock_order = [*ordering(ranked.c), ranked.c.market, ranked.c.symbol]
+    stock_page = select(ranked).where(ranked.c.stock_candidate == 1).order_by(
+        *stock_order,
+    ).limit(limit + 1).offset(offset).cte("stock_page")
+    # Apply the lookahead to stock keys before retrieving any frozen payload.
+    page = select(stock_page, func.count().over().label("page_count")).order_by(
+        *ordering(stock_page.c), stock_page.c.market, stock_page.c.symbol,
+    ).limit(limit).cte("returned_stocks")
+    rows = db.execute(
+        select(proposal_versions, page.c.market, page.c.symbol, page.c.page_count)
+        .select_from(page.join(eligible, (eligible.c.market == page.c.market) & (eligible.c.symbol == page.c.symbol))
+                     .join(proposal_versions, proposal_versions.c.revision_id == eligible.c.revision_id))
+        .order_by(*ordering(page.c), page.c.market, page.c.symbol, *ordering(eligible.c))
+    )
+    groups: dict[tuple[str, str], list[ProposalVersion]] = {}
+    has_more = False
+    for row in rows:
+        groups.setdefault((row.market, row.symbol), []).append(_decode(row))
+        has_more = row.page_count > limit
+    return tuple(tuple(group) for group in groups.values()), has_more
 
 
 def proposal_at(db: Session, *, creation_id: str, decision_at: datetime) -> ProposalVersion:

@@ -17,7 +17,7 @@ from execution.validation import identifier, instant, require
 from .contracts import BrokerKey, Command, Observation, QueryBatch, ReportDiagnostic, SessionRecoveryRequired, SessionTransportError, SourceRead, command_from, command_payload, decimal, digest, encoded, observation_from
 from .contracts import CancelNotSent, CANCEL_NOT_SENT_REASONS, SUBMIT_NOT_SENT_REASONS
 from .connection_windows import ConnectionWindows
-from .kgi import KgiSessionOwner, UsSessionView, callback_observation, price_observation
+from .kgi import KgiSessionOwner, UsSessionView, callback_observation, price_observation, price_session_flags
 from .us_contracts import UsBrokerKey, UsCommand, UsObservation
 from .storage import Journal, OwnerLease, state_from, state_payload
 from .review import Draft, draft_payload, REVIEW_VERSION, expected, replay, snapshot, stamp
@@ -25,8 +25,10 @@ from .exit_plan import (VERSION as EXIT_PLAN_VERSION, plan_from as exit_plan_fro
     validate_market as validate_exit_market, admission as exit_admission, leg_status as exit_leg_status,
     terminal as exit_terminal, daily_command as exit_daily_command)
 from .candidate import validate_binding
-from .strategy import (CONSENT_POLICY, STRATEGY_VERSION, SourceSnapshot, StrategyRules, price_trigger, trigger_target,
+from .strategy import (CONSENT_POLICY, STRATEGY_VERSION, SourceSnapshot, StrategyRules, price_trigger, managed_trigger, exit_unit, holding_status,
                        exit_command, quantities, replay as replay_strategies, source_payload)
+from .research_management import position_facts, management_view, effective_rules
+from .protection import POLICY as PROTECTION_POLICY, command_for, occupied, validate_market as validate_protection_market
 
 
 FOREGROUND_WAIT_SECONDS = 15.0
@@ -103,10 +105,19 @@ class ExecutionRuntime:
         self.exit_plan_effects = exit_plan_effects
         self.native_prices = native_prices
         self._prices = {}
+        self._price_session_flags = {}
         self._price_error = None
+        self._price_rejections = {}
+        self._subscription_failures = []
         self._price_strategies = ()  # immutable projection from the canonical journal; no tick IO
         self._cash_inventory = None  # last read evidence only; never a position ledger
         self._strategy_query_needed = False
+        self._protection_pending = Event()
+        self._protection_waiting = False
+        self._protection_failures = {}
+        self._stop_transactions = set()
+        self._stop_epoch = 0
+        self._last_stop_commit = None
         self.session = _session or KgiSessionOwner(session_factory, account_id, trade_date, self._callback,
                                        self._native_price if native_prices else None, self._session_bound)
         self.environment = _session.context.environment if _session is not None else None
@@ -174,6 +185,7 @@ class ExecutionRuntime:
 
     @contextmanager
     def operation(self, name, *, blocking=True, background=False):
+        wait_started = time.monotonic()
         if self._parent is not None:
             with self._parent.operation("US." + name, blocking=blocking, background=background):
                 yield
@@ -181,13 +193,20 @@ class ExecutionRuntime:
         if background:
             require(not blocking, "BACKGROUND_OPERATION_MUST_NOT_BLOCK")
             with self._foreground_condition:
-                require(not self._foreground_waiters, "EXECUTOR_BUSY")
+                require(not self._foreground_waiters and not self._protection_pending.is_set(), "EXECUTOR_BUSY")
                 require(self._operation_lock.acquire(blocking=False), "EXECUTOR_BUSY")
         else:
+            if not self._operation_lock._is_owned() and name not in {"_coordinate_strategies", "protection_readback", "close"}:
+                with self._foreground_condition:
+                    while self._protection_pending.is_set() and not self._strategy_stop.is_set():
+                        if not blocking:
+                            require(False, "EXECUTOR_BUSY")
+                        self._foreground_condition.wait(0.05)
             require(self._operation_lock.acquire(blocking=blocking), "EXECUTOR_BUSY")
         outer = self._busy is None
         if outer:
-            self._busy = {"operation": name, "started_at": datetime.now(timezone.utc).isoformat()}
+            self._busy = {"operation": name, "started_at": datetime.now(timezone.utc).isoformat(),
+                "wait_seconds": time.monotonic() - wait_started}
         try:
             yield
         finally:
@@ -217,7 +236,7 @@ class ExecutionRuntime:
                         raise ExecutionRejected(outcome)
                     remaining = deadline - time.monotonic()
                     require(remaining > 0, "EXECUTOR_BUSY")
-                    if self._foreground_waiters[0] is token:
+                    if self._foreground_waiters[0] is token and not self._protection_pending.is_set():
                         acquired = self._operation_lock.acquire(blocking=False)
                     if acquired:
                         self._foreground_waiters.popleft()
@@ -456,6 +475,11 @@ class ExecutionRuntime:
         if previous is not None and previous.execution_id is not None:
             require(draft_payload(previous.draft) == draft_payload(draft), "REVIEW_IDEMPOTENCY_CONFLICT")
             return target.review_status(previous.draft.review_id)
+        if rules and rules.research_management:
+            management = rules.research_management
+            require(order.get("market", "TW") == "TW", "RESEARCH_MANAGEMENT_MARKET_MISMATCH")
+            require(target.trade_date in management["planned_trade_dates"][:management["entry_validity_sessions"]],
+                "RESEARCH_ENTRY_WINDOW_EXPIRED")
         preview = target.prepare_candidate(draft, {"selection": selection, "protection": asdict(rules) if rules else None})
         return target.confirm_review(preview["review_id"], expected_revision=preview["review_revision"],
             expected_digest=preview["snapshot"]["digest"], candidate_selection=selection)
@@ -742,14 +766,26 @@ class ExecutionRuntime:
     @contextmanager
     def _transaction(self):
         require(self._started, "RUNTIME_NOT_STARTED")
+        queued_at = time.monotonic()
         with self._mutex, self._journal.connection() as con:
             con.execute("BEGIN IMMEDIATE")
+            acquired_at = time.monotonic()
             try:
                 yield con
                 con.commit()
+                if con in self._stop_transactions:
+                    self._last_stop_commit = {"committed_at": self._now().isoformat(),
+                        "lock_wait_seconds": acquired_at - queued_at,
+                        "transaction_seconds": time.monotonic() - acquired_at}
+                    self._stop_epoch += 1
+                    self._protection_pending.set()
+                    self._strategy_idle.clear()
+                    self._strategy_wake.set()
             except BaseException:
                 con.rollback()
                 raise
+            finally:
+                self._stop_transactions.discard(con)
 
     def _now(self):
         value = self._clock()
@@ -802,6 +838,7 @@ class ExecutionRuntime:
                 "broker_order_id": row["broker_id"], "trade_date": row["trade_date"],
                 "state": state.state.value, "filled_shares": state.cumulative_filled,
                 "quantity": command.quantity, "submit_claims": 1,
+                "price": command.price, "price_type": getattr(command, "price_type", "LIMIT"),
                 "broker_attempts_max": 0 if row["submit_stage"] == "NOT_SENT" else 1,
                 "submit_stage": row["submit_stage"], "cancel_stage": row["cancel_stage"],
                 "reconcile_required": bool(row["reconcile_required"]), "fills": fills}
@@ -886,7 +923,9 @@ class ExecutionRuntime:
         if command.action == "Sell" and command.condition == "CASH" and (lineage.get("exit_plan_id")
                 or any(p.state == "ARMED" for p in self._exit_plans(con).values())):
             capacity = self._cash_exit_view(con, command.symbol, exclude_execution_id=execution_id,
-                                           exclude_exit_plan_id=lineage.get("exit_plan_id"))
+                                           exclude_exit_plan_id=lineage.get("exit_plan_id"),
+                                           exclude_strategy_id=lineage.get("strategy_id"),
+                                           incremental=bool(lineage.get("strategy_id")))
             require(capacity["executable_quantity"] >= command.quantity, "EXIT_PLAN_INVENTORY_RESERVED")
         con.execute("INSERT INTO intents VALUES (?,?,?,?,?)", (execution_id, command.account_id,
                     command.request_id, command.intent_id, encoded(command_payload(command))))
@@ -897,21 +936,27 @@ class ExecutionRuntime:
                      {"command": command_payload(command), "initial_state": json.loads(state_payload(state)), **lineage})
         return True
 
-    def _dispatch_claimed(self, command, *, cash_guard=False):
+    def _dispatch_claimed(self, command, *, cash_guard=False, readback=True, before_send=None):
         # The caller owns a newly committed claim. Never scan/replay claims here.
         execution_id = command.execution_id
         self._fault("after_claim")
-        if command.action == "Sell" and command.condition == "CASH":
+        if before_send is None and command.action == "Sell" and command.condition == "CASH":
             with self._journal.connection(readonly=True) as con:
                 cash_guard = cash_guard or any(p.state == "ARMED" for p in self._exit_plans(con).values())
+        sdk_started = time.monotonic()
         try:
-            if cash_guard:
-                returned = self.session.submit(command, before_send=lambda: self._check_cash_exit(command))
+            if before_send is not None or cash_guard:
+                returned = self.session.submit(command, before_send=lambda:
+                    (before_send is None or before_send()) and (not cash_guard or self._check_cash_exit(command)))
             else:
                 returned = self.session.submit(command)  # deliberately outside SQLite/mutex
         except Exception:
             self._uncertain(execution_id, "SUBMIT_UNKNOWN")
             return self.status(execution_id)
+        finally:
+            with self._transaction() as con:
+                self._append(con, "SDK_OPERATION_TIMING", execution_id,
+                    {"operation": "submit", "elapsed_seconds": time.monotonic() - sdk_started})
         if returned.not_sent is not None:
             self._not_sent(command, returned.not_sent)
             return self.status(execution_id)
@@ -929,6 +974,9 @@ class ExecutionRuntime:
         if not broker_id and not returned.rejected:
             self._uncertain(execution_id, "SUBMIT_RESULT_UNKNOWN")
         self._fault("after_binding")
+        if not readback:
+            self._wake_strategies(query=True)
+            return self.status(execution_id)
         self.query()  # one readback; Pending/timeout never causes another submit
         if self.status(execution_id)["state"] == "PENDING":
             self._uncertain(execution_id, "SUBMIT_RESULT_UNKNOWN")
@@ -1218,6 +1266,13 @@ class ExecutionRuntime:
                     extra["target_position"] <= view["effective_position"] - view["reserved_exit_quantity"],
                     "NEW_EXPOSURE_REQUIRES_PREVIEW_CONFIRM")
         self._strategy_append(con, kind, sid, revision, extra)
+        updated = self._strategies(con)[sid]
+        if updated.exit_reason == "STOP" and strategy.exit_reason != "STOP":
+            self._stop_transactions.add(con)
+            self._append(con, "PROTECTION_STOP_INTENT", strategy.entry.execution_id,
+                {"strategy_id": sid, "tick_at": extra.get("source_snapshot", {}).get("observed_at"),
+                 "received_at": extra.get("source_snapshot", {}).get("content", {}).get("received_at"),
+                 "waiting_on": dict(self._busy) if self._busy else None})
         return True
 
     def revise_strategy(self, strategy_id, rules: StrategyRules, source: SourceSnapshot, *,
@@ -1264,12 +1319,17 @@ class ExecutionRuntime:
         return self.strategy_status(strategy_id)
 
     def _strategy_quantities(self, con, strategy):
-        return quantities(strategy, self._status(con, strategy.entry.execution_id),
-                          [self._status(con, c.execution_id) for c in strategy.exits], self.trade_date)
+        return quantities(strategy, self._exit_order_status(con, strategy.entry.execution_id),
+                          [self._exit_order_status(con, c.execution_id) for c in strategy.exits], self.trade_date)
 
     def _refresh_cash_inventory(self):
         try:
+            with self._journal.connection(readonly=True) as con:
+                before = con.execute("SELECT coalesce(max(seq),0) FROM journal").fetchone()[0]
             self._cash_inventory = self.session.cash_inventory(self._now)
+            # Fills concurrent with the snapshot must never be treated as
+            # already included merely because the read returned afterwards.
+            self._cash_inventory["journal_seq"] = before
         except Exception as exc:
             # Do not retain a previously successful snapshot after query failure.
             self._cash_inventory = {"error": exc.code if isinstance(exc, ExecutionRejected)
@@ -1285,6 +1345,10 @@ class ExecutionRuntime:
                     not 0 <= (self._now() - datetime.fromisoformat(evidence["queried_at"])).total_seconds() <= 5):
                 reason = "CASH_INVENTORY_STALE"
         return {"required": self.session.cash_inventory_required, "status": "UNVERIFIED",
+                "status_scope": "EXECUTION_SELLABLE_AUTHORITY",
+                "inventory_quality": (evidence or {}).get("categories", {}).get("cash", {}).get("quality", "UNKNOWN"),
+                "inventory_queried_at": (evidence or {}).get("queried_at"),
+                "inventory_reasons": (evidence or {}).get("categories", {}).get("cash", {}).get("reasons", []),
                 "reason": reason, "sellable_quantity": None, "protection_qualified": False,
                 "query_status": "AVAILABLE" if evidence and "holdings" in evidence else
                                 "UNAVAILABLE" if evidence else "NOT_QUERIED",
@@ -1293,7 +1357,7 @@ class ExecutionRuntime:
                 "quarantined_rows": len(evidence.get("diagnostics", ())) if evidence else 0,
                 "source": "Account.InventorySum(B)+Account.OrderReport"}
 
-    def _cash_exit_view(self, con, symbol, *, exclude_execution_id=None, exclude_exit_plan_id=None):
+    def _cash_exit_view(self, con, symbol, *, exclude_execution_id=None, exclude_exit_plan_id=None, exclude_strategy_id=None, incremental=False):
         view = self.cash_inventory_status()
         evidence = self._cash_inventory
         total, upper, reserved, open_sells = None, None, 0, None
@@ -1311,12 +1375,8 @@ class ExecutionRuntime:
                 continue
             key = BrokerKey(self.account_id, command.trade_date, order["broker_order_id"]).identity if order["broker_order_id"] else command.execution_id
             known[key] = command
-            # Strategy reservations remain occupied even after rejected/cancelled
-            # outcomes, matching the existing immutable claim contract.
-            child = con.execute("SELECT 1 FROM journal WHERE kind='SUBMIT_CLAIMED' AND execution_id=? AND json_extract(payload,'$.strategy_id') IS NOT NULL", (row[0],)).fetchone()
-            prior_terminal = self._exit_plan_for_order(con, row[0]) is not None and self._exit_prior_terminal(con, order)
-            if child or (order["reconcile_required"] and not prior_terminal) or order["state"] not in {s.value for s in TERMINAL}:
-                reservations[key] = max(0, command.quantity - order["filled_shares"])
+            order["terminal_proven"] = self._exit_terminal_proven(con, order)
+            reservations[key] = max(0, occupied(command, order) - order["filled_shares"])
         plan_reserved = self._exit_plan_reservations(con, symbol, exclude_exit_plan_id)
         staged = sum(r.draft.command.quantity for r in self._reviews(con).values()
             if r.state in {"DRAFT", "PREVIEW", "CONFIRMED"}
@@ -1327,8 +1387,20 @@ class ExecutionRuntime:
             reservations["exit-plan-unclaimed"] = plan_reserved
         if staged:
             reservations["staged-manual"] = staged
+        # Both intent planes reserve the same physical account inventory. An
+        # enabled strategy also owns its unsent TP/STOP capacity; no second pool.
+        strategy_reserved = 0
+        for sid, strategy in self._strategies(con).items():
+            if sid == exclude_strategy_id or not strategy.rules.enabled or strategy.entry.symbol != symbol:
+                continue
+            if strategy.entry.action != "Buy" or strategy.entry.condition != "CASH":
+                continue
+            q = self._strategy_quantities(con, strategy)
+            strategy_reserved += max(0, q["effective_position"] - q["reserved_exit_quantity"])
+        if strategy_reserved:
+            reservations["strategy-unclaimed"] = strategy_reserved
         reserved = sum(reservations.values())
-        if evidence and view["reason"] == "SELLABLE_SEMANTICS_UNVERIFIED":
+        if evidence and (view["reason"] == "SELLABLE_SEMANTICS_UNVERIFIED" or incremental and view["reason"] == "CASH_INVENTORY_STALE"):
             total = evidence["holdings"].get(symbol)  # absent is unknown, never zero
             if any(d.account_matches is not False and (d.trade_date is None or d.trade_date >= self.trade_date)
                    and d.fields.get("StockID") in {None, "", symbol} for d in evidence["diagnostics"]):
@@ -1350,9 +1422,11 @@ class ExecutionRuntime:
             unknown_unit = False
             open_sells = 0
             for key, report in latest.items():
+                if key in known and reservations.get(key) == 0:
+                    continue  # Newer corroborated Journal terminal supersedes a stale inventory report.
                 if report.kind == "CANCELLED":
                     continue
-                unit = known[key].shares_per_unit if key in known else 1 if report.lot == "Odd" else None
+                unit = known[key].shares_per_unit if key in known else 1 if report.lot in {"Odd", "Odd_AfterMarket"} else None
                 if unit is None:
                     unknown_unit = True
                     continue
@@ -1382,7 +1456,7 @@ class ExecutionRuntime:
                 if not any(p["legal"] and p["limit_price"] == command.price for p in plan.market["legs"]):
                     return False
             view = self._cash_exit_view(con, command.symbol, exclude_execution_id=command.execution_id,
-                                        exclude_exit_plan_id=plan_id)
+                                        exclude_exit_plan_id=plan_id, exclude_strategy_id=command.strategy_id)
             allowed = view["executable_quantity"] >= command.quantity
             self._append(con, "CASH_EXIT_CAPACITY_CHECKED", command.execution_id,
                          {"trade_date": self.trade_date, "quantity": command.quantity,
@@ -1414,6 +1488,10 @@ class ExecutionRuntime:
                     "space_id": strategy.entry.space_id, "owner_id": strategy.owner_id, "source": strategy.source,
                     "review_id": strategy.review_id, "review_digest": strategy.review_digest,
                     "entry_execution_id": strategy.entry.execution_id, "rules": asdict(strategy.rules),
+                    "holding_monitor": holding_status(strategy, self._status(con, strategy.entry.execution_id), self._now().isoformat()),
+                    "daily_management": management_view(strategy, position_facts(strategy,
+                        self._status(con, strategy.entry.execution_id), [self._status(con, c.execution_id) for c in strategy.exits])),
+                    "effective_rules": asdict(effective_rules(strategy, self.trade_date)),
                     "source_snapshot": strategy.source_snapshot, "created_at": strategy.created_at,
                     "updated_at": strategy.updated_at, "exit_owner": strategy.exit_owner,
                     "exit_reason": strategy.exit_reason, "consent_policy": CONSENT_POLICY,
@@ -1427,11 +1505,65 @@ class ExecutionRuntime:
                     "session_date_matches": self.session.date_matches(),
                     "entry_trade_date": strategy.entry.trade_date, "exit_trade_date": self.trade_date,
                     "cash_inventory": self._cash_exit_view(con, strategy.entry.symbol),
+                    "protection_policy": PROTECTION_POLICY if strategy.rules.enabled and self.market == "TW" else "LEGACY_TRIGGER_LIMIT",
+                    "market_evidence": strategy.market,
+                    "protection_failure": self._protection_failures.get(strategy_id),
+                    "execution_timing": [{"at": r["occurred_at"], "kind": r["kind"], **json.loads(r["payload"])}
+                        for r in con.execute("SELECT occurred_at,kind,payload FROM journal WHERE (execution_id=? OR execution_id IN (SELECT execution_id FROM intents WHERE json_extract(payload,'$.strategy_id')=?) OR (kind='PROTECTION_COORDINATION_STARTED' AND EXISTS (SELECT 1 FROM json_each(journal.payload,'$.strategy_ids') WHERE value=?))) AND (kind LIKE 'PROTECTION_%' OR kind='SDK_OPERATION_TIMING') ORDER BY seq",
+                            (strategy.entry.execution_id, strategy_id, strategy_id))],
                     **self._strategy_quantities(con, strategy),
                     "entry": self._status(con, strategy.entry.execution_id),
                     "exits": [self._status(con, c.execution_id) for c in strategy.exits],
                     "audit": [{"kind": k, "occurred_at": t, "payload": p}
                               for k, t, p in self._strategy_records(con) if p["strategy_id"] == strategy_id]}
+
+    def strategy_management(self, strategy_id, request_id=None):
+        require(self._started and self.market == "TW", "RUNTIME_NOT_STARTED")
+        with self._journal.connection(readonly=True) as con:
+            con.execute("BEGIN")
+            strategy = self._strategy(self._strategies(con), strategy_id)
+            require(strategy.entry.account_id == self.account_id, "COMMAND_SESSION_MISMATCH")
+            if request_id is not None:
+                identifier(request_id)
+                previous = strategy.requests.get(request_id)
+                known = previous is not None and previous[0] == "STRATEGY_MANAGEMENT_OBSERVED"
+                return {"request_id": request_id, "strategy_id": strategy_id,
+                    "state": "APPLIED" if known else "UNKNOWN", "plan": previous[1]["plan"] if known else None}
+            entry = self._status(con, strategy.entry.execution_id)
+            exits = [self._status(con, c.execution_id) for c in strategy.exits]
+            value = management_view(strategy, position_facts(strategy, entry, exits))
+            require(value is not None, "ORDER_HAS_NO_RESEARCH_MANAGEMENT")
+            return {**self._strategy_quantities(con, strategy), **value}
+
+    @serialized
+    def manage_strategy_daily(self, strategy_id, plan):
+        """Journal a Backend daily plan only. No query, submit/cancel or wake.
+
+        The existing Native tick path applies the consented protection from the
+        next market-owned session. Transport recovery reads this exact receipt.
+        """
+        require(self.market == "TW" and type(plan) is dict, "INVALID_MANAGEMENT_PLAN")
+        with self._mutex, self._transaction() as con:
+            strategy = self._strategy(self._strategies(con), strategy_id)
+            require(strategy.entry.account_id == self.account_id, "COMMAND_SESSION_MISMATCH")
+            prior = strategy.requests.get(plan.get("request_id"))
+            if prior is None:
+                require(strategy.rules.enabled, "ORDER_PROTECTION_DISABLED")
+                entry = self._status(con, strategy.entry.execution_id)
+                exits = [self._status(con, c.execution_id) for c in strategy.exits]
+                facts = position_facts(strategy, entry, exits)
+                require(facts["entry_filled"] and facts["position_digest"] == plan.get("position_digest"), "MANAGEMENT_POSITION_CHANGED")
+                previous_stop = (strategy.management_state or {}).get("stop_price", strategy.rules.stop_loss)
+                baseline = (max if strategy.rules.direction == 1 else min)(decimal(previous_stop), decimal(strategy.rules.stop_loss))
+                if decimal(plan.get("stop_price")) != baseline:
+                    target_at = facts["first_target_filled_at"]
+                    require(target_at is not None and facts["entry_price"] is not None
+                        and stamp(target_at).astimezone(timezone(timedelta(hours=8))).date().isoformat() <= plan["bar"]["trade_date"],
+                        "FIRST_TARGET_FILL_REQUIRED")
+            self._strategy_request(con, strategy_id, "STRATEGY_MANAGEMENT_OBSERVED", plan["expected_revision"],
+                {"request_id": plan["request_id"], "plan": plan})
+            self._price_strategies = tuple(self._strategies(con).values())
+        return self.strategy_management(strategy_id, plan["request_id"])
 
     def _wake_strategies(self, *, query=False):
         if self._parent is not None:
@@ -1443,17 +1575,39 @@ class ExecutionRuntime:
             self._strategy_wake.set()
 
     def _watch_strategy_prices(self):
-        if not self.native_prices:
+        if not self.native_prices or self._protection_pending.is_set():
             return
         with self._mutex, self._journal.connection(readonly=True) as con:
-            self._price_strategies = tuple(self._strategies(con).values())
-            symbols = {(s.entry.symbol, s.entry.lot == "Odd") for s in self._price_strategies
-                       if s.entry.account_id == self.account_id and s.entry.trade_date <= self.trade_date}
-        for symbol, odd in symbols:
-            try:
-                self.session.watch_price(symbol, odd)
-            except Exception:
-                self._price_error = "NATIVE_PRICE_SOURCE_UNAVAILABLE"
+            active = [(s, self._strategy_quantities(con, s)) for s in self._strategies(con).values()]
+            active = [(s, q) for s, q in active if q["state"] != "CLOSED"
+                      and s.entry.account_id == self.account_id and s.entry.trade_date <= self.trade_date]
+            active.sort(key=lambda item: (not item[1]["effective_position"], item[0].entry.symbol))
+            self._price_strategies = tuple(s for s, q in active)
+            protected = [(s.entry.symbol, s.entry.lot == "Odd") for s, q in active if q["effective_position"]]
+            pending = [(s.entry.symbol, s.entry.lot == "Odd") for s, q in active if not q["effective_position"]]
+            holdings = (self._cash_inventory or {}).get("holdings", {})
+            held = []
+            for symbol, quantity in sorted(holdings.items()):
+                sold = self._cash_sold_since(con, symbol, self._cash_inventory.get("journal_seq", 0))
+                remaining = quantity - (sold or 0)
+                if remaining > 0 and not any(s == symbol for s, _ in protected):
+                    held.append((symbol, remaining < 1000))
+            symbols = protected + held + pending
+            for row in con.execute("SELECT execution_id FROM orders"):
+                order = self._status(con, row[0])
+                if order["state"] not in {s.value for s in TERMINAL}:
+                    c = self._command(con, row[0])
+                    symbols.append((c.symbol, c.lot == "Odd"))
+        try:
+            if self.market == "TW":
+                self._subscription_failures = self.session.sync_prices(symbols) if symbols or self.session._price_symbols else []
+                if self._subscription_failures:
+                    self._price_error = self._subscription_failures[0]["reason"]
+            else:
+                for symbol, odd in symbols:
+                    self.session.watch_price(symbol, odd)
+        except Exception as exc:
+            self._price_error = exc.code if isinstance(exc, ExecutionRejected) else "NATIVE_PRICE_SOURCE_UNAVAILABLE"
         if self.us_runtime is not None:
             self.us_runtime._watch_strategy_prices()
 
@@ -1466,7 +1620,8 @@ class ExecutionRuntime:
         waiting = "WAITING_TRADE_PROGRESS" if values and not any(p.get("trade_progress") for p in values) else "STALE" if values else "WAITING_NATIVE_TRADE"
         return {"status": "FRESH" if fresh else self._price_error or waiting,
                 "native_qualified": bool(fresh), "protection_effects_enabled": self.strategy_effects or any(s.rules.enabled for s in self._price_strategies if symbol is None or s.entry.symbol == symbol),
-                "source": "KGI.USQuote.set_cb_all" if self.market == "US" else "KGI.Quote.set_cb_all", "max_age_seconds": 5}
+                "source": "KGI.USQuote.set_cb_all" if self.market == "US" else "KGI.Quote.set_cb_all", "max_age_seconds": 5,
+                "rejections": dict(self._price_rejections), "subscription_failures": list(self._subscription_failures)}
 
     def _evaluate_latest_prices(self):
         if not self.native_prices:
@@ -1481,8 +1636,8 @@ class ExecutionRuntime:
                 filled = self._status(con, strategy.entry.execution_id)["filled_shares"]
                 if not filled:
                     continue
-                reason, target = trigger_target(strategy.rules, evidence["price"], filled, strategy.entry.shares_per_unit)
-                if reason is None or strategy.target_position is not None and target >= strategy.target_position:
+                reason, target = managed_trigger(strategy, evidence["price"], filled, evidence["observed_at"])
+                if reason is None or strategy.exit_reason == "STOP" or (reason != "STOP" and strategy.target_position is not None and target >= strategy.target_position):
                     continue
                 identity = "native-price-" + digest([self.session.generation, sid, strategy.revision, evidence["observed_at"], evidence["price"], filled])
                 self._strategy_request(con, sid, "STRATEGY_PRICE_OBSERVED", strategy.revision,
@@ -1495,6 +1650,11 @@ class ExecutionRuntime:
             return
         try:
             require(self.session.date_matches(), "SESSION_DATE_EXPIRED")
+            if self.market == "TW":
+                flags = price_session_flags(raw, self._now())
+                previous_flags = self._price_session_flags.get(flags["symbol"])
+                if previous_flags is None or flags["observed_at"] >= previous_flags["observed_at"]:
+                    self._price_session_flags[flags["symbol"]] = {**flags, "generation": generation}
             evidence = price_observation(raw, self._now(), market=self.market)
             with self._mutex:
                 key = (evidence["symbol"], evidence["odd_lot"])
@@ -1513,7 +1673,8 @@ class ExecutionRuntime:
                     return
                 candidates = [s for s in self._price_strategies
                     if (s.entry.symbol, s.entry.lot == "Odd") == key and s.entry.trade_date <= self.trade_date
-                    and (self.strategy_effects or s.rules.enabled) and price_trigger(s.rules, evidence["price"]) is not None]
+                    and (self.strategy_effects or s.rules.enabled)
+                    and (s.rules.research_management is not None or price_trigger(s.rules, evidence["price"]) is not None)]
                 if not candidates:
                     return
                 with self._transaction() as con:
@@ -1523,8 +1684,8 @@ class ExecutionRuntime:
                         if not (self.strategy_effects or strategy.rules.enabled):
                             continue
                         filled = self._status(con, strategy.entry.execution_id)["filled_shares"]
-                        reason, target = trigger_target(strategy.rules, evidence["price"], filled or 0, strategy.entry.shares_per_unit)
-                        if reason is None or not filled or (strategy.target_position is not None and target >= strategy.target_position):
+                        reason, target = managed_trigger(strategy, evidence["price"], filled or 0, evidence["observed_at"])
+                        if reason is None or not filled or strategy.exit_reason == "STOP" or (reason != "STOP" and strategy.target_position is not None and target >= strategy.target_position):
                             continue
                         identity = "native-price-" + digest([generation, sid, strategy.revision,
                             evidence["observed_at"], evidence["price"]])
@@ -1535,8 +1696,9 @@ class ExecutionRuntime:
                     projection = tuple(self._strategies(con).values())
                 self._price_strategies = projection
             self._wake_strategies()
-        except Exception:
-            self._price_error = "NATIVE_PRICE_REJECTED"
+        except Exception as exc:
+            self._price_error = exc.code if isinstance(exc, ExecutionRejected) else str(exc) if isinstance(exc, ValueError) and str(exc).isupper() else "NATIVE_PRICE_MAPPING_ERROR"
+            self._price_rejections[self._price_error] = self._price_rejections.get(self._price_error, 0) + 1
 
     def _strategy_loop(self):
         """Runtime-owned effect pump. SDK callbacks only journal and wake it.
@@ -1545,13 +1707,23 @@ class ExecutionRuntime:
         may itself be awaited by create_order/cancel_order on another thread.
         """
         while not self._strategy_stop.is_set():
-            self._strategy_wake.wait()
+            awakened = self._strategy_wake.wait(self._next_protection_wake())
             if self._strategy_stop.is_set():
                 return
             with self._mutex:
                 self._strategy_wake.clear()
-                query, self._strategy_query_needed = self._strategy_query_needed, False
+                query, self._strategy_query_needed = self._strategy_query_needed or (not awakened and self._protection_waiting), False
             try:
+                # Durable STOP intent wins the next SDK lane before readback,
+                # heartbeat or foreground research. A running SDK call cannot be interrupted.
+                while self._protection_pending.is_set():
+                    epoch = self._stop_epoch
+                    self._coordinate_strategies()
+                    with self._mutex:
+                        if epoch == self._stop_epoch:
+                            self._protection_pending.clear()
+                    with self._foreground_condition:
+                        self._foreground_condition.notify_all()
                 if query:
                     # Inspect the exact Trade objects retained by the existing
                     # session owner, even for manual orders without protection.
@@ -1564,23 +1736,265 @@ class ExecutionRuntime:
                         active = active or bool(self.us_runtime._strategies(con))
                 if active:
                     if query:
-                        self.query()
+                        self.query(urgent=self._protection_waiting)
                         if self.us_runtime is not None:
                             self.us_runtime.query()
                     self._coordinate_strategies()
                     if self.us_runtime is not None:
                         self.us_runtime._coordinate_strategies()
+                self._watch_strategy_prices()
                 self.strategy_error = None
             except Exception as exc:
-                self.strategy_error = type(exc).__name__
+                self.strategy_error = exc.code if isinstance(exc, ExecutionRejected) else type(exc).__name__
+                self._protection_pending.clear()
+                with self._foreground_condition:
+                    self._foreground_condition.notify_all()
                 with self._transaction() as con:
                     self._append(con, "COORDINATION_FAILED", None, {"error_type": self.strategy_error})
             with self._mutex:
                 if not self._strategy_wake.is_set():
                     self._strategy_idle.set()
 
+    def _next_protection_wake(self):
+        # Event driven in-session. Session opening timers avoid a scheduler-sized
+        # delay after Backend has delivered the day's legal evidence.
+        delays = [1.0] if self._protection_waiting else []
+        with self._journal.connection(readonly=True) as con:
+            for s in self._strategies(con).values():
+                if not s.rules.enabled or not s.market:
+                    continue
+                for start, _ in s.market["windows"].values():
+                    delay = (stamp(start) - self._now()).total_seconds()
+                    if delay > 0:
+                        delays.append(delay)
+        return min(delays) if delays else None
+
+    def protection_catalog(self):
+        with self._journal.connection(readonly=True) as con:
+            return {"contract": "omi.protection-catalog.v1", "strategies": [
+                {"strategy_id": sid, "symbol": s.entry.symbol,
+                 "targets": [str(t["limit_price"]) for t in s.rules.targets] or ([s.rules.take_profit] if s.rules.take_profit else []),
+                 "revision": s.revision, "position": self._strategy_quantities(con, s)}
+                for sid, s in self._strategies(con).items() if s.rules.enabled
+                and self._strategy_quantities(con, s)["state"] != "CLOSED"]}
+
+    def protection_market(self, strategy_id, evidence):
+        with self._transaction() as con:
+            strategy = self._strategy(self._strategies(con), strategy_id)
+            validate_protection_market(evidence, strategy.entry.symbol)
+            require(evidence["trade_date"] == self.trade_date and stamp(evidence["evaluated_at"]) <= self._now(),
+                "PROTECTION_MARKET_DATE_MISMATCH")
+            if strategy.market != evidence:
+                require(strategy.market is None or stamp(strategy.market["evaluated_at"]) <= stamp(evidence["evaluated_at"]),
+                    "PROTECTION_MARKET_REVERSED")
+                self._strategy_append(con, "STRATEGY_MARKET_OBSERVED", strategy_id, strategy.revision, {"market": evidence})
+        self._wake_strategies()
+        return self.strategy_status(strategy_id)
+
+    def _protection_pre_send(self, command, purpose):
+        with self._transaction() as con:
+            strategy = self._strategies(con)[command.strategy_id]
+            if purpose.startswith("TAKE_PROFIT") and (strategy.exit_reason == "STOP" or not strategy.rules.enabled):
+                return False
+            expected_command = command_for(strategy, exit_command(strategy, command.quantity, self.trade_date),
+                command.quantity, purpose, self._protection_market_now(strategy), self._now())
+            # Revalidate legal terms immediately before the effect. Identity was
+            # already claimed, so compare only the legal economic terms here.
+            if expected_command is None or any(getattr(expected_command, f) != getattr(command, f)
+                    for f in ("price", "price_type", "lot", "quantity", "shares_per_unit")):
+                return False
+            if command.action == "Sell" and command.condition == "CASH" and (self.session.cash_inventory_required
+                    or any(p.state == "ARMED" for p in self._exit_plans(con).values())):
+                capacity = self._protection_capacity(con, strategy, exclude_execution_id=command.execution_id)
+                if capacity < command.quantity:
+                    return False
+            self._append(con, "PROTECTION_SEND_STARTED", command.execution_id,
+                {"strategy_id": command.strategy_id, "purpose": purpose, "quantity": command.quantity})
+        return True
+
+    def _protection_market_now(self, strategy):
+        market = strategy.market
+        flags = self._price_session_flags.get(strategy.entry.symbol)
+        current = bool(flags and flags.get("generation") == self.session.generation
+            and stamp(flags["observed_at"]).astimezone(timezone(timedelta(hours=8))).date().isoformat() == self.trade_date)
+        if market and current:
+            market = {**market, "source": {**market["source"], "native_session_flags": flags},
+                "market_order_allowed": market["market_order_allowed"] and not flags["simtrade"],
+                "reasons": [*market["reasons"], *(["INSTRUMENT_SUSPENDED"] if flags["suspend"] else [])]}
+        elif market and self.native_prices:
+            market = {**market, "market_order_allowed": False,
+                "source": {**market["source"], "native_session_flags": "UNAVAILABLE_USE_LIMIT"}}
+        return market
+
+    def _protection_capacity(self, con, strategy, *, exclude_execution_id=None):
+        """Use same-session account ceiling plus later Journal facts, no SDK IO.
+
+        A snapshot is not sellable certification. Proven later sells reduce the
+        ceiling, never increase it. Pending sells stay occupied independently.
+        """
+        evidence = self._cash_inventory or {}
+        if evidence.get("generation") != self.session.generation or "holdings" not in evidence:
+            return 0
+        if stamp(evidence["queried_at"]).astimezone(timezone(timedelta(hours=8))).date().isoformat() != self.trade_date:
+            return 0
+        # This is a ceiling with incremental fills, not a five-second expiry of
+        # the cancellation proof. Query failures remove the cached evidence.
+        view = self._cash_exit_view(con, strategy.entry.symbol, exclude_execution_id=exclude_execution_id,
+            exclude_strategy_id=strategy.entry.strategy_id, incremental=True)
+        sold = self._cash_sold_since(con, strategy.entry.symbol, evidence.get("journal_seq", 0))
+        return max(0, view["executable_quantity"] - sold) if sold is not None else 0
+
+    def _cash_sold_since(self, con, symbol, sequence):
+        sold = 0
+        for row in con.execute("SELECT DISTINCT execution_id FROM journal WHERE kind='ORDER_REDUCED' AND seq>?",
+                (sequence,)):
+            c = self._command(con, row["execution_id"])
+            if (c.symbol, c.action, c.condition) != (symbol, "Sell", "CASH"):
+                continue
+            # Cumulative deltas per order, excluding fills already in snapshot.
+            prior = con.execute("SELECT payload FROM journal WHERE kind='ORDER_REDUCED' AND execution_id=? AND seq<=?",
+                (c.execution_id, sequence)).fetchall()
+            baseline = max((e["cumulative_filled"] for p in prior for e in json.loads(p[0])["events"]), default=0)
+            filled = self._status(con, c.execution_id)["filled_shares"]
+            if filled is None:
+                return None
+            sold += max(0, filled - baseline)
+        return sold
+
+    def _dispatch_protection_available(self, sid):
+        """Claim one currently available part at a time, then dispatch outside DB."""
+        sent = 0
+        while True:
+            with self._transaction() as con:
+                strategy = self._strategies(con)[sid]
+                view = self._strategy_quantities(con, strategy)
+                if not strategy.rules.enabled or not view["entry_filled"]:
+                    return sent
+                if self._protection_pending.is_set() and strategy.exit_reason != "STOP":
+                    return sent  # Another position's STOP wins before another TP effect.
+                free = view["effective_position"] - view["reserved_exit_quantity"]
+                purpose = strategy.exit_reason
+                quantity = view["available_exit_quantity"] if purpose else 0
+                if purpose is None or purpose.startswith("TAKE_PROFIT"):
+                    targets = strategy.rules.targets or ([{"fraction": "1", "limit_price": strategy.rules.take_profit}]
+                        if strategy.rules.take_profit else [])
+                    cumulative, allocated = decimal(0), 0
+                    for index, target in enumerate(targets):
+                        cumulative += decimal(target["fraction"])
+                        total = int(decimal(view["entry_filled"]) * cumulative)
+                        leg_quantity, allocated = total - allocated, total
+                        label = f"TAKE_PROFIT:{index}" if strategy.rules.targets else "TAKE_PROFIT"
+                        used = sum(occupied(c, self._exit_order_status(con, c.execution_id)) for c in strategy.exits
+                            if strategy.exit_reasons.get(c.execution_id) == label)
+                        if not (strategy.market or {}).get("targets", {}).get(str(target["limit_price"]), False):
+                            continue
+                        if leg_quantity > used and free > 0:
+                            purpose, quantity = label, min(free, leg_quantity - used)
+                            break
+                    else:
+                        return sent
+                if not quantity:
+                    return sent
+                if strategy.entry.action == "Buy" and strategy.entry.condition == "CASH" and (self.session.cash_inventory_required
+                        or any(p.state == "ARMED" for p in self._exit_plans(con).values())):
+                    quantity = min(quantity, self._protection_capacity(con, strategy))
+                    if not quantity:
+                        return sent
+                market = self._protection_market_now(strategy)
+                command = command_for(strategy, exit_command(strategy, quantity, self.trade_date),
+                    quantity, purpose, market, self._now())
+                if command is None:
+                    return sent
+                # Prevent a tight loop on unchanged NOT_SENT/definite rejection.
+                # A new session, market proof or connection generation can retry
+                # a proven non-effect; UNKNOWN always retains its own reservation.
+                resume = [self.trade_date, self.session.generation, strategy.exit_reason,
+                    [command.price_type, command.price, command.lot, command.quantity],
+                    (self._cash_inventory or {}).get("queried_at"),
+                    market["source"].get("lineage", {}).get("content_hash")]
+                for old in reversed(strategy.exits):
+                    if strategy.exit_reasons.get(old.execution_id) != purpose:
+                        continue
+                    order = self._status(con, old.execution_id)
+                    proof = con.execute("SELECT payload FROM journal WHERE kind='PROTECTION_ATTEMPT' AND execution_id=?", (old.execution_id,)).fetchone()
+                    if order["submit_stage"] == "NOT_SENT" and proof and json.loads(proof[0])["resume"] == resume:
+                        return sent
+                    break
+                require(self._claim_command(con, command, {"strategy_id": sid}), "STRATEGY_EXIT_ALREADY_CLAIMED")
+                self._strategy_append(con, "STRATEGY_EXIT_CLAIMED", sid, strategy.revision,
+                    {"command": command_payload(command), "exit_owner": strategy.exit_owner,
+                     "target_position": strategy.target_position, "policy": PROTECTION_POLICY,
+                     "purpose": purpose, "market": market})
+                self._append(con, "PROTECTION_ATTEMPT", command.execution_id,
+                    {"purpose": purpose, "resume": resume})
+                self._fault("before_strategy_exit_claim_commit")
+            self._dispatch_claimed(command, readback=False,
+                before_send=lambda: self._protection_pre_send(command, purpose))
+            sent += 1
+
     @serialized
     def _coordinate_strategies(self):
+        if self._desired != "ONLINE" or not self.session.connected or not self.session.date_matches():
+            return
+        if self.market != "TW":
+            return self._coordinate_legacy_strategies()
+        with self._journal.connection(readonly=True) as con:
+            strategies = [s for s in self._strategies(con).values() if s.rules.enabled]
+        strategies.sort(key=lambda s: s.exit_reason != "STOP")
+        if self._protection_pending.is_set():
+            with self._transaction() as con:
+                self._append(con, "PROTECTION_COORDINATION_STARTED", None,
+                    {"strategy_ids": [s.entry.strategy_id for s in strategies if s.exit_reason == "STOP"],
+                     "operation": dict(self._busy or {}), "stop_commit": self._last_stop_commit})
+        waiting = False
+        for strategy in strategies:
+            sid = strategy.entry.strategy_id
+            try:
+                waiting |= self._coordinate_protection_strategy(strategy)
+                self._protection_failures.pop(sid, None)
+            except Exception as exc:
+                code = exc.code if isinstance(exc, ExecutionRejected) else type(exc).__name__
+                self._protection_failures[sid] = code
+                waiting |= strategy.exit_reason == "STOP"
+                with self._transaction() as con:
+                    self._append(con, "PROTECTION_COORDINATION_FAILED", strategy.entry.execution_id,
+                        {"strategy_id": sid, "reason": code})
+        self._protection_waiting = waiting
+        if not any(s.exit_reason == "STOP" for s in strategies) or not self._protection_pending.is_set():
+            self._coordinate_legacy_strategies()
+
+    def _coordinate_protection_strategy(self, strategy):
+        sid = strategy.entry.strategy_id
+        # Available inventory is independent from every still occupied TP.
+        if strategy.exit_reason != "STOP" or not any(
+                strategy.exit_reasons.get(c.execution_id, "").startswith("TAKE_PROFIT") for c in strategy.exits):
+            self._dispatch_protection_available(sid)
+        if strategy.exit_reason != "STOP":
+            return False
+        with self._journal.connection(readonly=True) as con:
+            current = self._strategies(con)[sid]
+            targets = [current.entry, *(c for c in current.exits
+                if current.exit_reasons.get(c.execution_id, "").startswith("TAKE_PROFIT"))]
+        for target in targets:
+            order = self.status(target.execution_id)
+            if target.trade_date != self.trade_date or not order["broker_order_id"] or order["state"] in {s.value for s in TERMINAL}:
+                continue
+            if order["cancel_stage"] in {None, "NOT_SENT"}:
+                started = time.monotonic()
+                self.cancel(target.execution_id, self._key(self.account_id, target.trade_date, order["broker_order_id"]))
+                with self._transaction() as con:
+                    self._append(con, "PROTECTION_CANCEL_RETURNED", target.execution_id,
+                        {"strategy_id": sid, "elapsed_seconds": time.monotonic() - started})
+                # ACK cannot release stock. Reconcile each independently
+                # and send released stock before the next cancel.
+                self.query(urgent=True)
+                self._dispatch_protection_available(sid)
+        self._dispatch_protection_available(sid)
+        with self._journal.connection(readonly=True) as con:
+            return self._strategy_quantities(con, self._strategies(con)[sid])["state"] != "CLOSED"
+
+    @serialized
+    def _coordinate_legacy_strategies(self):
         if self._desired != "ONLINE":
             return
         commands, cancels = [], []
@@ -1593,6 +2007,8 @@ class ExecutionRuntime:
                 self._refresh_cash_inventory()
         with self._transaction() as con:
             for sid, strategy in self._strategies(con).items():
+                if self.market == "TW" and strategy.rules.enabled:
+                    continue
                 if not (self.strategy_effects or strategy.rules.enabled):
                     continue
                 if strategy.target_position is None or strategy.entry.trade_date > self.trade_date:
@@ -1652,10 +2068,22 @@ class ExecutionRuntime:
                                              (strategy.entry.execution_id, row["seq"])):
                     entered = max(entered, *(e["cumulative_filled"] for e in json.loads(reduction[0])["events"]), 0)
                 claims_so_far.append(command)
-                committed = sum(c.quantity for c in claims_so_far if not con.execute(
-                    "SELECT 1 FROM journal WHERE kind='SUBMIT_NOT_SENT' AND execution_id=? AND seq<?",
-                    (c.execution_id, row["seq"])).fetchone())
-                require(committed <= entered - payload["target_position"], "STRATEGY_UNBACKED_EXIT_CLAIM")
+                committed = 0
+                for child in claims_so_far:
+                    if con.execute("SELECT 1 FROM journal WHERE kind='SUBMIT_NOT_SENT' AND execution_id=? AND seq<?",
+                            (child.execution_id, row["seq"])).fetchone():
+                        continue
+                    proof = con.execute("SELECT seq,payload FROM journal WHERE kind='CORROBORATED_SNAPSHOT' AND execution_id=? AND seq<? ORDER BY seq DESC LIMIT 1",
+                        (child.execution_id, row["seq"])).fetchone()
+                    reduction = con.execute("SELECT seq,payload FROM journal WHERE kind='ORDER_REDUCED' AND execution_id=? AND seq<? ORDER BY seq DESC LIMIT 1",
+                        (child.execution_id, row["seq"])).fetchone()
+                    terminal = False
+                    if proof and reduction and proof["seq"] >= reduction["seq"]:
+                        events = json.loads(reduction["payload"])["events"]
+                        terminal = bool(events and events[-1]["kind"] in {"CANCELLED", "FILLED"})
+                    committed += json.loads(proof["payload"])["filled_shares"] if terminal else child.quantity
+                target = 0 if payload.get("policy") == PROTECTION_POLICY and payload.get("purpose", "").startswith("TAKE_PROFIT") else (payload["target_position"] or 0)
+                require(committed <= entered - target, "STRATEGY_UNBACKED_EXIT_CLAIM")
                 exit_claims[command.execution_id] = sid
         for row in con.execute("SELECT execution_id,payload FROM journal WHERE kind='SUBMIT_CLAIMED'"):
             sid = json.loads(row["payload"]).get("strategy_id")
@@ -1810,7 +2238,7 @@ class ExecutionRuntime:
             kind = observation.kind
             if kind in {"ACCEPTED", "REJECTED"}:
                 require(observation.quantity * command.shares_per_unit == command.quantity
-                        and decimal(observation.price) == decimal(command.price), "BROKER_ORDER_CONFLICT")
+                        and decimal(observation.price) == (decimal(0) if getattr(command, "price_type", "LIMIT") == "MARKET" else decimal(command.price)), "BROKER_ORDER_CONFLICT")
             if kind == "DEAL":
                 quantity = observation.quantity * command.shares_per_unit
                 require(quantity > 0 and decimal(observation.price) > 0, "INVALID_FILL")
@@ -1876,7 +2304,8 @@ class ExecutionRuntime:
                 self._rejected_return(execution_id)
 
     @serialized
-    def query(self):
+    def query(self, *, urgent=False):
+        sdk_started = time.monotonic()
         if self.market == "US":
             self._drain_us_events()
         self._resolve_pending_returns()
@@ -1889,7 +2318,8 @@ class ExecutionRuntime:
             self._record_broker_read("UNAVAILABLE", failure_kind=failure)
             with self._transaction() as con:
                 con.execute("UPDATE orders SET reconcile_required=1 WHERE submit_stage!='NOT_SENT'")
-                self._append(con, "QUERY_UNAVAILABLE", None, {"error_type": type(exc).__name__})
+                self._append(con, "QUERY_UNAVAILABLE", None, {"error_type": type(exc).__name__,
+                    "urgent": urgent, "elapsed_seconds": time.monotonic() - sdk_started})
             return {"status": "UNAVAILABLE", "reconcile_required": True, "failure_kind": failure}
         with self._transaction() as con:
             for diagnostic in batch.diagnostics:
@@ -1903,15 +2333,18 @@ class ExecutionRuntime:
         self._reconcile_snapshots(batch)
         if self.market == "US":
             self._apply_us_totals(batch.us_order_totals, batch.diagnostics)
-        if self.session.cash_inventory_required:
+        if self.session.cash_inventory_required and not urgent:
             self._refresh_cash_inventory()
         with self._transaction() as con:
             self._append(con, "QUERY_COMPLETED", None,
                          {"observations": len(batch.observations), "invalid_trade_count": batch.invalid_trade_count,
                           "invalid_report_count": len(batch.diagnostics),
-                          "fill_history_complete": batch.fill_history_complete})
-        self._evaluate_latest_prices()
-        self._wake_strategies()
+                          "fill_history_complete": batch.fill_history_complete,
+                          "urgent": urgent, "elapsed_seconds": time.monotonic() - sdk_started})
+        if not urgent:
+            self._evaluate_latest_prices()
+        if not urgent:
+            self._wake_strategies()
         self._record_broker_read("PARTIAL" if batch.diagnostics else "AVAILABLE", batch.sources)
         return {"status": "PARTIAL" if batch.diagnostics else "AVAILABLE", "observations": len(batch.observations),
                 "invalid_report_count": len(batch.diagnostics),
@@ -1984,7 +2417,9 @@ class ExecutionRuntime:
                 identity = (snapshot.symbol, snapshot.action, snapshot.condition, snapshot.lot)
                 if identity != (command.symbol, command.action, command.condition, command.lot):
                     continue
-                if snapshot.quantity * command.shares_per_unit != command.quantity or decimal(snapshot.price) != decimal(command.price):
+                if snapshot.quantity * command.shares_per_unit != command.quantity or (
+                        snapshot.price_type != "MKT" if getattr(command, "price_type", "LIMIT") == "MARKET"
+                        else decimal(snapshot.price) != decimal(command.price)):
                     continue
                 total = con.execute("SELECT coalesce(sum(quantity),0) FROM fills WHERE execution_id=?", (execution_id,)).fetchone()[0]
                 unapplied = con.execute("SELECT 1 FROM observations WHERE broker_key=? AND event_id NOT IN (SELECT event_id FROM applied) LIMIT 1", (key.identity,)).fetchone()
@@ -2192,7 +2627,10 @@ class ExecutionRuntime:
         self._exit_plans(con)
 
     def _exit_prior_terminal(self, con, order):
-        if order["trade_date"] >= self.trade_date or order["state"] not in {"FILLED", "CANCELLED"}:
+        return order["trade_date"] < self.trade_date and self._exit_terminal_proven(con, order)
+
+    def _exit_terminal_proven(self, con, order):
+        if order["state"] not in {"FILLED", "CANCELLED"}:
             return False
         proof = con.execute("SELECT seq,payload FROM journal WHERE kind='CORROBORATED_SNAPSHOT' AND execution_id=? ORDER BY seq DESC LIMIT 1",
                             (order["execution_id"],)).fetchone()
@@ -2204,7 +2642,8 @@ class ExecutionRuntime:
 
     def _exit_order_status(self, con, execution_id):
         order = self._status(con, execution_id)
-        return {**order, "prior_day_terminal_proven": self._exit_prior_terminal(con, order)}
+        return {**order, "prior_day_terminal_proven": self._exit_prior_terminal(con, order),
+                "terminal_proven": self._exit_terminal_proven(con, order)}
 
     def _exit_plan_orders(self, con, projection):
         return {command_from(c["command"]).execution_id:

@@ -18,8 +18,6 @@ def stage(db, identity, request, *, ai_scope=False):
             raise JournalHttpError(410, "PROPOSAL_DELETED", "The proposal was deleted.")
         if version.revision_id != request.expected_revision_id:
             raise JournalHttpError(409, "REVISION_CONFLICT", "Reload the latest research version.")
-        if version.mid_swing is not None:
-            raise JournalHttpError(422, "MID_SWING_RESEARCH_ONLY", "Holding TTL and structural stop monitoring cannot be represented by a Desk order.")
         if version.contract_version == "research.observation.v1":
             raise JournalHttpError(422, "OBSERVATION_REQUIRES_SEPARATE_TRADE_PLAN",
                                    "An observation cannot be staged as an order.")
@@ -42,6 +40,28 @@ def stage(db, identity, request, *, ai_scope=False):
     data["research_proposal"] = {"creation_id": identity, "revision_id": version.revision_id,
         "workflow_origin": "AI_NOMINATION", "market": version.market,
         "original_origin": trade_journal.workflow_origin(version.model_copy(update={"workflow_origin": None}))}
+    if version.mid_swing is not None:
+        if not isinstance(data.get("protection"), dict):
+            raise JournalHttpError(422, "RESEARCH_MANAGEMENT_REQUIRED", "Mid-swing staging retains its per-order management contract.")
+        # Frozen research remains research evidence; Native owns actual filled
+        # positions and the inclusive holding clock, never the paper simulator.
+        management = {"contract": "omi.mid-swing-management.v1",
+            "holding_sessions": version.mid_swing.holding_sessions,
+            "entry_validity_sessions": version.mid_swing.entry_validity_sessions,
+            "planned_trade_dates": [d.isoformat() for d in version.planned_trade_dates],
+            "holding_clock": "actual_fill_inclusive", "stop_policy": version.mid_swing.stop_policy,
+            "creation_id": identity, "revision_id": version.revision_id}
+        if version.strategy.management is not None:
+            # v2 uses completed daily bars for trailing/close invalidation and
+            # may remain open at the observation horizon. Never reinterpret it
+            # as an implicit holding expiry or discard its management policy.
+            management.update(contract="omi.screening-management.v2",
+                screening_management=version.strategy.management.model_dump(mode="json"))
+        data["protection"] = {**data["protection"], "research_management": management}
+        data["research_proposal"].update(mid_swing=version.mid_swing.model_dump(mode="json"),
+            strategy=version.strategy.model_dump(mode="json"),
+            planned_trade_dates=management["planned_trade_dates"], evidence_hash=version.evidence_hash,
+            monitor_owner="research.proposal_monitor", position_owner="ExecutionRuntime")
     try:
         order = ManualStageOrder.model_validate(data)
     except ValueError as exc:

@@ -1051,7 +1051,10 @@ def submit_job_task(task: JobTask, job_id: int, *task_args: Any,
             else:
                 executor = _materialization_executors.get(execution_lane)
                 if executor is None:
-                    workers = settings.taiwan_completed_materialization_concurrency if execution_lane == "market_completed" else 1
+                    workers = (settings.taiwan_completed_materialization_concurrency
+                               if execution_lane == "market_completed"
+                               else MARKET_BACKGROUND_MAX_IN_FLIGHT
+                               if execution_lane == "market_background" else 1)
                     executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix=f"omi-{execution_lane}")
                     _materialization_executors[execution_lane] = executor
             # Only source identifiers are retained, never arguments or repr(task).

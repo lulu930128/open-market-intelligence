@@ -143,6 +143,30 @@ class ExitTarget(Model):
     limit_price: Decimal = Field(gt=0, allow_inf_nan=False)
 
 
+class ResearchManagement(Model):
+    contract: Literal["omi.mid-swing-management.v1", "omi.screening-management.v2"]
+    creation_id: str
+    revision_id: str
+    holding_sessions: Literal[20, 40]
+    entry_validity_sessions: int = Field(ge=1, le=20)
+    planned_trade_dates: tuple[date, ...]
+    holding_clock: Literal["actual_fill_inclusive"]
+    stop_policy: Literal["structural_buffered_price_touch"]
+    screening_management: dict | None = Field(default=None, exclude_if=lambda v: v is None)
+
+    @model_validator(mode="after")
+    def calendar(self):
+        if self.contract == "omi.screening-management.v2":
+            from .screening_contract import ScreeningManagement
+            ScreeningManagement.model_validate(self.screening_management)
+        elif self.screening_management is not None:
+            raise ValueError("SCREENING_MANAGEMENT_CONTRACT_REQUIRED")
+        if (len(self.planned_trade_dates) != self.holding_sessions + self.entry_validity_sessions - 1
+                or list(self.planned_trade_dates) != sorted(set(self.planned_trade_dates))):
+            raise ValueError("INVALID_HOLDING_CALENDAR")
+        return self
+
+
 class OrderProtection(Model):
     enabled: bool = True
     stop_loss: Decimal | None = Field(default=None, gt=0, allow_inf_nan=False)
@@ -152,6 +176,7 @@ class OrderProtection(Model):
     targets: tuple[ExitTarget, ...] = ()
     stop_limit_price: Decimal | None = Field(default=None, gt=0, allow_inf_nan=False)
     protection_mode: Literal["LOCAL_SYNTHETIC"] = "LOCAL_SYNTHETIC"
+    research_management: ResearchManagement | None = Field(default=None, exclude_if=lambda v: v is None)
 
     @model_validator(mode="after")
     def target_fractions(self):
@@ -206,13 +231,14 @@ class ManualStageMetadata(Model):
     state: Literal["STAGED", "SUBMITTING", "SUBMITTED", "SUBMISSION_PENDING", "SUBMISSION_CANCELLED",
                    "SUBMISSION_UNKNOWN", "SUBMISSION_REJECTED"] = "STAGED"
     submission: dict | None = None
+    management_delivery: dict | None = Field(default=None, exclude_if=lambda v: v is None)
 
 
 class CandidateBody(Model):
     raw: dict
     owner_id: str = Field(min_length=1, max_length=128)
     state: Literal["ACTIVE", "PAUSED", "CANCELLED"]
-    event: Literal["CREATED", "REVISE", "PAUSE", "RESUME", "CANCEL", "MANUAL_SUBMIT_CLAIMED", "MANUAL_SUBMIT_PROGRESS", "MANUAL_SUBMIT_RESULT"]
+    event: Literal["CREATED", "REVISE", "PAUSE", "RESUME", "CANCEL", "MANUAL_SUBMIT_CLAIMED", "MANUAL_SUBMIT_PROGRESS", "MANUAL_SUBMIT_RESULT", "MANAGEMENT_DELIVERY_CLAIMED", "MANAGEMENT_DELIVERY_RESULT"]
     kind: Literal["conditional", "manual_stage"] = "conditional"
     manual_stage: ManualStageMetadata | None = None
 

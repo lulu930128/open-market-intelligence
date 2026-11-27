@@ -24,7 +24,7 @@ from app.db.models import (
 )
 from app.market.official_index_platform import read_taiwan_official_index_series
 from app.market.tw_bar_service import TaiwanBarService
-from app.market.intraday import get_market_intraday_history
+from app.market.intraday import get_market_intraday_history, _append_completed_session_close_marker
 from app.market.index_resolution import project_taiwan_index_headline
 from app.market.indices import get_market_index_summary
 from app.market.trading_calendar import (
@@ -1235,8 +1235,14 @@ def _dashboard_intraday_chart(
         range_value="5d",
         refresh=False,
     )
+    # The history series intentionally contains continuous bars only. Today
+    # also presents the canonical close event, without inserting a fake 1m bar
+    # or counting the event toward indicator/continuous coverage.
+    display_points = _append_completed_session_close_marker(
+        db, stock_id=stock_id, points=history.get("points") or [],
+    )
     dated_points: list[tuple[date, dict[str, Any]]] = []
-    for point in history.get("points") or []:
+    for point in display_points:
         raw_time = point.get("time")
         try:
             parsed_time = (

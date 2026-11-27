@@ -39,24 +39,24 @@ def whole(value):
     return int(number)
 
 
-def price_observation(raw, received_at, *, market="TW"):
-    """Strict execution price evidence from the SDK's real tick schema.
+def order_price(value):
+    # SDK Order.py emits this exact token for MKT callbacks and OrderReport.
+    # It is never accepted as a deal price or an outgoing numeric limit.
+    return ("0", "MKT") if value == "市價" else (str(decimal(value)), None)
 
-    Unlike a display fallback, missing/invalid event time never becomes receipt
-    time. Trial, suspended, delayed and zero-volume ticks cannot trigger exits.
-    """
-    require((market == "US" or get(raw, "simtrade") in (0, "0", False)) and get(raw, "suspend") in (0, "0", False),
-            "PRICE_NOT_FORMAL_TRADE")
-    require(0 <= decimal(get(raw, "delay_time")) <= 5 and decimal(get(raw, "volume")) > 0,
-            "PRICE_DELAYED_OR_NO_TRADE")
+
+def price_timestamp(raw, received_at, *, market="TW"):
     stamp = get(raw, "datetime")
     if isinstance(stamp, datetime):
         observed = stamp
     else:
         require(stamp is not None, "PRICE_TIME_MISSING")
         stamp = str(stamp)
-        observed = (datetime.strptime(stamp, "%Y%m%d%H%M%S") if len(stamp) == 14 and stamp.isdigit()
-                    else datetime.fromisoformat(stamp.replace("Z", "+00:00")))
+        try:
+            observed = (datetime.strptime(stamp, "%Y%m%d%H%M%S") if len(stamp) == 14 and stamp.isdigit()
+                        else datetime.fromisoformat(stamp.replace("Z", "+00:00")))
+        except ValueError:
+            raise ValueError("PRICE_TIME_INVALID") from None
     time_basis = "SOURCE_TIMESTAMP"
     if observed.tzinfo is None:
         if market == "US":
@@ -68,6 +68,27 @@ def price_observation(raw, received_at, *, market="TW"):
             observed = observed.replace(tzinfo=timezone(timedelta(hours=8)))
     observed = observed.astimezone(timezone.utc)
     require(0 <= (received_at - observed).total_seconds() <= 5, "PRICE_STALE_OR_FUTURE")
+    return observed, time_basis, str(stamp)
+
+
+def price_session_flags(raw, received_at):
+    observed, _, _ = price_timestamp(raw, received_at)
+    require(0 <= decimal(get(raw, "delay_time")) <= 5, "PRICE_DELAYED_OR_NO_TRADE")
+    require(all(get(raw, field) in (0, 1, "0", "1", False, True) for field in ("simtrade", "suspend")),
+        "PRICE_MAPPING_UNAVAILABLE")
+    symbol = get(raw, "symbol")
+    identifier(symbol)
+    return {"symbol": symbol, "observed_at": observed.isoformat(),
+        "simtrade": get(raw, "simtrade") in (1, "1", True), "suspend": get(raw, "suspend") in (1, "1", True)}
+
+
+def price_observation(raw, received_at, *, market="TW"):
+    """Only fresh formal trades can trigger; never substitute receipt for TW time."""
+    require((market == "US" or get(raw, "simtrade") in (0, "0", False)) and get(raw, "suspend") in (0, "0", False),
+            "PRICE_NOT_FORMAL_TRADE")
+    require(0 <= decimal(get(raw, "delay_time")) <= 5 and decimal(get(raw, "volume")) > 0,
+            "PRICE_DELAYED_OR_NO_TRADE")
+    observed, time_basis, source_time_raw = price_timestamp(raw, received_at, market=market)
     symbol = get(raw, "symbol")
     (us_symbol if market == "US" else identifier)(symbol)
     price = decimal(get(raw, "close"))
@@ -77,7 +98,7 @@ def price_observation(raw, received_at, *, market="TW"):
     return {"symbol": symbol, "price": str(price), "odd_lot": False if market == "US" else get(raw, "odd_lot") in (True, 1, "1"),
             "observed_at": observed.isoformat(), "received_at": received_at.isoformat(),
             "total_volume": total,
-            "time_basis": time_basis, "source_time_raw": str(stamp),
+            "time_basis": time_basis, "source_time_raw": source_time_raw,
             "source": "KGI.USQuote.set_cb_all" if market == "US" else "KGI.Quote.set_cb_all"}
 
 
@@ -85,9 +106,9 @@ def labels(action, condition, lot):
     action = {"B": "Buy", "S": "Sell"}.get(label(action), label(action))
     condition = {"0": "CASH", "3": "MARGIN", "4": "SHORT_SELLING", "9": "CASH_SELLING"}.get(
         label(condition), label(condition))
-    lot = {"0": "Common", "4": "Odd"}.get(label(lot), label(lot))
+    lot = {"0": "Common", "4": "Odd", "1": "Odd_AfterMarket"}.get(label(lot), label(lot))
     require(action in {"Buy", "Sell"} and condition in {"CASH", "MARGIN", "SHORT_SELLING", "CASH_SELLING"}
-            and lot in {"Common", "Odd"}, "UNSUPPORTED_BROKER_MAPPING")
+            and lot in {"Common", "Odd", "Odd_AfterMarket"}, "UNSUPPORTED_BROKER_MAPPING")
     return action, condition, lot
 
 
@@ -108,9 +129,10 @@ def callback_observation(raw, account_id: str, trade_date: str) -> Observation:
     # Pending without an order number is journaled as uncorrelated by the caller.
     action, condition, lot = labels(get(raw, "action"), get(raw, "order_cond"), get(raw, "odd_lot"))
     require(label(get(raw, "time_in_force")) in {"ROD", "0", "R"}, "UNSUPPORTED_TIF")
+    price, price_type = (str(decimal(get(raw, "price"))), None) if kind == "DEAL" else order_price(get(raw, "price"))
     return Observation(key, kind, "Order.set_event", parse_stamp(trade_date, get(raw, "ts")),
                        str(get(raw, "symbol")), action, condition, lot, str(get(raw, "seqno") or ""),
-                       whole(get(raw, "quantity")), str(decimal(get(raw, "price"))))
+                       whole(get(raw, "quantity")), price, price_type=price_type)
 
 
 def report_day(row: dict) -> str:
@@ -157,12 +179,13 @@ def report_observation(row: dict, account_id: str, *, deal: bool) -> Observation
         require(kind is not None, "UNSUPPORTED_ORDER_AMENDMENT")
         if kind == "CANCELLED":
             require(whole(row.get("AfterQty")) == 0, "CANCEL_REMAINDER_NOT_ZERO")
+    price, price_type = (str(decimal(row.get("Price"))), None) if deal else order_price(row.get("Price"))
     return Observation(key, kind, "Order.ExecReport" if deal else "Account.OrderReport",
                        parse_stamp(trade_date, row.get("ReportTime")), symbol,
                        action, condition, lot, str(row.get("CNT") or ""),
-                       whole(row.get("DealQty" if deal else "Qty")), str(decimal(row.get("Price"))),
+                       whole(row.get("DealQty" if deal else "Qty")), price,
                        None if deal else whole(row.get("AfterQty")),
-                       str(row["Channel"]) if row.get("Channel") is not None else None)
+                       str(row["Channel"]) if row.get("Channel") is not None else None, price_type=price_type)
 
 
 def report_diagnostic(row: dict, account_id: str, *, deal: bool, row_index: int,
@@ -183,6 +206,78 @@ def records(frame, required):
     result = frame.to_dict(orient="records")
     require(type(result) is list and all(type(row) is dict for row in result), "REPORT_SCHEMA_MISMATCH")
     return result
+
+
+def inventory_categories(rows, columns, *, account_id, queried_at, received_at, date_matches):
+    """Project the documented InventorySum(B) fields, without a second query.
+
+    SDK 2.1.0 collects 4310 packets using an idle timeout; its DataFrame
+    discards packet completion and has no source timestamp. A returned zero
+    is an observed quantity, not proof of a complete empty account.
+    """
+    parts = {}
+    identity_errors = []
+    symbols = [r.get("Symbol") for r in rows]
+    if any(type(s) is not str or not s for s in symbols):
+        identity_errors.append("INVENTORY_SYMBOL_INVALID")
+    elif len(set(symbols)) != len(symbols):
+        identity_errors.append("INVENTORY_DUPLICATE_SYMBOL")
+    for row in rows:
+        if report_account_matches(row, account_id) is not True:
+            identity_errors.append("INVENTORY_ACCOUNT_MISMATCH" if row.get("Account") else "INVENTORY_ACCOUNT_UNREADABLE")
+    if not date_matches:
+        identity_errors.append("INVENTORY_SESSION_DATE_MISMATCH")
+    try:
+        start, end = datetime.fromisoformat(queried_at), datetime.fromisoformat(received_at)
+        require(start.tzinfo is not None and end.tzinfo is not None and end >= start,
+                "INVENTORY_QUERY_TIME_INVALID")
+    except (ValueError, TypeError):
+        identity_errors.append("INVENTORY_QUERY_TIME_INVALID")
+    for name, suffix, direction in (("cash", "0", "LONG"), ("margin", "3", "LONG"),
+                                    ("short_selling", "4", "SHORT_LIABILITY")):
+        required = {"Symbol", f"NETQTY{suffix}"}
+        if name == "cash":
+            required.add("NETQTY9")
+        reasons = list(dict.fromkeys(identity_errors))
+        missing = sorted(required - set(columns))
+        if missing:
+            reasons.append("INVENTORY_FIELDS_MISSING:" + ",".join(missing))
+        items = []
+        if not reasons:
+            for row in rows:
+                try:
+                    total = whole(row.get(f"NETQTY{suffix}"))
+                    odd = whole(row.get("NETQTY9")) if name == "cash" else 0
+                except (ValueError, TypeError):
+                    reasons.append("INVENTORY_QUANTITY_INVALID:" + str(row.get("Symbol")))
+                    continue
+                item = {"symbol": row["Symbol"], "reported_total_shares": total,
+                        "odd_shares": odd, "holding_upper_bound_shares": max(total, odd),
+                        "sellable_shares": None, "quality": "PARTIAL"}
+                for field, out in ((f"SALEQTY{suffix}", "closeable_shares"),
+                                   (f"AORDQTY{suffix}", "orderable_shares"),
+                                   *((("SALEQTY9", "odd_closeable_shares"),
+                                      ("AORDQTY9", "odd_orderable_shares")) if name == "cash" else ())):
+                    try:
+                        item[out] = whole(row.get(field))
+                    except (ValueError, TypeError):
+                        item[out] = None
+                        reasons.append("INVENTORY_FIELD_UNAVAILABLE:" + field)
+                items.append(item)
+        fatal = bool(identity_errors or missing)
+        parts[name] = {"quality": "UNKNOWN" if fatal or (rows and not items) else "PARTIAL",
+            "source": "Account.InventorySum(B)", "source_as_of": None,
+            "queried_at": queried_at, "received_at": received_at,
+            "items": None if fatal or (rows and not items) else items, "complete": False,
+            "reasons": list(dict.fromkeys([*reasons, "SDK_BATCH_COMPLETENESS_UNAVAILABLE", "SOURCE_AS_OF_UNKNOWN"])),
+            "quantity_unit": "SHARES", "time_basis": "BROKER_TODAY_BALANCE_WITHOUT_WATERMARK",
+            "direction": direction, "empty_confirmed": None,
+            "account_verified": not identity_errors,
+            "account_basis": "ROW_AND_SELECTED_SESSION" if rows and all("Account" in r for r in rows) else "SELECTED_SESSION",
+            "row_count": len(rows), "fields_present": sorted(set(columns) & {
+                "Symbol", "Account", "BrokerID", "NETQTY0", "NETQTY9", "NETQTY3", "NETQTY4", "NETQTY5",
+                "SALEQTY0", "SALEQTY9", "SALEQTY3", "SALEQTY4", "AORDQTY0", "AORDQTY9", "AORDQTY3", "AORDQTY4"})}
+    return parts
 
 
 @dataclass(frozen=True)
@@ -229,6 +324,8 @@ class KgiSessionOwner:
         self._on_price = on_price
         self._on_binding = on_binding
         self._price_symbols = set()
+        self._price_priorities = []
+        self._price_subscriptions = {}
         self._us_price_symbols = set()
         self._us_on_price = None
         self.callback_counts = {"order": 0, "deal": 0, "other": 0}
@@ -567,28 +664,37 @@ class KgiSessionOwner:
         return self._binding is not None and self._binding.cash_inventory_required
 
     def cash_inventory(self, clock, *, partial=False):
-        """Read account-scoped evidence, never infer sellable from field names.
+        """One serialized InventorySum(B) read for all categories.
 
-        SDK 2.1.0 documents shares for FType B but neither SALEQTY deduction
-        semantics nor a complete/as-of watermark. NETQTY0 is only an upper
-        bound; NETQTY9 is its component, not another position to add.
+        The legacy execution ceiling remains separate from broker-reported
+        closeable/orderable quantities and readback presentation quality.
         """
         with self._lock:
             b = self._active()
             query = getattr(b.api.Account, "InventorySum", None)
             require(callable(query), "CASH_INVENTORY_UNAVAILABLE")
             started = clock().isoformat()
-            rows = records(query("B"), {"Symbol", "NETQTY0", "NETQTY9"})
+            frame = query("B")
+            rows = records(frame, {"Symbol"})
+            inventory_received = clock().isoformat()
+            categories = inventory_categories(rows, frame.columns, account_id=b.account_id, queried_at=started,
+                received_at=inventory_received, date_matches=self.date_matches())
             holdings, reported = {}, []
-            for row in rows:
-                symbol = row.get("Symbol")
-                identifier(symbol)
-                require(report_account_matches(row, self.account_id) is True, "BROKER_ACCOUNT_MISMATCH")
-                total, odd = whole(row["NETQTY0"]), whole(row["NETQTY9"])
-                require(symbol not in holdings, "CASH_INVENTORY_AMBIGUOUS")
-                holdings[symbol] = max(total, odd)  # OMI also supports 0/120 odd-only responses
-                reported.append({"symbol": symbol, "reported_total_shares": total, "odd_shares": odd,
-                                 "holding_upper_bound_shares": holdings[symbol]})
+            try:
+                require({"NETQTY0", "NETQTY9"} <= set(frame.columns), "REPORT_SCHEMA_MISMATCH")
+                for row in rows:
+                    symbol = row.get("Symbol")
+                    identifier(symbol)
+                    require(report_account_matches(row, self.account_id) is True, "BROKER_ACCOUNT_MISMATCH")
+                    total, odd = whole(row["NETQTY0"]), whole(row["NETQTY9"])
+                    require(symbol not in holdings, "CASH_INVENTORY_AMBIGUOUS")
+                    holdings[symbol] = max(total, odd)  # Preserve the existing execution ceiling.
+                    reported.append({"symbol": symbol, "reported_total_shares": total, "odd_shares": odd,
+                                     "holding_upper_bound_shares": holdings[symbol]})
+            except (ValueError, TypeError, KeyError):
+                if not partial:
+                    raise
+                holdings, reported = {}, []
             # All account channels, not the external_orders projection. An empty
             # or partial report does not certify that no external sell exists.
             report_error = None
@@ -608,6 +714,7 @@ class KgiSessionOwner:
                                                          row_index=index, reason=str(exc)))
             return {"source": "Account.InventorySum(B)+Account.OrderReport", "holdings": holdings,
                     "reported": reported,
+                    "categories": categories,
                     "orders": tuple(orders), "diagnostics": tuple(diagnostics),
                     "queried_at": started, "received_at": clock().isoformat(),
                     "generation": self.generation, "sellable_status": "UNVERIFIED",
@@ -625,8 +732,51 @@ class KgiSessionOwner:
                 if not self._price_symbols:
                     generation = self.generation
                     quote.set_cb_all(lambda event: self._on_price(event, generation))
+                subscriptions = getattr(quote, "get_subscriptions", None)
+                before = set(subscriptions()) if callable(subscriptions) else set()
                 quote.subscribe_all(symbol, odd_lot=odd_lot)
+                if callable(subscriptions):
+                    labels = set(subscriptions()) - before
+                    require(bool(labels), "NATIVE_SUBSCRIPTION_NOT_ACCEPTED")
+                    self._price_subscriptions[key] = labels
                 self._price_symbols.add(key)
+
+    def sync_prices(self, priorities):
+        """Reconcile this owner's subscriptions only, holdings first; no fixed cap."""
+        desired = list(dict.fromkeys(priorities))
+        with self._lock:
+            self._price_priorities = desired
+            quote = getattr(self._active().api, "Quote", None)
+            def release(key):
+                labels = self._price_subscriptions.get(key, set())
+                require(callable(getattr(quote, "unsubscribe", None)) or not labels,
+                    "NATIVE_UNSUBSCRIBE_UNAVAILABLE")
+                for subscription in labels:
+                    quote.unsubscribe(subscription)
+                self._price_symbols.remove(key)
+                self._price_subscriptions.pop(key, None)
+            for key in self._price_symbols - set(desired):
+                release(key)
+            failures = []
+            for index, (symbol, odd) in enumerate(desired):
+                try:
+                    self.watch_price(symbol, odd)
+                except Exception as exc:
+                    # Broker capacity is discovered from its actual response.
+                    # Evict only this owner's lower-priority subscriptions.
+                    lower = [key for key in reversed(desired[index + 1:]) if key in self._price_symbols]
+                    for key in lower:
+                        try:
+                            release(key)
+                            self.watch_price(symbol, odd)
+                            break
+                        except Exception as retry:
+                            exc = retry
+                    if (symbol, odd) in self._price_symbols:
+                        continue
+                    failures.append({"symbol": symbol, "odd_lot": odd,
+                        "reason": exc.code if isinstance(exc, ExecutionRejected) else "NATIVE_SUBSCRIPTION_FAILED"})
+            return failures
 
     def watch_us_price(self, symbol):
         us_symbol(symbol)
@@ -646,8 +796,11 @@ class KgiSessionOwner:
         require(callable(getattr(quote, "set_cb_all", None)) and callable(getattr(quote, "subscribe_all", None)),
                 "NATIVE_PRICE_SOURCE_UNAVAILABLE")
         quote.set_cb_all(lambda event: self._on_price(event, generation))
-        for symbol, odd in self._price_symbols:
-            quote.subscribe_all(symbol, odd_lot=odd)
+        previous = self._price_priorities or sorted(self._price_symbols)
+        self._price_symbols.clear()
+        self._price_subscriptions.clear()
+        # Failure of a lower priority subscription must not tear down trading.
+        self.sync_prices(previous)
 
     def submit(self, command: Command, *, before_send=None):
         command.validate()
@@ -658,9 +811,12 @@ class KgiSessionOwner:
                         "COMMAND_SESSION_MISMATCH")
                 if before_send is not None and not before_send():
                     return Submission("", False, "CASH_EXIT_CAPACITY_CHANGED_NOT_SENT")
-                price = decimal(command.price)
-                native_price = int(price) if price == price.to_integral_value() else float(price)
-                require(decimal(native_price) == price, "PRICE_PRECISION_LOSS")
+                if command.price_type == "MARKET":
+                    native_price = b.sdk.PriceType.MKT
+                else:
+                    price = decimal(command.price)
+                    native_price = int(price) if price == price.to_integral_value() else float(price)
+                    require(decimal(native_price) == price, "PRICE_PRECISION_LOSS")
                 args = dict(action=getattr(b.sdk.Action, command.action), symbol=command.symbol,
                     qty=command.quantity // command.shares_per_unit, price=native_price,
                     time_in_force=b.sdk.TimeInForce.ROD, order_cond=getattr(b.sdk.OrderCond, command.condition),
@@ -704,7 +860,8 @@ class KgiSessionOwner:
                     action, condition, lot, quantity=whole(get(order, "quantity")),
                     price=str(decimal(get(order, "price"))), remaining=whole(get(status, "modified_quantity")),
                     cumulative=sum(whole(get(deal, "quantity")) for deal in deals),
-                    broker_status=label(get(status, "status"))))
+                    broker_status=label(get(status, "status")),
+                    price_type=label(get(order, "price_type")) if get(order, "price_type") is not None else None))
         return cached, snapshots, len(invalid)
 
     def query(self, *, partial=False) -> QueryBatch:
@@ -772,7 +929,8 @@ class KgiSessionOwner:
                 require(str(get(order, "order_id")) == key.order_id and str(get(order, "symbol")) == command.symbol
                         and (action, condition, lot) == (command.action, command.condition, command.lot)
                         and whole(get(order, "quantity")) * command.shares_per_unit == command.quantity
-                        and decimal(get(order, "price")) == decimal(command.price), "CANCEL_TARGET_MISMATCH")
+                        and (label(get(order, "price_type")) == "MKT" if command.price_type == "MARKET"
+                             else decimal(get(order, "price")) == decimal(command.price)), "CANCEL_TARGET_MISMATCH")
             except Exception as exc:
                 code = exc.code if isinstance(exc, ExecutionRejected) else None
                 raise CancelNotSent(code if code in CANCEL_NOT_SENT_REASONS else "CANCEL_PRECHECK_FAILED") from None

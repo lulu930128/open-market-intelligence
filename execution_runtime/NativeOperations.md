@@ -24,7 +24,7 @@
 
 | 市場 | 連線維持視窗 | 台北時間 |
 |---|---|---|
-| TW | `Asia/Taipei` 08:25 ≤ 時間 < 13:35 | 同左 |
+| TW | `Asia/Taipei` 08:25 ≤ 時間 < 14:35（涵蓋盤後零股與讀回） | 同左 |
 | US | `America/New_York` 09:20 ≤ 時間 < 16:05 | 夏令 21:20～翌日 04:05；冬令 22:20～翌日 05:05 |
 
 **行事曆限制：目前只有各市場當地週一至週五的 best-effort 排程。假日、臨時休市與提前收盤未支援，不能保證只在正式交易日連線。** 不從 Backend 讀取或複製市場行事曆；status 的 `schedule.markets.<market>.calendar_status=WEEKDAYS_ONLY_HOLIDAYS_EARLY_CLOSE_UNSUPPORTED`、`trading_day_confirmed=null` 明示尚未獲交易日確認，週末也只表示排程不啟用，不作休市證明。US 視窗 identity 使用紐約日期，台北換日不另啟 Session。兩個 Python 環境均須能解析 ZoneInfo／tzdata；缺少時直接失敗，不猜固定 US offset。
@@ -230,7 +230,11 @@ Native Runtime 的 SL/TP 價格只收同一 KgiSessionOwner session 的 `Quote.s
 
 2026-10-30 跨日修正：以新交易日 Session 開啟原 journal 後，前日策略仍訂閱同 Symbol／lot、可修 SL/TP、可明確退出；child exit 使用目前 Session 的交易日。舊 Entry、review digest、成交與原 broker identity 不改寫。昨日 ROD 未證實餘量顯示未知，不當作當日可撤單；exact identity 先驗證，再於任何 claim 前拒絕舊日取消。跨日與重連都不重送既有 child intent。
 
-Native factory 強制啟用同 Session 的現股查核：使用 `Account.InventorySum("B")` 股數、依 OMI 既有正規化取 `max(NETQTY0, NETQTY9, 0)`，不相加，也不混入融資／融券。這是現股總量上限，SDK 2.1.0 的 `SALEQTY` 名稱不能證明可賣／交割／委託扣抵語意。Runtime 從原 Journal 計算所有 Space／策略／人工賣單 reservation，和同 Session 的 account order report 以精確 key 去重；已知手機賣單佔用與新的庫存減少都會降低上限。缺少 Symbol、資料失敗／超過 5 秒、未知數量單位或同 Symbol 疑義單不當成全額可賣。報表逐列 quarantine，無關 Symbol／已知歷史拒單不封鎖全帳戶。
+Native factory 強制啟用同 Session 的現股查核：使用 `Account.InventorySum("B")` 股數、依 OMI 既有正規化取 `max(NETQTY0, NETQTY9, 0)`，不相加，也不混入融資／融券。這是現股總量上限。[官方 InventorySum 契約](https://superpy.kgieworld.com.tw/kgipythonapi/guide/tw/accountInventorySum)定義 SALEQTY 為可出清餘額、AORDQTY 為可下單餘額；它們不是 OMI reservation／交割與原子下單授權的完整證明。Runtime 從原 Journal 計算所有 Space／策略／人工賣單 reservation，和同 Session 的 account order report 以精確 key 去重；已知手機賣單佔用與新的庫存減少都會降低上限。缺少 Symbol、資料失敗／超過 5 秒、未知數量單位或同 Symbol 疑義單不當成全額可賣。報表逐列 quarantine，無關 Symbol／已知歷史拒單不封鎖全帳戶。
+
+券商庫存 readback 在同一次 B 查詢中分別讀 NETQTY0/9（現股／零股）、NETQTY3（融資）、NETQTY4（融券待回補），不依現股零值篩掉信用部位。closeable_shares／orderable_shares 是對應 SALEQTY／AORDQTY 的券商回報，sellable_shares 仍保留未驗證交易授權。Account 缺省沿用已綁定 Session scope；明確衝突才拒絕，不以私有 BrokerID 屬性設 gate。欄位缺失按 category 降級，不補零。
+
+SDK 2.1.0 InventorySum 使用最多五秒／一秒無新增封包的收集方式，檢查首包 Code，沒有回傳完整批次或來源時間 watermark。因此 zero row 與 empty DataFrame 可呈現，但 complete=false、empty_confirmed=null；precise reasons 為 SDK_BATCH_COMPLETENESS_UNAVAILABLE、SOURCE_AS_OF_UNKNOWN。queried_at/received_at 只表示本機查詢區間，不冒充 source_as_of。現股 status 的 UNVERIFIED 明確屬 EXECUTION_SELLABLE_AUTHORITY，與 inventory_quality 分開。盤中採用證據見[本次修復紀錄](../docs/exec-plans/active/kgi-broker-inventory-20261116/Progress.md)。
 
 自動 SL/TP 與明確 `strategy-exit` 分別顯示 `exit_initiation=AUTOMATIC_PRICE_TRIGGER/OPERATOR`，在有效已知上限內可派送；每筆 child SDK effect 前由同一 session lock 再查核一次，超過上限則不送。`cash_inventory.status=UNVERIFIED`／`sellable_quantity=null`／`report_complete=false` 持續揭露來源限制，不是永久禁止所有退出。只有新鮮可計算的部分可用；一般明確 Draft→Preview→Confirm 人工賣單入口仍保留，沒有新的全面交易 Gate。
 

@@ -30,7 +30,7 @@ ORIGINAL_DISCOVER = nomination.discover_trade_proposals
 def harness(tmp_path, monkeypatch):
     state = SimpleNamespace(now=REQUESTED_AT.astimezone(TAIWAN_TZ), versions="v1", symbols=["2330"],
                             requests=[], publications=[], pending=[])
-    monkeypatch.setattr(observation, "read_settings", lambda db=None: observation.ObservationSettings())
+    monkeypatch.setattr(observation, "read_settings", lambda db=None: observation.TaiwanObservationSettings())
     from app.jobs import tw_program_nomination
     monkeypatch.setattr(tw_program_nomination, "enqueue_analysis", Mock(return_value={"id": 73}))
     state.score = Mock(return_value={"decision_usable": True, "qualified_directions": ["long"], "missing": [],
@@ -45,7 +45,7 @@ def harness(tmp_path, monkeypatch):
     monkeypatch.setattr(scheduler, "SessionLocal", MagicMock())
     for field, value in dict(taiwan_swing_research_batch_size=50, taiwan_swing_research_interval_minutes=5,
             taiwan_mid_swing_closed_day_continuation=True,
-            taiwan_swing_research_detail_symbols=2, taiwan_swing_research_time_budget_seconds=60,
+            taiwan_swing_research_time_budget_seconds=60,
             taiwan_mid_swing_research_horizon_sessions=20, taiwan_mid_swing_research_risk_budget_twd=Decimal("12000"),
             taiwan_mid_swing_research_lot_size=1000, taiwan_mid_swing_research_atr_multiple=Decimal("1"),
             taiwan_mid_swing_research_max_notional_twd=None, taiwan_mid_swing_research_entry_validity_sessions=5).items():
@@ -90,12 +90,11 @@ def harness(tmp_path, monkeypatch):
     return state
 
 
-def test_startup_mid_only_even_with_legacy_daily_flag(monkeypatch):
+def test_startup_registers_only_current_research_owner(monkeypatch):
     from apscheduler.schedulers.background import BackgroundScheduler
     for name in Settings.model_fields:
         if name.startswith("enable_"):
             monkeypatch.setattr(scheduler.settings, name, False)
-    monkeypatch.setattr(scheduler.settings, "enable_taiwan_swing_research_scheduler", True)
     monkeypatch.setattr(scheduler.settings, "enable_taiwan_mid_swing_research_scheduler", True)
     monkeypatch.setattr(scheduler, "require_intraday_publisher_admission", lambda: None)
     monkeypatch.setattr(scheduler, "us_intraday_materializer_jobs_requested", lambda: False)
@@ -109,7 +108,7 @@ def test_startup_mid_only_even_with_legacy_daily_flag(monkeypatch):
     assert [j.id for j in jobs.get_jobs()] == ["taiwan_mid_swing_research"]
     job = jobs.get_jobs()[0]
     assert job.func is scheduler.run_taiwan_mid_swing_research and job.max_instances == 1 and job.coalesce
-    assert not scheduler._add_taiwan_swing_research_job(jobs)
+    assert not hasattr(scheduler, "_add_taiwan_swing_research_job")
     monkeypatch.setattr(scheduler.settings, "enable_taiwan_mid_swing_research_scheduler", False)
     assert not scheduler._add_taiwan_mid_swing_research_job(jobs)
     assert scheduler.start_scheduler() is None  # retired Daily flag cannot keep it alive
@@ -137,7 +136,7 @@ def test_typed_config_and_request_horizon_40(harness, monkeypatch):
     defaults = Settings(_env_file=None)
     assert defaults.enable_taiwan_mid_swing_research_scheduler
     assert defaults.taiwan_mid_swing_closed_day_continuation
-    assert not defaults.enable_taiwan_swing_research_scheduler
+    assert "enable_taiwan_swing_research_scheduler" not in Settings.model_fields
     assert defaults.taiwan_mid_swing_research_horizon_sessions == 20
     monkeypatch.setenv("TAIWAN_MID_SWING_RESEARCH_HORIZON_SESSIONS", "40")
     monkeypatch.setenv("TAIWAN_MID_SWING_RESEARCH_LOT_SIZE", "1")
@@ -166,15 +165,19 @@ def test_observation_stage_never_waits_for_price_maps(harness):
     assert result["data_blocked"] == 1 and result["created"] == 0
     assert result["quality_status"] != "complete" and result["execution_ready"] is False
     assert result["strategy_profile"] == "mid_swing" and result["research_only"]
-    assert result["sample_only"]
+    assert not result["sample_only"]  # The entire one-stock scope was evaluated, with a visible blocker.
+    assert result["progress"]["data_blocked"] == 1
     assert harness.publications == []
     harness.score.assert_called_once()
     assert harness.read()["deferred"]["2330"]["research_attempts"] == 1
-    assert harness.repair.call_args.kwargs["stock_id"] == "2330"
+    harness.repair.assert_not_called()  # Current completed daily observations need no weekly repair.
     readiness.repair_taiwan_middle_gaps.assert_not_called()
 
 
 def test_mid_history_continuation_does_not_spend_research_attempts(harness):
+    usable = harness.score.return_value
+    harness.score.side_effect = lambda *a, **kw: ({**usable, "decision_usable": False}
+        if harness.repair.return_value.get("pending") else usable)
     harness.repair.return_value = {"status": "continued", "pending": True, "job_id": 17}
     for _ in range(4):
         harness.run()
@@ -192,6 +195,7 @@ def test_mid_history_continuation_does_not_spend_research_attempts(harness):
 
 
 def test_mid_history_cooldown_is_not_polled_each_tick(harness):
+    harness.score.return_value = {"decision_usable": False, "qualified_directions": [], "missing": ["DAILY_HISTORY_GAP"]}
     retry = (harness.now + timedelta(hours=6)).isoformat()
     harness.repair.return_value = {"status": "cooldown_or_exhausted", "pending": True,
                                    "job_id": 17, "next_retry_at": retry}
@@ -212,6 +216,7 @@ def test_old_policy_checkpoint_rechecks_without_resetting_cursor_or_attempts(har
     harness.versions = "history-policy-v2"
     harness.now += timedelta(minutes=5)
     harness.repair.return_value = {"status": "active", "pending": True, "job_id": 17}
+    harness.score.return_value = {"decision_usable": False, "qualified_directions": [], "missing": ["DAILY_HISTORY_GAP"]}
     harness.run()
     after = harness.read()
     assert after["cursor"] == state["cursor"]
@@ -265,7 +270,7 @@ def test_incompatible_checkpoint_blocks_without_overwrite(harness, monkeypatch, 
     assert harness.path().read_bytes() == before
 
 
-def test_rollover_uses_new_basis_without_replaying_old_work(harness, monkeypatch):
+def test_rollover_starts_new_basis_and_preserves_old_work_for_rotation(harness, monkeypatch):
     harness.symbols = [str(1000 + i) for i in range(60)]
     monkeypatch.setattr(scheduler, "_read_taiwan_swing_released", lambda *a: (set(), {}))
     harness.run()
@@ -273,7 +278,8 @@ def test_rollover_uses_new_basis_without_replaying_old_work(harness, monkeypatch
     harness.now += timedelta(days=1)
     harness.run()
     old = json.loads(old_path.read_text())
-    assert old["status"] == "ROLLED_OVER" and old["basis_trade_date"] != harness.read()["basis_trade_date"]
+    assert old["status"] != "ROLLED_OVER" and old["basis_trade_date"] != harness.read()["basis_trade_date"]
+    assert old["next_action"] == "CONTINUE_ORIGINAL_BASIS_IN_ROTATION"
     assert harness.read()["universe_stock_ids"][0] == "1050"
     assert not harness.requests and not harness.publications
 
@@ -289,7 +295,7 @@ def test_missing_price_maps_do_not_restart_observation_scoring(harness, pending)
     assert harness.discover.call_count == 1 and not harness.publications
 
 
-def test_changed_weekly_revision_rechecks_once_and_preserves_daily_limit(harness):
+def test_each_changed_revision_rechecks_without_a_daily_attempt_cutoff(harness):
     harness.run()
     harness.now += timedelta(minutes=5)
     harness.run()
@@ -301,11 +307,14 @@ def test_changed_weekly_revision_rechecks_once_and_preserves_daily_limit(harness
     harness.versions = "monthly-v3"
     harness.now += timedelta(minutes=5)
     harness.run()
-    assert harness.discover.call_count == 2
-    assert harness.read()["deferred"]["2330"]["version_recheck_reason"] == "SOURCE_CHANGED_DAILY_LIMIT"
+    assert harness.discover.call_count == 3
+    assert harness.read()["deferred"]["2330"]["version_recheck_reason"] == "SOURCE_VERSION_REEVALUATED"
+    harness.now += timedelta(minutes=5)
+    harness.run()
+    assert harness.discover.call_count == 3  # Unchanged substantive results remain stable.
 
 
-def test_time_budget_after_scoring_defers_before_saving(harness, monkeypatch):
+def test_time_budget_after_scoring_saves_completed_work_before_yield(harness, monkeypatch):
     import time
     elapsed = [0]
     monkeypatch.setattr(time, "monotonic", lambda: elapsed[0])
@@ -314,9 +323,9 @@ def test_time_budget_after_scoring_defers_before_saving(harness, monkeypatch):
         return harness.score.return_value
     harness.score.side_effect = slow
     harness.run()
-    harness.discover.assert_not_called()
-    assert harness.read()["deferred"]["2330"]["reason"] == "TICK_TIME_BUDGET"
-    assert harness.read()["deferred"]["2330"]["research_attempts"] == 0
+    harness.discover.assert_called_once()
+    assert harness.read()["deferred"]["2330"]["research_evaluated"]
+    assert harness.read()["deferred"]["2330"]["research_attempts"] == 1
 
 
 def test_snapshot_migration_is_not_an_observation_dependency(harness, monkeypatch):
@@ -340,7 +349,7 @@ def test_observation_cutoff_is_after_scoring_in_same_session(harness, monkeypatc
     assert harness.read()["last_batch"]["cutoff"] == harness.now.isoformat()
 
 
-def test_transient_discovery_error_retries_with_two_attempt_cap(harness):
+def test_transient_discovery_error_remains_recoverable_after_two_attempts(harness):
     harness.discover.side_effect = TimeoutError("fixture timeout")
     harness.run()
     assert harness.read()["deferred"]["2330"]["retryable"]
@@ -349,7 +358,8 @@ def test_transient_discovery_error_retries_with_two_attempt_cap(harness):
     assert harness.read()["deferred"]["2330"]["research_attempts"] == 2
     harness.now += timedelta(minutes=5)
     harness.run()
-    assert harness.discover.call_count == 2
+    assert harness.discover.call_count == 3
+    assert harness.read()["status"] != "completed"
 
 
 def test_crash_after_claim_keeps_profile_cursor_and_resumes(harness, monkeypatch):
@@ -433,6 +443,7 @@ def test_mid_swing_legacy_cron_ends_at_0730_when_continuation_disabled(monkeypat
     (datetime(2026, 1, 1, 12, tzinfo=TAIWAN_TZ), "2025-12-31"),
 ])
 def test_closed_day_uses_completed_session_and_real_cutoff(harness, moment, basis):
+    harness.score.return_value = {"decision_usable": False, "qualified_directions": [], "missing": ["DAILY_HISTORY_GAP"]}
     harness.now = moment
     harness.repair.return_value = {"status": "active", "pending": True, "job_id": 17}
     result = harness.run()
@@ -506,6 +517,8 @@ def valid_result(symbol, *, no_setup=False):
 
 
 def test_multiple_pending_neighbours_do_not_cap_or_starve_ready_stocks(harness, monkeypatch):
+    usable = harness.score.return_value
+    harness.score.side_effect = lambda *a, **kw: ({**usable, "decision_usable": False} if kw["stock_id"] == "1309" else usable)
     harness.symbols = [str(1309 + i) for i in range(8)]
     harness.repair.side_effect = lambda db, **kw: ({"status": "active", "pending": True, "job_id": 17}
         if kw["stock_id"] == "1309" else {"status": "ready", "pending": False})
@@ -588,7 +601,7 @@ def test_session_and_release_skips_and_lock_release(harness, monkeypatch):
         assert scheduler.run_taiwan_mid_swing_research(now=now)["status"] == expected
     with scheduler._taiwan_swing_research_lock:
         assert harness.run()["reason"] == "RESEARCH_IN_FLIGHT"
-        assert scheduler.run_taiwan_swing_research(now=original)["reason"] == "RESEARCH_IN_FLIGHT"
+        assert scheduler.run_taiwan_mid_swing_research(now=original)["reason"] == "RESEARCH_IN_FLIGHT"
     assert not harness.publications
     monkeypatch.setattr(tw_universe, "list_taiwan_stock_universe", Mock(side_effect=RuntimeError("fixture")))
     with pytest.raises(RuntimeError, match="fixture"):
@@ -776,7 +789,7 @@ def test_changed_weights_reassess_only_qualified_liquidity(harness, monkeypatch)
     harness.now += timedelta(minutes=5)
     harness.run()
     assert harness.score.call_count == 1
-    monkeypatch.setattr(observation, "read_settings", lambda db=None: observation.ObservationSettings(minimum_score=20))
+    monkeypatch.setattr(observation, "read_settings", lambda db=None: observation.TaiwanObservationSettings(screening={"minimum_turnover_twd": 20}))
     harness.now += timedelta(minutes=5)
     harness.run()
     assert harness.score.call_count == 2

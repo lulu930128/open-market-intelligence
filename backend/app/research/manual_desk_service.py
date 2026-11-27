@@ -12,7 +12,8 @@ class ManualDeskService:
         self.db, self.control = db, control
 
     def status(self):
-        return self.control({"operation": "status"})
+        from app.jobs.position_management import management_status
+        return {**self.control({"operation": "status"}), "research_position_management": management_status()}
 
     def draft(self, value):
         return CandidateService(self.db, control=self.control).create(value, owner_id="MCP", manual_stage=True)
@@ -54,6 +55,10 @@ class ManualDeskService:
         return command(self.control, ["desk-cancel", "--market", market, "--execution-id", identity])
 
     def protection(self, identity, *, market, rules, request_id, expected_revision):
-        return command(self.control, ["desk-protection", "--market", market, "--execution-id", identity,
+        receipt = command(self.control, ["desk-protection", "--market", market, "--execution-id", identity,
             "--rules-json", json.dumps(rules, allow_nan=False), "--request-id", request_id,
             "--expected-revision", str(expected_revision)])
+        from .exit_plan_service import deliver_order_protection_market
+        order = receipt.get("command") or {}
+        return deliver_order_protection_market(self.db, receipt,
+            {**order, "market": market, "protection": rules}, control=self.control)

@@ -29,6 +29,8 @@ def env(tmp_path, monkeypatch):
         connection.exec_driver_sql("BEGIN")
         Base.metadata.create_all(connection)
     factory = sessionmaker(engine)
+    monkeypatch.setattr(coordinator.settings, "tw_disposition_cache_path", tmp_path / "dispositions.json")
+    monkeypatch.setattr(coordinator.settings, "tw_corporate_event_cache_path", tmp_path / "corporate.json")
     ready, submitted = set(), []
     clock = [DAY]
     def reread(db, request, now):
@@ -435,6 +437,88 @@ def test_shared_time_budget_stops_freeze_before_next_candidate(env, monkeypatch)
         state = json.loads(db.get(State, f"{coordinator.AUDIT_PREFIX}{DAY.date()}").state_json)
         assert state["freeze_cursor"] == db.query(Item).count() == 5
         assert not db.query(JobRun).count()
+
+
+def test_slow_scan_cannot_starve_previously_scanned_admission(env, monkeypatch):
+    h = env
+    for symbol in ("2303", "2330", "2409", "3702"):
+        h.add(symbol)
+    with h.factory() as db:
+        row, state = coordinator.checkpoint(db, f"{coordinator.AUDIT_PREFIX}{DAY.date()}")
+        coordinator._freeze(db, row, state, DAY.date(), DAY)
+    ticks = [0.0]
+    monkeypatch.setattr(coordinator, "monotonic", lambda: ticks[0])
+    original = scheduler._reread
+    def slow_read(db, request, now):
+        ticks[0] += 3.0
+        return original(db, request, now)
+    monkeypatch.setattr(scheduler, "_reread", slow_read)
+    assert h.run()["reason"] == "slice_budget"
+    assert not h.submitted
+    # The next slice must use the durable scanned rows before another page.
+    h.clock[0] += timedelta(seconds=15)
+    h.run()
+    assert h.submitted
+    with h.factory() as db:
+        assert db.query(JobRun).first().target.endswith(":2303:2026-09-22:tw.intraday.1m:1m")
+        scanned = db.query(Item).filter(Item.scanned_at.is_not(None)).count()
+    # The admission consumed the preceding slice. The next one must advance
+    # the scan too, even while scanned pending work and free slots remain.
+    h.clock[0] += timedelta(seconds=15)
+    h.run()
+    with h.factory() as db:
+        assert db.query(Item).filter(Item.scanned_at.is_not(None)).count() > scanned
+
+
+def test_slow_newest_and_oldest_sessions_both_progress_across_restart(env, monkeypatch):
+    h = env
+    for symbol in ("2303", "2330", "2409", "3702", "2454", "2603"):
+        h.add(symbol)
+    oldest = DAY.date() - timedelta(days=1)
+    with h.factory() as db:
+        for target in (oldest, DAY.date()):
+            row, state = coordinator.checkpoint(db, f"{coordinator.AUDIT_PREFIX}{target}")
+            coordinator._freeze(db, row, state, target, DAY)
+    ticks = [0.0]
+    monkeypatch.setattr(coordinator, "monotonic", lambda: ticks[0])
+    def slow_read(db, request, now):
+        ticks[0] += 3.0
+        return h.reread(db, request, now)
+    monkeypatch.setattr(scheduler, "_reread", slow_read)
+    for _ in range(4):
+        h.run()
+        h.clock[0] += timedelta(seconds=15)
+        h.engine.dispose()  # no in-memory cursor may be needed to resume
+    with h.factory() as db:
+        for target in (oldest, DAY.date()):
+            members = db.query(Item).filter(Item.trade_date == target)
+            assert members.filter(Item.scanned_at.is_not(None)).count() >= 2
+            assert members.filter(Item.normal_attempted_at.is_not(None)).count() >= 1
+        requests = [demand.materialization_request(job) for job in db.query(JobRun)]
+        assert {request["trade_date"] for request in requests} == {oldest.isoformat(), DAY.date().isoformat()}
+
+
+@pytest.mark.parametrize("blocker", ["slots", "backoff", "regular", "closing_auction"])
+def test_blocked_admission_still_scans_unobserved_members(env, monkeypatch, blocker):
+    h = env
+    for symbol in ("2303", "2330", "2409"):
+        h.add(symbol)
+    with h.factory() as db:
+        row, state = coordinator.checkpoint(db, f"{coordinator.AUDIT_PREFIX}{DAY.date()}")
+        coordinator._freeze(db, row, state, DAY.date(), DAY)
+        first = db.get(Item, (DAY.date(), "2303"))
+        first.scanned_at = DAY - timedelta(seconds=15)
+        db.commit()
+    if blocker == "slots":
+        monkeypatch.setattr(coordinator, "_normal_slots", lambda db: 0)
+    elif blocker == "backoff":
+        monkeypatch.setattr(coordinator, "completed_lane_backoff", lambda db: DAY + timedelta(minutes=1))
+    else:
+        monkeypatch.setattr(coordinator, "taiwan_market_session_phase", lambda now: blocker)
+    h.run()
+    assert not h.submitted
+    with h.factory() as db:
+        assert db.query(Item).filter(Item.scanned_at.is_not(None)).count() == 3
 
 
 def test_summary_query_cost_does_not_grow_per_active_job(env):

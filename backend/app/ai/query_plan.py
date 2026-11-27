@@ -1262,7 +1262,7 @@ def build_query_plan(
         *selection.get("optional", ()),
     }
     readonly_tw_research = scope_type == "market" and target_market == "TW" and bool(selected_capability_set & {
-        "screening.swing", "screening.swing_discovery", "research.trade_setup", "research.trade_eligibility",
+        "research.trade_setup", "research.trade_eligibility",
     })
     if scope_type == "stock" and (
         payload.contract_version == "omi.decision.v4" or has_explicit_capability_selection

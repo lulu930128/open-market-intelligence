@@ -193,9 +193,6 @@ def test_nomination_http_journal_preserves_frozen_sources_and_blocks_promotion(a
         blocked = client.post(f"{PREFIX}/{proposal['creation_id']}/promote", {
             "expected_revision_id": proposal["revision_id"], "owner_id": "user"})
         assert blocked.body["status"] == "DATA_BLOCKED" and blocked.body["candidate"] is None
-        stage = client.post(f"{PREFIX}/{proposal['creation_id']}/stage", {
-            "expected_revision_id": proposal["revision_id"], "client_intent_id": "mid-test"})
-        assert stage.status_code == 422 and stage.body["detail"]["code"] == "MID_SWING_RESEARCH_ONLY"
         assert_read_only(statements)
     clock["readonly"] = False
 
@@ -301,8 +298,8 @@ def test_legacy_serialization_and_daily_profile_regression(engine):
         version = create(db)
     assert "mid_swing" not in version.model_dump(mode="json")
     assert [o["horizon_sessions"] for o in replay(version, [bar(d) for d in version.planned_trade_dates])["outcomes"]] == [10, 15]
-    legacy = nomination.StockNomination(stock_ids=("2330",), as_of_trade_date=CUTOFF, requested_at=REQUESTED_AT)
-    assert "strategy_profile" not in legacy.model_dump(mode="json") and "risk" not in legacy.model_dump(mode="json")
+    with pytest.raises(ValueError, match="TW_DAILY_SELECTOR_RETIRED"):
+        nomination.StockNomination(stock_ids=("2330",), as_of_trade_date=CUTOFF, requested_at=REQUESTED_AT)
     for horizon in (10, 15):
         assert SwingDiscoveryRequest(as_of_trade_date=CUTOFF, requested_at=REQUESTED_AT, horizon_sessions=horizon).detail_request(("2330",)).horizon_sessions == horizon
     with pytest.raises(ValueError, match="Outcome horizon"):

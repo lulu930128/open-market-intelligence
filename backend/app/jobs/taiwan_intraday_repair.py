@@ -265,11 +265,7 @@ def _normal_slots(db):
     return max(0, settings.taiwan_completed_materialization_concurrency - used)
 
 
-def _normal_materialization(db, target, now, reread, enqueuer, frozen, budget):
-    budget.check()
-    batch = settings.scheduler_taiwan_completed_materialization_batch_size
-    query = db.query(TaiwanIntradayRepairItem).filter(TaiwanIntradayRepairItem.trade_date == target,
-        TaiwanIntradayRepairItem.stock_id.in_(list(frozen)))
+def _scan_normal_members(db, query, now, reread, frozen, budget, batch):
     # Scan every frozen member, including legacy recovery rows, in bounded pages.
     for item in query.filter(TaiwanIntradayRepairItem.scanned_at.is_(None)).order_by(
             TaiwanIntradayRepairItem.stock_id).limit(batch).all():
@@ -287,6 +283,35 @@ def _normal_materialization(db, target, now, reread, enqueuer, frozen, budget):
                 item.next_check_at = max(_aware(previous_due), _aware(item.next_check_at))
         item.scanned_at = now
         db.commit()
+
+
+def _normal_materialization(db, target, now, reread, enqueuer, frozen, budget):
+    budget.check()
+    batch = settings.scheduler_taiwan_completed_materialization_batch_size
+    query = db.query(TaiwanIntradayRepairItem).filter(TaiwanIntradayRepairItem.trade_date == target,
+        TaiwanIntradayRepairItem.stock_id.in_(list(frozen)))
+    # Resume already-scanned admissions before spending the shared slice on
+    # another metadata page. Otherwise slow canonical reads can consume every
+    # slice until the entire market has been scanned, starving current-day IO.
+    awaiting_admission = query.filter(
+        TaiwanIntradayRepairItem.acquisition_lane == "normal",
+        TaiwanIntradayRepairItem.status == "pending",
+        TaiwanIntradayRepairItem.scanned_at.is_not(None),
+        TaiwanIntradayRepairItem.normal_attempted_at.is_(None),
+    ).first() is not None and _normal_slots(db) > 0
+    if awaiting_admission:
+        # Both sides may consume a whole slice. Use the durable progress of
+        # unattempted members to alternate after an admission, so prioritizing
+        # acquisition cannot indefinitely starve the remaining market scan.
+        last_scan, last_admission = query.with_entities(
+            func.max(case((TaiwanIntradayRepairItem.normal_attempted_at.is_(None),
+                           TaiwanIntradayRepairItem.scanned_at))),
+            func.max(TaiwanIntradayRepairItem.normal_attempted_at),
+        ).one()
+        if last_admission is not None and (last_scan is None or last_admission >= last_scan):
+            awaiting_admission = False
+    if not awaiting_admission:
+        _scan_normal_members(db, query, now, reread, frozen, budget, batch)
     budget.check()
     # Reconcile before admitting more; never infer coverage from Job success.
     for item in query.filter(TaiwanIntradayRepairItem.acquisition_lane == "normal",
@@ -307,6 +332,8 @@ def _normal_materialization(db, target, now, reread, enqueuer, frozen, budget):
     slots = _normal_slots(db)
     backoff = completed_lane_backoff(db)
     if slots <= 0 or (backoff and now < backoff) or taiwan_market_session_phase(now) in {"regular", "closing_auction"}:
+        if awaiting_admission:
+            _scan_normal_members(db, query, now, reread, frozen, budget, batch)
         return
     items = query.filter(TaiwanIntradayRepairItem.acquisition_lane == "normal",
         TaiwanIntradayRepairItem.status == "pending", TaiwanIntradayRepairItem.scanned_at.is_not(None),
@@ -345,6 +372,9 @@ def _normal_materialization(db, target, now, reread, enqueuer, frozen, budget):
             _handoff(item, now, f"NORMAL_ADMISSION_FAILED:{type(exc).__name__}")
             logger.warning("TW normal admission failed %s %s: %s", item.stock_id, target, type(exc).__name__)
         db.commit()
+
+    if awaiting_admission:
+        _scan_normal_members(db, query, now, reread, frozen, budget, batch)
 
 
 def _latest_job(db, item):
@@ -393,7 +423,9 @@ def _process_backlog(db, target, now, reread, enqueuer, background_slots, frozen
             continue
         budget.check()
         backoff = completed_lane_backoff(db)
-        if not repairable or slots <= 0 or (backoff and now < backoff) or not _reserve(db, now):
+        if (not repairable or slots <= 0 or (backoff and now < backoff)
+                or taiwan_market_session_phase(now) in {"regular", "closing_auction"}
+                or not _reserve(db, now)):
             continue
         # Save attempted admission before invoking the independently committing
         # Job owner. A crash never loses the coverage obligation or its budget.
@@ -518,9 +550,17 @@ def audit_completed_sessions(db, *, now, reread, enqueuer, background_slots, bud
             or_(func.coalesce(func.json_extract(state_model.state_json, "$.lifecycle_complete"), 0) != 1,
                 func.json_type(state_model.state_json, "$.universe_revision").is_(None)),
         ).order_by(state_model.key).limit(1).all()
-        # Latest normal ingestion takes the current-date provider opportunity;
-        # the oldest unresolved session still advances toward terminalization.
+        # Both sessions share the same slice. Persist the next first turn before
+        # work, since a slow freeze/read may yield before any summary is saved.
+        # This preserves current-date acquisition opportunities and gives the
+        # oldest unresolved day a turn within two calls, including after restart.
         selected = [newest] + unresolved
+        if unresolved:
+            next_state = json.loads(newest.state_json)
+            if next_state.get("next_audit_session_key") == unresolved[0].key:
+                selected.reverse()
+            next_state["next_audit_session_key"] = selected[1].key
+            save_checkpoint(db, newest, next_state, now)
         summaries = []
         for row in selected:
             budget.check()
@@ -537,7 +577,8 @@ def audit_completed_sessions(db, *, now, reread, enqueuer, background_slots, bud
                     seconds=settings.scheduler_taiwan_intraday_repair_interval_seconds)).isoformat()
             budget.check()
             summaries.append(_summary(db, row, state, target, now))
-        return {**summaries[0], "sessions": summaries}
+        latest_summary = next(item for item in summaries if item["trade_date"] == latest.isoformat())
+        return {**latest_summary, "sessions": summaries}
     except _AuditYield as exc:
         # Previous per-item commits remain durable. Do not run an expensive
         # summary or advance the repair-cycle deadline on an unfinished slice.

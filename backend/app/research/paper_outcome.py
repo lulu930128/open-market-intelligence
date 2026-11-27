@@ -74,11 +74,11 @@ def _paper_assessment(version: ProposalVersion, bars: list[PaperBar], complete: 
     management = strategy.management
     entry_policy = None
     if management is not None:
-        from app.research.screening_contract import MultiStrategySettings
+        from app.research.screening_management import FrozenScreeningRisk
         for item in version.evidence.items:
             snapshot = json.loads(item.snapshot_json)
             if isinstance(snapshot, dict) and "screening_settings" in snapshot:
-                entry_policy = MultiStrategySettings.model_validate(snapshot["screening_settings"])
+                entry_policy = FrozenScreeningRisk.model_validate(snapshot["screening_settings"])
                 break
     active_stop = strategy.stop_price
     pending_exit = None

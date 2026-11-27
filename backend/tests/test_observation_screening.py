@@ -13,6 +13,7 @@ from app.jobs import taiwan_historical_input_repair as repair
 from app.market.technical_parameters import get_technical_analysis_parameters
 from app.market.tw_swing_prefilter import observation_preparation_candidate
 from app.market.tw_swing_screening import SwingReason
+from app.us_market import observation_scoring as scoring
 from app.research import observation_screening as observation, trade_journal, trade_journal_http_service as http
 from app.research.trade_proposal import ObservationStrategy, ProposalVersion
 from app.research.trade_journal_http_schemas import ProposalPromote, PaperEvaluationRequest, ProposalStage
@@ -30,9 +31,9 @@ def point(**changes):
 
 
 def evaluate(p=None, policy=None, quality=None):
-    return observation.evaluate_scores({"daily": p or point(), "weekly": p or point()},
+    return scoring.evaluate_scores({"daily": p or point(), "weekly": p or point()},
         parameters=get_technical_analysis_parameters(persisted_settings={}),
-        policy=policy or observation.ObservationSettings(), quality=quality or {"daily": True, "weekly": True})
+        policy=policy or scoring.USObservationSettings(), quality=quality or {"daily": True, "weekly": True})
 
 
 def test_qualified_score_needs_no_entry_stop_targets():
@@ -49,15 +50,15 @@ def test_missing_enabled_factor_never_becomes_zero_or_pass(value):
 
 
 def test_disabled_factor_can_be_missing_and_settings_revision_changes():
-    policy = observation.ObservationSettings(factors=observation.FactorWeights(momentum=0))
+    policy = scoring.USObservationSettings(factors=scoring.FactorWeights(momentum=0))
     assert evaluate(point(macd={}), policy)["qualified_directions"] == ["long"]
-    assert policy.revision != observation.ObservationSettings().revision
+    assert policy.revision != scoring.USObservationSettings().revision
 
 
 def test_quality_gate_survives_high_score():
     assert not evaluate(quality={"daily": True, "weekly": False})["decision_usable"]
     with pytest.raises(ValidationError):
-        observation.ObservationSettings(factors={key: 0 for key in observation.FactorWeights.model_fields})
+        scoring.USObservationSettings(factors={key: 0 for key in scoring.FactorWeights.model_fields})
 
 
 @pytest.mark.parametrize("reason", [SwingReason.DAILY_HISTORY_GAP, SwingReason.SNAPSHOT_NOT_COMPUTED])
@@ -71,8 +72,9 @@ def test_liquidity_exclusion_precedes_history_and_snapshot_repair(reason):
 
 
 def create_observation(db):
+    from test_multi_strategy_screening import frozen_signal
     return trade_journal.create_observation(db, symbol="2330", evidence=evidence(),
-        strategy=ObservationStrategy(direction=1, thesis="Qualified observation"), creation_id="observation-test", now=DECISION)
+        strategy=ObservationStrategy(direction=1, thesis="Qualified observation", screening=frozen_signal("reversal", 1)), creation_id="observation-test", now=DECISION)
 
 
 def test_journal_roundtrip_observation_and_no_execution(engine):
@@ -104,84 +106,6 @@ def test_observation_cannot_smuggle_a_risk_or_trade_calendar(engine):
                         {"contract_version": "research.trade_proposal.v1"}):
             with pytest.raises(ValidationError):
                 ProposalVersion.model_validate({**version.model_dump(), **changes})
-
-
-def test_observation_roundtrip_without_any_price_map_table(engine, monkeypatch):
-    from app.market import price_map_snapshot_repository as snapshots
-    from app.research.paper_outcome import calculate_paper_outcomes
-    monkeypatch.setattr(observation, "utc_now", lambda: DECISION)
-    policy = observation.ObservationSettings()
-    monkeypatch.setattr(observation, "read_settings", lambda db=None: policy)
-    monkeypatch.setattr(snapshots, "read_input_revisions", lambda *a: {"2330": 7})
-    monkeypatch.setattr(snapshots, "read_price_map_external_revision", lambda: "ext")
-    monkeypatch.setattr(snapshots, "read_price_map_snapshots", Mock(side_effect=AssertionError("No Price Map dependency")))
-    score = {**evaluate(), "input_revision": 7, "external_revision": "ext", "technical_parameter_revision": "parameters",
-             "stock_name": "台積電"}
-    with Session(engine) as db:
-        saved = observation.save_observation(db, stock_id="2330", basis=DECISION.date(), cutoff=DECISION, assessment=score)
-        assert saved["created"] == 1 and saved["data_blocked"] == 0
-        version = ProposalVersion.model_validate(saved["candidates"][0]["proposal"]["proposal"])
-        assert http._proposal_summary(version, DECISION).stock_name == "台積電"
-        snapshot = json.loads(version.evidence.items[0].snapshot_json)
-        assert "price_map" not in snapshot and "price_maps" not in snapshot
-        assert snapshot["observation"]["signed_score"] == 100
-        assert observation.save_observation(db, stock_id="2330", basis=DECISION.date(), cutoff=DECISION,
-                                            assessment=score)["deduplicated"] == 1
-        with pytest.raises(ValueError, match="OBSERVATION_HAS_NO_PAPER_TRADE"):
-            calculate_paper_outcomes(version=version, decision_at=DECISION, outcome_as_of=DECISION, bars=[])
-        with pytest.raises(ValueError, match="OBSERVATION_INPUT_REVISION_CHANGED"):
-            observation.save_observation(db, stock_id="2330", basis=DECISION.date(), cutoff=DECISION,
-                                         assessment={**score, "input_revision": 6})
-
-
-def test_program_analysis_deduplicates_finished_work_and_read_does_not_enqueue(engine, monkeypatch):
-    from app.jobs import tw_program_nomination as program
-    JobRun.__table__.create(engine)
-    monkeypatch.setattr(program, "utc_now", lambda: DECISION)
-    dispatch = Mock(side_effect=AssertionError("A read or completed receipt cannot enqueue"))
-    monkeypatch.setattr(program.jobs, "enqueue_job", dispatch)
-    with Session(engine) as db:
-        version = create_observation(db)
-        db.commit()
-        assert program.read_analysis(db, version.creation_id) is None
-        row = JobRun(job_type=program.JOB_TYPE, target=version.creation_id, status="success",
-                     request_json='{}', result_json='{"status":"no_setup"}')
-        db.add(row); db.commit()
-        first = program.enqueue_analysis(db, version.creation_id, version.revision_id)
-        assert first["id"] == row.id and first["result"]["status"] == "no_setup"
-        assert program.read_analysis(db, version.creation_id)["id"] == row.id
-    dispatch.assert_not_called()
-
-
-@pytest.mark.parametrize("map_ready", [False, True])
-def test_program_analysis_reuses_real_structure_owner_and_preserves_observation(engine, monkeypatch, map_ready):
-    from app.jobs import tw_program_nomination as program
-    from app.research import stock_nomination
-    from test_mid_swing import install_nomination
-    from test_tw_swing_screening import _evidence, REQUESTED_AT
-    install_nomination(monkeypatch, {"2330": _evidence("2330")})
-    monkeypatch.setattr(program, "utc_now", lambda: REQUESTED_AT)
-    monkeypatch.setattr(program.observation_screening, "evaluate_observation", lambda *a, **kw: evaluate())
-    production = Mock(return_value={"published": 2 if map_ready else 0, "pending_timeframes": [] if map_ready else ["weekly"]})
-    monkeypatch.setattr(program, "produce_taiwan_price_map_snapshots", production)
-    with Session(engine) as db:
-        version = create_observation(db); db.commit()
-        result = program.analyze(db, {"creation_id": version.creation_id, "evidence_hash": version.evidence_hash})
-        assert production.call_args.kwargs["allow_historical_repair"] is False
-        assert production.call_args.kwargs["stock_ids"] == ("2330",)
-        if not map_ready:
-            assert result["status"] == "data_blocked" and not result["proposal_refs"]
-        else:
-            assert result["status"] == "nominated", result
-            created = trade_journal.list_versions(db, creation_id=result["proposal_refs"][0]["creation_id"], as_of=REQUESTED_AT)[-1]
-            assert created.workflow_origin == "PROGRAM_NOMINATION" and created.mid_swing is not None
-            assert len(created.strategy.targets) == 2 and created.strategy.stop_price > 0
-            assert not http._proposal_read(created, REQUESTED_AT).promotion_supported
-            db.rollback()
-            again = program.analyze(db, {"creation_id": version.creation_id, "evidence_hash": version.evidence_hash})
-            assert again["proposal_refs"] == result["proposal_refs"]
-        original = trade_journal.list_versions(db, creation_id=version.creation_id, as_of=REQUESTED_AT)[-1]
-        assert original == version and original.workflow_origin == "OMI_SCREEN"
 
 
 def test_retirement_is_exact_idempotent_and_keeps_receipts(sessions):
@@ -243,11 +167,10 @@ def test_settings_roundtrip_changes_weights_without_losing_disabled_factors(engi
     from app.db.models import AppSetting
     AppSetting.__table__.create(engine)
     with Session(engine) as db:
-        defaults = observation.read_settings(db)
-        changed = observation.ObservationSettings(minimum_score=65, factors={"trend": 4, "momentum": 0})
-        response = observation.update_settings(db, changed)
+        defaults = observation.read_settings(db, market="US")
+        changed = scoring.USObservationSettings(minimum_score=65, factors={"trend": 4, "momentum": 0})
+        response = observation.update_settings(db, changed, market="US")
         assert response["revision"] != defaults.revision
-        assert observation.read_settings(db).model_dump(exclude={"screening"}) == changed.model_dump()
-        assert observation.read_settings(db).screening == defaults.screening
-        assert observation.read_settings(db).factors.momentum == 0
+        assert observation.read_settings(db, market="US").model_dump() == changed.model_dump()
+        assert observation.read_settings(db, market="US").factors.momentum == 0
         assert db.query(AppSetting).count() == 1

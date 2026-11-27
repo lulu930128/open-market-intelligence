@@ -33,24 +33,29 @@ from app.settings.service import (
 router = APIRouter()
 logger = logging.getLogger(__name__)
 
-from app.research.observation_screening import ObservationSettings, USObservationSettings, TaiwanObservationSettings, read_settings as read_observation_settings, update_settings as update_observation_settings
+from app.research.observation_screening import TaiwanObservationSettings, read_settings as read_observation_settings, update_settings as update_observation_settings
+
+
+from app.us_market.observation_scoring import USObservationSettings
 
 
 @router.get("/observation-screening")
 def get_observation_screening(market: Literal["TW", "US"] = "TW", db: Session = Depends(get_db)):
     policy = read_observation_settings(db, market=market)
-    from app.research.screening_contract import ScreeningQualitySettings
+    from app.research.screening_contract import ScreeningQualitySettings, ResearchDirectionSettings, AccumulationSettings, LeftReversalSettings, ConsolidationSettings
     return {"revision": policy.revision, "settings": policy.model_dump(mode="json"),
-        **({"quality_defaults": ScreeningQualitySettings().model_dump(mode="json")} if market == "TW" else {})}
+        **({"quality_defaults": ScreeningQualitySettings().model_dump(mode="json"),
+            "direction_defaults": ResearchDirectionSettings().model_dump(mode="json"),
+            "accumulation_defaults": AccumulationSettings().model_dump(mode="json"),
+            "left_reversal_defaults": LeftReversalSettings().model_dump(mode="json"),
+            "consolidation_defaults": ConsolidationSettings().model_dump(mode="json")} if market == "TW" else {})}
 
 
 @router.put("/observation-screening")
-def put_observation_screening(payload: ObservationSettings | USObservationSettings | TaiwanObservationSettings, market: Literal["TW", "US"] = "TW", db: Session = Depends(get_db)):
+def put_observation_screening(payload: USObservationSettings | TaiwanObservationSettings, market: Literal["TW", "US"] = "TW", db: Session = Depends(get_db)):
     model = USObservationSettings if market == "US" else TaiwanObservationSettings
     try:
         values = payload.model_dump()
-        if market == "TW" and "screening" not in values:
-            values["screening"] = read_observation_settings(db).screening.model_dump()
         parsed = model.model_validate(values)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail="Invalid observation policy for this market.") from exc

@@ -188,7 +188,7 @@ class ServiceTests(unittest.TestCase):
     @unittest.skipUnless(os.name == "nt", "Windows pipe acceptance")
     def test_stop_wins_pending_waiting_publication_and_next_window_never_logs_in(self):
         entered, release = Event(), Event()
-        now = [datetime.fromisoformat("2026-11-10T14:00:00+08:00")]
+        now = [datetime.fromisoformat("2026-11-10T15:00:00+08:00")]
         def hold_waiting(value):
             if value["status"] == "WAITING_WINDOW":
                 entered.set()

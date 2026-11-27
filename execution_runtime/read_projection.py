@@ -16,6 +16,7 @@ class BrokerFact:
     cumulative_shares: int | None
     price: str | None
     broker_status: str | None
+    price_type: str | None = None
 
 
 @dataclass(frozen=True)
@@ -53,6 +54,7 @@ class BrokerOrder:
     fill_history_complete: bool
     quality: str
     facts: tuple[BrokerFact, ...]
+    price_type: str | None = None
 
 
 @dataclass(frozen=True)
@@ -63,6 +65,10 @@ class CashHolding:
     holding_upper_bound_shares: int
     sellable_shares: int | None = None
     quality: str = "PARTIAL"
+    closeable_shares: int | None = None
+    orderable_shares: int | None = None
+    odd_closeable_shares: int | None = None
+    odd_orderable_shares: int | None = None
 
 
 @dataclass(frozen=True)
@@ -75,6 +81,14 @@ class InventoryPart:
     items: tuple[CashHolding, ...] | None
     complete: bool
     reasons: tuple[str, ...]
+    quantity_unit: str = "SHARES"
+    time_basis: str = "UNKNOWN"
+    direction: str | None = None
+    empty_confirmed: bool | None = None
+    account_verified: bool = False
+    account_basis: str = "UNKNOWN"
+    row_count: int | None = None
+    fields_present: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -103,8 +117,19 @@ class BrokerReadback:
 
 
 def inventory_projection(value, *, error=None):
-    unknown = InventoryPart("UNKNOWN", None, None, None, None, None, False,
-                            ("SDK_FIELD_SEMANTICS_UNVERIFIED",))
+    if value is not None and "categories" in value:
+        def part(name):
+            payload = dict(value["categories"][name])
+            if name == "cash" and value.get("report_error"):
+                payload["reasons"] = [*payload["reasons"], value["report_error"]]
+            payload["items"] = (tuple(CashHolding(**row) for row in payload["items"])
+                                if payload["items"] is not None else None)
+            payload["reasons"] = tuple(payload["reasons"])
+            payload["fields_present"] = tuple(payload["fields_present"])
+            return InventoryPart(**payload)
+        return BrokerInventory(part("cash"), part("margin"), part("short_selling"))
+    unknown = InventoryPart("UNKNOWN", "Account.InventorySum(B)", None, None, None, None, False,
+                            (error or "INVENTORY_CATEGORY_NOT_REPORTED",))
     if value is None:
         cash = InventoryPart("UNKNOWN", "Account.InventorySum(B)", None, None, None, None,
                              False, (error or "CASH_INVENTORY_UNAVAILABLE",))
@@ -148,7 +173,8 @@ def project(*, trade_date, generation, queried_at, received_at, batch: QueryBatc
                 item.quantity * unit if item.quantity is not None else None,
                 item.remaining * unit if item.remaining is not None else None,
                 item.cumulative * unit if item.cumulative is not None else None,
-                item.price, item.broker_status)
+                None if item.price_type == "MKT" else item.price, item.broker_status,
+                "MARKET" if item.price_type == "MKT" else None)
 
         deals = {}
         for row in records:
@@ -176,10 +202,11 @@ def project(*, trade_date, generation, queried_at, received_at, batch: QueryBatc
         # A Deal-only observation can identify an order, but not its total size.
         quantity = latest.quantity * unit if order_facts and not conflict else None
         orders.append(BrokerOrder(key, execution_id, ownership, space, latest.symbol, latest.action,
-            latest.condition, latest.lot, quantity, latest.price,
+            latest.condition, latest.lot, quantity, None if latest.price_type == "MKT" else latest.price,
             snapshots[-1].broker_status if snapshots else last.kind,
             owned["state"] if owned else None, None if conflict else known_total,
-            batch.fill_history_complete, "UNKNOWN" if conflict else "PARTIAL", tuple(fact(row) for row in records)))
+            batch.fill_history_complete, "UNKNOWN" if conflict else "PARTIAL", tuple(fact(row) for row in records),
+            "MARKET" if latest.price_type == "MKT" else None))
     for key in sorted(batch.cached_keys - grouped.keys(), key=lambda k: (k.trade_date, k.order_id)):
         # The cache can expose an ID without a dated/status-bearing snapshot.
         # Keep that fact visible, without inventing event time, size or fills.

@@ -80,7 +80,7 @@ def mock_price_range_from_step(monkeypatch):
             try:
                 receipt = readiness.execute_taiwan_historical_input_step(db, stock_id=kw["stock_id"],
                     basis=kw["basis"], operation="daily_backfill", days=days, timeout_seconds=8,
-                    repair_scope="mid_swing")
+                    repair_scope=kw.get("repair_scope", "mid_swing"))
                 row = {"status": receipt["status"], **next(iter(receipt.get("months", [])), {})}
             except Exception as exc:
                 row = {"status": "error", "error_type": type(exc).__name__}
@@ -699,6 +699,51 @@ def test_mid_repair_keeps_original_job_across_basis_rollover(sessions, monkeypat
         assert result["status"] == "repaired" and calls == [["2026-08-20"], ["2026-07-20"]]
         with sessions() as db:
             assert json.loads(db.get(JobRun, first["job_id"]).request_json)["basis"] == str(BASIS)
+
+
+def test_screening_daily_planner_reaches_same_job_consumer_without_weekly_gate(sessions, monkeypatch):
+    mock_price_range_from_step(monkeypatch)
+    pending = ["2026-08-20", "2026-07-20", "2026-06-22"]
+    observed_scopes, calls = [], []
+    def read(*args, **kwargs):
+        observed_scopes.append(kwargs["repair_scope"])
+        return {**quality(pending, unknown=False), "repair_scope": kwargs["repair_scope"],
+                "weekly_decision_usable": False}
+    monkeypatch.setattr(readiness, "read_taiwan_historical_repair_input", read)
+    def execute(db, **kwargs):
+        assert kwargs["repair_scope"] == "screening_daily"
+        calls.extend(kwargs["days"])
+        for day in kwargs["days"]:
+            pending.remove(day)
+        return {"status": "success"}
+    monkeypatch.setattr(readiness, "execute_taiwan_historical_input_step", execute)
+    with patch.object(jobs, "submit_job_task"):
+        with sessions() as db:
+            first = repair.admit_taiwan_historical_input_repair(db, stock_id="1309", basis=BASIS,
+                input_revision=1, now=NOW, repair_scope="screening_daily", operation_budget=1)
+        for index in range(3):
+            result = step(sessions, first["job_id"])
+            if index < 2:
+                with sessions() as db:
+                    again = repair.admit_taiwan_historical_input_repair(db, stock_id="1309", basis=BASIS,
+                        input_revision=index + 2, now=NOW, repair_scope="screening_daily", operation_budget=1)
+                    assert again["job_id"] == first["job_id"] and again["submitted"]
+        assert result["status"] == "repaired" and len(calls) == 3
+        assert set(observed_scopes) == {"screening_daily"}
+        with sessions() as db:
+            assert db.query(JobRun).count() == 1
+            final = repair.admit_taiwan_historical_input_repair(db, stock_id="1309", basis=BASIS,
+                input_revision=4, now=NOW, repair_scope="screening_daily")
+            assert final["status"] == "ready" and not final["submitted"]
+
+
+def test_daily_history_requirement_omits_weekly_lookback_without_changing_mid_swing():
+    daily = readiness.mid_swing_history_requirement(BASIS, daily_only=True)
+    mid = readiness.mid_swing_history_requirement(BASIS)
+    from app.market.technical_indicator_gateway import DAILY_INDICATOR_INPUT_BARS
+    assert daily["required_daily_bars"] == DAILY_INDICATOR_INPUT_BARS
+    assert daily["required_weekly_bars"] == 0
+    assert mid["required_weekly_bars"] > 0 and daily["from_date"] >= mid["from_date"]
 
 
 def test_leading_and_internal_history_real_official_writer_reaches_completed_weekly(sessions, monkeypatch):

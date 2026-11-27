@@ -195,6 +195,137 @@ def test_research_candidate_list_latest_revision_pagination_and_read_only(api):
     assert_read_only(statements)
 
 
+def test_stock_grouped_summary_pages_full_groups_and_keeps_existing_views(api, engine, monkeypatch):
+    from app.research import trade_journal as journal
+    from app.research.screening_contract import ScreeningSignal
+    from app.research.trade_proposal import ObservationStrategy
+
+    client, clock, statements = api
+    basis = evidence().as_of_trade_date
+    prefix = "research.proposal_list."
+
+    def observation(db, key, *, symbol="TEST", market="TW", family="range", side=0,
+                    category="CONSOLIDATION_UNDECIDED", event_id=None, old=False):
+        now = clock["now"]
+        day = basis - timedelta(days=int(old))
+        signal = None if market == "US" else ScreeningSignal(
+            family=family, research_category=category, direction=side, settings_revision="fixture",
+            event_id=event_id or key, state="watching", label=key, basis_date=day,
+            anchor_start=day, anchor_end=day, rank_value=0, metrics={}, reason_codes=(), counter_evidence=(),
+            event_subtype="accumulation_launch" if family == "volume" else None,
+        )
+        return journal.create_observation(
+            db, symbol=symbol, market=market, creation_id=key, now=now,
+            evidence=evidence().model_copy(update={"market": market, "as_of_trade_date": day}),
+            strategy=ObservationStrategy(version="us.research.observation.v1" if market == "US" else "tw.research.observation.v2",
+                                         direction=side, screening=signal, thesis=key),
+        )
+
+    with Session(engine) as db:
+        observation(db, "older-long", side=1, category="CONSOLIDATION_LONG", event_id="range", old=True)
+        for idx in range(64):
+            observation(db, f"neutral-{idx:02d}")
+        observation(db, "right-short", family="trend", side=-1, category="RIGHT_SHORT")
+        observation(db, "left-long", family="reversal", side=1, category="LEFT_LONG")
+        observation(db, "accumulation", family="volume", category=None)
+        observation(db, "us-test", market="US", side=1)
+        observation(db, "other", symbol="OTHER")
+        removed = observation(db, "removed")
+        clock["now"] += timedelta(seconds=1)
+        observation(db, "newer-neutral", event_id="range")
+        journal.move_proposal(db, creation_id="left-long", expected_revision_id=journal.list_versions(
+            db, creation_id="left-long", as_of=clock["now"],
+        )[0].revision_id, origin="AI_NOMINATION", now=clock["now"])
+        journal.delete_proposal(db, creation_id=removed.creation_id, expected_revision_id=removed.revision_id,
+                                now=clock["now"])
+        db.commit()
+
+    clock["readonly"] = True
+    statements.clear()
+    decoded = []
+    original_decode = journal._decode
+
+    def decode(row):
+        decoded.append(row.creation_id)
+        return original_decode(row)
+
+    monkeypatch.setattr(journal, "_decode", decode)
+
+    def page(**params):
+        response = client.get(PREFIX, view="stock_grouped_summary", **params)
+        assert response.status_code == 200, response.body
+        assert response.body["projection"] == prefix + "stock_grouped_summary.v1"
+        assert response.body["evidence_included"] is response.body["execution_ready"] is False
+        return response.body
+
+    first = page(limit=1, offset=0, latest_events="true")
+    (group,) = first["items"]
+    assert (group["market"], group["symbol"], first["has_more"]) == ("TW", "TEST", True)
+    scenarios = group["scenarios"]
+    ids = [item["creation_id"] for item in scenarios]
+    assert len(ids) == len(set(ids)) == 68
+    assert set(ids) == {"newer-neutral", "right-short", "left-long", "accumulation"} | {f"neutral-{n:02d}" for n in range(64)}
+    assert decoded == ids
+    assert len([sql for sql in statements if sql.lstrip().lower().startswith(("select", "with"))]) == 1
+
+    second = page(limit=1, offset=1, latest_events="true")
+    third = page(limit=1, offset=2, latest_events="true")
+    assert second["has_more"] and not third["has_more"]
+    assert [(p["items"][0]["market"], p["items"][0]["symbol"]) for p in (second, third)] == [("TW", "OTHER"), ("US", "TEST")]
+    empty = page(limit=1, offset=3, latest_events="true")
+    assert empty["items"] == [] and not empty["has_more"]
+    assert page(direction="long", market="TW", latest_events="true")["items"][0]["scenarios"][0]["creation_id"] == "left-long"
+    assert page(research_category="CONSOLIDATION_LONG", market="TW", latest_events="true")["items"] == []
+    assert page(research_category="CONSOLIDATION_LONG", market="TW", latest_events="false")["items"][0]["scenarios"][0]["creation_id"] == "older-long"
+    assert page(origin="OMI_SCREEN", research_category="LEFT_LONG")["items"] == []
+    assert page(origin="AI_NOMINATION", research_category="LEFT_LONG")["items"][0]["scenarios"][0]["revision"] == 2
+    assert page(event_subtype="accumulation_launch")["items"][0]["scenarios"][0]["creation_id"] == "accumulation"
+    assert page(event_subtype="volume_anomaly")["items"] == []
+    summary = client.get(PREFIX, view="summary", market="TW", limit=100, latest_events="true").body
+    assert summary["projection"] == prefix + "summary.v1"
+    assert [item for item in summary["items"] if item["symbol"] == "TEST"] == scenarios
+    assert "proposal" in client.get(PREFIX, view="full").body["items"][0]
+    assert client.get(f"{PREFIX}/ai", view="summary").body["projection"] == prefix + "summary.v1"
+    assert client.get(f"{PREFIX}/ai", view="stock_grouped_summary").status_code == 422
+    assert_read_only(statements)
+
+
+def test_grouped_pagination_keeps_snapshot_after_another_stock_arrives(api):
+    client, clock, _ = api
+    first_stock = create(api, symbol="2330")
+    clock["now"] += timedelta(seconds=1)
+    second_stock = create(api, symbol="2317")
+    grouped = {"view": "stock_grouped_summary", "limit": 1}
+    first = client.get(PREFIX, **grouped).body
+    assert first["items"][0]["scenarios"][0]["creation_id"] == second_stock["creation_id"]
+    clock["now"] += timedelta(seconds=1)
+    create(api, symbol="2454")
+    tail = client.get(PREFIX, **grouped, offset=1, as_of=first["as_of"]).body
+    assert tail["as_of"] == first["as_of"] and not tail["has_more"]
+    assert tail["items"][0]["scenarios"][0]["creation_id"] == first_stock["creation_id"]
+    refreshed = client.get(PREFIX, **grouped).body
+    assert refreshed["items"][0]["symbol"] == "2454"
+
+
+def test_grouped_origin_filter_respects_frozen_fallback_and_workflow_override(api):
+    client, clock, _ = api
+    frozen = creation_body()["evidence"]
+    frozen["items"].append({
+        **frozen["items"][0],
+        "source_ref": "research.stock_nomination.v1",
+        "snapshot_json": json.dumps({"request": {"nomination_origin": "AI_NOMINATION"}}),
+    })
+    first = create(api, evidence=frozen)
+    second = create(api, evidence=frozen, workflow_origin="OMI_SCREEN")
+    clock["readonly"] = True
+    for origin, expected in (("AI_NOMINATION", first), ("OMI_SCREEN", second)):
+        params = dict(origin=origin, market="TW", latest_events="true")
+        summary = client.get(PREFIX, view="summary", **params).body["items"]
+        grouped = client.get(PREFIX, view="stock_grouped_summary", **params).body["items"]
+        assert grouped[0]["scenarios"] == summary
+        assert [item["revision_id"] for item in summary] == [expected["revision_id"]]
+
+
 def test_research_monitor_states_current_quote_rr_revision_and_read_only(api, engine, monkeypatch):
     from decimal import Decimal
     from app.research import proposal_monitor as monitor
@@ -370,386 +501,6 @@ def test_schedule_defaults_are_five_minutes_fifty_symbols_and_tw_900s(monkeypatc
         Settings(_env_file=None, scheduler_eod_coverage_tw_error_backoff_seconds=899)
 
 
-def test_swing_five_minute_ticks_resume_existing_same_day_checkpoint(tmp_path, monkeypatch):
-    from unittest.mock import Mock
-    from app.jobs import scheduler, taiwan_price_map_snapshot_scheduler as producer
-    from app.market import tw_swing_prefilter as prefilter, tw_universe
-    from app.market.trading_calendar import TAIWAN_TZ
-    from app.research import stock_nomination
-
-    monkeypatch.setattr(scheduler, "PROJECT_ROOT", tmp_path)
-    monkeypatch.setattr(scheduler, "SessionLocal", Mock())
-    monkeypatch.setattr(scheduler.settings, "taiwan_swing_research_batch_size", 50)
-    monkeypatch.setattr(scheduler.settings, "taiwan_swing_research_interval_minutes", 5)
-    ids = [str(1000 + index) for index in range(150)]
-    path = tmp_path / "data/tw_swing_discovery_checkpoint/2026-11-02.json"
-    path.parent.mkdir(parents=True)
-    # The first 90 symbols were checked before this schedule was adopted.
-    state = {"version": "tw.swing.rotation.v1", "basis_trade_date": "2026-11-02",
-        "universe_stock_ids": ids, "cursor": 90, "recheck_cursor": 0,
-        "checked_symbols": ids[:90], "completed_symbols": [], "repair_attempts": {}, "errors": [],
-        "last_tick_at": "2026-11-02T15:25:00+08:00", "status": "waiting_data", "sample_only": True,
-        "deferred": {symbol: {"reason": "CURRENT_OFFICIAL_DAILY_NOT_QUALIFIED",
-            "next_check_at": "2026-11-02T15:45:00+08:00", "research_evaluated": False,
-            "retryable": False} for symbol in ids[:90]}}
-    path.write_text(json.dumps(state), encoding="utf-8")
-    monkeypatch.setattr(scheduler, "_taiwan_swing_source_versions", lambda basis, symbols: {s: "v1" for s in symbols})
-    monkeypatch.setattr(scheduler, "_read_taiwan_swing_released", lambda *a: (set(), {}))
-    universe = Mock(side_effect=AssertionError("must resume persisted universe"))
-    monkeypatch.setattr(tw_universe, "list_taiwan_stock_universe", universe)
-    cheap, publish, discover = Mock(), Mock(), Mock()
-    monkeypatch.setattr(prefilter, "build_tw_swing_discovery_snapshot", cheap)
-    monkeypatch.setattr(producer, "produce_taiwan_price_map_snapshots", publish)
-    monkeypatch.setattr(stock_nomination, "discover_trade_proposals", discover)
-    for hour, minute, cursor, new_ids in [(15, 45, 130, ids[90:130]), (15, 50, 150, ids[130:]), (15, 55, 150, [])]:
-        result = scheduler.run_taiwan_swing_research(now=datetime(2026, 11, 2, hour, minute, tzinfo=TAIWAN_TZ))
-        assert result["status"] == "WAIT_DATA"
-        saved = json.loads(path.read_text(encoding="utf-8"))
-        assert saved["cursor"] == cursor and saved["universe_stock_ids"] == ids
-        assert saved["checked_symbols"][:90] == ids[:90] and saved["completed_symbols"] == []
-        assert saved["last_batch"]["new_stock_ids"] == new_ids
-        assert len(saved["last_batch"]["stock_ids"]) <= 50
-        assert saved["deferred"]["1000"]["reason"] == "CURRENT_OFFICIAL_DAILY_NOT_QUALIFIED"
-    for operation in (universe, cheap, publish, discover):
-        operation.assert_not_called()
-    before = path.read_bytes()
-    assert scheduler.run_taiwan_swing_research(now=datetime(2026, 11, 2, 15, 56, tzinfo=TAIWAN_TZ))["status"] == "DEFER"
-    assert path.read_bytes() == before
-    assert scheduler.run_taiwan_swing_research(now=datetime(2026, 10, 9, 15, 45, tzinfo=TAIWAN_TZ))["status"] == "NO_SESSION"
-
-
-def test_rolling_released_batches_cursor_retry_rollover_and_cron(tmp_path, monkeypatch, api, engine):
-    from unittest.mock import MagicMock
-    from apscheduler.schedulers.background import BackgroundScheduler
-    from app.jobs import scheduler, taiwan_price_map_snapshot_scheduler as producer, tw_technical_input_readiness as readiness
-    from app.market import tw_swing_prefilter as prefilter
-    from app.market.trading_calendar import TAIWAN_TZ
-    from app.research import stock_nomination
-
-    monkeypatch.setattr(scheduler.settings, "taiwan_mid_swing_closed_day_continuation", False)
-    active = {"clock": None, "qualified": False, "versions": {}, "published_at": None}
-    released_owner = scheduler._read_taiwan_swing_released
-    class Clock(datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return active["clock"].astimezone(tz)
-    monkeypatch.setattr(scheduler, "datetime", Clock)
-    monkeypatch.setattr(scheduler, "PROJECT_ROOT", tmp_path)
-    monkeypatch.setattr(scheduler, "SessionLocal", MagicMock())
-    monkeypatch.setattr(scheduler.settings, "taiwan_swing_research_batch_size", 50)
-    monkeypatch.setattr(scheduler.settings, "taiwan_swing_research_interval_minutes", 10)
-    monkeypatch.setattr(scheduler.settings, "taiwan_swing_research_detail_symbols", 2)
-    ids = [str(1000 + i) for i in range(110)]
-    from app.market import tw_universe
-    monkeypatch.setattr(tw_universe, "list_taiwan_stock_universe",
-        lambda *a, **kw: [SimpleNamespace(stock_id=s, market="TWSE") for s in ids])
-    monkeypatch.setattr(scheduler, "_taiwan_swing_source_versions",
-        lambda basis, symbols: {s: active["versions"].get(s, "v1") for s in symbols})
-    reads, detailed, publications, seen = [], [], [], set()
-    def released(symbols, basis, cutoff):
-        reads.append(list(symbols))
-        return (set(symbols) if active["qualified"] else set()), {}
-    monkeypatch.setattr(scheduler, "_read_taiwan_swing_released", released)
-    def cheap(db, *, request, with_detail):
-        assert not with_detail and len(request.stock_ids) <= 100
-        rows = [SimpleNamespace(stock_id=s, market="TWSE", reason_codes=()) for s in request.stock_ids]
-        return SimpleNamespace(checkpoint=SimpleNamespace(rows=rows,
-            model_dump=lambda **kw: {"universe_stock_ids": list(request.stock_ids)}), top_stock_ids=request.stock_ids[:2])
-    monkeypatch.setattr(prefilter, "build_tw_swing_discovery_snapshot", cheap)
-    monkeypatch.setattr(readiness, "repair_taiwan_middle_gaps", lambda *a, **kw: {"status": "ready"})
-    def publish(**kwargs):
-        publications.append(kwargs["stock_ids"])
-        assert len(kwargs["stock_ids"]) == 1 and kwargs["timeframes"] == ("daily",)
-        active["clock"] += timedelta(seconds=2)
-        active["published_at"] = active["clock"]
-        return {"published": 1, "failed": 0}
-    monkeypatch.setattr(producer, "produce_taiwan_price_map_snapshots", publish)
-    def discover(db, request):
-        symbol = request.stock_ids[0]
-        detailed.append(symbol)
-        assert active["published_at"] <= request.requested_at <= active["clock"]
-        if symbol == "1000":
-            raise ValueError("fixture_single_stock_source_error")
-        if symbol == "1010":
-            return {"status": "ready", "coverage": {"quality_status": "complete"},
-                "created": 0, "deduplicated": 0, "data_blocked": 0, "candidates": []}
-        if symbol == "1020":
-            return {"status": "partial", "coverage": {"quality_status": "partial"},
-                "created": 0, "deduplicated": 0, "data_blocked": 1,
-                "candidates": [{"proposal": None, "reason_codes": ["SNAPSHOT_NOT_COMPUTED"]}]}
-        repeat = symbol in seen
-        seen.add(symbol)
-        return {"created": int(not repeat), "deduplicated": int(repeat), "data_blocked": 0,
-            "candidates": [{"proposal": {"proposal": {"creation_id": symbol, "revision_id": "r1"}}, "reason_codes": []}]}
-    monkeypatch.setattr(stock_nomination, "discover_trade_proposals", discover)
-    def run(hour, minute, *, day=30, month=10):
-        active["clock"] = datetime(2026, month, day, hour, minute, tzinfo=TAIWAN_TZ)
-        return scheduler.run_taiwan_swing_research(now=active["clock"])
-    path = tmp_path / "data/tw_swing_discovery_checkpoint/2026-10-30.json"
-    assert run(15, 14)["status"] == "WAIT_RELEASE" and not reads and not publications
-    assert run(15, 15)["status"] == "WAIT_DATA"
-    pending = json.loads(path.read_text())
-    assert pending["cursor"] == 50 and len(pending["checked_symbols"]) == 50 and pending["completed_symbols"] == [] and not detailed
-    active["qualified"] = True
-    second = run(15, 25)
-    assert reads[-1] == ids[:10] + ids[50:90] and second["created"] == 1
-    checkpoint = json.loads(path.read_text())
-    assert checkpoint["cursor"] == 90 and checkpoint["last_batch"]["due_stock_ids"] == ids[:10]
-    assert checkpoint["last_batch"]["new_stock_ids"] == ids[50:90]
-    assert "fixture_single_stock_source_error" in checkpoint["deferred"]["1000"]["reason"]
-    assert checkpoint["deferred"]["1000"]["retryable"] is False
-    assert checkpoint["deferred"]["1000"]["next_check_at"] is None
-    assert detailed[-1] == "1001"  # Permanent error does not suppress its neighbour.
-    assert checkpoint["deferred"]["1010"]["next_check_at"] == pending["deferred"]["1010"]["next_check_at"]
-    assert checkpoint["deferred"]["1001"]["claimed_cutoff"] == pending["deferred"]["1001"]["claimed_cutoff"]
-    assert run(15, 26)["status"] == "DEFER" and json.loads(path.read_text())["cursor"] == 90
-    run(15, 35)
-    assert json.loads(path.read_text())["cursor"] == 110
-    run(15, 45); run(15, 55); run(16, 5)
-    finished = json.loads(path.read_text())
-    progress = finished["progress"]
-    assert finished["status"] == finished["scan_status"] == "completed" and finished["deferred"]
-    assert progress["claimed"] == progress["considered"] == progress["official_eod_qualified"] == 110
-    assert progress["detailed_research_evaluated"] == len(finished["completed_symbols"]) == 9
-    assert progress["pending_recheck"] == progress["deferred_due"] == 0
-    assert progress["research_status"] == "sampled" and progress["quality_status"] == "partial"
-    assert finished["deferred"]["1010"]["reason"] == "NO_SETUP"
-    assert finished["deferred"]["1020"]["reason"] == "DATA_BLOCKED"
-    assert finished["deferred"]["1010"]["next_check_at"] is finished["deferred"]["1020"]["next_check_at"] is None
-    assert progress["deferred_unknown"] == 0 and progress["quality_unknown"] > 0 and progress["sample_only"] is True
-    count = len(detailed)
-    assert run(16, 15)["status"] == "DEFER" and len(detailed) == count
-    assert detailed.count("1000") == 1  # ValueError is not a transient retry.
-    assert detailed.count("1010") == detailed.count("1020") == 1
-    # A hard crash immediately after the durable claim preserves the new cursor
-    # and due slots. Restart continues beyond those fresh stocks, not batch one.
-    crash_root = tmp_path / "crash"
-    monkeypatch.setattr(scheduler, "PROJECT_ROOT", crash_root)
-    crash_path = crash_root / "data/tw_swing_discovery_checkpoint/2026-10-30.json"
-    crash_path.parent.mkdir(parents=True)
-    crash_path.write_text(json.dumps(pending))
-    writer = scheduler._write_taiwan_swing_checkpoint
-    def crash_after_claim(target, value):
-        writer(target, value)
-        raise KeyboardInterrupt("fixture_crash_after_claim")
-    monkeypatch.setattr(scheduler, "_write_taiwan_swing_checkpoint", crash_after_claim)
-    with pytest.raises(KeyboardInterrupt, match="fixture_crash_after_claim"):
-        run(15, 25)
-    claimed = json.loads(crash_path.read_text())
-    assert claimed["cursor"] == 90 and claimed["checked_symbols"] == pending["checked_symbols"]
-    assert claimed["progress"]["claimed"] == 90 and claimed["progress"]["considered"] == 50
-    assert claimed["deferred"]["1050"]["operation_pending"] is True
-    assert claimed["deferred"]["1050"]["next_check_at"].endswith("15:35:00+08:00")
-    monkeypatch.setattr(scheduler, "_write_taiwan_swing_checkpoint", writer)
-    run(15, 35)
-    resumed = json.loads(crash_path.read_text())
-    assert resumed["cursor"] == 110 and resumed["last_batch"]["new_stock_ids"] == ids[90:]
-    assert resumed["deferred"]["1050"]["claimed_cutoff"] == claimed["deferred"]["1050"]["claimed_cutoff"]
-    monkeypatch.setattr(scheduler, "PROJECT_ROOT", tmp_path)
-    assert run(15, 15, day=31)["status"] == "NO_SESSION"
-    # Simulate a persisted incomplete day: new day rotates after its last cursor,
-    # retaining the old dated evidence instead of retrying the first 50 forever.
-    old = json.loads(path.read_text()); old["cursor"] = 50
-    path.write_text(json.dumps(old))
-    run(15, 15, day=2, month=11)
-    new = json.loads((path.parent / "2026-11-02.json").read_text())
-    assert new["universe_stock_ids"][0] == ids[50] and new["cursor"] == 50
-    assert json.loads(path.read_text())["status"] == "ROLLED_OVER"
-    monkeypatch.setattr(scheduler.settings, "taiwan_swing_research_batch_size", 100)
-    monkeypatch.setattr(scheduler, "PROJECT_ROOT", tmp_path / "hundred")
-    run(15, 15)
-    hundred = json.loads((tmp_path / "hundred/data/tw_swing_discovery_checkpoint/2026-10-30.json").read_text())
-    assert hundred["cursor"] == 100 and len(hundred["last_batch"]["stock_ids"]) == 100
-    monkeypatch.setattr(scheduler.settings, "enable_taiwan_mid_swing_research_scheduler", True)
-    jobs = BackgroundScheduler(timezone="Asia/Taipei")
-    assert scheduler._add_taiwan_mid_swing_research_job(jobs)
-    assert len(jobs.get_jobs()) == 1 and jobs.running is False
-    trigger = jobs.get_job("taiwan_mid_swing_research").trigger
-    first = trigger.get_next_fire_time(None, datetime(2026, 11, 2, 15, 14, tzinfo=TAIWAN_TZ))
-    assert (first.hour, first.minute) == (15, 45)
-    assert trigger.get_next_fire_time(first, first + timedelta(seconds=1)) == first + timedelta(minutes=10)
-    # A transient response failure AFTER the real G3 write must use the original
-    # automatic Journal identity on retry. A second persistent transient stops.
-    from requests.exceptions import ReadTimeout
-    from app.market.tw_trade_eligibility import EligibilityEvidence
-    from test_tw_swing_screening import _evidence
-    ids[:] = ["2330", "6147"]
-    monkeypatch.setattr(scheduler, "PROJECT_ROOT", tmp_path / "transient")
-    monkeypatch.setattr(scheduler, "SessionLocal", lambda: Session(engine))
-    active["qualified"] = True
-    inputs = {symbol: _evidence(symbol) for symbol in ids}
-    for symbol, item in inputs.items():
-        zones = item.price_map.payload["zones"]
-        extra = [{**zones[0], "zone_id": "support2", "lower_bound": 97, "upper_bound": 98},
-                 {**zones[1], "zone_id": "resistance2", "lower_bound": 102, "upper_bound": 103}]
-        inputs[symbol] = item.model_copy(update={"price_map": item.price_map.model_copy(update={"payload": {**item.price_map.payload, "zones": [*zones, *extra]}})})
-    monkeypatch.setattr(stock_nomination, "utc_now", lambda: active["clock"])
-    monkeypatch.setattr(stock_nomination, "read_tw_swing_evidence", lambda db, request: tuple(inputs[s] for s in request.stock_ids))
-    monkeypatch.setattr(stock_nomination, "read_tw_trade_eligibility_evidence", lambda request, db: EligibilityEvidence(stock_id=request.stock_id, market=request.market))
-    attempts = {s: 0 for s in ids}
-    def journal_discover(db, request):
-        symbol = request.stock_ids[0]
-        result = stock_nomination.create_nominations(db, stock_nomination.StockNomination(
-            stock_ids=(symbol,), direction="long", as_of_trade_date=request.as_of_trade_date,
-            requested_at=request.requested_at, nomination_origin="OMI_SCREEN"), automatic=True,
-            screen_request=request.detail_request((symbol,)))
-        assert result["scenarios"][0]["proposal"] is not None
-        repeat = result["scenarios"][0]["deduplicated"]
-        return {"status": "partial", "coverage": {"quality_status": "partial"},
-            "created": int(not repeat), "deduplicated": int(repeat), "data_blocked": 0, "candidates": result["scenarios"]}
-    def transient_discover(db, request):
-        symbol = request.stock_ids[0]
-        attempts[symbol] += 1
-        if symbol == "6147":
-            raise ReadTimeout("fixture_transient_twice")
-        result = journal_discover(db, request)
-        if attempts[symbol] == 1:
-            raise TimeoutError("fixture_response_lost_after_journal_commit")
-        return result
-    monkeypatch.setattr(stock_nomination, "discover_trade_proposals", transient_discover)
-    run(18, 15, day=27)
-    transient_path = tmp_path / "transient/data/tw_swing_discovery_checkpoint/2026-10-27.json"
-    first_failure = json.loads(transient_path.read_text())
-    assert first_failure["progress"]["detailed_research_evaluated"] == 0
-    assert first_failure["progress"]["pending_recheck"] == 2
-    with Session(engine) as db:
-        original = db.execute(select(proposal_versions)).all()
-    assert len(original) == 1
-    retry = run(18, 25, day=27)
-    assert retry["deduplicated"] == 1 and attempts == {"2330": 2, "6147": 2}
-    after_retry = json.loads(transient_path.read_text())
-    assert after_retry["deferred"]["2330"]["research_evaluated"] is True
-    assert after_retry["deferred"]["6147"]["research_attempts"] == 2
-    assert after_retry["progress"]["pending_recheck"] == 0 and after_retry["status"] == "completed"
-    assert after_retry["quality_status"] == "partial" and after_retry["progress"]["detailed_research_evaluated"] == 1
-    run(18, 35, day=27); run(18, 45, day=27)
-    assert attempts == {"2330": 2, "6147": 2}
-    with Session(engine) as db:
-        assert db.execute(select(proposal_versions)).all() == original
-
-    # R1.2: bounded stable-version rotation, durable changed-source due claim,
-    # mixed WAIT_DATA/fresh work, and the same immutable automatic Journal IDs.
-    ids[:] = ["2891", "3481"] + [str(7000+i) for i in range(12)]
-    monkeypatch.setattr(scheduler, "PROJECT_ROOT", tmp_path / "versions")
-    monkeypatch.setattr(scheduler.settings, "taiwan_swing_research_batch_size", 50)
-    for symbol in ids[:2]:
-        item = _evidence(symbol)
-        zones = item.price_map.payload["zones"]
-        extra = [{**zones[0], "zone_id": "support2", "lower_bound": 97, "upper_bound": 98},
-                 {**zones[1], "zone_id": "resistance2", "lower_bound": 102, "upper_bound": 103}]
-        inputs[symbol] = item.model_copy(update={"price_map": item.price_map.model_copy(update={"payload": {**item.price_map.payload, "zones": [*zones, *extra]}})})
-    version_path = tmp_path / "versions/data/tw_swing_discovery_checkpoint/2026-10-27.json"
-    version_reads, evaluations = [], {s: 0 for s in ids[:2]}
-    def versions(basis, symbols):
-        version_reads.append(list(symbols))
-        return {s: active["versions"].get(s, "v1") for s in symbols}
-    monkeypatch.setattr(scheduler, "_taiwan_swing_source_versions", versions)
-    def successful_discover(db, request):
-        symbol = request.stock_ids[0]
-        evaluations[symbol] += 1
-        if evaluations[symbol] == 2:
-            assert json.loads(version_path.read_text())["deferred"][symbol]["input_revision"] == "v1"
-        result = journal_discover(db, request)
-        if evaluations[symbol] == 2:
-            active["versions"][symbol] = "v2-after-evaluation"
-        return result
-    monkeypatch.setattr(stock_nomination, "discover_trade_proposals", successful_discover)
-    assert run(19, 15, day=27)["created"] == 2
-    with Session(engine) as db:
-        frozen = db.execute(select(proposal_versions)).all()
-    assert len(frozen) == 3  # Prior transient case + two first-time R1.2 proposals.
-    saved = json.loads(version_path.read_text())
-    # A prior checkpoint with >10 stable evaluations proves the header probe
-    # rotates rather than repeatedly inspecting only its first ten records.
-    for symbol in ids[2:]:
-        saved["deferred"][symbol].update(reason="RESEARCH_EVALUATED", research_evaluated=True,
-            research_attempts=1, input_revision="v1", quality_status="complete", next_check_at=None)
-    version_path.write_text(json.dumps(saved))
-    start = len(version_reads)
-    run(19, 25, day=27); run(19, 35, day=27)
-    probes = version_reads[start:]
-    assert [len(p) for p in probes] == [10, 10] and set().union(*map(set, probes)) == set(ids)
-    assert evaluations == {"2891": 1, "3481": 1}
-    # Combine a source change with WAIT_DATA and fresh stock; a crash after
-    # atomic claim retains BOTH probe progress and the changed-source work.
-    saved = json.loads(version_path.read_text())
-    ids.append("8999")
-    saved["universe_stock_ids"] = list(ids)
-    saved["deferred"]["3481"].update(reason="CURRENT_OFFICIAL_DAILY_NOT_QUALIFIED", next_check_at=None)
-    version_path.write_text(json.dumps(saved))
-    active["versions"]["2891"] = "v2"
-    monkeypatch.setattr(scheduler, "_write_taiwan_swing_checkpoint", crash_after_claim)
-    with pytest.raises(KeyboardInterrupt):
-        run(19, 45, day=27)
-    claimed = json.loads(version_path.read_text())
-    assert len(claimed["last_version_probe"]["stock_ids"]) <= 10 and claimed["version_probe_cursor"] != saved["version_probe_cursor"]
-    assert claimed["last_version_probe"]["examined"] <= 50
-    assert "2891" in claimed["last_batch"]["due_stock_ids"] and "3481" in claimed["last_batch"]["due_stock_ids"]
-    assert claimed["last_batch"]["new_stock_ids"] == ["8999"]
-    assert len(claimed["last_batch"]["due_stock_ids"]) <= 10 and len(claimed["last_batch"]["stock_ids"]) <= 50
-    assert claimed["deferred"]["2891"]["input_revision"] == "v1" and claimed["deferred"]["2891"]["source_change_pending"]
-    assert claimed["deferred"]["2891"]["research_attempts"] == 1
-    monkeypatch.setattr(scheduler, "_write_taiwan_swing_checkpoint", writer)
-    monkeypatch.setattr(scheduler, "_read_taiwan_swing_released", lambda symbols, basis, cutoff: (set(symbols) & {"2891"}, {}))
-    result = run(19, 55, day=27)
-    assert result["deduplicated"] == 1 and evaluations == {"2891": 2, "3481": 1}
-    processed = json.loads(version_path.read_text())
-    assert processed["cursor"] == claimed["cursor"] and processed["deferred"]["2891"]["input_revision"] == "v2"
-    assert not processed["deferred"]["2891"]["source_change_pending"]
-    active["versions"]["2891"] = "v3"
-    run(20, 5, day=27); run(20, 15, day=27)
-    capped = json.loads(version_path.read_text())["deferred"]["2891"]
-    assert capped["version_recheck_reason"] == "SOURCE_CHANGED_DAILY_LIMIT" and capped["research_attempts"] == 2
-    assert capped["input_revision"] == "v2" and capped["probed_input_revision"] == "v3" and capped["next_check_at"] is None
-    assert capped["quality_status"] == "unknown" and capped["eod_qualified"] is None
-    assert evaluations == {"2891": 2, "3481": 1}
-    with Session(engine) as db:
-        assert db.execute(select(proposal_versions)).all() == frozen
-
-    # The actual scheduler reader pins today's date/receipt cutoff at the
-    # existing official repository, and rejects yesterday, future and partial.
-    from app.market import daily_price_repository
-    from app.market_data.contracts import BarFinalization
-    cutoff = datetime(2026, 10, 30, 16, tzinfo=TAIWAN_TZ)
-    def bar(symbol, day_offset=0, receipt_offset=0, final=BarFinalization.FINAL):
-        return SimpleNamespace(instrument=SimpleNamespace(symbol=symbol), start_at=cutoff+timedelta(days=day_offset),
-            finalization=final, lineage=SimpleNamespace(event_at=cutoff-timedelta(hours=2),
-                received_at=cutoff+timedelta(seconds=receipt_offset), fetched_at=None, raw_receipt_id="fixture"))
-    def repository(db, *, available_at):
-        assert available_at == cutoff
-        def load(**kwargs):
-            assert kwargs["trade_date"] == cutoff.date() and kwargs["include_etf"] is False
-            return SimpleNamespace(bars=[bar("2337"), bar("3481", day_offset=-1), bar("2891", receipt_offset=1),
-                bar("2330", final=BarFinalization.PROVISIONAL)], rejection_reasons=())
-        return SimpleNamespace(load_market_universe=load)
-    monkeypatch.setattr(daily_price_repository, "TaiwanOfficialDailyBarRepository", repository)
-    assert released_owner(["2337", "3481", "2891", "2330"], cutoff.date(), cutoff)[0] == {"2337"}
-    from app.config import Settings
-    monkeypatch.setenv("TAIWAN_SWING_RESEARCH_BATCH_SIZE", "100")
-    monkeypatch.setenv("TAIWAN_SWING_RESEARCH_INTERVAL_MINUTES", "5")
-    configured = Settings(_env_file=None)
-    assert configured.taiwan_swing_research_batch_size == 100 and configured.taiwan_swing_research_interval_minutes == 5
-
-    # On a fresh basis, limited gap inputs cannot consume both detail slots
-    # ahead of eligible research inputs. Original budgets/checkpoint still apply.
-    ids[:] = ["6000", "6001", "6002", "6003"]
-    monkeypatch.setattr(scheduler, "_taiwan_swing_source_versions", lambda basis, symbols: {s: "v1" for s in symbols})
-    monkeypatch.setattr(scheduler, "_read_taiwan_swing_released", lambda symbols, *a: (set(symbols), {}))
-    def mixed_cheap(db, *, request, with_detail):
-        rows = [SimpleNamespace(stock_id=s, market="TWSE", status="limited" if s < "6002" else "eligible",
-            daily_usable=s >= "6002", reason_codes=(SimpleNamespace(value="DAILY_HISTORY_GAP"),) if s < "6002" else ()) for s in request.stock_ids]
-        return SimpleNamespace(checkpoint=SimpleNamespace(rows=rows, model_dump=lambda **kw: {}), top_stock_ids=("6002", "6003"))
-    monkeypatch.setattr(prefilter, "build_tw_swing_discovery_snapshot", mixed_cheap)
-    evaluated = []
-    def record_detail(db, request):
-        evaluated.extend(request.stock_ids)
-        return {"status": "ready", "coverage": {"quality_status": "complete"},
-            "created": 0, "deduplicated": 0, "data_blocked": 0, "candidates": []}
-    monkeypatch.setattr(stock_nomination, "discover_trade_proposals", record_detail)
-    run(16, 15, day=2, month=11)
-    assert evaluated == ["6002", "6003"]
-
-
 def test_middle_gap_month_owner_bounds_recheck_and_failure(monkeypatch):
     from unittest.mock import MagicMock
     from time import monotonic
@@ -812,158 +563,6 @@ def test_middle_gap_month_owner_bounds_recheck_and_failure(monkeypatch):
     args.update(stock_id="3481")
     assert readiness.repair_taiwan_middle_gaps(db, **args)["reason"] == "GAP_IO_OR_TIME_BUDGET"
     assert len(calls) == 2
-
-
-def test_post_close_discovery_resume_repeat_dedupe_and_partial(api, engine, monkeypatch):
-    from app.research import stock_nomination as nomination
-    from app.market.tw_swing_prefilter import SwingDiscoveryCheckpoint, SwingDiscoveryRequest
-    from app.market.tw_trade_eligibility import EligibilityEvidence
-    from test_tw_swing_prefilter import _install
-    from test_tw_swing_screening import _evidence, CUTOFF, REQUESTED_AT
-
-    _, clock, _ = api
-    clock["now"] = REQUESTED_AT + timedelta(hours=1)
-    monkeypatch.setattr(nomination, "utc_now", lambda: clock["now"])
-    inputs = {symbol: _evidence(symbol, falling=symbol == "6147") for symbol in ("2330", "6147", "9999")}
-    for symbol, item in inputs.items():
-        zones = item.price_map.payload["zones"]
-        extra = [{**zones[0], "zone_id": "support2", "lower_bound": 97, "upper_bound": 98},
-                 {**zones[1], "zone_id": "resistance2", "lower_bound": 102, "upper_bound": 103}]
-        inputs[symbol] = item.model_copy(update={"price_map": item.price_map.model_copy(update={
-            "payload": {**item.price_map.payload, "zones": [*zones, *extra]}})})
-    inputs["9999"] = inputs["9999"].model_copy(update={"price_map": None})
-    calls, _ = _install(monkeypatch, inputs)
-    monkeypatch.setattr(nomination, "read_tw_swing_evidence",
-                        lambda db, request: tuple(inputs[symbol] for symbol in request.stock_ids))
-    monkeypatch.setattr(nomination, "read_tw_trade_eligibility_evidence",
-                        lambda request, db: EligibilityEvidence(stock_id=request.stock_id, market=request.market))
-    request = SwingDiscoveryRequest(as_of_trade_date=CUTOFF, requested_at=REQUESTED_AT,
-        batch_size=1, max_batches=1, top_n=3, detail_batch_size=3, mode="confirmed")
-
-    def advance(checkpoint=None):
-        with Session(engine) as db:
-            return nomination.discover_trade_proposals(db, request, checkpoint=checkpoint)
-
-    first = advance()
-    assert first["status"] == "in_progress" and first["sample_only"] is True
-    assert first["coverage"]["considered"] == 1 and first["created"] == 0
-    second = advance(SwingDiscoveryCheckpoint.model_validate_json(json.dumps(first["checkpoint"])))
-    result = advance(SwingDiscoveryCheckpoint.model_validate_json(json.dumps(second["checkpoint"])))
-    assert result["status"] == "partial" and result["created"] == 2
-    assert result["coverage"]["all_considered"] and result["sample_only"] is False
-    assert result["coverage"]["quality_status"] == "partial" and result["research_sample_only"] is True
-    missing = [r for r in result["candidates"] if r["stock_id"] == "9999"]
-    assert missing and all(r["status"] == "DATA_BLOCKED" and r["proposal"] is None for r in missing)
-    assert all("SNAPSHOT_NOT_COMPUTED" in r["reason_codes"] for r in missing)
-    with Session(engine) as db:
-        before = db.execute(select(proposal_versions).order_by(proposal_versions.c.creation_id)).all()
-    repeat = advance(SwingDiscoveryCheckpoint.model_validate_json(json.dumps(result["checkpoint"])))
-    assert repeat["created"] == 0 and repeat["deduplicated"] == 2 and repeat["status"] == "partial"
-    assert len(calls["canonical"]) == 3  # Completed cheap prefix was resumed, not scanned again.
-    assert [r["proposal"]["proposal"]["creation_id"] for r in repeat["candidates"] if r["proposal"]] == [
-        r["proposal"]["proposal"]["creation_id"] for r in result["candidates"] if r["proposal"]]
-    with Session(engine) as db:
-        assert db.execute(select(proposal_versions).order_by(proposal_versions.c.creation_id)).all() == before
-    for row in result["candidates"]:
-        if row["proposal"]:
-            saved = row["proposal"]["proposal"]
-            snapshot = json.loads(saved["evidence"]["items"][0]["snapshot_json"])
-            assert saved["change_reason"] == "OMI_SCREEN" and snapshot["discovery"]["research_sample_only"]
-
-
-def test_selected_nomination_prices_rr_journal_revision_and_missing_timestamps(api, monkeypatch):
-    from decimal import Decimal
-    from app.research import stock_nomination as nomination
-    from app.market.tw_trade_eligibility import EligibilityEvidence
-    from test_tw_swing_screening import _evidence, CUTOFF, REQUESTED_AT
-
-    client, clock, _ = api
-    clock["now"] = REQUESTED_AT + timedelta(hours=1)
-    monkeypatch.setattr(nomination, "utc_now", lambda: clock["now"])
-    items = []
-    for index, symbol in enumerate(("2330", "2337", "3481", "2891", "6147")):
-        item = _evidence(symbol, falling=index >= 2)
-        zones = item.price_map.payload["zones"]
-        extra = [{**zones[0], "zone_id": "support2", "lower_bound": 97, "upper_bound": 98},
-                 {**zones[1], "zone_id": "resistance2", "lower_bound": 102, "upper_bound": 103}]
-        item = item.model_copy(update={"price_map": item.price_map.model_copy(update={
-            "payload": {**item.price_map.payload, "zones": [*zones, *extra]}})})
-        if index == 4:
-            bars = tuple(b.model_copy(update={"lineage": b.lineage.model_copy(update={
-                "event_at": None, "received_at": None, "fetched_at": None})}) for b in item.bars.bars)
-            item = item.model_copy(update={"bars": item.bars.model_copy(update={"bars": bars})})
-        items.append(item)
-    monkeypatch.setattr(nomination, "read_tw_swing_evidence", lambda db, request: tuple(items))
-    monkeypatch.setattr(nomination, "read_tw_trade_eligibility_evidence",
-                        lambda request, db: EligibilityEvidence(stock_id=request.stock_id, market=request.market))
-    body = {"stock_ids": [i.stock_id for i in items], "direction": "both", "horizon_sessions": 10,
-            "as_of_trade_date": CUTOFF.isoformat(), "requested_at": REQUESTED_AT.isoformat()}
-    response = client.post(PREFIX + "/nominations", body)
-    assert response.status_code == 201, response.body
-    rows = response.body["scenarios"]
-    saved = [r for r in rows if r["proposal"]]
-    assert len(saved) == 8
-    assert len([r for r in saved if r["direction"] == "long"]) == 4
-    assert len([r for r in saved if r["direction"] == "short"]) == 4
-    for row in saved:
-        read = row["proposal"]
-        strategy = read["proposal"]["strategy"]
-        from app.market.tw_swing_screening import SwingScreenRequest, screen_tw_swing_candidates
-        expected_screen = screen_tw_swing_candidates(SwingScreenRequest(stock_ids=tuple(i.stock_id for i in items),
-            as_of_trade_date=CUTOFF, requested_at=REQUESTED_AT), tuple(items))
-        candidate = next((c for c in expected_screen.candidates if c.stock_id == row["stock_id"] and c.direction == row["direction"]), None)
-        assert strategy["mode"] == (candidate.mode if candidate else "aggressive")
-        if candidate:
-            snapshot = json.loads(read["proposal"]["evidence"]["items"][0]["snapshot_json"])
-            assert snapshot["candidate"]["mode"] == candidate.mode
-        if row["direction"] == "long":
-            assert strategy["entry_rule"] == "at_or_below" and strategy["entry_price"] < 100
-        else:
-            assert strategy["entry_rule"] == "at_or_above" and strategy["entry_price"] > 100
-        assert Decimal(read["setup_evaluation"]["target_scenarios"][0]["gross_rr"]) == 2
-        assert read["setup_evaluation"]["target_scenarios"][0]["net_rr"] is None
-        assert read["setup_evaluation"]["execution_ready"] is False
-        assert read["valid_until_date"] > read["valid_from_date"]
-    blocked = [r for r in rows if r["stock_id"] == "6147"]
-    assert all(r["status"] == "DATA_BLOCKED" and "SOURCE_TIME_UNKNOWN" in r["reason_codes"] for r in blocked)
-    original = saved[0]["proposal"]["proposal"]
-    clock["now"] += timedelta(seconds=1)
-    revised_strategy = {**original["strategy"], "stop_price": 98.5}
-    revised = client.post(f"{PREFIX}/{original['creation_id']}/revisions", {
-        "expected_revision_id": original["revision_id"], "strategy": revised_strategy,
-        "costs": original["costs"], "change_reason": "Revise nominated stop"})
-    assert revised.status_code == 201, revised.body
-    assert revised.body["proposal"]["revision"] == 2
-    assert revised.body["setup_evaluation"]["gross_risk"] != saved[0]["proposal"]["setup_evaluation"]["gross_risk"]
-    history = client.get(f"{PREFIX}/{original['creation_id']}/revisions")
-    assert [r["proposal"]["revision"] for r in history.body["revisions"]] == [1, 2]
-    assert history.body["revisions"][0]["proposal"] == original
-    assert client.get(f"{PREFIX}/{original['creation_id']}").body == revised.body
-    ai = client.post(PREFIX + "/nominations", {**body, "nomination_origin": "AI_NOMINATION"})
-    assert ai.status_code == 201
-    assert ai.body["scenarios"][0]["proposal"]["setup_evaluation"] == saved[0]["proposal"]["setup_evaluation"]
-    # Source mode and all price levels survive Journal read/revision. Confirmed
-    # research must not be silently downgraded to fit the existing price-only Candidate.
-    confirmed = next(r["proposal"]["proposal"] for r in saved if r["proposal"]["proposal"]["strategy"]["mode"] == "confirmed"
-        and r["proposal"]["proposal"]["creation_id"] != original["creation_id"])
-    promoted = client.post(f"{PREFIX}/{confirmed['creation_id']}/promote", {
-        "expected_revision_id": confirmed["revision_id"], "owner_id": "fixture-review"})
-    assert promoted.status_code == 200
-    assert promoted.body["candidate"] is None and promoted.body["execution_ready"] is False
-    assert "COMPLETED_DAILY_CONFIRMATION_NOT_REPRESENTABLE" in promoted.body["reason_codes"]
-    assert client.get(f"{PREFIX}/{confirmed['creation_id']}").body["proposal"]["strategy"] == confirmed["strategy"]
-
-    # 1:2 remains a preference. A structurally valid lower R/R is saved honestly.
-    from copy import deepcopy
-    changed = deepcopy(items[0].price_map.payload)
-    (entry, stop, tp1, tp2), zones = nomination._levels(items[0], "long")
-    next(z for z in changed["zones"] if z["zone_id"] == zones[0]["zone_id"])["lower_bound"] = entry - 2 * (tp1 - entry)
-    items[0] = items[0].model_copy(update={"price_map": items[0].price_map.model_copy(update={"payload": changed})})
-    lower_rr = client.post(PREFIX + "/nominations", body)
-    assert lower_rr.status_code == 201
-    row = next(r for r in lower_rr.body["scenarios"] if r["stock_id"] == "2330" and r["direction"] == "long")
-    assert row["proposal"] is not None and row["rr_preference_met"] is False
-    assert Decimal(row["proposal"]["setup_evaluation"]["target_scenarios"][0]["gross_rr"]) < 2
 
 
 def revision_body(proposal):
@@ -1286,3 +885,14 @@ def test_unapplied_schema_reports_503_without_bootstrapping_database(api):
         assert inspect(empty).get_table_names() == []
     finally:
         empty.dispose()
+
+
+def test_retired_tw_daily_nomination_and_discovery_are_rejected_before_io(api):
+    client, _, statements = api
+    from test_tw_swing_screening import CUTOFF, REQUESTED_AT
+    body = {"stock_ids": ["2330"], "as_of_trade_date": CUTOFF.isoformat(),
+            "requested_at": REQUESTED_AT.isoformat(), "strategy_profile": "daily", "horizon_sessions": 10}
+    statements.clear()
+    assert client.post(PREFIX + "/nominations", body).status_code == 422
+    assert client.post(PREFIX + "/discovery", {"request": body}).status_code == 422
+    assert statements == []

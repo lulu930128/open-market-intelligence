@@ -108,6 +108,30 @@ class CandidateService:
                 {**store.body(current), "manual_stage": stage,
                  "event": "MANUAL_SUBMIT_PROGRESS" if state == "SUBMITTING" else "MANUAL_SUBMIT_RESULT"}, self.clock()))
 
+    def claim_management_delivery(self, identity, revision, plan):
+        """Existing candidate journal is the IPC outbox, never a position ledger."""
+        with write(self.db):
+            current = store.get(self.db, store.candidates, identity)
+            stage = current.get("manual_stage") or {}
+            prior = stage.get("management_delivery") or {}
+            require(current["revision"] == revision and stage.get("submission")
+                    and stage["submission"].get("native_intent_id") == plan["strategy_id"], "STALE_MANAGEMENT_SELECTION")
+            require(prior.get("state") not in {"DISPATCHING", "UNKNOWN"}, "MANAGEMENT_DELIVERY_UNKNOWN")
+            return self._view(store.append(self.db, store.candidates, identity, identity, revision + 1,
+                {**store.body(current), "event": "MANAGEMENT_DELIVERY_CLAIMED", "manual_stage": {
+                    **stage, "management_delivery": {"state": "DISPATCHING", "plan": plan}}}, self.clock()))
+
+    def finish_management_delivery(self, identity, request_id, state, *, receipt=None, reason=None):
+        require(state in {"APPLIED", "UNKNOWN", "REJECTED"}, "INVALID_MANAGEMENT_DELIVERY_STATE")
+        with write(self.db):
+            current = store.get(self.db, store.candidates, identity)
+            stage = current["manual_stage"]
+            delivery = stage["management_delivery"]
+            require(delivery["plan"]["request_id"] == request_id, "MANAGEMENT_DELIVERY_ID_MISMATCH")
+            return self._view(store.append(self.db, store.candidates, identity, identity, current["revision"] + 1,
+                {**store.body(current), "event": "MANAGEMENT_DELIVERY_RESULT", "manual_stage": {**stage,
+                    "management_delivery": {**delivery, "state": state, "receipt": receipt, "reason": reason}}}, self.clock()))
+
     def send_staged(self, identity, *, expected_revision, expected_digest):
         """Explicit modal confirmation only. A durable latch admits one Native chain.
 
@@ -141,6 +165,9 @@ class CandidateService:
         if not ready:
             self._stage_not_attempted(identity, pin, ControlUnavailable("EXECUTOR_NOT_READY"))
         order = record["raw"]
+        management = (order.get("protection") or {}).get("research_management")
+        if management and management["contract"] not in status.get("research_management_contracts", []):
+            self._stage_not_attempted(identity, pin, ControlUnavailable("EXECUTOR_RESEARCH_MANAGEMENT_NOT_LOADED"))
         if order.get("market") == "US" or order.get("protection") is not None:
             return self._send_research_stage(identity, record, pin)
         token = digest(["manual_stage", identity, pin])
@@ -233,6 +260,8 @@ class CandidateService:
             raise ControlUnavailable("EXECUTOR_RESPONSE_UNKNOWN") from None
         state = {"ACCEPTED": "SUBMITTED", "PARTIALLY_FILLED": "SUBMITTED", "FILLED": "SUBMITTED",
             "PENDING": "SUBMISSION_PENDING", "REJECTED": "SUBMISSION_REJECTED", "CANCELLED": "SUBMISSION_CANCELLED"}.get(execution.get("state"), "SUBMISSION_UNKNOWN")
+        from .exit_plan_service import deliver_order_protection_market
+        receipt = deliver_order_protection_market(self.db, receipt, record["raw"], control=self.control, now=self.clock())
         return self._stage_progress(identity, pin, state=state, phase="RESULT", receipt=receipt,
             native={"review_id": receipt["review_id"], "execution_id": execution["execution_id"], "market": record["raw"].get("market", "TW")})
 
@@ -296,6 +325,8 @@ class CandidateService:
                     order = ManualStageOrder.model_validate(raw).canonical()
                     require(order["client_intent_id"] == old["manual_stage"]["client_intent_id"], "STAGE_IDENTITY_IMMUTABLE")
                     require(order.get("research_proposal") == old["raw"].get("research_proposal"), "RESEARCH_PROVENANCE_IMMUTABLE")
+                    require((order.get("protection") or {}).get("research_management") ==
+                            (old["raw"].get("protection") or {}).get("research_management"), "RESEARCH_MANAGEMENT_IMMUTABLE")
                     value["raw"] = order
                 else:
                     value["state"] = {"pause": "PAUSED", "resume": "ACTIVE", "cancel": "CANCELLED"}[operation]

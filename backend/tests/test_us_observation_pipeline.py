@@ -14,7 +14,7 @@ from app.us_market.market_data.descriptors import ALPACA_BATCH_DAILY_DESCRIPTOR
 from app.us_market.daily_market_state import resolve_us_instrument_identity
 from app.us_market.price_map import entry_exit_strategy
 from app.research import trade_journal, proposal_retention
-from app.research.observation_screening import USObservationSettings
+from app.us_market.observation_scoring import USObservationSettings
 from app.research.trade_proposal import PaperStrategy
 from test_research_trade_journal import engine
 

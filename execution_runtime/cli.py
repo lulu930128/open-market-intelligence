@@ -74,6 +74,12 @@ def parser():
         if name == "reject":
             route.add_argument("--reason", default="USER_REJECTED")
     routes.add_parser("list")
+    management = routes.add_parser("strategy-management")
+    management.add_argument("identity")
+    management.add_argument("--request-id")
+    management = routes.add_parser("strategy-manage-daily")
+    management.add_argument("identity")
+    management.add_argument("--plan-json", required=True)
     routes.add_parser("status").add_argument("review_id")
     routes.add_parser("query")
     route = routes.add_parser("cancel")
@@ -97,6 +103,10 @@ def parser():
         if name == "strategy-price":
             route.add_argument("--symbol", required=True)
             route.add_argument("--price", required=True)
+    routes.add_parser("protection-catalog")
+    protection = routes.add_parser("protection-market")
+    protection.add_argument("strategy_id")
+    protection.add_argument("--evidence-json", required=True)
     routes.add_parser("exit-plan-create").add_argument("--plan-json", required=True)
     routes.add_parser("exit-plan-list")
     routes.add_parser("exit-plan-evaluate")
@@ -114,6 +124,14 @@ def parser():
 
 def run(application, argv, *, selected_account=None):
     args = parser().parse_args(argv)
+    if args.route == "strategy-management":
+        return application.strategy_management(args.identity, args.request_id)
+    if args.route == "strategy-manage-daily":
+        return application.manage_strategy_daily(args.identity, json_value(args.plan_json))
+    if args.route == "protection-catalog":
+        return application.protection_catalog()
+    if args.route == "protection-market":
+        return application.protection_market(args.strategy_id, json_value(args.evidence_json))
     if args.route == "exit-plan-create":
         return application.exit_plan_create(json_value(args.plan_json))
     if args.route == "exit-plan-list":

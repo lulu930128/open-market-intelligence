@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 from app.db.models import Base, StockMaster, WatchlistGroup, WatchlistItem
 from app.main import app
 from app.market import indices
+from app.market.tw_bar_service import TaiwanBarService
 from app.market.index_resolution import resolve_taiwan_index_truth
 from app.market.trading_calendar import TAIWAN_TZ
 from app.market.taiwan_industries import normalize_tw_industry_label
@@ -32,6 +33,16 @@ from app.market.tw_market_dashboard_schemas import (
 
 class TaiwanMarketDashboardTests(unittest.TestCase):
     def setUp(self) -> None:
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from app.config import settings
+        cache_dir = TemporaryDirectory()
+        self.addCleanup(cache_dir.cleanup)
+        for field, name in (("tw_corporate_event_cache_path", "corporate.json"),
+                            ("tw_disposition_cache_path", "dispositions.json")):
+            setting = patch.object(settings, field, Path(cache_dir.name) / name)
+            setting.start()
+            self.addCleanup(setting.stop)
         self.engine = create_engine("sqlite:///:memory:")
         Base.metadata.create_all(bind=self.engine)
         self.db = Session(self.engine)
@@ -758,6 +769,34 @@ class TaiwanMarketDashboardTests(unittest.TestCase):
         self.assertEqual(len(chart["points"]), 3)
         self.assertEqual(technical["point_count"], 10)
         self.assertEqual(len(technical["points"]), 10)
+
+    def test_today_projects_canonical_close_event_without_changing_bar_coverage(self):
+        from types import SimpleNamespace
+        from decimal import Decimal
+        from app.market.tw_market_dashboard_schemas import TaiwanDashboardIntradayChartRead
+        stamp = datetime(2026, 11, 16, 13, 24, tzinfo=TAIWAN_TZ)
+        history = {"points": [{"time": stamp, "close": 2225, "volume": 253000}],
+                   "cache_latest_time": stamp, "cache_trade_date": stamp.date(),
+                   "series_coverage": {"observed_bucket_count": 265}}
+        event = SimpleNamespace(event_at=stamp.replace(minute=30), price=Decimal("2215"),
+            event_type="session_close_marker", price_semantics="session_close",
+            provider="twse_mis", source="twse_mis_session_close", official=False, evidence=None)
+        with patch("app.market.tw_market_dashboard.get_market_intraday_history", return_value=history), \
+             patch("app.market.tw_market_dashboard.taiwan_presentation_session", return_value={
+                 "trade_date": stamp.date(), "is_current_trading_day": True, "state": "completed"}), \
+             patch.object(TaiwanBarService, "read_current_session_presentation_events", return_value=(event,)):
+            chart, technical = _dashboard_intraday_chart(self.db, stock_id="2330", bars=300)
+        parsed = TaiwanDashboardIntradayChartRead.model_validate(chart)
+        assert len(parsed.points) == 2
+        assert parsed.points[-1].time == event.event_at
+        assert parsed.points[-1].close == 2215
+        assert parsed.points[-1].volume is None
+        assert parsed.points[-1].bar_type == "session_close_marker"
+        assert parsed.points[-1].display_eligible is True
+        assert parsed.points[-1].indicator_eligible is False
+        assert parsed.cache_latest_time == stamp
+        assert parsed.series_coverage.observed_bucket_count == 265
+        assert len(history["points"]) == 1
 
     def test_today_chart_previous_close_excludes_the_current_trade_date(self) -> None:
         points = [

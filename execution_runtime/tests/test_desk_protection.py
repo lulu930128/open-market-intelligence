@@ -1,6 +1,6 @@
 """Human Desk command -> existing session -> per-order, filled-size exits."""
 from dataclasses import asdict
-from datetime import timedelta
+from datetime import date, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -11,9 +11,55 @@ from execution_runtime.strategy import exit_command, SourceSnapshot
 from .fake_sdk import ACCOUNT, DAY, NOW
 from .fake_us_sdk import DualFactory, SYMBOL
 from .test_strategy import idle
+from .test_priority_stop import market as protection_market
 
 
 class DeskProtectionTests(unittest.TestCase):
+    def test_mid_swing_holding_and_cash_half_lot_use_existing_journal(self):
+        days = [(date.fromisoformat(DAY) + timedelta(days=i)).isoformat() for i in range(24)]
+        management = dict(contract="omi.mid-swing-management.v1", creation_id="research-3702", revision_id="r1",
+            holding_sessions=20, entry_validity_sessions=5, planned_trade_dates=days,
+            holding_clock="actual_fill_inclusive", stop_policy="structural_buffered_price_touch")
+        rules = StrategyRules("76.6", "110.5", "76.6", enabled=True, research_management=management,
+            targets=({"price": "95.8", "fraction": "0.5", "limit_price": "95.8"},
+                     {"price": "110.5", "fraction": "0.5", "limit_price": "110.5"}))
+        rules.validate()
+        before = days[19] + "T13:29:00+08:00"
+        after = days[19] + "T13:30:00+08:00"
+        self.assertEqual(trigger_target(rules, "90", 0, entry_date=DAY, observed_at=after), (None, None))
+        self.assertEqual(trigger_target(rules, "90", 1000, entry_date=DAY, observed_at=before), (None, None))
+        self.assertEqual(trigger_target(rules, "90", 1000, entry_date=DAY, observed_at=after), (None, None))
+        self.assertEqual(trigger_target(rules, "90", 1000, entry_date=days[4], observed_at=after), (None, None))
+        with TemporaryDirectory() as root:
+            factory = DualFactory()
+            runtime = ExecutionRuntime(Path(root) / "mid.sqlite", account_id=ACCOUNT, trade_date=DAY,
+                session_factory=factory, clock=lambda: NOW, strategy_effects=False)
+            with runtime:
+                selection = dict(candidate_id="mid", candidate_revision=1, pending_id="mid", pending_revision=1, pending_digest="c" * 64)
+                result = runtime.desk_submit(dict(symbol="TEST", action="Buy", condition="CASH", lot="Common",
+                    quantity_shares=1000, price="83.1", protection=asdict(rules)), selection)
+                sdk = factory.sessions[0]
+                sdk.event(sdk.broker.fill(result["execution"]["broker_order_id"], 1, "actual-fill", price="83.1"))
+                idle(runtime)
+                eid = result["execution"]["execution_id"]
+                status = runtime.desk_order("TW", eid)["protection"]
+                runtime.protection_market(status["strategy_id"], protection_market())
+                idle(runtime)
+                self.assertEqual(status["rules"]["research_management"], management)
+                with runtime._journal.connection(readonly=True) as con:
+                    strategy = runtime._strategies(con)[status["strategy_id"]]
+                child = exit_command(strategy, 500)
+                self.assertEqual((child.quantity, child.lot, child.shares_per_unit), (500, "Odd", 1))
+                runtime.native_prices = True
+                runtime._watch_strategy_prices()
+                for i, price in enumerate(("90", "95.8")):
+                    runtime._native_price(dict(symbol="TEST", close=price, total_volume=i + 1, datetime=NOW,
+                        delay_time="0.001", volume=1, suspend=False, simtrade=False, odd_lot=False), runtime.session.generation)
+                    idle(runtime)
+                final = runtime.desk_order("TW", eid)["protection"]
+                self.assertEqual(final["reserved_exit_quantity"], 1000, final)
+                self.assertTrue(runtime.verify())
+
     def test_short_direction_and_user_revision_keep_entry_identity(self):
         with TemporaryDirectory() as root:
             factory = DualFactory()
@@ -65,6 +111,9 @@ class DeskProtectionTests(unittest.TestCase):
                         sdk = factory.sessions[0]
                         sdk.event(sdk.broker.fill(sent["execution"]["broker_order_id"], 10, "entry-fill", price="10"))
                     idle(runtime)
+                    if market == "TW":
+                        target.protection_market(sent["execution"]["strategy_id"], protection_market(targets=("12", "14"), limits={"lower": "8", "upper": "15"}))
+                        idle(runtime)
                     target.native_prices = True
                     target._watch_strategy_prices()
                     def tick(price, volume):
@@ -76,7 +125,7 @@ class DeskProtectionTests(unittest.TestCase):
                     tick("11", 1)
                     tick("12", 2)
                     status = runtime.desk_order(market, eid)["protection"]
-                    self.assertEqual(status["reserved_exit_quantity"], 5, status)
+                    self.assertEqual(status["reserved_exit_quantity"], 10 if market == "TW" else 5, status)
                     self.assertTrue(status["strategy_effects"])
                     self.assertEqual(status["rules"]["targets"][1]["price"], "14")
                     tick("14", 3)

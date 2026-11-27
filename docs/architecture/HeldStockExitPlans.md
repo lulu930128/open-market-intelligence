@@ -6,12 +6,12 @@ Exit Plan 是使用者明確授權、固定股數與限價的 execution 計畫�
 
 - `execution_runtime/exit_plan.py` 僅擁有固定計畫 contract、日別 intent 與事件 replay。Runtime 在既有 Journal transaction 寫入 version 1 `EXIT_PLAN_*` events；無新資料表、DB owner、order sender 或 broker session。
 - 新計畫一律 `DRAFT`。arm／pause 必須帶原 `request_id`、`expected_revision`、`expected_digest`；相同請求只讀回原結果。計畫內容不可原地改價或改量。
-- Native `exit_plan_effects` 與 Backend `enable_exit_plan_scheduler` 都預設 false。明確啟用 Native 的 `--enable-exit-plan-effects` 不會改動 `strategy_effects`。正式部署須先完成獨立驗收；本次沒有啟用、重啟或建立正式計畫。
+- Native `exit_plan_effects` 預設 false。既有 Backend job 同時投遞已授權 Strategy 的保護證據，因此固定註冊；歷史 `enable_exit_plan_scheduler` 不再作為第二個自動出場 Gate。Native 的 `--enable-exit-plan-effects` 仍只控制 HeldStockExitPlan，不會改動 Strategy 的 `enabled` consent。正式部署須先完成獨立驗收。
 - arm 授權有效日期內每日預掛，不以價格觸及為條件。`PRICE_TRIGGER` 明確拒絕。pause 停止新增委託，不撤銷已送券商的委託。
 
 ## 市場證據與每日執行
 
-既有 Backend scheduler 註冊 `exit_plan_scheduler.run_exit_plan_cycle`，每 30 秒、單一 instance、coalescing；每輪最多 8 個計畫，20 秒 admission budget。這是既有 scheduler 內的 hook，沒有新常駐服務；單次原 Native IPC 仍受既有 timeout 約束，因此 20 秒不是整輪強制中斷上限。
+既有 Backend scheduler 註冊 `exit_plan_scheduler.run_exit_plan_cycle`，每 30 秒、單一 instance、coalescing；掃描所有 active 計畫，移除歷史 8 個計畫／20 秒 admission 限制。這是原 scheduler 內的 hook，沒有新常駐服務。單次 IPC timeout 是傳輸狀態，不能宣告已持久化的 STOP 任務結束。Strategy 在 submit／protection revision 後也立即投遞 cache-only 市場證據；STOP tick 和後續派送由 Native 原 effect pump 處理，不經 Backend scheduler。
 
 Backend 透過 `read_taiwan_quote_snapshot` 讀取既有 Canonical／Resolver 的 cache-only snapshot，再使用既有 `trading_calendar` 與 `taiwan_price_rules`。使用當日 `SessionPriceLimits`，要求股票與市場相符、`AuthorityClass.EXCHANGE`、當日 event/trade date、非未來 receipt、content hash。Canonical exchange lineage 的 `cache_hit=true` 是既有資料保存方式；`AuthorityClass.CACHE`、vendor、broker、derived 不具此授權。沒有官方上下限就等待，不用昨收乘 1.1 推測委託價。
 
@@ -26,6 +26,8 @@ Scheduler 自動投遞當日證據並呼叫原 Native coordinator；不需要每
 Common 僅接受 1000 股、單腿，映射原 SDK 一張。Odd 接受總數 1～999 股、1～20 腿正整數，合計必須等於計畫股數，不合併、不縮量、不四捨五入。每日 intent 由 account／plan／leg／trade date 決定，不由重試次數或 clock 決定。
 
 計畫未委託剩餘量、原 Journal claims、Native manual DRAFT／PREVIEW／CONFIRMED 與券商 open sells 共用 cash exit capacity。送 SDK 前再次讀庫存與檢查保留。Backend 尚未交 Native 的純 staged draft 不算券商委託；其後走 Native 時仍受同一 capacity gate。無法提供跨裝置原子保留保證。
+
+已啟用 Strategy 的未 claim 持股也納入同一 capacity；兩個 intent plane 不得各自把同一庫存當成新額度。Strategy STOP 使用同 session 庫存上限與其後原 Journal 的成交／釋放證據做增量扣抵，不在每筆 TP 撤單後再次阻塞讀 `InventorySum`；詳細規則見 [優先停損](LiveExecutionRuntime.md#優先停損與預掛停利2026-11-17-source)。
 
 沿用的 `InventorySum(B)` 是持股上限，既有契約仍標示 `sellable_status=UNVERIFIED`、`report_complete=false`、`protection_qualified=false`。本功能沒有把此 ceiling 升級成「已認證立即可賣股數」；實際 sellable 語意與正式 readback 是部署驗收缺口。缺股、未知單位、模糊 open sells、過期 inventory 或查詢失敗均不送；禁止僅靠成本與研究 proposal 推定成交。
 

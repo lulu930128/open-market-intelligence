@@ -12,6 +12,7 @@ from app.jobs.service import MARKET_BACKGROUND_MAX_IN_FLIGHT
 from app.jobs.taiwan_intraday_demand import (
     JOB_TYPE, PREFIX, _reread, dispatch_due_materializations,
     enqueue_intraday_materialization_demand, materialization_request,
+    historical_repair_paused,
 )
 from app.market.trading_calendar import TAIWAN_TZ, is_taiwan_trading_day, taiwan_market_session_phase
 from app.market.tw_intraday_universe import resolve_taiwan_intraday_target_universe, resolve_taiwan_tier_a_target_plan
@@ -25,10 +26,15 @@ BACKGROUND_ORIGINS = {"scheduler", "close_tail", "completed_session_repair"}
 TAIWAN_INTRADAY_ADMISSION_POLL_SECONDS = 15
 
 
-def _background_slots(db) -> int:
+def _background_slots(db, *, now: datetime | None = None) -> int:
     active = db.query(JobRun).filter(JobRun.job_type == JOB_TYPE,
         JobRun.target.like(PREFIX + "%"), JobRun.status.in_(("queued", "running"))).all()
-    count = sum((materialization_request(job) or {}).get("consumer") in BACKGROUND_ORIGINS for job in active)
+    count = sum(
+        (request := materialization_request(job) or {}).get("consumer") in BACKGROUND_ORIGINS
+        and not (job.status == "queued" and now is not None
+                 and historical_repair_paused(request, now))
+        for job in active
+    )
     return max(0, MARKET_BACKGROUND_MAX_IN_FLIGHT - count)
 
 
@@ -38,7 +44,7 @@ def _checkpoint(db, target):
 
 def _submit_batch(db, symbols, *, now, origin, enqueuer, target_plan=None):
     results = []
-    slots = _background_slots(db)
+    slots = _background_slots(db, now=now)
     row, state = _checkpoint(db, f"tw-cadence:{origin}:{now.date()}")
     if target_plan is not None:
         # Retain the exact selection considered by this cadence, without

@@ -8,7 +8,7 @@ from typing import Annotated, Literal
 
 from pydantic import AfterValidator, AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 from app.research.market_policy import ResearchMarket, market_timezone, session_close
-from app.research.screening_contract import ScreeningSignal, ScreeningManagement, QUALITY_POLICY
+from app.research.screening_contract import ScreeningSignal, ScreeningManagement, QUALITY_POLICIES
 
 
 def _research_horizon(value: int) -> int:
@@ -111,7 +111,7 @@ class PaperStrategy(FrozenInput):
 
     @model_validator(mode="after")
     def valid_levels(self):
-        if self.management is not None and (self.screening is None or self.screening.policy != QUALITY_POLICY):
+        if self.management is not None and (self.screening is None or self.screening.policy not in QUALITY_POLICIES):
             raise ValueError("SCREENING_MANAGEMENT_REQUIRES_V2_SIGNAL")
         if self.screening is not None and (self.screening.direction != self.direction or not self.screening.plan_ready):
             raise ValueError("SCREENING_PLAN_REQUIRES_DIRECTIONAL_SETUP")
@@ -128,7 +128,7 @@ class PaperStrategy(FrozenInput):
 
 
 class ObservationStrategy(FrozenInput):
-    version: Literal["tw.research.observation.v1", "us.research.observation.v1", "tw.research.observation.v2"] = "tw.research.observation.v1"
+    version: Literal["us.research.observation.v1", "tw.research.observation.v2"] = "tw.research.observation.v2"
     direction: Literal[1, -1, 0]
     thesis: str = Field(min_length=1)
     paper_eligibility: Literal["ineligible"] = "ineligible"
@@ -141,7 +141,7 @@ class ObservationStrategy(FrozenInput):
             if self.screening is None or self.screening.direction != self.direction:
                 raise ValueError("SCREENING_SIGNAL_DIRECTION_REQUIRED")
         elif self.direction == 0 or self.screening is not None:
-            raise ValueError("LEGACY_OBSERVATION_REQUIRES_DIRECTION")
+            raise ValueError("US_OBSERVATION_REQUIRES_DIRECTION")
         return self
 
 
@@ -181,8 +181,8 @@ class ProposalVersion(FrozenInput):
         if signal is not None and (self.market != "TW" or signal.basis_date != self.evidence.as_of_trade_date):
             raise ValueError("SCREENING_EVIDENCE_BASIS_MISMATCH")
         if signal is not None and isinstance(self.strategy, PaperStrategy) and (
-                self.mid_swing is None or self.strategy.version != f"tw.screening.{signal.family}.v{2 if signal.policy == QUALITY_POLICY else 1}"
-                or (signal.policy == QUALITY_POLICY) != (self.strategy.management is not None)):
+                self.mid_swing is None or self.strategy.version != f"tw.screening.{signal.family}.v{signal.plan_version}"
+                or (signal.policy in QUALITY_POLICIES) != (self.strategy.management is not None)):
             raise ValueError("SCREENING_PLAN_REQUIRES_RESEARCH_HOLDING_WINDOW")
         if (isinstance(self.strategy, PaperStrategy) and self.strategy.management is not None
                 and self.strategy.management.time_exit_sessions is not None
@@ -190,7 +190,7 @@ class ProposalVersion(FrozenInput):
             raise ValueError("SCREENING_TIME_EXIT_EXCEEDS_OBSERVATION_WINDOW")
         if isinstance(self.strategy, ObservationStrategy):
             if (self.contract_version != "research.observation.v1"
-                    or self.strategy.version not in ({"tw.research.observation.v1", "tw.research.observation.v2"}
+                    or self.strategy.version not in ({"tw.research.observation.v2"}
                         if self.market == "TW" else {"us.research.observation.v1"})
                     or self.market != self.evidence.market or self.planned_trade_dates
                     or self.initial_stop_distance is not None or self.initial_risk_amount is not None

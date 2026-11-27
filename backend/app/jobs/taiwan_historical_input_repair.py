@@ -29,7 +29,7 @@ from app.market.price_map_snapshot_repository import read_input_revisions
 logger = logging.getLogger(__name__)
 MAX_ATTEMPTS = 3
 RETRY_DELAY = timedelta(hours=6)
-MID_SWING_READINESS_POLICY = "tw.observation.history.required_periods.v2"
+MID_SWING_READINESS_POLICY = "tw.observation.history.required_periods.v3"
 
 
 def _load(value):
@@ -279,11 +279,11 @@ def summarize_historical_input_job(job, *, now):
 
 
 def admit_taiwan_historical_input_repair(db, *, stock_id, basis, input_revision, now,
-                                       repair_scope: Literal["daily", "mid_swing"] = "daily",
+                                       repair_scope: Literal["daily", "mid_swing", "screening_daily"] = "daily",
                                        allow_submit: bool = True, deadline: float | None = None,
                                        operation_budget: int = 1):
     """Bounded local reread and durable gap dedupe; never provider IO."""
-    if repair_scope not in {"daily", "mid_swing"}:
+    if repair_scope not in {"daily", "mid_swing", "screening_daily"}:
         raise ValueError("Unsupported historical repair scope")
     if type(operation_budget) is not int or not 1 <= operation_budget <= MAX_MISSING_ONLY_FETCH_MONTHS:
         raise ValueError("historical dispatch operation budget exceeds supported bounds")
@@ -291,7 +291,7 @@ def admit_taiwan_historical_input_repair(db, *, stock_id, basis, input_revision,
         **({"repair_scope": repair_scope} if repair_scope != "daily" else {}))
     plan = readiness.plan_taiwan_historical_input_repair(before, to_date=basis)
     if not plan["dates"]:
-        return {"status": "ready" if repair_scope == "mid_swing" and readiness._ready(before) else "not_repairable",
+        return {"status": "ready" if repair_scope in {"mid_swing", "screening_daily"} and readiness._ready(before) else "not_repairable",
                 "submitted": False, "pending": False, "readiness": _summary(before), "blocked": plan["blocked"],
                 "blocked_reason_counts": dict(Counter(reason for row in plan["blocked"] for reason in row["reasons"])),
                 "next_action": "REVIEW_CANONICAL_BLOCKERS" if plan["blocked"] else "USE_CURRENT_CANONICAL_INPUTS"}
@@ -310,7 +310,7 @@ def admit_taiwan_historical_input_repair(db, *, stock_id, basis, input_revision,
     # JobService reserves the existing SQLite writer before read/create, also
     # covering independent producers without a new schema or job ledger.
     options = {"max_wait_seconds": min(0.2, max(0.001, deadline - monotonic()))} if (
-        repair_scope == "mid_swing" and deadline is not None) else {}
+        repair_scope in {"mid_swing", "screening_daily"} and deadline is not None) else {}
     try:
         with jobs.job_target_transaction(db, **options):
             return _admit_locked(db, stock_id=stock_id, basis=basis, input_revision=input_revision,
@@ -391,7 +391,7 @@ def _admit_locked(db, *, stock_id, basis, input_revision, now, plan, gap_id, pre
     return {"status": "queued", "submitted": created, "pending": True, "job_id": job.id}
 
 
-def prepare_taiwan_mid_swing_history(db, *, stock_id, basis, input_revision, now, budget, persist):
+def prepare_taiwan_mid_swing_history(db, *, stock_id, basis, input_revision, now, budget, persist, repair_scope="mid_swing"):
     """Reserve a bounded existing JobRun batch from the shared tick budget.
 
     The worker owns IO/attempt receipts and finishes the reserved operations;
@@ -420,7 +420,7 @@ def prepare_taiwan_mid_swing_history(db, *, stock_id, basis, input_revision, now
         budget["remaining_calls"] -= reserved  # reserve entire batch before enqueue, including uncertainty
         persist()
     result = admit_taiwan_historical_input_repair(db, stock_id=stock_id, basis=basis,
-        input_revision=input_revision, now=now, repair_scope="mid_swing",
+        input_revision=input_revision, now=now, repair_scope=repair_scope,
         allow_submit=allowed, deadline=budget["deadline"], operation_budget=reserved or 1)
     result["canonical_read_observed"] = True
     result["reserved_operations"] = reserved if result.get("submitted") else 0
@@ -546,7 +546,7 @@ def repair_taiwan_historical_input_job_step(db, job_id, *, clock=lambda: datetim
         if not step or dispatch["charged_operations"] >= reserved or deadline - monotonic() <= 1 or _stop_requested():
             break
         key, operation, days = step
-        if operation == "daily_backfill" and request.get("repair_scope") == "mid_swing":
+        if operation == "daily_backfill" and request.get("repair_scope") in {"mid_swing", "screening_daily"}:
             prior_steps = dispatch["steps"]
             _execute_price_range(db, job, state, plan, basis=basis, symbol=symbol,
                                  deadline=deadline, clock=clock)
@@ -732,6 +732,7 @@ def _execute_price_range(db, job, state, plan, *, basis, symbol, deadline, clock
 
     days = [day for values in selected.values() for day in values]
     receipt = readiness.execute_taiwan_historical_price_range(db, stock_id=symbol, basis=basis,
+        repair_scope=_load(job.request_json).get("repair_scope", "mid_swing"),
         days=days, max_fetch_months=budget, before_month=admit, after_month=record,
         checkpoint=checkpoint, timeout_seconds=min(8, max(0.001, deadline - monotonic())))
     state["range_receipt"] = _receipt(receipt)

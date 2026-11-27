@@ -79,6 +79,12 @@ class ExecutionApplication:
     def strategy_status(self, strategy_id):
         return self._runtime.strategy_status(strategy_id)
 
+    def strategy_management(self, strategy_id, request_id=None):
+        return self._runtime.strategy_management(strategy_id, request_id)
+
+    def manage_strategy_daily(self, strategy_id, plan):
+        return self._runtime.manage_strategy_daily(strategy_id, plan)
+
     def revise_strategy(self, strategy_id, rules: StrategyRules, source: SourceSnapshot, *,
                         request_id, expected_revision):
         return self._runtime.revise_strategy(strategy_id, rules, source, request_id=request_id,
@@ -108,3 +114,9 @@ class ExecutionApplication:
 
     def exit_plan_evaluate(self):
         return self._runtime.coordinate_exit_plans()
+
+    def protection_catalog(self):
+        return self._runtime.protection_catalog()
+
+    def protection_market(self, strategy_id, evidence):
+        return self._runtime.protection_market(strategy_id, evidence)

@@ -36,7 +36,8 @@ class ConnectionWindowTests(unittest.TestCase):
         for stamp, required in (("2026-11-10T08:24:59+08:00", False),
                                 ("2026-11-10T08:25:00+08:00", True),
                                 ("2026-11-10T13:34:59+08:00", True),
-                                ("2026-11-10T13:35:00+08:00", False),
+                                ("2026-11-10T14:34:59+08:00", True),
+                                ("2026-11-10T14:35:00+08:00", False),
                                 ("2026-11-14T09:00:00+08:00", False)):
             with self.subTest(stamp=stamp):
                 result = schedule.evaluate(datetime.fromisoformat(stamp))
@@ -124,7 +125,7 @@ class WindowLifecycleTests(unittest.TestCase):
             self.clock.set("2026-11-10T08:25:10+08:00", elapsed=5)
             self.online()
         self.assertEqual(self.factory.attempts, 3)
-        self.clock.set("2026-11-10T13:35:00+08:00")
+        self.clock.set("2026-11-10T14:35:00+08:00")
         time.sleep(0.15)
         self.assertFalse(self.factory.sessions[-1].closed)
         self.factory.sessions[-1].disconnect_callback()

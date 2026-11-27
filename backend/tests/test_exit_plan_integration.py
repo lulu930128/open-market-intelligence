@@ -158,7 +158,7 @@ class ExitPlanIntegrationTests(unittest.TestCase):
         self.h.arm(); self.upper = "300"
         for now in (datetime(2026, 11, 14, 1, 0, tzinfo=timezone.utc),
                     datetime(2026, 12, 25, 1, 0, tzinfo=timezone.utc),
-                    datetime(2026, 11, 10, 0, 29, tzinfo=timezone.utc)):
+                    datetime(2026, 11, 10, 0, 24, tzinfo=timezone.utc)):
             self.h.now = now
             before = len(self.calls)
             self.assertEqual(self.cycle()["status"], "WAITING_SESSION")
@@ -227,8 +227,10 @@ class ExitPlanIntegrationTests(unittest.TestCase):
     def test_disabled_scheduler_and_feature_defaults(self):
         from app.config import settings
         self.assertFalse(settings.enable_exit_plan_scheduler)
-        scheduler = SimpleNamespace(add_job=lambda *args, **kwargs: self.fail("disabled registration"))
-        self.assertFalse(exit_plan_scheduler.add_exit_plan_job(scheduler))
+        registered = []
+        scheduler = SimpleNamespace(add_job=lambda *args, **kwargs: registered.append(kwargs))
+        self.assertTrue(exit_plan_scheduler.add_exit_plan_job(scheduler))
+        self.assertEqual(registered[0]["id"], "held_stock_exit_plans")
         self.h.runtime.exit_plan_effects = False
         self.assertEqual(self.cycle()["status"], "DISABLED")
 

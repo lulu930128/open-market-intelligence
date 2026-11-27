@@ -131,30 +131,3 @@ def test_us_automatic_scan_never_recreates_deleted_candidate(engine, qualified):
         assert again["scenarios"][0]["proposal"] is None
         assert again["scenarios"][1]["deduplicated"] is True
         assert len(journal.list_proposal_heads(db, as_of=NOW, limit=20, offset=0, market="US")) == 1
-
-
-def test_tw_automatic_scan_never_recreates_deleted_candidate(engine, monkeypatch):
-    from app.research import stock_nomination as nominations
-    from app.market.tw_trade_eligibility import EligibilityEvidence
-    from test_tw_swing_screening import _evidence, CUTOFF, REQUESTED_AT
-    now = REQUESTED_AT + timedelta(hours=1)
-    monkeypatch.setattr(nominations, "utc_now", lambda: now)
-    monkeypatch.setattr(service, "utc_now", lambda: now)
-    item = _evidence("2330")
-    zones = item.price_map.payload["zones"]
-    extra = [{**zones[0], "zone_id": "support2", "lower_bound": 97, "upper_bound": 98},
-             {**zones[1], "zone_id": "resistance2", "lower_bound": 102, "upper_bound": 103}]
-    item = item.model_copy(update={"price_map": item.price_map.model_copy(update={
-        "payload": {**item.price_map.payload, "zones": [*zones, *extra]}})})
-    monkeypatch.setattr(nominations, "read_tw_swing_evidence", lambda *a, **kw: (item,))
-    monkeypatch.setattr(nominations, "read_tw_trade_eligibility_evidence",
-        lambda request, db: EligibilityEvidence(stock_id=request.stock_id, market=request.market))
-    request = nominations.StockNomination(stock_ids=("2330",), direction="long", as_of_trade_date=CUTOFF,
-        requested_at=REQUESTED_AT, nomination_origin="OMI_SCREEN")
-    with Session(engine) as db:
-        first = nominations.create_nominations(db, request, automatic=True)
-        saved = first["scenarios"][0]["proposal"]["proposal"]
-        service.delete(db, saved["creation_id"], service.ProposalDelete(expected_revision_id=saved["revision_id"]))
-        again = nominations.create_nominations(db, request, automatic=True)
-        assert again["scenarios"][0]["status"] == "DELETED" and again["scenarios"][0]["proposal"] is None
-        assert journal.list_proposal_heads(db, as_of=now, limit=20, offset=0) == ()

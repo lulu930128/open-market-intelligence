@@ -16,7 +16,7 @@ from typing import Callable
 
 from sqlalchemy import func, text, update
 from sqlalchemy.dialects.sqlite import insert
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from app.db.models import JobRun, StockMaster, TaiwanIntradaySchedulerState
@@ -99,7 +99,20 @@ def _valid_handoff_budget(request: dict, result: dict) -> bool:
 
 def _requeue_unstarted(db: Session, job: JobRun, *,
                        capacity_failure: jobs.JobExecutionCapacityFull | None = None) -> None:
+    job_id = job.id
     for _ in range(5):
+        # The claim is already committed and no callable was submitted. End
+        # the refresh's read snapshot before reserving this writer transaction;
+        # a competing SQLite writer must not strand the unstarted running claim.
+        db.rollback()
+        try:
+            db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+        except OperationalError as exc:
+            db.rollback()
+            if getattr(exc.orig, "sqlite_errorcode", 0) & 255 in {5, 6}:
+                continue
+            raise
+        job = db.get(JobRun, job_id, populate_existing=True)
         request = materialization_request(job)
         if request is None or job.status != "running" or not _valid_handoff_budget(request, _decode(job.result_json)):
             raise RuntimeError("TW_INTRADAY_UNSTARTED_CLAIM_CHANGED")
@@ -352,12 +365,23 @@ def _finish(db: Session, job: JobRun, result: dict, reason: str, *, queued_only:
     db.commit()
 
 
+def historical_repair_paused(request: dict, now: datetime) -> bool:
+    return (request.get("consumer") == "completed_session_repair"
+            and taiwan_market_session_phase(now.astimezone(TAIWAN_TZ)) in {"regular", "closing_auction"})
+
+
 def _dispatch(db: Session, job: JobRun, now: datetime) -> bool:
     # SQLite strips offsets: normalize before persistence, not after reread.
     now = _aware(now).astimezone(timezone.utc)
     result = _decode(job.result_json)
     request = materialization_request(job)
     if request is None:
+        return False
+    # Historical recovery shares the background owner, but must not occupy its
+    # bounded current-session slots while continuous/closing trading is active.
+    # Queued work retains its identity, expiry and consumed call budget.
+    if (historical_repair_paused(request, now)
+            and now < datetime.fromisoformat(request["expires_at"])):
         return False
     if now >= datetime.fromisoformat(request["expires_at"]):
         _finish(db, job, result, "TW_INTRADAY_DEMAND_EXPIRED", queued_only=True)

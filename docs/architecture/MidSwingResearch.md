@@ -8,7 +8,7 @@ Source 的自動觀察依 [三類篩選契約](MultiStrategyScreening.md) 產生
 
 Price Map methodology 3.2.0 的週／月方向分數與結構，統一使用 technical_evidence.period_research_input_requirement：從既有 method catalog 推導必要暖機，加既有 5 根計算緩衝並保留 1000 根上限，只讀完成週期；價格調整 anchor 同一 completed reference 日。一般 technical report 的 180 週／120 月顯示範圍維持原契約。範圍內 analysis basis、連續性或暖機不足仍拒絕決策；方向分數缺失時整張週／月圖不得 ready。0 分與負分可用。沒有改動方向門檻、部位預算或提案規則。
 
-進度 outcome_count_semantics=last_research_result_with_current_qualification.v2：valid_completed／valid_no_setup 保留最後有效研究結果，另列 valid_completed_current、valid_no_setup_current 與 valid_completed_pending_recheck；後者含資料版本變更或目前資格尚未重驗（含每日次數已滿）。data_blocked／data_unknown 僅計已完成研究的結果；尚未研究的準備阻擋計 preparation_blocked，detail_not_attempted 與 detail_attempted_without_result 分列。各欄為不同觀測軸，不能全數相加。
+進度 outcome_count_semantics=last_research_result_with_current_qualification.v2：valid_completed／valid_no_setup 保留最後有效研究結果，另列 valid_completed_current、valid_no_setup_current 與 valid_completed_pending_recheck；後者含資料版本變更或目前資格尚未重驗。data_blocked／data_unknown 僅計已完成研究的結果；尚未研究的準備阻擋計 preparation_blocked，detail_not_attempted 與 detail_attempted_without_result 分列。各欄為不同觀測軸，不能全數相加。
 
 Job 摘要明示 repair_scope。repair_repaired 僅計當 checkpoint basis 日觀察到、domain receipt 已觀察且 scope=mid_swing 的 repaired 摘要；缺 scope、舊觀察或 Daily 的舊 repaired 改計 repair_repaired_unverified。這是 checkpoint 最近觀察，仍不等同即時 canonical 就緒。既有 checkpoint／Job／Journal 不由讀取路徑改寫；新計數由下一個合格自然 tick 保存。新 methodology 透過原 snapshot_matches 失效舊快照，由原 bounded producer 重建；凍結提案歷史不改寫。
 
@@ -17,7 +17,7 @@ Job 摘要明示 repair_scope。repair_repaired 僅計當 checkpoint basis 日�
 <!-- phase4-current-start -->
 ## Lifecycle復原與repair交接
 
-Mid-Swing將已知JobAdmissionClosed視為原未完成工作，保留同basis／source的待辦及Job ID；舊checkpoint只為未評估且未達每日上限的此類紀錄作additive恢復，不泛化RuntimeError。Admission關閉時原runner讓出，不做準備；正常cheap排除／EOD等待及deadline接回各自語意。
+Mid-Swing將已知JobAdmissionClosed視為原未完成工作，保留同basis／source的待辦及Job ID；舊checkpoint為未評估的此類紀錄作additive恢復，不泛化RuntimeError。Admission關閉時原runner讓出，不做準備；正常cheap排除／EOD等待及deadline接回各自語意。
 Repair priority在mid scope中讀JobRun，prepare摘要跟隨實際admission Job ID；無Job的ready不冒附別的最新Job。已repaired且原checkpoint仍等repair者，每合格tick最多1股取得本機handoff，與fresh整體去重；舊basis Job只是喚醒，當日canonical與daily／weekly新revision仍必要。Handoff不占外部IO reservation，真正新gap回原repair owner；未讀canonical的deadline延期、snapshot lease/pending/superseded或研究中斷不提前消費。Monthly仍optional、研究次數／價格基準／品質門檻不變。
 Source E2僅證明聯合dispatcher及資料owner接線；具fixture geometry／unknown研究sink的案例不可當作策略數值、Journal或自然cron E4。Runtime與本輪證據見對應exec plan的Review-phase4。
 <!-- phase4-current-end -->
@@ -55,8 +55,23 @@ Paper 只在進場有效期內模擬成交；從成交當日開始算完整持�
 
 Monitor 的有效期是候選進場有效期，並非持倉到期日；它不保存持倉。中線確認需重新讀取合格 daily／weekly 證據。完成日 K 的 adverse extreme 觸及原 buffered stop 才使研究失效；單筆盤中 stop observation 只回報 entry bracket 不可用，不能宣稱完成結構失效或成交。Paper 的 price-touch stop 是假設性日 K 模擬，並非 Native 保護單。
 
-中線禁止 legacy Candidate promotion 與 research-linked Desk stage，回報 research only／unsupported，
-不映射成 `TP1_FULL_QUANTITY_ONLY`。也禁止在同一 frozen setup 上手動改價／反向；需要重新提名。
+中線仍禁止 legacy Candidate promotion，不映射成 `TP1_FULL_QUANTITY_ONLY`。
+AI 提名可經原 `research_order_service` 建立本地待送單：保存原始版本、策略、evidence hash、
+`MidSwingWindow`、完整交易日曆與 research monitor lineage，不呼叫 Native／券商。
+原 `CandidateService` 保留 client intent 去重與 revision／digest；Stage 的操作價量可修改，研究快照與管理時計不可抹除。
+Native `StrategyRules.research_management` 承載 `omi.mid-swing-management.v1`：ROD 真實成交日含首日計算觀察期，
+20／40 sessions 不自動轉成強制清倉日。停損維持 buffered price touch，
+研究 completed-daily 結構失效仍屬原研究 monitor，兩者不互充。現股整股進場可由原出場 Owner 建立 500 股零股子單；
+信用交易維持既有整股交易單位。Native 未載入管理契約時，送單回 NOT_ATTEMPTED，Stage 仍可保存與讀回。
+同一 frozen research setup 的改價／反向仍需重新提名；不把操作單修訂偽裝成原研究證據。
+
+`strategy.management` 存在的三類篩選 v2 另外保存 `omi.screening-management.v2` 與全部管理參數。
+完成日 K 保本／ATR trailing／收盤失效由 Backend 原研究規則計算，沿 Candidate durable delivery 交同一 Native Journal。
+Native 以實際 entry／第一段停利成交及精確 position digest 核對；Backend 使用 Canonical 的 final/corrected raw 日線、
+真實 receipt／release 與原交易日曆，不使用 paper fill 或 UI 價格推定持倉。下一交易日由既有 Native qualified tick 執行。
+只有明訂 `time_exit_sessions` 才產生時間出場；3702 的 null 不產生時間退出，窗口結束後持續管理。
+Native status 宣告已載入契約，未載入則保留原 NOT_ATTEMPTED／Stage。實際採用與 3702 驗收另記 exec plan，
+不能以 Source capability 宣告代替 loaded Runtime 證據。
 舊 daily promotion 維持原行為。新資料寫入後，舊版只接受 20 日 calendar 的 reader 不能直接回退使用；回退須保留新 reader，不能刪除或改寫既有 Journal。
 
 ## 入口與 coverage
@@ -91,7 +106,7 @@ POST /api/research/trade-proposals/discovery
 - 詳細分析由 `tw.program_nomination` JobService 工作處理；使用原 JobService admission／pause／resume／drain 管理的 research 通道，一個 worker、最多兩個 in-flight，不等待 provider backfill 的 default 通道。執行通道由 task owner 決定，已持久化且尚未開始的 claim 亦依同一規則續作。排程將當批已保存觀察逐筆建立 durable 工作（單輪上限沿用既有 research batch），超過兩個 in-flight 時由 JobService 保存 paused claim，完成後自動續作，無每五分鐘只處理兩檔的額外限制；可於觀察詳情明示啟動。`automatic_analysis` 控制自動接納，不改變技術評分。
 - 每筆觀察只建立一個詳細分析 job；讀取與重複命令回傳既有收據。NO_SETUP、data blocked、error 都不是無限重試指令。Job 在開始前重驗觀察及當下技術條件，再以原 producer 建立 daily／weekly map，單股、最多兩張、45 秒、`allow_historical_repair=False`；不掃全市場或另抓歷史。
 - 詳細分析重用原 `stock_nomination` / `mid_swing` 的真實進場帶、結構停損、兩個目標及研究資格。完整且合格才新增 `PROGRAM_NOMINATION`（程式提名）；缺價位不硬湊。明確無 setup 為 `rejected`，資料不足為 `data_blocked`，原因與原觀察均保存。原觀察不因詳細分析而改寫或刪除。
-- 程式提名凍結 observation ID／evidence hash、技術重驗與既有 Price Map 證據，使用不同於舊自動提名的 deterministic identity。重播不重複建立提案。完整 Mid-Swing 提案仍是 research-only，不允許下單或 legacy promotion。
+- 程式提名凍結 observation ID／evidence hash、技術重驗與既有 Price Map 證據，使用不同於舊自動提名的 deterministic identity。重播不重複建立提案。完整 Mid-Swing 提案可明確移至 AI 提名後建立本地待送單；研究路徑不送券商、不做 legacy promotion。
 - UI 來源順序為人工提名、AI 提名、程式提名、盤後自動。API／MCP 的 Journal read owner 接受程式提名；public create／move 不提供直接冒充程式判定的入口。
 - 使用者確認的保留政策：駁回觀察下一交易日開盤移除，程式提名完整保留兩個交易日、第三個開盤移除；手動移至 AI 提名後不自動到期。沿原 Journal 軟刪除與交易日曆，詳細規則見 `ResearchProposalLifecycle.md`。
 
@@ -117,11 +132,31 @@ POST /api/research/trade-proposals/discovery
 ## Checkpoint 與驗收
 
 原 `mid_swing/<basis>.json` 改用 `tw.observation.rotation.v1`。同 basis 的已知舊 `tw.mid_swing.rotation.v1` 明確移到 `mid_swing/retired/` 再建立新流程；未知版本、錯誤 profile 或 basis 仍阻擋，不任意覆蓋。
-新流程不續跑舊 checkpoint 義務。跨日只承接同一新契約的公平輪轉；新日重新驗證初篩與證據，不沿用舊結論。
+被退役 selector 的 checkpoint 不續跑。保留策略的相容 checkpoint 可沿原 basis 續作；新日仍重新驗證初篩與證據，不沿用舊結論。
 
 Cheap cursor、detail pending、history repair 與 program-analysis admission 分開。初篩、技術評分及詳細交易分析各有結果；官方 EOD qualified 不是初篩通過數，初篩通過不是程式提名數。
 Progress 列出 prefilter passed / excluded / not evaluated、實際 technical attempts、資料不足、合格觀察與提案數。每輪 performance 記錄階段 calls、elapsed、實際修補接納，不以 queued 或函式回傳冒稱資料完整。
-同一新來源版本的技術研究保留每日 bounded attempt，設定版本變更是明示重新判定。Checkpoint 替換沿原 Windows 有限重試，不重送整輪 IO。
+同一來源的有效結果保持穩定，來源版本變更才重新判定；SQLite 寫入衝突、lifecycle 中斷及暫時失敗不因累計兩次而永久失去續作資格。每輪 deadline 限制開始下一檔，已完成計算的當檔仍經原 Journal 保存。Checkpoint 替換沿原 Windows 有限重試，不重送整輪 IO。
+
+詳細研究的 `eligible_detail_remaining` 與 `research_work_complete` 描述整份 checkpoint，不能以一輪 success 或 shortlist 已消耗代替完成。`sample_only` 只有在 universe 掃描及全部待辦收斂後才為 false；不可補的資料缺口仍保留具體原因與 waiting_data。新 basis 承接股票優先順序；原 basis 另由同一 owner 續作，不因 rollover 宣稱完成。
+
+已完成 assessment 的 checkpoint 投影保留決策原因、缺口、設定與來源 revision、完整 assessment hash，將重複 `input_quality.day_states` 改為明示未含明細的數量。Journal frozen payload 不變；尚未保存成功的完整 assessment 不壓縮、不丟棄。
+
+日線 observation 的歷史需求使用原 historical repair owner 的 `screening_daily` scope：由原 technical gateway 的日線輸入範圍規劃，經原 durable Job request、月游標與 range writer 消費；不因週線未 ready 阻擋日線觀測。真正 Mid-Swing 的週線需求維持原契約，Price Map／setup／RR／eligibility 仍由各原 owner 驗證。
+
+Journal 寫入由原 caller transaction owner 在計算結束後取得 SQLite `BEGIN IMMEDIATE`，在同一短交易重驗來源與 deterministic identity 再 append；失敗整筆 rollback。Program 的寫入中斷可由原 recovery owner 以同一 frozen evidence、原 Job linkage 續作，不花掉 substantive no-setup／data-quality 的重試額度。最新 AI_NOMINATION head 不因 program 重算改回 PROGRAM_NOMINATION。Journal immutable market／symbol 的 head 查詢由 migration `20261117_0104` expression index 支援；讀取路徑不建立 schema。
+
+跨日未完成工作保留原 basis 與設定，由同一 scheduler lock／checkpoint owner 輪流服務當日與歷史檔；小型
+`basis-rotation.json` 只存排程游標，每次重讀實際 checkpoint。設定切換前將原工作保存在 `previous-settings/`，
+新設定不覆寫原進度。無法精確還原 frozen 設定的舊工作明示 blocked，不阻止當日工作或宣稱已完成。
+當前 checkpoint 中屬於舊設定的 assessment，只有逐項比對與已保存的同 basis archive 完全相等時，才改存
+`prior_assessment_checkpoint` 引用，避免每次存檔複製大型舊 payload；唯一副本、內容不同或當前設定的 assessment 不移除。
+歷史續作保存 `historical_reconstruction`、knowledge cutoff 與原設定 revision，明示使用目前 cache 重建，
+不冒稱當年 receipt-time 回測。已保存終態不再因當日來源修訂重評；缺資料仍沿原 repair owner。
+
+寫入中斷留下的完整 assessment 只有在 settings／technical parameters／Canonical input／external／technical
+revisions 全數一致時才重用。Program 恢復與這項比對共用 `inputs_only`，避免再跑策略分類與 Journal 歷史；
+壓縮過的完成態 assessment 不可作為新的 frozen evidence。
 
 關閉自動排程可停止新掃描；既有 JobService 工作由正式 Launcher 的 admission / drain 管理。不得回退成不認識觀察 variant 的 reader、刪除 Journal 或市場資料來回滾。
 Source 測試、loaded runtime、官方資料與 UI acceptance 分開記錄；本次驗證見 `docs/exec-plans/completed/tw-observation-screening-20261113/`。

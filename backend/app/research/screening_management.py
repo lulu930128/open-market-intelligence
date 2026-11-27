@@ -2,11 +2,44 @@
 from app.market.taiwan_price_rules import normalize_taiwan_stock_price
 
 
+from pydantic import BaseModel, ConfigDict
+from app.research.screening_contract import FamilyPlanQuality
+
+
+class FrozenRiskBudget(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="ignore", allow_inf_nan=False)
+    risk_budget_twd: float
+    max_notional_twd: float
+
+
+class FrozenFamilyLimits(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="ignore")
+    reversal_plan: FamilyPlanQuality
+    volume_plan: FamilyPlanQuality
+    range_plan: FamilyPlanQuality
+
+
+class FrozenTrendLimits(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="ignore")
+    trend_plan: FamilyPlanQuality
+
+
+class FrozenScreeningRisk(BaseModel):
+    """Read-only projection of immutable plan limits, never a selector configuration."""
+    model_config = ConfigDict(frozen=True, extra="ignore", allow_inf_nan=False)
+    minimum_turnover_twd: float
+    plan: FrozenRiskBudget
+    quality: FrozenFamilyLimits | None = None
+    directions: FrozenTrendLimits | None = None
+
+
 def entry_quality_failure(strategy, price, policy):
     """One frozen guard for current-price monitoring and hypothetical gap fills."""
     if policy.quality is None:
         return "SCREENING_FROZEN_QUALITY_MISSING"
-    quality = getattr(policy.quality, strategy.screening.family + "_plan")
+    if strategy.screening.family == "trend" and policy.directions is None:
+        return "SCREENING_FROZEN_TREND_SETTINGS_MISSING"
+    quality = policy.directions.trend_plan if strategy.screening.family == "trend" else getattr(policy.quality, strategy.screening.family + "_plan")
     current, atr = float(price), strategy.management.entry_atr
     distance = abs(current - strategy.stop_price)
     first_move = strategy.direction * (strategy.targets[0].price - current)
@@ -20,7 +53,10 @@ def entry_quality_failure(strategy, price, policy):
     return None
 
 
-def close_invalidated(strategy, close):
+def close_invalidated(strategy, close, *, include_warning=False):
+    if (strategy.management is not None and strategy.management.close_invalidation_action == "warning_only"
+            and not include_warning):
+        return False
     if strategy.management is not None:
         boundary = strategy.management.close_invalidation_level
     elif strategy.screening is not None:

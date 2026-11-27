@@ -60,6 +60,8 @@ class ProposalDeleteRead(FrozenInput):
 
 
 class ProposalRead(FrozenInput):
+    program_analysis_supported: bool = False
+    program_analysis: dict[str, Any] | None = Field(default=None, exclude_if=lambda value: value is None)
     workflow_origin: Literal["USER_NOMINATION", "AI_NOMINATION", "PROGRAM_NOMINATION", "OMI_SCREEN"] | None = None
     currency: Literal["TWD", "USD"] = "TWD"
     promotion_supported: bool = True
@@ -78,6 +80,8 @@ class RevisionListRead(FrozenInput):
 
 
 class ProposalListRead(FrozenInput):
+    right_preparation_supported: Literal[True] = True
+    event_subtype_filter_supported: Literal[True] = True
     as_of: AwareDatetime
     items: tuple[ProposalRead, ...]
     limit: int
@@ -86,6 +90,8 @@ class ProposalListRead(FrozenInput):
 
 
 class ProposalSummaryRead(FrozenInput):
+    stage_supported: bool = False
+    revise_supported: bool = False
     creation_id: str
     revision_id: str
     revision: int
@@ -106,11 +112,33 @@ class ProposalSummaryRead(FrozenInput):
 
 
 class ProposalSummaryListRead(FrozenInput):
+    right_preparation_supported: Literal[True] = True
+    event_subtype_filter_supported: Literal[True] = True
     projection: Literal["research.proposal_list.summary.v1"] = "research.proposal_list.summary.v1"
     evidence_included: Literal[False] = False
     execution_ready: Literal[False] = False
     as_of: AwareDatetime
     items: tuple[ProposalSummaryRead, ...]
+    limit: int
+    offset: int
+    has_more: bool
+
+
+class StockProposalGroupRead(FrozenInput):
+    market: ResearchMarket
+    symbol: str
+    stock_name: str | None
+    scenarios: tuple[ProposalSummaryRead, ...]
+
+
+class StockProposalGroupListRead(FrozenInput):
+    right_preparation_supported: Literal[True] = True
+    event_subtype_filter_supported: Literal[True] = True
+    projection: Literal["research.proposal_list.stock_grouped_summary.v1"] = "research.proposal_list.stock_grouped_summary.v1"
+    evidence_included: Literal[False] = False
+    execution_ready: Literal[False] = False
+    as_of: AwareDatetime
+    items: tuple[StockProposalGroupRead, ...]
     limit: int
     offset: int
     has_more: bool

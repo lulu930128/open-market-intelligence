@@ -50,6 +50,11 @@ def assess_retention(db, version, *, as_of: datetime) -> dict:
     retained = {"status": "retained", "expires_at": None}
     if version.deleted_at is not None or version.market not in {"TW", "US"}:
         return retained
+    signal = getattr(version.strategy, "screening", None)
+    if signal is not None and signal.right_trend is not None:
+        # Daily active-view retirement must never tombstone frozen right-side
+        # research, including failed formal reviews or adopted snapshots.
+        return retained
     if origin == "PROGRAM_NOMINATION":
         original = journal.list_versions(db, creation_id=version.creation_id, as_of=as_of)[0]
         if getattr(original.strategy, "management", None) is not None:
