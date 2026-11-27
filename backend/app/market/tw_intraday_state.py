@@ -21,12 +21,16 @@ from app.db.models import (
     utc_now,
 )
 from app.market.trading_calendar import (
+    TAIWAN_PREOPEN_TIME,
+    TAIWAN_SESSION_OPEN_TIME,
     TAIWAN_TZ,
     latest_completed_taiwan_session_date,
     taiwan_market_session_phase,
+    taiwan_presentation_session,
 )
 from app.market.taiwan_industries import canonical_tw_sector_identity
 from app.market.tw_universe import list_taiwan_stock_universe
+from app.market.exchange_calendar_cache import exchange_calendar_read_scope
 from app.market.tw_market_breadth_contract import breadth_classification_reason
 from app.market.public_quote_platform import (
     project_taiwan_session_close,
@@ -320,8 +324,20 @@ def _ranking_state_for_lane(
     values = {column.key: getattr(state, column.key) for column in TaiwanIntradayStockState.__table__.columns}
     price = _number(state.indicative_match_price) if state.indicative_match_available else None
     reference = _number(state.previous_close)
+    try:
+        components = json.loads(state.component_sources_json or "[]")
+    except (ValueError, TypeError):
+        components = []
+    received = _state_received_at(state)
+    batch_event = next((_aware_taipei(c["indicative_batch_event"]) for c in components
+                        if isinstance(c, dict) and c.get("indicative_batch_event")
+                        and c.get("provider") == "twse_mis" and c.get("raw_result_id")
+                        and _aware_taipei(c.get("received_at")) == received
+                        and _aware_taipei(c.get("event_at")) == _aware_taipei(state.event_time)), None
+                       ) if isinstance(components, list) else None
     values.update(
         current_price=price, change_pct=_percent_change(price, reference),
+        indicative_batch_event=batch_event,
         price_as_of=state.event_time, price_semantics="indicative_match",
         price_source=state.source, has_actual_trade=False, decision_usable=False,
         samples_json="[]", trade_value_semantics=None,
@@ -398,20 +414,35 @@ def _ranking_eligibility(
         and (current_session_facts or no_trade)
         and received_at is not None and received_at <= generated
     )
+    event = _aware_taipei(state.event_time)
+    # The delivered observation and the producer clock must both advance.
+    # A recent HTTP receipt alone does not revalidate a stale upstream feed.
+    directional = bool(breadth_usable and current_session_facts and event
+        and price_at <= event <= received_at and _freshness_status(event, now=generated) == "current")
     if lane == "indicative":
+        # A pz returned again by a live batch is the latest reported trial
+        # price. Its original event clock can precede much newer trial updates
+        # in that same HTTP response. Never carry it across scans or sessions.
+        batch_event = getattr(state, "indicative_batch_event", None)
+        confirmed_in_batch = bool(
+            batch_event and price_at and received_at
+            and price_at <= batch_event <= received_at
+            and _freshness_status(batch_event, now=received_at) == "current"
+        )
         current = bool(
             phase in {"preopen", "preopen_pending"} and state.session_phase in {"preopen", "preopen_pending", "opening_auction"}
             and facts and state.trade_date == expected
             and price_at is not None and price_at.date() == expected
             and received_at is not None and price_at <= received_at <= generated
-            and recency == "current" and received_freshness == "current"
-            and age is not None and age <= allowed_age
+            and TAIWAN_PREOPEN_TIME <= price_at.time() < TAIWAN_SESSION_OPEN_TIME
+            and received_freshness == "current" and (recency == "current" or confirmed_in_batch)
         )
     return {
         "facts_usable": facts,
         "facts_usable_for_ranking": completed or (current if lane == "indicative" else current_session_facts),
         "decision_usable": (completed or current) and lane == "actual",
-        "intraday_research_usable": current and lane == "actual",
+        "intraday_research_usable": directional,
+        "short_horizon_usable": current and lane == "actual",
         "completed_session_final": completed,
         "request_session_phase": phase,
         # Screening's existing field describes the ranked price. Receipt freshness
@@ -510,6 +541,7 @@ def attach_current_market_lineage_to_stock_rows(
     from app.market.tw_current_market_capabilities import current_source_binding, TW_CURRENT_BREADTH_CAPABILITY_ID
 
     lineage_by_market: dict[str, dict[str, Any]] = {}
+    trial_batch_events = {}
     for item in summary.get("indices") or []:
         if not isinstance(item, dict):
             continue
@@ -556,6 +588,9 @@ def attach_current_market_lineage_to_stock_rows(
                 or any(not isinstance(row, dict) or row.get("market") != market for row in companions)):
             raise ValueError("TW_BREADTH_COMPANION_ROWS_INVALID")
         canonical_rows[market] = companions
+        for batch in (payload.get("acquisition_diagnostics") or {}).get("batches", ()):
+            if batch.get("attempted") and not batch.get("error") and batch.get("event_max"):
+                trial_batch_events[market, batch.get("receipt_at")] = batch["event_max"]
 
     def wire_row(row):
         return json.dumps(row, ensure_ascii=False, sort_keys=True, default=lambda value:
@@ -626,6 +661,9 @@ def attach_current_market_lineage_to_stock_rows(
                     "raw_result_id": raw_result_id,
                     "event_at": event_at,
                     "received_at": next_row["observation_received_at"],
+                    **({"indicative_batch_event": trial_batch_events[market, row["observation_received_at"]]}
+                       if row.get("indicative_price_source") == "pz" and
+                       (market, row.get("observation_received_at")) in trial_batch_events else {}),
                 }
             )
             # The receipt proves this snapshot, not a carried trade's origin.
@@ -669,7 +707,13 @@ def persist_taiwan_intraday_stock_states(
     updated_count = 0
     unchanged_count = 0
     skipped: list[str] = []
-    existing_rows = db.query(TaiwanIntradayStockState).all()
+    rows = tuple(rows)
+    symbols = sorted({str(row.get("code") or row.get("stock_id") or "").strip() for row in rows} - {""})
+    # Session extrema may span providers. Only incoming instruments can be
+    # updated; avoid hydrating unrelated stocks and their sample histories.
+    existing_rows = [item for start in range(0, len(symbols), 500)
+                     for item in db.query(TaiwanIntradayStockState).filter(
+                         TaiwanIntradayStockState.stock_id.in_(symbols[start:start + 500]))]
     existing_by_identity = {
         (row.provider, row.market, row.stock_id): row for row in existing_rows
     }
@@ -1133,7 +1177,7 @@ def build_tw_intraday_screening_snapshot(
     }
 
     universe_stocks = list_taiwan_stock_universe(
-        db, markets=markets, stock_ids=requested_stock_ids,
+        db, markets=markets, stock_ids=requested_stock_ids, trade_date=expected_trade_date,
     )
     pairs = read_taiwan_intraday_stock_states(
         db, stocks=universe_stocks, trade_date=expected_trade_date,
@@ -1152,7 +1196,7 @@ def build_tw_intraday_screening_snapshot(
         eligibility_by_id[state.id] = eligibility
         if not eligibility["facts_usable_for_ranking"]:
             continue
-        metrics = _intraday_metric_projection(state, current_usable=eligibility["intraday_research_usable"])
+        metrics = _intraday_metric_projection(state, current_usable=eligibility["short_horizon_usable"])
         metrics_by_id[state.id] = metrics
         # Only day change is an as-of factual ranking. Rolling/volume/range
         # metrics retain their existing freshness gate and support requirements.
@@ -1386,7 +1430,7 @@ def _group_metrics(
         if eligibility_by_id[state.id]["facts_usable_for_ranking"]
     ]
     metrics = [_intraday_metric_projection(state) for state in classified_states
-               if eligibility_by_id[state.id]["intraday_research_usable"]]
+               if eligibility_by_id[state.id]["short_horizon_usable"]]
     returns = [
         float(state.change_pct)
         for state in classified_states
@@ -1432,7 +1476,7 @@ def _group_metrics(
         for state in classified_states
     )
     freshness_counts = {
-        status: sum(("latest_completed_session" if eligibility_by_id[state.id]["completed_session_final"] else eligibility_by_id[state.id]["last_trade_recency"]) == status for state in classified_states)
+        status: sum(eligibility_by_id[state.id]["freshness_status"] == status for state in classified_states)
         for status in ("current", "delayed", "stale", "latest_completed_session")
     }
     group_freshness = next((status for status in ("stale", "delayed", "current", "latest_completed_session")
@@ -1442,6 +1486,9 @@ def _group_metrics(
         reason = eligibility_by_id[state.id]["coverage_reason"]
         reason_counts[reason] = reason_counts.get(reason, 0) + 1
     no_trade_count = reason_counts.get("valid_no_trade", 0)
+    indicative = any(state.price_semantics == "indicative_match" for state in received_states)
+    ranked_receipts = [eligibility_by_id[state.id]["observation_received_at"] for state in classified_states
+                       if eligibility_by_id[state.id]["observation_received_at"] is not None]
     received_statuses = {eligibility_by_id[state.id]["observation_received_freshness"] for state in received_states}
     received_freshness = next((status for status in ("stale", "delayed", "missing", "current") if status in received_statuses), "missing")
     ranking_ineligibility_reasons = []
@@ -1476,7 +1523,12 @@ def _group_metrics(
         "stale_member_count": freshness_counts["stale"],
         "observation_freshness": received_freshness,
         "observation_received_freshness": received_freshness,
-        "last_trade_recency": group_freshness if classified_states else "not_applicable" if no_trade_count == member_count else "missing",
+        "last_trade_recency": ("not_applicable" if indicative
+                               else group_freshness if classified_states else "not_applicable" if no_trade_count == member_count else "missing"),
+        **({"indicative_event_freshness": group_freshness,
+            "reconfirmed_indicative_count": freshness_counts["delayed"] + freshness_counts["stale"],
+            "oldest_ranked_receipt_at": min(ranked_receipts, default=None),
+            "latest_ranked_receipt_at": max(ranked_receipts, default=None)} if indicative else {}),
         "coverage_reason_counts": reason_counts,
         "valid_no_trade_count": no_trade_count,
         "observation_coverage_count": received_count,
@@ -1487,6 +1539,11 @@ def _group_metrics(
         "breadth_usable": bool(received_count == member_count and member_count and all(
             eligibility_by_id[state.id]["breadth_usable"] for state in received_states
         )),
+        "short_horizon_usable": bool(classified_states) and all(
+            eligibility_by_id[state.id]["short_horizon_usable"] for state in classified_states
+        ),
+        "directional_research_count": sum(eligibility_by_id[state.id]["intraday_research_usable"]
+                                          for state in classified_states),
         "intraday_research_usable": bool(classified_states) and all(
             eligibility_by_id[state.id]["intraday_research_usable"] for state in classified_states
         ),
@@ -1576,11 +1633,13 @@ def build_tw_hot_groups_snapshot(
     )["hot_groups"]
 
 
+@exchange_calendar_read_scope()
 def build_tw_intraday_group_snapshots(
     db: Session,
     *,
     hot_group_limit: int = 20,
     sector_limit: int = 100,
+    requested_trade_date: date | None = None,
     generated_at: datetime | None = None,
     include_watchlist_groups: bool = True,
     lane: str | None = None,
@@ -1591,57 +1650,25 @@ def build_tw_intraday_group_snapshots(
     lane = lane or ("indicative" if taiwan_market_session_phase(generated) in {"preopen", "preopen_pending"} else "actual")
     if lane not in {"actual", "indicative"}:
         raise ValueError("intraday group lane must be actual or indicative")
-    universe_stocks = list_taiwan_stock_universe(db)
-    universe_ids = [stock.stock_id for stock in universe_stocks]
-    universe_rows = (
-        db.query(StockMaster, TaiwanIntradayStockState)
-        .outerjoin(
-            TaiwanIntradayStockState,
-            StockMaster.stock_id == TaiwanIntradayStockState.stock_id,
-        )
-        .filter(StockMaster.stock_id.in_(universe_ids))
-        .all()
-    )
-    stocks_by_id = {
-        str(stock.stock_id): stock for stock, _state in universe_rows
-    }
-    latest_received_by_stock: dict[str, TaiwanIntradayStockState] = {}
-    for stock, state in universe_rows:
-        if state is None:
-            continue
-        if state.market != str(stock.market or "").upper():
-            continue
-        if state.state_contract_version != INTRADAY_STATE_VERSION:
-            continue
-        stock_id = str(stock.stock_id)
-        existing = latest_received_by_stock.get(stock_id)
-        if existing is None or (
-            _aware_taipei(state.event_time)
-            or datetime.min.replace(tzinfo=TAIWAN_TZ)
-        ) > (
-            _aware_taipei(existing.event_time)
-            or datetime.min.replace(tzinfo=TAIWAN_TZ)
-        ):
-            latest_received_by_stock[stock_id] = state
-    if lane == "actual":
-        latest_received_by_stock = _completed_ranking_states(
-            db, stocks=stocks_by_id.values(), states=latest_received_by_stock, generated=generated,
-        )
-    latest_received_by_stock = {key: _ranking_state_for_lane(state, lane=lane)
-                                for key, state in latest_received_by_stock.items()}
-    latest_trade_date = max(
-        (
-            state.trade_date
-            for state in latest_received_by_stock.values()
-            if isinstance(state.trade_date, date)
-        ),
-        default=None,
-    )
+    presentation_date = taiwan_presentation_session(generated)["trade_date"]
+    expected_observation_date = requested_trade_date or presentation_date
+    universe_stocks = list_taiwan_stock_universe(db, trade_date=expected_observation_date, available_at=generated)
+    stocks_by_id = {stock.stock_id: stock for stock in universe_stocks}
     received_by_stock = {
-        stock_id: state
-        for stock_id, state in latest_received_by_stock.items()
-        if latest_trade_date is None or state.trade_date == latest_trade_date
+        state.stock_id: state for state, _ in read_taiwan_intraday_stock_states(
+            db, stocks=universe_stocks, trade_date=expected_observation_date,
+        )
     }
+    if lane == "actual" and expected_observation_date == presentation_date:
+        received_by_stock = _completed_ranking_states(
+            db, stocks=universe_stocks, states=received_by_stock, generated=generated,
+        )
+    received_by_stock = {
+        symbol: _ranking_state_for_lane(state, lane=lane)
+        for symbol, state in received_by_stock.items()
+        if state.trade_date == expected_observation_date and state.trade_date <= generated.date()
+    }
+    latest_trade_date = expected_observation_date if received_by_stock else None
     states_by_stock = {
         stock_id: state
         for stock_id, state in received_by_stock.items()
@@ -1792,15 +1819,6 @@ def build_tw_intraday_group_snapshots(
         ),
     }
     latest_completed_date = latest_completed_taiwan_session_date(generated)
-    expected_observation_date = (
-        generated.date()
-        if live_session_expected
-        or (
-            current_session_observation_allowed
-            and latest_trade_date == generated.date()
-        )
-        else latest_completed_date
-    )
     observed_matches_expected_session = bool(
         latest_trade_date is not None
         and latest_trade_date == expected_observation_date
@@ -1871,10 +1889,13 @@ def build_tw_intraday_group_snapshots(
         and len(received_by_stock) == universe_count
         and all(item["breadth_usable"] for item in eligibility_by_id.values())
     )
-    short_horizon_usable = bool(snapshot_breadth_usable and states_by_stock and all(
+    full_directional_research = bool(snapshot_breadth_usable and states_by_stock and all(
         eligibility_by_id[state.id]["intraday_research_usable"] for state in states_by_stock.values()
     ))
-    snapshot_decision_usable = short_horizon_usable
+    snapshot_decision_usable = bool(full_directional_research and all(
+        eligibility_by_id[state.id]["short_horizon_usable"] for state in states_by_stock.values()
+    ))
+    directional_count = sum(item["intraday_research_usable"] for item in eligibility_by_id.values())
     for group in groups:
         member_count = int(group.get("member_count") or 0)
         observed_count = int(group.get("observed_count") or 0)
@@ -1899,7 +1920,7 @@ def build_tw_intraday_group_snapshots(
                 "execution_grade_usable": False,
                 "decision_usable": bool(
                     lane == "actual" and group["breadth_usable"]
-                    and group["intraday_research_usable"]
+                    and group["short_horizon_usable"]
                     and group.get("ranking_eligible") is True
                 ),
             }
@@ -1995,7 +2016,9 @@ def build_tw_intraday_group_snapshots(
         "facts_usable_for_ranking": any(group.get("facts_usable_for_ranking") for group in groups),
         "observation_received_freshness": observation_received_freshness,
         "last_trade_recency": "not_applicable" if lane == "indicative" else last_trade_recency,
-        "intraday_research_usable": short_horizon_usable,
+        "intraday_research_usable": full_directional_research,
+        "directional_research_count": directional_count,
+        "sample_research_usable": any(g["intraday_research_usable"] and g["ranking_eligible"] for g in groups),
         "breadth_usable": snapshot_breadth_usable,
         "execution_grade_usable": False,
         "decision_usable": snapshot_decision_usable,
@@ -2057,6 +2080,8 @@ def build_tw_intraday_group_snapshots(
             ),
             "trade_date": observed_trade_date,
             "change_pct": group["mean_return_pct"],
+            **{key: group[key] for key in ("indicative_event_freshness", "reconfirmed_indicative_count",
+                                           "oldest_ranked_receipt_at", "latest_ranked_receipt_at") if key in group},
             **{
                 key: group.get(key)
             for key in (
@@ -2127,7 +2152,9 @@ def build_tw_intraday_group_snapshots(
         "facts_usable_for_ranking": any(group.get("facts_usable_for_ranking") for group in groups),
         "observation_received_freshness": observation_received_freshness,
         "last_trade_recency": "not_applicable" if lane == "indicative" else last_trade_recency,
-        "intraday_research_usable": short_horizon_usable,
+        "intraday_research_usable": full_directional_research,
+        "directional_research_count": directional_count,
+        "sample_research_usable": any(g["intraday_research_usable"] and g["ranking_eligible"] for g in groups),
         "breadth_usable": snapshot_breadth_usable,
         "execution_grade_usable": False,
         "decision_usable": snapshot_decision_usable,

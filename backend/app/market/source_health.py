@@ -8,6 +8,7 @@ from typing import Any
 from sqlalchemy import func
 from sqlalchemy.orm import Query, Session
 
+from app.config import settings
 from app.db.models import (
     JobRun,
     MarketChipDaily,
@@ -802,7 +803,11 @@ def _stock_intraday_universe_entry(
     current_time: datetime,
     required: bool,
 ) -> TaiwanSourceHealthEntry:
-    universe = resolve_taiwan_intraday_target_universe(db)
+    # This aggregate probes a bounded sample; individual health and the
+    # cadence ledger use the full production obligation set.
+    universe = resolve_taiwan_intraday_target_universe(
+        db, max_symbols=settings.scheduler_taiwan_intraday_bar_max_symbols
+    )
     symbols = [str(value) for value in universe.get("symbols") or []]
     expected_data_date = _expected_observation_date(calendar_status)
     phase = str(calendar_status.get("phase") or "unknown")
@@ -949,6 +954,8 @@ def _stock_intraday_universe_entry(
             "target_scope": "bounded_tier_a_universe",
             "operation_profile": universe.get("operation_profile"),
             "scope": "bounded_tier_a",
+            "eligible_count": universe.get("eligible_count"),
+            "sampled": requested_count < (universe.get("eligible_count") or requested_count),
             "selected_count": requested_count,
             "full_market": False,
             "universe": universe,

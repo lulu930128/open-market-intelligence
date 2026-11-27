@@ -483,8 +483,8 @@ def test_current_session_read_excludes_previous_session() -> None:
         assert len(revision_queries) <= 6
         assert not any('FROM market_intraday_bar ' in query for query in revision_queries)
         opening_queries = [q for q in revision_queries if 'FROM taiwan_stock_quote_snapshot' in q]
-        assert len(opening_queries) == 3
-        assert all('LIMIT' in q and 'raw_text' not in q for q in opening_queries)
+        assert len(opening_queries) == 1
+        assert all('trade_date =' in q and 'stock_id =' in q and 'raw_text' not in q for q in opening_queries)
         assert sum("intraday_generation" in query for query in revision_queries) == 1
         assert all("market_intraday_bar.open_price" not in query for query in revision_queries)
         assert delta.read_diagnostics.snapshot_cache_status == "hit"

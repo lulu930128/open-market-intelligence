@@ -10,9 +10,9 @@ from app.config import settings
 
 CAPABILITIES: tuple[dict[str, Any], ...] = (
     {
-        "id": "company_news_documents", "market": "tw", "status": "connected",
+        "id": "company_news_documents", "market": "tw", "markets": ["tw", "us"], "status": "connected",
         "provider": "Open Intel Atlas", "cadence": "atlas_scheduler_owned",
-        "outward_target": "tw_stock", "payload_ref": "evidence.data.news.company_documents",
+        "outward_target": "tw_stock", "outward_targets": ["tw_stock", "us_stock"], "payload_ref": "evidence.data.news.company_documents",
         "notes": "Read-only exact stock Documents; server feature flag and Atlas rights apply. No Event promotion or score changes.",
     },
     {
@@ -306,7 +306,7 @@ def read_capability_status(
     if requested_id:
         rows = [row for row in rows if row["id"].lower() == requested_id]
     if market_filter:
-        rows = [row for row in rows if str(row.get("market") or "").lower() == market_filter]
+        rows = [row for row in rows if market_filter in (row.get("markets") or [str(row.get("market") or "").lower()])]
     if status_filter:
         rows = [row for row in rows if str(row.get("status") or "").lower() == status_filter]
 

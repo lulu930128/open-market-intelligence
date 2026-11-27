@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import json
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.db.models import (
@@ -195,6 +196,8 @@ class TaiwanCurrentMarketTransaction:
             "session": observation.session.value,
             "close_value": float(observation.close_value),
             "price_change": float(observation.price_change),
+            "previous_close_reference_json": (observation.previous_close_reference.model_dump_json()
+                                              if observation.previous_close_reference else None),
             "trade_volume": _integer(observation.trade_volume),
             "trade_volume_unit": (
                 observation.trade_volume.unit.value
@@ -368,6 +371,7 @@ class TaiwanCurrentMarketTransaction:
         stored: dict[tuple[str, str], tuple[SourceRegistry, RawFetchResult, RawFetchReceiptV1]] = {}
         raw_ids: list[int] = []
         written = unchanged = 0
+        reused = set()
         try:
             # Acquisition is complete. Pin fresh precedence reads by obtaining
             # SQLite write admission inside this owner, never in a read path.
@@ -378,13 +382,48 @@ class TaiwanCurrentMarketTransaction:
                 connection.exec_driver_sql("BEGIN IMMEDIATE")
             for receipt in acquisition.receipts:
                 key = (receipt.provider, receipt.source)
-                if key in stored:
+                if key in stored or key in reused:
                     raise ValueError("duplicate current market provider/source receipt")
                 source = self._source(receipt, capability)
+                if (capability == TW_CURRENT_BREADTH_CAPABILITY_ID and acquisition.summary.external_calls == 0
+                        and "PROVIDER_CACHE_REUSED" in acquisition.summary.limitations):
+                    for observation in acquisition.observations:
+                        if (observation.lineage.provider, observation.lineage.source) != key:
+                            continue
+                        self._validate_identity(requirement, observation, receipt, capability)
+                        if observation.venue != requirement.target.scope_key:
+                            raise ValueError("current breadth observation crossed target")
+                        diagnostics = observation.acquisition_diagnostics
+                        if not diagnostics or not diagnostics.receipt_evidence_id:
+                            continue
+                        # The digest includes the venue scan UUID. A different
+                        # transport with identical prices still gets its own receipt.
+                        # Bound the lookup by this acquisition's digest before testing
+                        # provenance. SQLite otherwise scans a venue's receipt history
+                        # in id order while the current-market transaction owns the writer.
+                        raw = RawFetchResult
+                        matches = select(raw.id, raw.source_id, raw.url, raw.method,
+                            raw.parser_version, raw.error_message).where(
+                            raw.content_hash == receipt.content_hash
+                        ).cte("digest_receipts").prefix_with("MATERIALIZED", dialect="sqlite")
+                        prior_id = self._db.scalar(select(matches.c.id).where(
+                            matches.c.source_id == source.id, matches.c.url == receipt.url,
+                            matches.c.method == receipt.method, matches.c.parser_version == receipt.parser_version,
+                            matches.c.error_message.is_(None),
+                        ).order_by(matches.c.id).limit(1))
+                        if prior_id is not None:
+                            raw_ids.append(prior_id)
+                            reused.add(key)
+                            break
+                    if key in reused:
+                        continue
                 raw = self._raw(source, receipt)
                 stored[key] = (source, raw, receipt)
                 raw_ids.append(raw.id)
             for observation in acquisition.observations:
+                if (observation.lineage.provider, observation.lineage.source) in reused:
+                    unchanged += 1
+                    continue
                 matched = stored.get(
                     (observation.lineage.provider, observation.lineage.source)
                 )
@@ -419,7 +458,7 @@ class TaiwanCurrentMarketTransaction:
         return PersistenceSummary(
             attempted=True,
             committed=True,
-            receipts_written=len(acquisition.receipts),
+            receipts_written=len(acquisition.receipts) - len(reused),
             observations_written=written,
             observations_unchanged=unchanged,
             raw_result_ids=tuple(raw_ids),

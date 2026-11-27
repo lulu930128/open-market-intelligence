@@ -6,9 +6,6 @@ from pydantic import BaseModel, Field
 from app.market.tw_index_daily_platform import (
     TAIWAN_INDEX_DAILY_BOOTSTRAP_MAX_SESSIONS,
 )
-from app.us_market.intraday_profiles import (
-    US_CURRENT_MARKET_BOOTSTRAP_DEFAULT_MAX_EXTERNAL_CALLS,
-)
 
 
 class JobRunRead(BaseModel):
@@ -37,7 +34,6 @@ class USCurrentMarketBootstrapJobRequest(BaseModel):
     equity_symbols: list[str] = Field(
         default_factory=lambda: ["AAPL", "TSM"],
         min_length=1,
-        max_length=2,
     )
     index_symbols: list[str] = Field(
         default_factory=lambda: [
@@ -49,13 +45,8 @@ class USCurrentMarketBootstrapJobRequest(BaseModel):
             "^VIX",
         ],
         min_length=1,
-        max_length=6,
     )
-    max_external_calls: int = Field(
-        default=US_CURRENT_MARKET_BOOTSTRAP_DEFAULT_MAX_EXTERNAL_CALLS,
-        ge=1,
-        le=20,
-    )
+    max_external_calls: int | None = Field(default=None, ge=1)
 
 
 class TaiwanIntradayBarBootstrapJobRequest(BaseModel):

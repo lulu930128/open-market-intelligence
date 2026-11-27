@@ -189,7 +189,8 @@ def _proposal_heads_query(*, as_of: datetime,
                         market: ResearchMarket | None = None, origin: str | None = None,
                         direction: str | None = None, ai_scope: bool = False,
                         origins: tuple[str, ...] | None = None,
-                        after_creation_id: str | None = None, symbol: str | None = None,
+                        after_creation_id: str | None = None, creation_ids: tuple[str, ...] | None = None,
+                        symbol: str | None = None,
                         screening_family: str | None = None, research_category: str | None = None, before_basis=None,
                         event_subtype: str | None = None,
                         screening_settings_revision: str | None = None,
@@ -201,6 +202,8 @@ def _proposal_heads_query(*, as_of: datetime,
         filters.append(source.c.market == market)
     if symbol:
         filters.append(source.c.symbol == symbol)
+    if creation_ids is not None:
+        filters.append(source.c.creation_id.in_(creation_ids))
     if after_creation_id is not None:
         filters.append(source.c.creation_id > after_creation_id)
     heads = select(source.c.creation_id, func.max(source.c.revision).label("revision")).where(

@@ -92,6 +92,7 @@ class Settings(BaseSettings):
     enable_scheduler: bool = False
     timezone: str = "Asia/Taipei"
     job_worker_max_concurrency: int = 1
+    taiwan_fixed_research_concurrency: int = Field(default=2, ge=1)
     job_dedupe_active: bool = True
     enable_stock_master_bootstrap: bool = True
 
@@ -228,7 +229,7 @@ class Settings(BaseSettings):
     scheduler_taiwan_intraday_bar_max_symbols: int = Field(
         default=32,
         ge=1,
-        le=100,
+        description="Maximum submissions per scheduler poll, independent of the eligible universe.",
     )
     scheduler_taiwan_intraday_close_tail_max_symbols: int = Field(
         default=3,
@@ -278,6 +279,7 @@ class Settings(BaseSettings):
     scheduler_taiwan_derivatives_refresh_day_of_week: str = "mon-fri"
     scheduler_taiwan_derivatives_success_cooldown_seconds: int = 43200
     enable_us_market_scheduler: bool = False
+    us_equity_relative_strength_benchmark: str = "SPY"
     scheduler_us_market_refresh_time: str = "06:30"
     scheduler_us_market_refresh_day_of_week: str = "tue-sat"
     scheduler_us_market_refresh_outputsize: str = "compact"
@@ -286,20 +288,20 @@ class Settings(BaseSettings):
     enable_us_intraday_materializer: bool = False
     enable_us_intraday_reconciliation: bool = False
     scheduler_us_intraday_reconciliation_symbols: str = ""
-    scheduler_us_intraday_reconciliation_max_symbols: int = Field(default=2, ge=1, le=2)
-    scheduler_us_intraday_reconciliation_max_external_calls: int = Field(default=2, ge=1, le=2)
+    scheduler_us_intraday_reconciliation_max_symbols: int | None = Field(default=None, ge=1)
+    scheduler_us_intraday_reconciliation_max_external_calls: int | None = Field(default=None, ge=1)
     enable_us_dynamic_equity_materializer_universe: bool = False
     scheduler_us_intraday_materializer_symbols: str = "AAPL,TSM"
-    scheduler_us_intraday_materializer_max_symbols: int = Field(default=2, ge=1, le=20)
+    scheduler_us_intraday_materializer_max_symbols: int = Field(default=2, ge=1)
     scheduler_us_active_equity_materializer_symbols: str = ""
     scheduler_us_active_equity_materializer_max_symbols: int = Field(
-        default=2, ge=1, le=20
+        default=2, ge=1
     )
     scheduler_us_active_equity_materializer_max_provider_calls: int = Field(
-        default=2, ge=1, le=2
+        default=2, ge=1, le=8
     )
     scheduler_us_active_equity_materializer_max_external_calls: int = Field(
-        default=4, ge=1, le=40
+        default=4, ge=1
     )
     scheduler_us_quote_materializer_interval_seconds: int = Field(
         default=60, ge=60, le=3600
@@ -308,13 +310,13 @@ class Settings(BaseSettings):
         default=60, ge=60, le=3600
     )
     scheduler_us_intraday_materializer_bars: int = Field(
-        default=600, ge=60, le=1000
+        default=960, ge=60, le=1000
     )
     scheduler_us_intraday_materializer_max_provider_calls: int = Field(
-        default=2, ge=1, le=2
+        default=3, ge=1, le=8
     )
     scheduler_us_intraday_materializer_max_external_calls: int = Field(
-        default=4, ge=1, le=40
+        default=4, ge=1
     )
     enable_us_index_quote_materializer: bool = False
     enable_us_index_intraday_materializer: bool = False
@@ -345,13 +347,9 @@ class Settings(BaseSettings):
     scheduler_us_priority_ohlc_interval_minutes: int = 30
     scheduler_us_priority_ohlc_continuation_interval_seconds: int = Field(default=60, ge=60)
     scheduler_us_priority_ohlc_startup_delay_seconds: int = 0
-    scheduler_us_priority_ohlc_max_runtime_seconds: int = 600
-    scheduler_us_priority_ohlc_max_symbols: int = Field(default=20, ge=1, le=100)
-    scheduler_us_priority_ohlc_max_external_calls: int = Field(
-        default=20,
-        ge=1,
-        le=100,
-    )
+    scheduler_us_priority_ohlc_max_runtime_seconds: int | None = Field(default=None, gt=0)
+    scheduler_us_priority_ohlc_max_symbols: int | None = Field(default=None, ge=1)
+    scheduler_us_priority_ohlc_max_external_calls: int | None = Field(default=None, ge=1)
     scheduler_us_priority_ohlc_max_provider_attempts: int = Field(
         default=2,
         ge=1,
@@ -556,6 +554,7 @@ class Settings(BaseSettings):
     omi_atlas_news_enabled: bool = False
     omi_atlas_api_base_url: str = "http://127.0.0.1:8790"
     omi_atlas_timeout_seconds: float = Field(default=1.5, ge=0.2, le=10.0)
+    omi_us_atlas_timeout_seconds: float = Field(default=5.0, ge=0.2, le=10.0)
     omi_atlas_endpoint_mode: Literal["static", "discovery"] = "static"
     omi_atlas_endpoint_state_path: str = ""
     omi_atlas_endpoint_health_timeout_seconds: float = Field(default=0.5, ge=0.1, le=2.0)

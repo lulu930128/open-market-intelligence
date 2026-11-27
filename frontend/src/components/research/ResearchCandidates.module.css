@@ -87,3 +87,9 @@
 @media (max-width: 900px) { .prices { grid-template-columns: repeat(2, minmax(0, 1fr)); } .prices > div:nth-child(3) { border-left: 0; } .prices > div:nth-child(n+3) { border-top: 1px solid var(--omi-color-border-subtle); } }
 @media (max-width: 800px) { .workspace { grid-template-columns: minmax(0, 1fr); } .nomination { grid-template-columns: repeat(2, minmax(0, 1fr)); } .page { padding: 14px; } .panel { padding: 18px; } .candidateList { max-height: 330px; } }
 @media (max-width: 430px) { .nomination, .editGrid, .metrics { grid-template-columns: minmax(0, 1fr); } .toolbar button { flex: 1 0 auto; } .summaryHint { display: block; margin: 6px 0 0 16px; } .page h1 { font-size: 25px; } }
+.fixedEvidence {
+  max-height: 24rem;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

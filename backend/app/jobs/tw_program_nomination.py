@@ -58,8 +58,21 @@ def _observation(db, creation_id):
 
 def read_analysis(db, creation_id):
     _observation(db, creation_id)
-    row = db.query(JobRun).filter(JobRun.job_type == JOB_TYPE, JobRun.target == creation_id).order_by(JobRun.id.desc()).first()
+    row = latest_analysis_job(db, creation_id)
     return jobs.serialize_job(row) if row else None
+
+
+def latest_analysis_job(db, creation_id):
+    return db.query(JobRun).filter(JobRun.job_type == JOB_TYPE, JobRun.target == creation_id).order_by(JobRun.id.desc()).first()
+
+
+def analysis_outcome(db, creation_id):
+    job = latest_analysis_job(db, creation_id)
+    if not job:
+        return None
+    result = json.loads(job.result_json or "{}")
+    return {"id": job.id, "job_status": job.status, "status": result.get("status"), "error": job.error_message,
+        "reason_codes": result.get("reason_codes", []), "proposal_refs": result.get("proposal_refs", [])}
 
 
 def enqueue_analysis(db, creation_id, expected_revision_id):
@@ -70,7 +83,7 @@ def enqueue_analysis(db, creation_id, expected_revision_id):
         if not current_screening_observation(source):
             raise JournalHttpError(422, "SCREENING_CONFIGURATION_RETIRED", "Historical evidence remains readable; run current research to create a new observation.")
         # Substantive no-setup results are not timer retries.
-        previous = db.query(JobRun).filter(JobRun.job_type == JOB_TYPE, JobRun.target == creation_id).order_by(JobRun.id.desc()).first()
+        previous = latest_analysis_job(db, creation_id)
         readiness = None
         write_interrupted = False
         if previous:

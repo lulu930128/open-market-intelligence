@@ -763,8 +763,11 @@ class MarketBreadthObservation(CanonicalModel):
             raise ValueError("complete breadth cannot be partial")
         if (self.trade_value is None) != (self.currency is None):
             raise ValueError("breadth trade_value and currency must be paired")
-        if self.session in {MarketSession.POST_CLOSE, MarketSession.CLOSED}:
-            if self.provisional:
+        if self.provisional and self.session in {MarketSession.POST_CLOSE, MarketSession.CLOSED}:
+            # A post-close venue sample can still use members' last trades.
+            # Published final breadth and observations in a closed session
+            # retain their finality requirement.
+            if self.session is MarketSession.CLOSED or self.price_semantics != "current_last_trade_vs_reference":
                 raise ValueError("completed-session breadth cannot be provisional")
         return self
 
@@ -792,6 +795,22 @@ class MarketIndexOpeningObservation(CanonicalModel):
     lineage: SourceLineage
 
 
+class IndexPreviousCloseReference(CanonicalModel):
+    """Persisted evidence used to derive the change in a current index tick."""
+    index_id: str
+    reference_trade_date: date
+    observation_trade_date: date
+    value: Decimal = Field(gt=0)
+    basis: Literal["official_completed_session", "same_session_non_fugle", "official_corroboration"]
+    lineage: SourceLineage
+
+    @model_validator(mode="after")
+    def _require_receipt(self):
+        if not self.lineage.raw_receipt_id or not self.lineage.content_hash:
+            raise ValueError("index previous close requires an identified raw receipt")
+        return self
+
+
 class MarketIndexObservation(CanonicalModel):
     contract_version: str = "omi.market.index_observation.v1"
     market: Market
@@ -813,9 +832,17 @@ class MarketIndexObservation(CanonicalModel):
     provisional: bool = False
 
     cumulative_trade_value: MarketTradeValueObservation | None = None
+    previous_close_reference: IndexPreviousCloseReference | None = None
+    provider_reported_previous_close: Decimal | None = Field(default=None, gt=0)
 
     @model_validator(mode="after")
     def _validate_market_index(self) -> MarketIndexObservation:
+        ref = self.previous_close_reference
+        if ref and (ref.index_id != self.index_id or ref.reference_trade_date >= self.trade_date
+                    or ref.value != self.close_value - self.price_change
+                    or ref.observation_trade_date != (ref.reference_trade_date
+                          if ref.basis != "same_session_non_fugle" else self.trade_date)):
+            raise ValueError("index previous close reference does not match this tick")
         amount = self.cumulative_trade_value
         if amount is not None and (
             amount.value != self.trade_value or amount.currency != self.currency

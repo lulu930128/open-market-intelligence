@@ -168,10 +168,13 @@ def test_full_real_lane_defers_same_job_then_dispatches_once(env, consumer, lane
         assert demand.dispatch_due_materializations(db, requested_at=NOW + timedelta(seconds=14)) == 0
     assert not env.acquisitions
     release.set()
-    wait_for(lambda: not jobs._pending_tasks)
-    env.clock[0] += timedelta(seconds=15)
-    with env.factory() as db:
-        assert demand.dispatch_due_materializations(db, requested_at=env.clock[0]) == 1
+    if lane == "market_background":
+        wait_for(lambda: env.acquisitions == ["2330"])
+    else:
+        wait_for(lambda: not jobs._pending_tasks)
+        env.clock[0] += timedelta(seconds=15)
+        with env.factory() as db:
+            assert demand.dispatch_due_materializations(db, requested_at=env.clock[0]) == 1
     wait_for(lambda: not jobs._pending_tasks)
     with env.factory() as db:
         job = db.get(JobRun, job_id)
@@ -290,9 +293,10 @@ def test_two_connections_claim_one_rejected_dispatch_and_one_recovered_execution
     assert race() == [False, False]
     assert submitted == [job_id]
     release.set()
+    wait_for(lambda: env.acquisitions == ["2330"])
     wait_for(lambda: not jobs._pending_tasks)
     env.clock[0] += timedelta(seconds=15)
-    assert sum(race()) == 1
+    assert sum(race()) == 0
     wait_for(lambda: not jobs._pending_tasks)
     assert submitted == [job_id, job_id] and env.acquisitions == ["2330"]
 

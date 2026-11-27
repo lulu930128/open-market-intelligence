@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from app.ai import atlas_read_contract
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timezone
 import hashlib
@@ -241,6 +242,17 @@ ALL_INSTRUMENT_SCOPES = (
 
 
 CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
+    *(CapabilitySpec(
+        capability_id=capability, schema_version="omi.atlas.intelligence.v1", domain=None, slot=slot,
+        scopes=atlas_read_contract.SCOPES, paths=("compact." + slot, "data." + slot),
+        fields=atlas_read_contract.FIELDS, default_fields=atlas_read_contract.FIELDS, default_limit=10,
+        title={"macro.official_releases": "Official releases and calendar", "news.changes": "Atlas change feed",
+               "events.window": "Time-aligned Atlas events"}[capability],
+        frequency="atlas_scheduler_owned", side_effect_policy="read_only_local_service",
+        parameter_schema={"type": "object", "properties": {
+            key: atlas_read_contract.PARAMS[key] for key in atlas_read_contract.PARAM_KEYS[capability]
+        }, "additionalProperties": False},
+    ) for capability, (slot, _, _) in atlas_read_contract.READS.items()),
     CapabilitySpec(
         capability_id="target.identity",
         domain=None,
@@ -2635,6 +2647,7 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
     CapabilitySpec(
         capability_id="company.profile",
         schema_version="tw.company.profile.v1",
+        market_schema_versions=(("US", "us.company.profile.v1"),),
         domain=None,
         slot="profile",
         scopes=("stock", "us_stock", "jp_stock", "kr_stock"),
@@ -2703,10 +2716,11 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
     CapabilitySpec(
         capability_id="corporate.actions",
         schema_version="tw.corporate.actions.v1",
+        market_schema_versions=(("US", "us.corporate.actions.v1"),),
         domain=None,
         slot="news_events",
         scopes=("stock", "us_stock"),
-        paths=("compact.corporate_actions", "data.corporate_actions"),
+        paths=("data.corporate_action_interval", "compact.corporate_actions", "data.corporate_actions"),
         fields=(
             "provider",
             "symbol",
@@ -2807,7 +2821,7 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
         schema_version="omi.external.company_news.v1",
         domain=None,
         slot="company_news",
-        scopes=("stock",),
+        scopes=("stock", "us_stock"),
         paths=("compact.company_news", "data.company_news"),
         fields=("schema_version", "status", "provider", "stock_id", "market", "stock", "items",
                 "contract_version", "profile", "generated_at", "atlas_generated_at", "freshness",
@@ -3167,6 +3181,7 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
             "newest_as_of",
             "mixed_as_of",
             "mixed_trade_dates",
+            "trade_date",
             "market_session",
             "current_for_requested_session",
             "is_current",
@@ -3191,6 +3206,7 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
             "newest_as_of",
             "mixed_as_of",
             "mixed_trade_dates",
+            "trade_date",
             "market_session",
             "current_for_requested_session",
             "is_current",
@@ -3221,7 +3237,7 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
         capability_id="events.upcoming",
         domain="events",
         slot="events_upcoming",
-        scopes=("stock",),
+        scopes=("stock", "us_stock"),
         paths=("compact.events.upcoming", "data.events.upcoming"),
         fields=(
             "kind",
@@ -3234,6 +3250,7 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
             "total_count",
             "events",
             "source",
+            "sources",
             "cache_policy",
             "cache_status",
             "cache_fetched_at",
@@ -3249,6 +3266,7 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
             "result_count",
             "events",
             "source",
+            "sources",
             "cache_policy",
             "cache_status",
             "empty_result_is_valid",
@@ -3256,13 +3274,13 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
             "warnings",
         ),
         default_limit=50,
-        title="Taiwan stock upcoming events",
+        title="Upcoming stock events",
         description=(
-            "Upcoming official Taiwan stock events from the bounded local "
+            "Upcoming stock events from the applicable market's local "
             "corporate-event cache. A current empty result is distinct from a "
             "missing event cache."
         ),
-        markets=("TW",),
+        markets=("TW", "US"),
         parameter_schema={
             "type": "object",
             "properties": {
@@ -7093,7 +7111,10 @@ def project_selected_data(
         if capability_id == "market.breadth" and isinstance(raw_value, dict) and raw_value.get("pending_markets"):
             fields = tuple(dict.fromkeys((*fields, "status", "coverage_status", "release_status",
                 "pending_markets", "facts_usable", "decision_usable", "limitations")))
-        if isinstance(raw_value, dict) and raw_value.get("schema_version") == dict(spec.market_schema_versions).get("US") and raw_value.get("market") == "US":
+        is_us_distribution = (capability_id in {"market.breadth", "market.sectors", "market.hot_groups"}
+                              and isinstance(raw_value, dict) and raw_value.get("market") == "US"
+                              and raw_value.get("schema_version") == dict(spec.market_schema_versions).get("US"))
+        if is_us_distribution:
             fields = tuple(dict.fromkeys((*fields, "schema_version", "market", "sample_only",
                 "data_mode", "decision_usable", "coverage", "classification_coverage",
                 "expected_trade_date", "reference_trade_date", "as_of", "limitations",
@@ -7111,7 +7132,14 @@ def project_selected_data(
                 capability_id, raw_value, fields=fields, limit=int(raw_limit),
             )
             continue
-        if isinstance(raw_value, dict) and raw_value.get("schema_version") == dict(spec.market_schema_versions).get("US") and raw_value.get("market") == "US":
+        if capability_id == "corporate.actions" and isinstance(raw_value, dict) and raw_value.get("schema_version") == "us.corporate.actions.v1":
+            value = dict(raw_value)
+            value["actions"] = value["actions"][:int(raw_limit)]
+            value["result_count"] = len(value["actions"])
+            value["truncated"] = value["total_count"] is not None and value["total_count"] > value["result_count"]
+            projected[capability_id] = value
+            continue
+        if is_us_distribution:
             # Group limits apply to leading groups, never recursively to the
             # reference lineage, warnings, or already-bounded member samples.
             value = {key: raw_value[key] for key in fields if key in raw_value}
@@ -7140,7 +7168,7 @@ def project_selected_data(
                          truncated=raw_value.get("truncated") is True or total > returned)
             projected[capability_id] = value
             continue
-        if capability_id == "news.company_documents":
+        if capability_id == "news.company_documents" or capability_id in atlas_read_contract.READS:
             # The integration already bounds items/bytes. Generic recursive list
             # limits would drop co-mentioned companies or truncate original titles.
             projected[capability_id] = {key: raw_value[key] for key in fields if key in raw_value}
@@ -7316,17 +7344,29 @@ def _historical_intraday_fill_state(
         coverage = {}
     scope = value.get("session_scope") or coverage.get("requested_scope") or "regular"
     # Consume canonical coverage, not the returned (possibly aggregated/limited)
-    # point count. Existing US producers prove regular coverage only; extended/all
-    # carry partial requested coverage plus separate regular_coverage_status.
+    # point count. Receipt-backed absent slots are valid only for their
+    # exact session and never turn into synthetic trade observations.
     # is_partial=False attests finalization on the historical reader;
     # the completed-session projection additionally supplies unfinalized_count.
+    sparse_proof = (
+        type(coverage.get("raw_result_id")) is int and coverage["raw_result_id"] > 0
+        and coverage.get("absent_slot_evidence") == "NO_QUALIFYING_SIP_AGGREGATE_REPORTED"
+        and type(coverage.get("source_absent_slot_count")) is int
+        and coverage["source_absent_slot_count"] > 0
+        and coverage["source_absent_slot_count"] == coverage.get("missing_slot_count")
+    )
     complete = (
         coverage.get("coverage_status") == "complete"
         and value.get("is_partial") is False
         and coverage.get("trade_date") == requested_date
-        and coverage.get("requested_scope") == scope == "regular"
+        and coverage.get("requested_scope") == scope and scope in {"regular", "extended", "all"}
+        and (scope == "regular" or (isinstance(coverage.get("sessions"), dict)
+             and set(coverage["sessions"]) == ({"pre_market", "after_hours"} if scope == "extended"
+                                               else {"pre_market", "regular", "after_hours"})))
+        and (sparse_proof or all(type(coverage.get(key)) is int and coverage[key] == 0
+                                 for key in ("missing_slot_count", "gap_count")))
         and all(type(coverage.get(key)) is int and coverage[key] == 0 for key in (
-            "missing_slot_count", "gap_count", "duplicate_count",
+            "duplicate_count",
             "non_monotonic_count", "off_grid_count",
         ))
         and ("unfinalized_count" not in coverage or (
@@ -7337,7 +7377,8 @@ def _historical_intraday_fill_state(
     if isinstance(bar_quality, dict) and (
         bar_quality.get("facts_usable") is False or bar_quality.get("has_usable_data") is False
     ):
-        complete = False
+        if not (sparse_proof and coverage.get("point_count") == 0):
+            complete = False
     params = {"trade_date": requested_date, "session_scope": scope,
               "interval": value.get("requested_interval") or value.get("interval") or "1m"}
     try:
@@ -7368,7 +7409,8 @@ def _historical_intraday_fill_state(
     if not complete:
         try:
             resolution = capability_resolution_for(scope_type=scope_type, capability_id=capability_id)
-            possible = bool(resolution and resolution.operation == "us.refresh_intraday_bars" and scope == "regular")
+            possible = bool(resolution and resolution.operation == "us.refresh_intraday_bars"
+                            and scope in {"regular", "extended", "all"})
             if not possible:
                 reason = "historical_intraday_fill_unsupported"
         except (ValueError, TypeError) as exc:
@@ -7924,7 +7966,12 @@ def build_fill_plan(
         job_id = job.get("job_id")
         if isinstance(job_id, bool) or not isinstance(job_id, int) or job_id < 1:
             continue
-        if job.get("status") not in {"queued", "running"}:
+        tw_quantity_jobs = (
+            (run.get("result_summary") or {}).get("jobs", [])
+            if run.get("tool") == "tw.refresh_daily_price" and (run.get("arguments") or {}).get("quantity_repair")
+            else []
+        )
+        if job.get("status") not in {"queued", "running"} and not tw_quantity_jobs:
             continue
         for capability_id in _capabilities_for_tool_run(
             run=run,
@@ -7943,6 +7990,7 @@ def build_fill_plan(
                     run.get("evidence_status") or "pending"
                 ),
                 "deduplicated": bool(job.get("deduplicated")),
+                **({"quantity_jobs": tw_quantity_jobs} if tw_quantity_jobs else {}),
                 **({"resume": job["resume"]} if isinstance(job.get("resume"), dict) else {}),
                 "status_url": str(
                     job.get("status_url")
@@ -7991,14 +8039,18 @@ def build_fill_plan(
         # Active repair remains pollable even when cached evidence is usable or
         # the original request cannot currently satisfy require_live.
         if capability_id in background_jobs_by_capability:
-            jobs.append(
-                {
-                    **background_jobs_by_capability[capability_id],
+            background = background_jobs_by_capability[capability_id].copy()
+            native_jobs = background.pop("quantity_jobs", [])
+            for native_job in native_jobs or [{}]:
+                terminal = bool(native_jobs and native_job.get("status") not in {"queued", "running", "paused"})
+                jobs.append({
+                    **background, **native_job,
+                    **({"operation_status": native_job["status"], "evidence_status": "requires_readback",
+                        "reason": "native_job_terminal"} if terminal else {}),
                     "capability_status": item.get("status"),
                     "status_class": item.get("status_class"),
                     "payload_included": item.get("payload_included") is True,
-                }
-            )
+                })
             continue
         if _fill_payload_is_satisfied(item):
             already_satisfied.append(

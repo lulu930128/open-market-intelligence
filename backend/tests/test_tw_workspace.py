@@ -320,7 +320,7 @@ def test_quote_batch_preserves_candidate_bound_and_provider_roles(db, bound):
     original = db.query(TaiwanStockQuoteSnapshot).filter_by(stock_id=symbol, quote_time=at(10)).one()
     values = {column.name: getattr(original, column.name) for column in TaiwanStockQuoteSnapshot.__table__.columns
               if column.name != "id"}
-    for binding in TW_REALTIME_SOURCE_BINDINGS:
+    for ordinal, binding in enumerate(TW_REALTIME_SOURCE_BINDINGS):
         if binding.descriptor.capability_id != TW_QUOTE_SNAPSHOT_CAPABILITY_ID or binding.descriptor.provider_key == "twse_mis":
             continue
         source = SourceRegistry(source_name=binding.source, source_type=binding.source_type,
@@ -333,7 +333,8 @@ def test_quote_batch_preserves_candidate_bound_and_provider_roles(db, bound):
         db.flush()
         db.add(TaiwanStockQuoteSnapshot(**{**values, "provider": binding.descriptor.provider_key,
             "source": binding.source, "source_id": source.id, "raw_result_id": raw.id,
-            "raw_contract_version": binding.parser_version, "quote_time": at(10, 2), "last_price": 105}))
+            "raw_contract_version": binding.parser_version, "quote_time": at(10, 2) + timedelta(seconds=ordinal),
+            "last_price": 105}))
     db.commit()
     instrument = resolve_taiwan_instrument(db, symbol)
     expected = TaiwanPublicQuoteRepository(db).load_quote_candidates(instrument, requested_at=at(10, 4), max_candidates=bound)

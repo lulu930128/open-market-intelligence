@@ -32,6 +32,8 @@ def test_market_overview_exact_trade_date_reads_canonical_daily_sample():
             row.trade_value = 1000
             db.add(MarketDailyPrice(
                 source_id=row.source_id, raw_result_id=row.raw_result_id, stock_id="2324",
+                authority=row.authority, official=row.official, finalization=row.finalization,
+                release_status=row.release_status,
                 stock_name="fixture", trade_date=row.trade_date, close_price=200,
                 open_price=200, high_price=210, low_price=190, trade_volume=1000,
                 trade_value=2000, price_change=10 if row.trade_date == day else -10))
@@ -65,15 +67,16 @@ def test_market_overview_exact_trade_date_reads_canonical_daily_sample():
             missing = overview(missing_day)
             latest.assert_not_called()
             assert reader.call_args.kwargs["trade_date"] == missing_day
-            assert missing["data"]["latest_trade_date"] == missing_day.isoformat()
+            assert missing["data"]["latest_trade_date"] is None
+            assert missing["data"]["expected_daily_date"] == missing_day.isoformat()
             for key in ("top_gainers", "top_losers", "value_leaders", "top_industries", "weak_industries"):
                 assert missing["data"][key] == []
             assert missing["data"]["market"]["sectors"]["items"] == []
-            assert missing["data"]["technology_pulse"]["focus_stocks"] == []
+            assert not (missing["data"].get("technology_pulse") or {}).get("focus_stocks")
             assert "market_daily_price" in missing["missing"]
 
             current = overview()
-            latest.assert_called_once()
+            latest.assert_not_called()
             assert reader.call_args.kwargs["trade_date"] == newer
             assert current["data"]["latest_trade_date"] == newer.isoformat()
             assert {row["stock_id"] for row in current["data"]["top_losers"]} == {"2330", "2324"}

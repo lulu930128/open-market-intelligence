@@ -512,15 +512,20 @@ def _retry_config(job: Any) -> tuple[Any, tuple[Any, ...], dict[str, Any]]:
         )
 
     if job_type == US_PRIORITY_OHLC_RECONCILE_JOB_TYPE:
+        # Legacy receipts omitted the runtime and used the original 600-second budget.
+        runtime = request.get("max_runtime_seconds", 600)
+        dated_args = ((request.get("continuation_remaining_count"), request.get("expected_trade_date"))
+                      if "expected_trade_date" in request or "continuation_remaining_count" in request else ())
         return (
             backfill_tasks.run_us_priority_ohlc_reconcile_job,
             (
-                int(request.get("max_runtime_seconds", 600)),
+                int(runtime) if runtime is not None else None,
                 request.get("cursor_symbol"),
                 int(request.get("max_symbols", 20)),
                 int(request.get("max_external_calls", 20)),
                 int(request.get("max_provider_attempts", 2)),
                 _parse_string_list(request.get("required_symbols")),
+                *dated_args,
             ),
             request,
         )
@@ -574,10 +579,8 @@ def _retry_config(job: Any) -> tuple[Any, tuple[Any, ...], dict[str, Any]]:
                 US_CURRENT_MARKET_BOOTSTRAP_DEFAULT_MAX_EXTERNAL_CALLS,
             )
         )
-        if max_external_calls < 1 or max_external_calls > 20:
-            raise ValueError(
-                "bootstrap max_external_calls must be between 1 and 20"
-            )
+        if max_external_calls < 1:
+            raise ValueError("bootstrap max_external_calls must be positive")
         equity, indexes = normalize_us_current_market_bootstrap_targets(
             equity_symbols=_parse_string_list(request.get("equity_symbols")),
             index_symbols=_parse_string_list(request.get("index_symbols")),
@@ -836,6 +839,11 @@ def retry_job(
             detail=str(exc),
         ) from exc
 
+    quantity_retry = (previous_job.job_type in {"market.twse_daily_price_backfill", "market.tpex_daily_price_backfill"}
+                      and request.get("missing_only") is True and not request.get("repair_dates"))
+    if quantity_retry:
+        request = {**request, "original_job_id": request.get("original_job_id") or previous_job.id,
+                   "retry_of_job_id": previous_job.id}
     job, _created = service.enqueue_job(
         db=db,
         job_type=previous_job.job_type,
@@ -845,6 +853,6 @@ def retry_job(
         message=f"Retry queued from job {previous_job.id}.",
         task=task,
         task_args=task_args,
-        dedupe_active=False,
+        dedupe_active=quantity_retry,
     )
     return service.serialize_job(job)

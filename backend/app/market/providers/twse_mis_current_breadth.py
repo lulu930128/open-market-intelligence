@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from math import isfinite
+from functools import partial
 
 from collections.abc import Callable, Iterable
 from datetime import date, datetime, timedelta, timezone
@@ -12,13 +13,14 @@ from uuid import uuid4
 
 import requests
 
+from app.http_client import new_session
 from app.observability.provider_http import provider_http_failure
 from app.market.index_parsers import as_float, as_int, parse_trade_date, regular_stock_code
 from app.market.providers import http_get, twse_mis
-from app.market.providers.tw_current_market import CurrentMarketProviderPayload
+from app.market.providers.tw_current_market import CurrentMarketProviderPayload, breadth_receipt_reference
 from app.market.providers.twse_mis_canonical import published_price_bounds
 from app.market.providers.twse_mis_breadth_evidence import (
-    bounded_fetch, original_message_evidence, distribution,
+    bounded_fetch, close_after_venue_transport, original_message_evidence, distribution,
     AcquisitionDeadlineExceeded, AcquisitionInFlight, reset_io_slots,
 )
 from app.market.tw_breadth_acquisition_contract import BreadthAcquisitionEvidence
@@ -43,7 +45,7 @@ TAIPEI_TZ = timezone(timedelta(hours=8))
 _CACHE_TTL_SECONDS = 30
 _BATCH_SIZE = 100
 _BATCH_MAX_WAIT_SECONDS = 4.0
-_BATCH_SOCKET_TIMEOUT_SECONDS = 8.0
+_BATCH_SOCKET_TIMEOUT_SECONDS = twse_mis.STOCK_BATCH_TIMEOUT_SECONDS
 _MAX_CODES = 2_000
 _RESCUE_MAX_SYMBOLS = 32
 _RESCUE_MAX_BATCHES = 1
@@ -57,7 +59,7 @@ UniverseReader = Callable[[str], list[str]]
 _CACHE: dict[str, dict[str, object]] = {}
 _LAST_GOOD: dict[str, dict[str, object]] = {}
 _STOCK_ROWS: dict[str, list[dict[str, object]]] = {}
-_REFRESH_LOCK = Lock()
+_REFRESH_LOCKS = {venue: Lock() for venue in ("TWSE", "TPEX")}
 
 
 def _chunks(values: list[str], size: int) -> Iterable[list[str]]:
@@ -157,6 +159,11 @@ def _classify_message(
         limit_down = None
     if limit_up is not None and limit_down is not None and limit_up < limit_down:
         limit_up = limit_down = None
+    if latest_price is not None and (
+        (limit_up is not None and latest_price > limit_up)
+        or (limit_down is not None and latest_price < limit_down)
+    ):
+        limit_up = limit_down = None
     bounds = published_price_bounds(message)
     return {
         "code": code,
@@ -176,12 +183,12 @@ def _classify_message(
         "published_bounds": bounds.model_dump(mode="json") if bounds else None,
         "direction": direction,
         "is_limit_up": (
-            latest_price >= limit_up
+            latest_price == limit_up
         ) if latest_price is not None and limit_up is not None and limit_up > 0 else None,
         "is_limit_down": (
             latest_price is not None
             and limit_down is not None
-            and limit_down > 0 and latest_price <= limit_down
+            and limit_down > 0 and latest_price == limit_down
         ) if latest_price is not None and limit_down is not None and limit_down > 0 else None,
     }
 
@@ -196,6 +203,17 @@ def _fetch_messages(
     phase: str = "scan",
     deadline: float | None = None,
 ) -> tuple[list[dict[str, object]], int, int]:
+    session = new_session()
+    try:
+        return _fetch_scan_batches(codes, market, timeout_seconds, initial_decision=initial_decision,
+            diagnostics=diagnostics, phase=phase, deadline=deadline,
+            request=partial(http_get, request_callable=session.request))
+    finally:
+        close_after_venue_transport("otc" if market == "TPEX" else "tse", session.close)
+
+
+def _fetch_scan_batches(codes, market, timeout_seconds, *, initial_decision, diagnostics,
+                        phase, deadline, request):
     batches = list(_chunks(codes, _BATCH_SIZE))
     messages: list[dict[str, object]] = []
     failed = 0
@@ -249,10 +267,9 @@ def _fetch_messages(
             remaining_seconds = max(0.0, deadline - monotonic())
             batch_wait_seconds = min(remaining_seconds, _BATCH_MAX_WAIT_SECONDS)
             evidence["transport_budget_seconds"] = batch_wait_seconds
-            # Caller polling and socket inactivity are different limits. The
-            # 11/03 receipts include successful 4.4-6.9s transports; a 4s read
-            # timeout discards otherwise recoverable batches. Keep both the
-            # socket and resumed caller wait inside the existing scan budget.
+            # A completed batch reached 9.531s on 11/26. Use the stock batch
+            # provider's transport contract, bounded by the venue's remaining
+            # time. Polling or resuming never starts another socket.
             socket_timeout = min(remaining_seconds, _BATCH_SOCKET_TIMEOUT_SECONDS)
             evidence["socket_timeout_seconds"] = socket_timeout
             fetch_started = monotonic()
@@ -263,9 +280,11 @@ def _fetch_messages(
                 batch_messages = bounded_fetch(
                     twse_mis.fetch_stock_messages, batch_wait_seconds,
                     batch,
+                    scan_remaining=remaining_seconds, admission_evidence=evidence,
+                    guard_after_wait=TWSE_MIS_PROVIDER_GUARD.snapshot,
                     exchange="otc" if market == "TPEX" else "tse",
                     timeout_seconds=max(0.001, socket_timeout),
-                    request=http_get,
+                    request=request,
                     phase_timing=phase_timing,
                 )
             except AcquisitionDeadlineExceeded as exc:
@@ -343,6 +362,10 @@ def _fetch_messages(
                 next_code = batch[0]
                 stop_reason = "transport_in_flight"
                 evidence["admission_detail_code"] = str(exc)
+            elif caller_deadline:
+                # The still-owned transport has no upstream outcome yet. Other
+                # venues must not inherit a provider failure from this clock.
+                TWSE_MIS_PROVIDER_GUARD.cancel_attempt(attempt)
             elif status_code is not None:
                 TWSE_MIS_PROVIDER_GUARD.record_http_failure(
                     attempt,
@@ -438,6 +461,7 @@ def _stale(market: str, *, circuit_open: bool) -> dict[str, object] | None:
     return {
         **payload,
         "acquisition_fallback": True,
+        "last_success": breadth_receipt_reference(payload, market),
         "latest_attempt_status": "blocked" if circuit_open else "failed",
         "source": "twse_mis_live_breadth_stale",
         "warnings": [
@@ -629,7 +653,7 @@ def _build_payload(
             and directional_unavailable == 0
             and failed_batches == 0
         ),
-        "is_provisional": session in {"preopen", "regular", "closing_auction"},
+        "is_provisional": session in {"preopen", "regular", "closing_auction", "mixed"},
         "scope": "full_market_registered_stock_universe",
         "universe_source": f"StockMaster active {market} stock universe",
         "universe_definition": _universe_definition(market),
@@ -906,7 +930,7 @@ def read_twse_mis_current_breadth(
             external_calls=0,
             **cached.get("provider_health", {}),
         )
-    with _REFRESH_LOCK:
+    with _REFRESH_LOCKS[market]:
         cached = _CACHE.get(market)
         if cached and monotonic() < float(cached.get("expires_at", 0)):
             payload = cached.get("payload")
@@ -929,7 +953,7 @@ def read_twse_mis_current_breadth(
                 status="stale" if stale else "failed",
                 url=twse_mis.STOCK_INFO_URL,
                 status_code=429 if decision.status == "rate_limited" else None,
-                error=None if stale else decision.detail_code,
+                error=None if stale else decision.detail_code or "PROVIDER_GUARD_BLOCKED",
                 operational_status=(
                     OperationalStatus.RATE_LIMITED
                     if decision.status == "rate_limited"

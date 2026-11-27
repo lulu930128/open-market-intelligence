@@ -21,6 +21,8 @@ from app.db.models import (
 )
 from app.observability.provider_health import ERROR_STATUSES, record_provider_event
 from app.us_market.errors import USMarketDataFetchError
+from app.us_market.corporate_action_history import announced_actions
+from app.us_market.corporate_event_schemas import USCorporateEventRead
 from app.us_market.providers.alphavantage import (
     fetch_alphavantage_earnings_calendar_csv,
 )
@@ -702,7 +704,7 @@ def list_us_corporate_events(
         )
     selected_types = normalized_types or set(SUPPORTED_EVENT_TYPES)
     normalized_limit = max(1, min(int(limit), 1000))
-    normalized_offset = max(0, min(int(offset), 5000))
+    normalized_offset = max(0, int(offset))
 
     earnings: list[USCorporateEvent] = []
     if "earnings" in selected_types:
@@ -730,6 +732,9 @@ def list_us_corporate_events(
 
     symbols = {item.symbol for item in earnings}
     symbols.update(item.symbol for item in actions)
+    announcements = announced_actions(db, start=start_filter, end=end_filter, cutoff=current_utc,
+                                      symbol=normalized_symbol) if action_types else ()
+    symbols.update(action.event["symbol"] for action in announcements)
     stock_metadata = _stock_metadata(db, symbols)
     results = [
         _earnings_public_event(
@@ -749,6 +754,38 @@ def list_us_corporate_events(
         )
         for item in actions
     )
+    reported = []
+    invalid_dates = 0
+    for action in announcements:
+        event, fetched = action.event, action.fetched_at
+        kind = event.get("kind")
+        event_type = {"cash_dividends": "dividend", "forward_splits": "split", "reverse_splits": "split"}.get(kind)
+        if event_type not in action_types:
+            continue
+        security_name, exchange = stock_metadata.get(event["symbol"], (None, None))
+        uid = f"alpaca:{event['id']}"
+        event_day = _parse_date(event.get("ex_date") or event.get("effective_date"))
+        if event_day is None:
+            invalid_dates += 1
+            continue
+        old_rate, new_rate = _parse_float(event.get("old_rate")), _parse_float(event.get("new_rate"))
+        freshness = _freshness(fetched, now=current_utc, stale_after_hours=max(24, settings.us_corporate_event_cache_stale_hours))
+        reported.append(USCorporateEventRead(
+            event_id=uid, event_uid=uid, symbol=event["symbol"], company_name=security_name, exchange=exchange,
+            event_type=event_type, event_subtype=kind, title=f"{security_name or event['symbol']} {kind.replace('_', ' ')}",
+            event_status="scheduled", verification_status="third_party", event_date=event_day,
+            days_until=(event_day - as_of).days, ex_date=event_day, record_date=_parse_date(event.get("record_date")),
+            payment_date=_parse_date(event.get("payable_date")), declaration_date=_parse_date(event.get("declaration_date")),
+            dividend_amount=_parse_float(event.get("rate")), dividend_currency=event.get("currency"), currency=event.get("currency"),
+            split_from=old_rate, split_to=new_rate,
+            split_ratio=new_rate / old_rate if old_rate and new_rate and old_rate > 0 and new_rate > 0 else None,
+            source="alpaca", source_event_id=event["id"], source_url="https://data.alpaca.markets/v1/corporate-actions",
+            first_seen_at=action.first_seen_at, last_seen_at=fetched, fetched_at=fetched,
+            freshness="stale" if freshness == "stale" else "fresh", data_mode="cached", is_stale=freshness == "stale",
+            source_checkpoint_id=action.checkpoint_id, raw_result_ids=action.raw_result_ids, old_symbol=event.get("old_symbol"),
+            new_symbol=event.get("new_symbol"), missing_fields=["event_time"],
+        ).model_dump())
+    results.extend(reported)
     type_priority = {"earnings": 0, "dividend": 1, "split": 2}
     results.sort(
         key=lambda item: (
@@ -761,11 +798,19 @@ def list_us_corporate_events(
         normalized_offset : normalized_offset + normalized_limit
     ]
     sources = _source_statuses(db=db, now=current_utc)
+    if reported:
+        checked = max(row["fetched_at"] for row in reported)
+        sources["alpaca_actions"] = {"source": "Alpaca Corporate Actions", "status": "observed",
+            "freshness": _freshness(checked, now=current_utc, stale_after_hours=max(24, settings.us_corporate_event_cache_stale_hours)),
+            "coverage": "announced_events_in_completed_process_date_queries", "fetched_at": checked, "entry_count": len(reported),
+            "warning": "Published actions cover the provider process dates already received."}
     warnings = [
         str(source["warning"])
         for source in sources.values()
         if source.get("warning")
     ]
+    if invalid_dates:
+        warnings.append(f"Skipped {invalid_dates} announced actions with invalid ex-dates.")
     return {
         "kind": "us_corporate_events",
         "generated_at": current_utc,
@@ -782,6 +827,29 @@ def list_us_corporate_events(
         "warning": " ".join(dict.fromkeys(warnings)) or None,
         "sources": sources,
         "results": paged_results,
+    }
+
+
+def read_upcoming_event_evidence(
+    db: Session, *, symbol: str, now: datetime, days: int, limit: int,
+) -> dict[str, Any]:
+    start = now.astimezone(US_MARKET_TIMEZONE).date()
+    listing = list_us_corporate_events(
+        db=db, symbol=symbol, now=now, date_from=start, date_to=start + timedelta(days=days), limit=limit,
+    )
+    sources = listing["sources"]
+    missing = [key for key, info in sources.items() if info["freshness"] == "missing"]
+    warnings = [info["warning"] for info in sources.values() if info["warning"]]
+    # A complete current earnings feed covers its own horizon. A local
+    # dividend/split cache does not prove the absence of future announcements.
+    status = "missing" if len(missing) == len(sources) else "partial"
+    return {
+        "kind": "us_stock_upcoming_events", "status": status, "stock_id": symbol,
+        "as_of": listing["as_of"], "days": days, "limit": limit,
+        "result_count": listing["result_count"], "total_count": listing["total_count"],
+        "events": listing["results"], "source": "us_corporate_events", "sources": sources,
+        "cache_policy": "cache_only", "cache_status": status, "empty_result_is_valid": False,
+        "missing": missing, "warnings": warnings,
     }
 
 

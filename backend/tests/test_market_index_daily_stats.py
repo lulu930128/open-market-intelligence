@@ -1171,11 +1171,11 @@ class MarketIndexDailyStatTests(unittest.TestCase):
             enabled = job_scheduler._add_taiwan_market_index_collector_job(scheduler)
 
         self.assertTrue(enabled)
-        self.assertEqual(scheduler.add_job.call_count, 5)
         (
             collector_call,
             directory_call,
             breadth_call,
+            tpex_breadth_call,
             reconciliation_call,
             startup_call,
         ) = scheduler.add_job.call_args_list
@@ -1190,6 +1190,9 @@ class MarketIndexDailyStatTests(unittest.TestCase):
             "taiwan_market_index_directory_refresh",
         )
         self.assertEqual(breadth_call.kwargs["seconds"], 60)
+        self.assertEqual(breadth_call.kwargs["kwargs"], {"venue": "TWSE"})
+        self.assertEqual(tpex_breadth_call.kwargs["kwargs"], {"venue": "TPEX"})
+        self.assertEqual(tpex_breadth_call.kwargs["seconds"], 60)
         self.assertEqual(
             breadth_call.kwargs["id"],
             "taiwan_market_breadth_summary_collector",

@@ -12,6 +12,8 @@ from typing import Annotated, Any, Protocol
 from pydantic import StringConstraints
 
 from app.market.providers import tpex, twse
+from app.market.providers.tw_etf import EtfTurnoverReferences, daily_turnover_currency
+from app.observability.provider_http import ProviderHttpError, retry_after_seconds
 from app.market.providers.tw_official_daily import (
     TPEX_DAILY_CLOSE_RESOURCE_ID,
     TPEX_DATED_DAILY_RESOURCE_ID,
@@ -54,7 +56,7 @@ from app.market_data.provider_catalog import (
     ProviderResourceRouteV2,
 )
 from app.market.taiwan_rules import taiwan_published_breadth_observation_at
-from app.parsers.twse_published_breadth import parse_tpex_published_breadth, parse_twse_published_breadth
+from app.parsers.twse_published_breadth import PublishedBreadthNoData, parse_tpex_published_breadth, parse_twse_published_breadth
 
 
 class HttpResponseLike(Protocol):
@@ -153,6 +155,7 @@ def _health(
     operational: OperationalStatus,
     freshness: EvidenceFreshness,
     detail_code: str,
+    retry_after: int | None = None,
 ) -> ProviderResourceHealth:
     return ProviderResourceHealth(
         provider=route.provider_key,
@@ -165,6 +168,7 @@ def _health(
         freshness=freshness,
         checked_at=checked_at,
         detail_code=detail_code,
+        retry_after_seconds=retry_after,
     )
 
 
@@ -178,8 +182,10 @@ class TaiwanOfficialDailyAcquisitionExecutor:
         clock: Callable[[], datetime] | None = None,
         monotonic: Callable[[], float] = time.monotonic,
         stored_receipt: Callable[[ProviderResourceRouteV2, date], StoredDailyReceipt | None] | None = None,
+        trading_units: Mapping[str, tuple[str, int]] | EtfTurnoverReferences | None = None,
     ) -> None:
         self._stored_receipt = stored_receipt
+        self._trading_units = trading_units or {}
         self._fetchers = dict(fetchers or {})
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._monotonic = monotonic
@@ -221,23 +227,23 @@ class TaiwanOfficialDailyAcquisitionExecutor:
         try:
             response = self._fetch(route, trade_date=trade_date)
         except Exception as exc:
-            return _RouteOutcome(
-                receipt=None,
-                bars=(),
-                health=_health(
-                    route,
-                    checked_at=checked_at,
-                    connection=ConnectionStatus.DISCONNECTED,
-                    operational=OperationalStatus.FAILED,
-                    freshness=EvidenceFreshness.MISSING,
-                    detail_code="PROVIDER_REQUEST_FAILED",
-                ),
-                limitations=(
-                    "PROVIDER_REQUEST_FAILED",
-                    f"PROVIDER_ERROR_{type(exc).__name__.upper()}",
-                ),
-                success=False,
-            )
+            if isinstance(exc, ProviderHttpError) and exc.response is not None:
+                # The HTTP owner already received this response (including
+                # non-2xx). Preserve it in the normal dated receipt path.
+                response = exc.response
+            else:
+                reasons = ["PROVIDER_REQUEST_FAILED", f"PROVIDER_ERROR_{type(exc).__name__.upper()}"]
+                if isinstance(exc, ProviderHttpError):
+                    failure = exc.failure
+                    if failure.exception_type:
+                        reasons.append(f"PROVIDER_TRANSPORT_{failure.exception_type.upper()}")
+                    if failure.timeout_stage:
+                        reasons.append(f"PROVIDER_TIMEOUT_{failure.timeout_stage.upper()}")
+                return _RouteOutcome(
+                    receipt=None, bars=(), success=False, limitations=tuple(reasons),
+                    health=_health(route, checked_at=checked_at, connection=ConnectionStatus.DISCONNECTED,
+                        operational=OperationalStatus.FAILED, freshness=EvidenceFreshness.MISSING,
+                        detail_code="PROVIDER_REQUEST_FAILED"))
 
         raw_text = str(response.text or "")
         content_hash = hashlib.sha256(raw_text.encode("utf-8")).hexdigest()
@@ -274,6 +280,7 @@ class TaiwanOfficialDailyAcquisitionExecutor:
                     ),
                     freshness=EvidenceFreshness.MISSING,
                     detail_code=f"HTTP_{status_code}",
+                    retry_after=retry_after_seconds(_header(response, "Retry-After")),
                 ),
                 limitations=(f"HTTP_{status_code}",),
                 success=False,
@@ -320,6 +327,9 @@ class TaiwanOfficialDailyAcquisitionExecutor:
                 for record in parsed.records
                 if trade_date is None or record.trade_date == trade_date
             )
+            unpriced_currency = {r.symbol for r in date_records if r.trade_value is not None
+                and not daily_turnover_currency(instruments[r.symbol].instrument_type, r.symbol,
+                                                self._trading_units, instrument_name=r.instrument_name)}
             bars = tuple(
                 official_daily_record_to_bar(
                     record,
@@ -329,20 +339,24 @@ class TaiwanOfficialDailyAcquisitionExecutor:
                     parser_version=receipt.parser_version,
                     fetched_at=receipt.fetched_at,
                     content_hash=receipt.content_hash,
+                    trading_units=self._trading_units,
                 )
                 for record in date_records
             )
-            unqualified_early = any(bar.finalization is BarFinalization.PROVISIONAL for bar in bars)
+            unqualified = tuple(bar for bar in bars if bar.finalization is BarFinalization.PROVISIONAL)
             bars = tuple(bar for bar in bars if bar.finalization is not BarFinalization.PROVISIONAL)
             limitations = _unique(
                 (
                     *tuple(issue.reason_code for issue in parsed.issues),
+                    *(("ETF_TRADING_CURRENCY_UNCONFIRMED",) if unpriced_currency else ()),
                     *(("DATED_REPORT_NO_QUALIFIED_TARGET",) if route.resource_id == TPEX_DATED_DAILY_RESOURCE_ID
                       and trade_date and parsed.input_row_count and not date_records
                       and all(issue.reason_code in {"TARGET_SYMBOL_NOT_FOUND", "REQUIRED_OHLC_MISSING"}
                               for issue in parsed.issues) else ()),
                     *(limitation for bar in bars for limitation in bar.limitations),
-                    *(("DAILY_REGULAR_SCOPE_UNVERIFIED",) if unqualified_early else ()),
+                    *(limitation for bar in unqualified for limitation in bar.limitations),
+                    *(("DAILY_REGULAR_SCOPE_UNVERIFIED",) if any("OFFICIAL_FINAL_PENDING" not in bar.limitations
+                                                               for bar in unqualified) else ()),
                     *(("OFFICIAL_PAYLOAD_PREDATES_EXPECTED_DATE",)
                       if trade_date is not None and parsed.records
                       and all(record.trade_date < trade_date for record in parsed.records) else ()),
@@ -353,6 +367,11 @@ class TaiwanOfficialDailyAcquisitionExecutor:
                     ),
                 )
             )
+        except PublishedBreadthNoData as exc:
+            code = str(exc)
+            return _RouteOutcome(receipt=receipt, bars=(), success=False, limitations=(code,),
+                health=_health(route, checked_at=fetched_at, connection=ConnectionStatus.CONNECTED,
+                    operational=OperationalStatus.DEGRADED, freshness=EvidenceFreshness.MISSING, detail_code=code))
         except Exception as exc:
             return _RouteOutcome(
                 receipt=receipt.model_copy(update={"error_message": str(exc)[:2048]}),
@@ -409,6 +428,8 @@ class TaiwanOfficialDailyAcquisitionExecutor:
             {instrument.symbol: instrument},
             routes,
             trade_date=trade_date,
+            **({"timeout_seconds": routes[0].timeout_seconds}
+               if len(routes) == 1 and routes[0].resource_id == TPEX_DATED_DAILY_RESOURCE_ID else {}),
         )
 
     def acquire_dataset_routes(
@@ -427,7 +448,9 @@ class TaiwanOfficialDailyAcquisitionExecutor:
         started_at = self._monotonic()
         # Admission deadline, not cancellation of an in-flight OS/socket request.
         # Parsing time also consumes the same budget; no detached worker/retry.
-        deadline = started_at + min(max(timeout_seconds, 0), 30)
+        dated_only = len(routes) == 1 and routes[0].resource_id == TPEX_DATED_DAILY_RESOURCE_ID and not companion_routes
+        ceiling = routes[0].timeout_seconds if dated_only else 30
+        deadline = started_at + min(max(timeout_seconds, 0), ceiling)
         attempts: list[AcquisitionResourceAttempt] = []
         receipts: list[RawFetchReceiptV1] = []
         bars: list[BarObservation] = []

@@ -931,11 +931,22 @@ def run_tw_stock_tool_session(
         db=db,
         stock_id=normalized_stock_id,
     )
-    gaps = attach_us_overnight_gaps_to_tw_stock_freshness(
-        db,
-        stock_id=normalized_stock_id,
-        stock_freshness=gaps,
-    )
+    # The v4 stock graph supplies canonical freshness before planning and
+    # rereads it after a completed write. A selected bar repair has no US
+    # overnight dependency, and background admission is not a fresh result.
+    scoped_capabilities = {"daily.ohlcv", "intraday.bars"}
+    quantity_gap = (existing_freshness or {}).get("daily_quantity_gap")
+    if quantity_gap:
+        scoped_capabilities.add("technical.indicators")
+    scoped_bar_fill = bool(existing_freshness and requested_capabilities
+                           and (policy.get("query_plan") or {}).get("reader_profile") == "capability_graph"
+                           and set(requested_capabilities) <= scoped_capabilities)
+    if not scoped_bar_fill:
+        gaps = attach_us_overnight_gaps_to_tw_stock_freshness(
+            db,
+            stock_id=normalized_stock_id,
+            stock_freshness=gaps,
+        )
     overnight_gaps = (
         (gaps.get("cross_market") or {}).get("us_overnight_impact")
         if isinstance(gaps.get("cross_market"), dict)
@@ -985,6 +996,9 @@ def run_tw_stock_tool_session(
         plan=plan,
         budget=budget,
         can_external_fetch=bool(policy.get("can_external_fetch")),
+        tw_budget_usage=plan.setdefault("budget_used", {}),
+        **({"tw_quantity_demand": (normalized_stock_id, quantity_gap)}
+           if quantity_gap and "technical.indicators" in (requested_capabilities or ()) else {}),
         fallback_to_cached=_fallback_to_cached(policy),
         progress_callback=progress_callback,
     )
@@ -992,15 +1006,17 @@ def run_tw_stock_tool_session(
         runs,
         cached_data_available=_freshness_has_cached_data(gaps),
     )
-    refreshed_gaps = freshness.check_stock_data_freshness(
-        db=db,
-        stock_id=normalized_stock_id,
-    )
-    refreshed_gaps = attach_us_overnight_gaps_to_tw_stock_freshness(
-        db,
-        stock_id=normalized_stock_id,
-        stock_freshness=refreshed_gaps,
-    )
+    refreshed_gaps = gaps
+    if not scoped_bar_fill:
+        refreshed_gaps = freshness.check_stock_data_freshness(
+            db=db,
+            stock_id=normalized_stock_id,
+        )
+        refreshed_gaps = attach_us_overnight_gaps_to_tw_stock_freshness(
+            db,
+            stock_id=normalized_stock_id,
+            stock_freshness=refreshed_gaps,
+        )
     return {
         "tool_plan": plan,
         "tool_runs": runs,

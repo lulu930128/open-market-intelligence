@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 from app.market_data.contracts import BarFinalization
 from app.market_data.candidate_repository import CandidateReadLimitExceeded
 from app.us_market.classification import read_us_classification
+from app.us_market.corporate_action_history import action_snapshot, split_price_factor
 from app.us_market.daily_ohlcv_platform import USDailyOhlcvPlatform
 from app.us_market.daily_market_state import USInstrumentIdentityUnavailableError
 from app.us_market.full_market_eod import US_FULL_MARKET_EOD_LIFECYCLE
@@ -66,7 +67,7 @@ class USSectorDistributionRead(BaseModel):
     # v1 checkpoints remain readable until their next owner materialization.
     schema_version: Literal["us.market.sector_distribution.v1", "us.market.sector_distribution.v2"] = "us.market.sector_distribution.v2"
     market: Literal["US"] = "US"
-    status: Literal["partial", "unavailable"]
+    status: Literal["complete", "partial", "unavailable"]
     as_of: str | None
     expected_trade_date: str
     reference_trade_date: str
@@ -155,12 +156,25 @@ def _groups(rows: list[dict], dimension: Literal["sector", "industry"]) -> list[
 
 def build_us_sector_distribution(db: Session, *, now: datetime | None = None, coverage=None) -> USSectorDistributionRead:
     evaluated_at = now or datetime.now(timezone.utc)
-    expected = US_FULL_MARKET_EOD_LIFECYCLE.expected_trade_date(now=evaluated_at)
+    expected = coverage.expected_trade_date if coverage else US_FULL_MARKET_EOD_LIFECYCLE.expected_trade_date(now=evaluated_at)
     reference = previous_us_trading_day(expected, include_value=False)
     # No autoflush, including when called in an existing request transaction.
     with db.no_autoflush:
-        classification = read_us_classification(db, now=evaluated_at)
-        coverage = coverage or US_FULL_MARKET_EOD_LIFECYCLE.compute_coverage(db, expected_trade_date=expected)
+        coverage = coverage or US_FULL_MARKET_EOD_LIFECYCLE.compute_coverage(db, expected_trade_date=expected, available_at=evaluated_at)
+        directory = next((item for item in coverage.provider_diagnostics
+                          if item.get("resource") == "nasdaq_listing_directory"), {})
+        dated_membership = directory.get("status") == "source_dated"
+        halt_source = next((item for item in coverage.provider_diagnostics if item.get("resource") == "nasdaq_trade_halts"), {})
+        venues = {member.symbol: member.venue for member in coverage.members}
+        # Nasdaq Trader's halt feed spells NYSE American AMEX. The listing
+        # directory retains its full name and some catalog rows use the MIC.
+        halt_venue_aliases = {"AMEX": "NYSE AMERICAN", "XASE": "NYSE AMERICAN"}
+        def halt_venue(value):
+            value = (value or "").strip().upper()
+            return halt_venue_aliases.get(value, value)
+        halts = {s: record for s, record in halt_source.get("full_session_halts", {}).items()
+                 if s in venues and halt_venue(record["venue"]) == halt_venue(venues[s])}
+        classification = read_us_classification(db, now=evaluated_at, member_symbols=[m.symbol for m in coverage.members])
         current = set(coverage.current_symbols)
         stale = set(coverage.stale_symbols)
         partial = set(coverage.partial_symbols)
@@ -168,7 +182,20 @@ def build_us_sector_distribution(db: Session, *, now: datetime | None = None, co
         eligible = sorted(symbol for symbol in current if symbol in profiles
                           and (profiles[symbol]["sector"] or profiles[symbol]["industry"]))
         selected = set(classification["symbols"])
-        resolved_pairs = USDailyOhlcvPlatform(db).read_market_pair(expected_date=expected, now=evaluated_at)
+        announcements, interval = action_snapshot(db, start=expected, end=expected, cutoff=evaluated_at,
+                                                 proof_start=reference)
+        action_proofs = {s: refs for s, refs in interval.items() if s in selected}
+        actions_by_symbol = defaultdict(list)
+        for announcement in announcements:
+            event = announcement.event
+            if event["kind"] in {"cash_dividends", "capital_gains_distributions"}:
+                continue  # Distributions are not reinvested in a price return.
+            affected = {event.get(k) for k in ("symbol", "old_symbol", "new_symbol", "acquiree_symbol", "source_symbol")}
+            if event.get("acquirer_symbol") and event["acquirer_symbol"] != event.get("acquiree_symbol"):
+                affected.discard(event["acquirer_symbol"])
+            for symbol in affected.intersection(selected):
+                actions_by_symbol[symbol].append(announcement)
+        resolved_pairs = USDailyOhlcvPlatform(db).read_market_pair(expected_date=expected, now=evaluated_at, members=coverage.members)
         rows = []
         yahoo_receipt_at = None
         for symbol in classification["symbols"]:
@@ -209,26 +236,55 @@ def build_us_sector_distribution(db: Session, *, now: datetime | None = None, co
                         bar.finalization in {BarFinalization.FINAL, BarFinalization.CORRECTED}
                         for bar in (latest, previous)
                     ) and latest.price_basis == previous.price_basis and latest.lineage.provider == previous.lineage.provider and latest.lineage.source == previous.lineage.source and previous.close_price > 0:
-                        value = (latest.close_price / previous.close_price - 1) * 100
+                        reference_close = previous.close_price
+                        actions = actions_by_symbol[symbol]
+                        row["price_lineage"].append(_public_lineage(previous))
+                        if actions:
+                            row["action_checkpoint_ids"] = [a.checkpoint_id for a in actions]
+                            if (len(actions) != 1 or actions[0].event["kind"] not in {"forward_splits", "reverse_splits"}
+                                    or latest.lineage.provider not in {"alpaca", "massive"}):
+                                row["reason"] = "CORPORATE_ACTION_PRICE_COMPARABILITY_UNVERIFIED"
+                                rows.append(row)
+                                continue
+                            try:
+                                reference_close *= split_price_factor(actions[0].event)
+                            except ValueError:
+                                row["reason"] = "CORPORATE_ACTION_ADJUSTMENT_INVALID"
+                                rows.append(row)
+                                continue
+                        value = (latest.close_price / reference_close - 1) * 100
                         row["return_pct"] = value
                         row["direction"] = "up" if value > 0 else "down" if value < 0 else "flat"
-                        row["reason"] = "COMPLETED_SAME_SOURCE_PRICE_RETURN_CORPORATE_ACTION_UNVERIFIED"
-                        row["price_lineage"].append(_public_lineage(previous))
+                        row["reason"] = ("COMPLETED_SAME_SOURCE_SPLIT_NORMALIZED_PRICE_RETURN" if actions
+                                         else "COMPLETED_SAME_SOURCE_PRICE_RETURN" if symbol in action_proofs
+                                         else "COMPLETED_SAME_SOURCE_PRICE_RETURN_CORPORATE_ACTION_UNVERIFIED")
             rows.append(row)
     counts, returns = _summarize(rows)
+    halted_without_price = sorted(s for s in halts if s in coverage.missing_symbols or s in coverage.stale_symbols)
     market_mean = float(sum(returns) / len(returns)) if returns else None
     sectors, industries = _groups(rows, "sector"), _groups(rows, "industry")
     for group in [*sectors, *industries]:
         group.relative_strength_pct = group.avg_return_pct - market_mean if group.avg_return_pct is not None and market_mean is not None else None
     limits = ["EOD_NOT_INTRADAY", "RAW_PRICE_RETURN_NOT_TOTAL_RETURN",
               "TURNOVER_NOT_AVAILABLE_NOT_NET_FLOW", "CURRENT_CLASSIFICATION_EFFECTIVE_DATE_UNKNOWN",
-              "PROVIDER_TAXONOMIES_NOT_EQUIVALENT_NO_GICS_MAPPING", "CORPORATE_ACTION_INTERVAL_PROOF_MISSING",
+              "PROVIDER_TAXONOMIES_NOT_EQUIVALENT_NO_GICS_MAPPING",
               "NO_TRADE_MEANS_PROVIDER_REPORTED_ZERO_SHARES_NOT_SUSPENSION"]
+    if not dated_membership:
+        limits.append("DATED_NASDAQ_LISTING_DIRECTORY_UNVERIFIED")
+    if not selected or selected.difference(action_proofs):
+        limits.append("CORPORATE_ACTION_INTERVAL_PROOF_MISSING")
+    if action_proofs or announcements:
+        limits.append("CORPORATE_ACTION_PUBLICATION_MAY_BE_DELAYED")
     if not counts.comparable:
         limits.append("NO_CLASSIFIED_COMPARABLE_PRICE_INTERSECTION")
     total = len(rows)
+    price_accounted = bool(total and dated_membership and counts.observed_price + len(halted_without_price) == total)
+    classified = all(row["classification"] and row["classification"]["sector"] and row["classification"]["industry"]
+                     for row in rows)
+    complete = (price_accounted and counts.comparable + counts.no_trade + len(halted_without_price) == total
+                and classified and len(action_proofs) == total and counts.comparable > 0)
     return USSectorDistributionRead(
-        status="partial" if counts.comparable else "unavailable",
+        status="complete" if complete else "partial" if counts.comparable else "unavailable",
         as_of=expected.isoformat() if counts.observed_price else None,
         expected_trade_date=expected.isoformat(), reference_trade_date=reference.isoformat(),
         evaluated_at=evaluated_at.isoformat(),
@@ -240,25 +296,40 @@ def build_us_sector_distribution(db: Session, *, now: datetime | None = None, co
             "inventory_partial_count": len(partial), "inventory_missing_count": len(coverage.missing_symbols),
             "inventory_current_ratio": len(current) / total if total else None,
             "classified_price_eligible_count": len(eligible), "evaluated_count": len(selected),
-            "comparable_count": counts.comparable, "observed_price_count": counts.observed_price,
+            "comparable_count": counts.comparable, "no_trade_count": counts.no_trade, "observed_price_count": counts.observed_price,
             "price_coverage_ratio": counts.observed_price / total if total else None,
             "not_covered_count": total - counts.observed_price, "over_budget_count": 0,
             "query_symbol_limit": None,
             "selection_rule": "all_eligible_stockmaster_members_canonical_gateway",
-            "truncated": False, "universe_complete": counts.observed_price == total and total > 0,
+            "truncated": False, "universe_complete": dated_membership and counts.observed_price == total and total > 0,
+            "listing_directory": {k: directory[k] for k in ("status", "source_date", "raw_result_ids")
+                                  if directory.get(k)},
+            "regular_session_halts": {"status": halt_source.get("status", "unverified"),
+                "raw_result_id": halt_source.get("raw_result_id"), "published_at": halt_source.get("published_at"),
+                "symbols": halts, "without_session_price": halted_without_price},
+            "halt_without_price_count": len(halted_without_price),
+            "price_status_accounted_count": counts.observed_price + len(halted_without_price),
+            "price_acquisition_complete": price_accounted,
             "comparable_coverage_ratio": counts.comparable / total if total else None,
             "classified_comparable_count": sum(row["return_pct"] is not None and bool(row["classification"] and row["classification"]["sector"] and row["classification"]["industry"]) for row in rows),
             "coverage_basis": "materialized_eod_coverage_checkpoint",
             "snapshot_trade_date": expected.isoformat(),
+            "corporate_action_interval": {"from_date": reference.isoformat(), "to_date": expected.isoformat(),
+                "basis": "provider_process_date", "covered_symbols": len(action_proofs),
+                "unknown_symbols": len(selected.difference(action_proofs)),
+                "raw_result_ids": sorted({raw for refs in action_proofs.values() for raw in refs})},
         },
         classification_coverage=classification["coverage"], counts=counts,
         avg_return_pct=market_mean, median_return_pct=float(median(returns)) if returns else None,
         sectors=sectors, industries=industries,
         hot_groups=[group for group in industries if group.avg_return_pct is not None and group.classification_status == "known"],
         provenance={"price_owner": "USDailyOhlcvPlatform", "read_policy": "cache_only",
-                    "comparison": "previous_trading_session_same_source_raw_price_return",
+                    "comparison": ("previous_trading_session_same_source_price_return_known_splits_normalized"
+                                   if any(r["reason"] == "COMPLETED_SAME_SOURCE_SPLIT_NORMALIZED_PRICE_RETURN" for r in rows)
+                                   else "previous_trading_session_same_source_raw_price_return"),
                     "taxonomy": "source_specific", "taxonomies": classification["coverage"]["taxonomies"], "effective_date": None,
-                    "corporate_action_coverage": "unknown", "external_calls": 0,
+                    "corporate_action_coverage": ("complete_process_date_interval" if selected and len(action_proofs) == len(selected)
+                                                  else "partial" if action_proofs else "unknown"), "external_calls": 0,
                     "daily_validation_policy": "historical_vendor_receipt.v1",
                     **({"yahoo_daily_receipt_at": yahoo_receipt_at.isoformat()} if yahoo_receipt_at else {}),
                     "relative_strength_basis": "group_equal_weight_mean_minus_all_comparable_universe_equal_weight_mean",
@@ -285,6 +356,12 @@ def read_us_sector_distribution(db: Session, *, now: datetime | None = None) -> 
     if payload is not None:
         snapshot = USSectorDistributionRead.model_validate(payload).model_copy(
             update={"schema_version": "us.market.sector_distribution.v2"})
+        if not snapshot.coverage.get("listing_directory"):
+            snapshot = snapshot.model_copy(update={
+                "coverage": {**snapshot.coverage, "universe_complete": False,
+                             "listing_directory": {"status": "current_catalog_proxy"}},
+                "limitations": list(dict.fromkeys([*snapshot.limitations, "DATED_NASDAQ_LISTING_DIRECTORY_UNVERIFIED"])),
+            })
         if datetime.fromisoformat(snapshot.evaluated_at) <= now:
             reasons = []
             if snapshot.provenance.get("daily_validation_policy") != "historical_vendor_receipt.v1":

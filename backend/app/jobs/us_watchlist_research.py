@@ -11,6 +11,8 @@ from app.config import settings
 from app.jobs import service as jobs
 from app.us_market import observation_research
 from app.us_market.history_platform import ensure_watchlist_history
+from app.us_market.market_data.descriptors import ALPACA_ACTIONS_DESCRIPTOR, ALPACA_BATCH_DAILY_DESCRIPTOR
+from app.us_market.providers.alpaca import ALPACA_BAR_PAGE_SIZE
 from app.jobs.us_program_nomination import analyze_inline
 from app.jobs.owner_continuation import owner_continuation_arguments
 from app.utils.owner_checkpoint import OwnerWork
@@ -31,7 +33,7 @@ _scan_command_lock = Lock()
 
 class ScanRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    symbols: tuple[str, ...] | None = Field(default=None, min_length=1, max_length=500)
+    symbols: tuple[str, ...] | None = Field(default=None, min_length=1)
 
 
 def read_latest(db):
@@ -79,13 +81,13 @@ def _enqueue_scan(db, request):
     symbols = sorted(set(request.symbols)) if request.symbols is not None else enabled
     if not set(symbols) <= set(enabled):
         raise JournalHttpError(422, "US_ENABLED_WATCHLIST_MEMBERSHIP_REQUIRED", "Only enabled watchlist symbols are admitted.")
-    if len(symbols) > 500:
-        raise JournalHttpError(422, "US_WATCHLIST_SCAN_LIMIT", "At most 500 enabled watchlist symbols per job.")
+    depth = observation_research.history_requirement()
+    batch_size = max(1, min(ALPACA_BAR_PAGE_SIZE // depth, ALPACA_ACTIONS_DESCRIPTOR.max_symbols_per_call))
     payload = {"symbols": symbols, "membership_hash": content_hash(symbols),
         "basis_trade_date": expected_us_daily_price_date(now=now).isoformat(),
         "requested_at": now.isoformat(), "scope": "enabled_us_watchlist",
         "selection": "subset" if request.symbols is not None else "watchlist",
-        "history_bars": observation_research.history_requirement()}
+        "history_bars": depth, "batch_size": batch_size}
     job, _ = jobs.enqueue_job(db, job_type=JOB_TYPE,
         target=content_hash([payload["membership_hash"], payload["basis_trade_date"]]), request=payload,
         progress_total=len(symbols) or 1, task=run_scan, task_args=(payload,),
@@ -98,11 +100,18 @@ def scan_slice(db, payload, progress, *, continuation=None):
     # slices or new per-cursor jobs: the entire frozen membership stays here.
     symbols = payload["symbols"]
     basis = date.fromisoformat(payload["basis_trade_date"])
-    batches = [symbols[i:i+BATCH_SIZE] for i in range(0, len(symbols), BATCH_SIZE)]
+    # Preserve the exact ledger identity of already admitted jobs.
+    batch_size = payload.get("batch_size", BATCH_SIZE)
+    batches = [symbols[i:i+batch_size] for i in range(0, len(symbols), batch_size)]
     items = [str(i) for i in range(len(batches))]
+    calls_per_batch = 2 * ALPACA_BATCH_DAILY_DESCRIPTOR.max_external_calls_per_attempt + ALPACA_ACTIONS_DESCRIPTOR.max_external_calls_per_attempt
+    planned_calls = len(batches) * calls_per_batch
+    io_seconds = max(1, len(batches)) * (2 * ALPACA_BATCH_DAILY_DESCRIPTOR.max_timeout_seconds + ALPACA_ACTIONS_DESCRIPTOR.max_timeout_seconds)
+    legacy = "batch_size" not in payload
     identity = {"contract": JOB_TYPE, "date": str(basis), "release": str(basis),
-        "universe": items, "budget": {"symbols": len(items), "calls": MAX_CALLS,
-        "runtime": MAX_RUNTIME_SECONDS, "attempts": 60}, "options": [payload["membership_hash"], payload["history_bars"]]}
+        "universe": items, "budget": {"symbols": len(items), "calls": MAX_CALLS if legacy else planned_calls,
+        "runtime": MAX_RUNTIME_SECONDS if legacy else io_seconds, "attempts": 60 if legacy else calls_per_batch},
+        "options": [payload["membership_hash"], payload["history_bars"]]}
     work = OwnerWork("us_observation_batches", identity, items,
         context={"membership_hash": payload["membership_hash"]},
         **(continuation or {}))
@@ -110,13 +119,14 @@ def scan_slice(db, payload, progress, *, continuation=None):
     work.notify("save")
     stopped = None
     for item in items[len(work.state["results"]):]:
-        if work.state["elapsed"] >= MAX_RUNTIME_SECONDS or work.state["totals"]["calls"] + 60 > MAX_CALLS:
+        if legacy and (work.state["elapsed"] >= MAX_RUNTIME_SECONDS or work.state["totals"]["calls"] + 60 > MAX_CALLS):
             stopped = "US_SCAN_BOUNDED_BUDGET_EXHAUSTED"
             break
         batch = batches[int(item)]
         started = monotonic()
         calls, acquisition_error, rows = 0, None, []
-        work.begin(60)  # Reserve the worst case before any external IO.
+        reservation = identity["budget"]["attempts"]
+        work.begin(reservation)
         try:
             result = ensure_watchlist_history(db, symbols=batch, basis=basis, bars=20, include_actions=False)
             calls += result["external_calls"]
@@ -166,14 +176,14 @@ def scan_slice(db, payload, progress, *, continuation=None):
                 row["acquisition_error"] = acquisition_error
             rows.append(row)
             db.rollback()
-            progress(current=int(item)*BATCH_SIZE+len(rows), total=len(symbols), message=f"US watchlist: {symbol} / {row['status']}")
+            progress(current=int(item)*batch_size+len(rows), total=len(symbols), message=f"US watchlist: {symbol} / {row['status']}")
             db.rollback()
         # If a provider failed before a receipt, preserve the conservative
         # reservation; never claim zero usage or reset its budget on resume.
         delta = {"checked": len(rows), "created": sum(r["created"] for r in rows),
             "nominated": sum(a["status"] == "nominated" for r in rows for a in r["analyses"]),
             "rejected": sum(r["status"] in {"rejected", "technical_rejected"} for r in rows),
-            "blocked": sum(r["status"] == "data_blocked" for r in rows), "calls": 60 if acquisition_error else calls}
+            "blocked": sum(r["status"] == "data_blocked" for r in rows), "calls": reservation if acquisition_error else calls}
         work.state["elapsed"] += monotonic() - started
         work.finish(delta, {"rows": rows, "acquisition_error": acquisition_error})
         work.notify("save")

@@ -8,6 +8,7 @@ from ._http import DEFAULT_HEADERS, ResponseGetter, get, json_from_response
 
 
 PROVIDER = "twse_mis"
+STOCK_BATCH_TIMEOUT_SECONDS = 20
 STOCK_INFO_URL = "https://mis.twse.com.tw/stock/api/getStockInfo.jsp"
 REFERER_URL = "https://mis.twse.com.tw/stock/fibest.jsp?lang=zh_tw"
 
@@ -75,7 +76,7 @@ def fetch_stock_messages(
     codes: list[str],
     *,
     exchange: str = "tse",
-    timeout_seconds: int = 20,
+    timeout_seconds: float = STOCK_BATCH_TIMEOUT_SECONDS,
     request: ResponseGetter | None = None,
     phase_timing: dict | None = None,
 ) -> list[dict]:

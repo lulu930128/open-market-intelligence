@@ -28,7 +28,7 @@ from app.ai import (
     tools,
 )
 from app.ai.schemas import AiAskRequest
-from app.ai.market_context import atlas_context, atlas_company_news
+from app.ai.market_context import atlas_context, atlas_company_news, atlas_intelligence
 from app.market_data.policies import RealtimePolicy
 from app.portfolio import service as portfolio_service
 
@@ -341,6 +341,8 @@ def ask(
         if payload.contract_version == "omi.decision.v4"
         else news_selection
     )
+    if payload.contract_version == "omi.decision.v4":
+        atlas_selection = atlas_intelligence.plan(atlas_selection, payload.question, scope_type, resolution.selected_market)
     if atlas_selection != user_selection:
         payload = payload.model_copy(update={"selection": atlas_selection})
 
@@ -352,6 +354,28 @@ def ask(
         question_intent=question_intent,
         effective_mode=effective_mode,
     )
+    default_command_seconds = policy["tool_budget"]["max_total_seconds"]
+    technical_read_seconds = None
+    if (execution_plan.target_type == "tw_stock" and effective_mode == "data_only"
+            and "max_total_seconds" not in (payload.tool_budget or {})
+            and not execution_plan.external_refresh_allowed):
+        from app.ai.capability_resolution_registry import TW_STOCK_READ_NODES
+        from app.market.technical_read_contract import TechnicalReadScope
+        parameters = execution_plan.selection.get("parameters") or {}
+        for capability in ("technical.indicators", "technical.structure"):
+            if capability in execution_plan.selected_capabilities:
+                scope_parameters = parameters.get(capability) or {}
+                intervals = scope_parameters.get("intervals", TechnicalReadScope.model_fields["intervals"].default)
+                if isinstance(intervals, (list, tuple)) and len(intervals) > 1:
+                    technical_read_seconds = int(TW_STOCK_READ_NODES["technical_evidence"].timeout_seconds)
+                    break
+        # Relative strength reads the canonical sector history. Combining it
+        # with the independent price-map node needs the existing graph budget.
+        if (execution_plan.realtime_policy == "cache_only"
+                and {"technical.relative_strength", "technical.price_map"}.issubset(execution_plan.selected_capabilities)):
+            technical_read_seconds = int(TW_STOCK_READ_NODES["technical_evidence"].timeout_seconds)
+        if technical_read_seconds is not None:
+            policy["tool_budget"] = {**policy["tool_budget"], "max_total_seconds": technical_read_seconds}
     original_market_data_params = (
         payload.market_data_params
         if isinstance(payload.market_data_params, dict)
@@ -373,6 +397,8 @@ def ask(
                 **payload.market_data_params,
                 "payload_level": execution_plan.payload_level,
                 "reader_profile": execution_plan.reader_profile,
+                **({"requested_session_date": execution_plan.selection["requested_session_date"]}
+                   if "requested_session_date" in execution_plan.selection else {}),
                 **({"trade_date": close_day} if close_day else {}),
                 "explicit_domain_selection": explicit_domain_selection,
                 "requested_domains": list(execution_plan.requested_domains),
@@ -412,6 +438,7 @@ def ask(
             market_data_params=payload.market_data_params,
         )
     stock_read_context = None
+    deferred_indicator_read = False
     quote_acquisition_receipts = {}
     tool_stage_payload = payload
     if execution_plan.reader_profile == "capability_graph":
@@ -473,8 +500,27 @@ def ask(
                 "max_calls": policy["tool_budget"]["max_calls"] - 1,
                 "max_external_fetches": policy["tool_budget"]["max_external_fetches"] - 1,
             }})
+        # A caller-authorized minute fill only needs the canonical minute
+        # coverage to plan the command. The full indicator seed is read once
+        # after that decision, including when the command was unnecessary.
+        selected = set(market_params.get("requested_capabilities") or ())
+        technical = (market_params.get("capability_parameters") or {}).get("technical.indicators") or {}
+        wants_minutes = any(interval not in {"1d", "1w", "1mo"} for interval in technical.get("intervals", ()))
+        deferred_indicator_read = bool(
+            wants_minutes and "technical.indicators" in selected and "intraday.bars" in selected
+            and _refresh_before_answer_enabled(payload) and market_params.get("external_fetch_allowed")
+            and validated_fill_capabilities is None and not execution_plan.selection.get("close_trade_date")
+            and not technical.get("calculation_to") and not technical.get("analysis_anchor")
+            and tool_stage_payload.tool_budget.get("max_calls", 1) > 0
+            and tool_stage_payload.tool_budget.get("max_external_fetches", 1) > 0)
+        initial_policy = policy
+        if deferred_indicator_read:
+            initial_policy = {**policy, "query_plan": {**query_plan_payload,
+                "selected_capabilities": list(dict.fromkeys(
+                    cap for cap in market_params["requested_capabilities"] if cap != "technical.indicators")),
+                "optional_selected_capabilities": []}}
         _, stock_read_context = _read_data_only(
-            db, payload, scope_type, question_intent=question_intent, policy=policy,
+            db, payload, scope_type, question_intent=question_intent, policy=initial_policy,
         )
     freshness_result = progress.run_freshness_check(
         scope_type=scope_type,
@@ -535,17 +581,54 @@ def ask(
     tool_runs = tool_stage.tool_runs
     freshness_result = tool_stage.freshness_result
     warnings.extend(tool_stage.warnings)
-    if stock_read_context is not None and any(
+    if stock_read_context is not None and (deferred_indicator_read or any(
         run.get("status") in {"ok", "success", "completed"} for run in tool_runs
-    ):
+    )):
         # A successful, separately authorized fill invalidates the pre-fill
         # request snapshot. Cache-only requests execute exactly one read graph.
         before_fill = stock_read_context.get("read_execution")
+        final_policy = policy
+        if deferred_indicator_read and technical_read_seconds is not None:
+            # The command and the one post-command numeric read are separate
+            # stages. Bound both by existing policy, including time already spent.
+            final_policy = {**policy, "request_deadline_monotonic": min(
+                request_started + default_command_seconds + technical_read_seconds,
+                monotonic() + technical_read_seconds,
+            )}
         _, stock_read_context = _read_data_only(
-            db, payload, scope_type, question_intent=question_intent, policy=policy,
+            db, payload, scope_type, question_intent=question_intent, policy=final_policy,
         )
         stock_read_context.setdefault("read_execution", {})["before_fill"] = before_fill
         freshness_result = stock_read_context.get("freshness") or freshness_result
+        if deferred_indicator_read and freshness_result.get("daily_quantity_gap") and policy.get("can_external_fetch"):
+            # The deferred graph is the first authority for this method's volume window.
+            # Continue the original request budget without repeating its minute command.
+            used = (tool_plan or {}).get("budget_used") or {}
+            late_budget = {
+                **remaining_budget,
+                "max_calls": remaining_budget["max_calls"] - used.get("calls", len(tool_runs)),
+                "max_external_fetches": remaining_budget["max_external_fetches"] - used.get("external_fetches", len(tool_runs)),
+                "max_total_seconds": int(min(
+                    remaining_budget["max_total_seconds"],
+                    final_policy.get("request_deadline_monotonic", request_started + default_command_seconds) - monotonic(),
+                )),
+            }
+            if min(late_budget[key] for key in ("max_calls", "max_external_fetches", "max_total_seconds")) > 0:
+                late = agentic_tools.run_tw_stock_tool_session(
+                    db=db, question=payload.question, stock_id=_require_scope_id(payload, "stock"),
+                    target=_resolution_target(resolution), policy=final_policy,
+                    raw_budget=late_budget, existing_freshness=freshness_result,
+                    requested_capabilities=("technical.indicators",), progress_callback=progress_callback,
+                )
+                tool_runs.extend(late["tool_runs"])
+                late_usage = late["tool_plan"].get("budget_used") or {}
+                tool_plan = {**(tool_plan or {}), "tool_plan": [
+                    *((tool_plan or {}).get("tool_plan") or []), *late["tool_plan"]["tool_plan"]],
+                    "budget_used": {key: used.get(key, 0) + late_usage.get(key, 0)
+                                    for key in ("calls", "external_fetches")}}
+                warnings.extend(late["warnings"])
+            else:
+                warnings.append("TW_QUANTITY_COMMAND_BUDGET_EXHAUSTED")
     ask_stages.apply_freshness_guard(policy=policy, freshness_result=freshness_result)
 
     effective_mode = ask_stages.effective_mode_after_freshness(
@@ -596,11 +679,13 @@ def ask(
             result,
             atlas_context.read_shadow_context(target=response_target),
         )
-    if (payload.contract_version == "omi.decision.v4" and scope_type == "stock"
+    if (payload.contract_version == "omi.decision.v4" and scope_type in {"stock", "us_stock"}
             and atlas_company_news.selected(execution_plan.selection)):
         atlas_company_news.attach_to_result(
-            result, db=db, stock_id=response_target["id"], selection=execution_plan.selection,
+            result, db=db, stock_id=response_target["id"], selection=execution_plan.selection, scope_type=scope_type,
         )
+    if payload.contract_version == "omi.decision.v4" and scope_type in atlas_intelligence.SCOPES:
+        atlas_intelligence.attach(result, execution_plan.selection)
     assembled = ask_stages.assemble_response_analysis(
         result=result,
         freshness_result=freshness_result,

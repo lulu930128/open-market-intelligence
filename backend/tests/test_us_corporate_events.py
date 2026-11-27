@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
+import json
 import unittest
 from unittest.mock import patch
 
@@ -10,6 +11,7 @@ from sqlalchemy.orm import Session
 from app.config import settings
 from app.db.models import (
     Base,
+    MarketDatasetCoverageCheckpoint,
     ProviderEvent,
     USCorporateAction,
     USCorporateEvent,
@@ -36,6 +38,30 @@ class USCorporateEventTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.db.close()
         self.engine.dispose()
+
+    def test_announced_split_uses_process_cutoff_and_replacement_receipt(self):
+        from app.us_market.corporate_action_history import VERSION
+
+        first = datetime(2026, 11, 24, 15, tzinfo=timezone.utc)
+        split = {"kind": "reverse_splits", "id": "sid", "symbol": "OLD", "new_symbol": "NEW",
+                 "process_date": "2026-11-24", "ex_date": "2026-11-25", "old_rate": 6, "new_rate": 1}
+        for n, events in enumerate(([split], [split], []), start=1):
+            self.db.add(MarketDatasetCoverageCheckpoint(
+                dataset_id="us.corporate_actions.history", market="US", scope_kind="instrument_history",
+                scope_key="US:OLD", expected_trade_date=first.date(), universe_source="test", universe_hash=str(n),
+                status="complete", checked_at=first + timedelta(minutes=n),
+                detail_json=json.dumps({"version": VERSION, "from_date": "2026-11-01", "pages_complete": True,
+                                        "events": events, "raw_result_ids": [n]})))
+        self.db.commit()
+        def listing(minute):
+            return list_us_corporate_events(db=self.db, symbol="NEW", event_types={"split"},
+                date_from=date(2026, 11, 25), date_to=date(2026, 11, 26), now=first + timedelta(minutes=minute))
+        self.assertEqual(listing(0)["results"], [])
+        result, = listing(2)["results"]
+        self.assertEqual((result["symbol"], result["new_symbol"], result["split_ratio"]), ("OLD", "NEW", 1 / 6))
+        self.assertEqual(result["first_seen_at"], first + timedelta(minutes=1))
+        self.assertEqual(result["raw_result_ids"], [2])
+        self.assertEqual(listing(3)["results"], [])
 
     def test_parser_skips_malformed_rows_without_losing_valid_rows(self) -> None:
         records, malformed_count = parse_alphavantage_earnings_calendar_csv(
@@ -263,6 +289,14 @@ class USCorporateEventTests(unittest.TestCase):
         self.assertEqual(summary["as_of"], date(2026, 7, 28))
         self.assertEqual(summary["result_count"], 1)
         self.assertEqual(summary["results"][0]["days_until"], 7)
+
+        from app.us_market.corporate_events import read_upcoming_event_evidence
+        evidence = read_upcoming_event_evidence(self.db, symbol="MSFT", now=fetched_at, days=7, limit=1)
+        self.assertEqual(evidence["events"], summary["results"])
+        self.assertEqual(evidence["total_count"], 1)
+        self.assertEqual(evidence["status"], "partial")
+        self.assertFalse(evidence["empty_result_is_valid"])
+        self.assertIn("alphavantage_actions", evidence["missing"])
 
 
 if __name__ == "__main__":

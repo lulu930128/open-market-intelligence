@@ -1103,6 +1103,8 @@ def execute_tool_plan(
     budget: dict[str, int],
     can_external_fetch: bool,
     us_daily_fill_symbol: str | None = None,
+    tw_quantity_demand: tuple[str, dict] | None = None,
+    tw_budget_usage: dict | None = None,
     fallback_to_cached: bool = True,
     progress_callback: progress_events.ProgressCallback | None = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
@@ -1140,7 +1142,8 @@ def execute_tool_plan(
             continue
 
         args = step.get("args") if isinstance(step.get("args"), dict) else {}
-        if tool_name == "tw.refresh_daily_price" and not args.get("trade_date"):
+        quantity_command = tool_name == "tw.refresh_daily_price" and "quantity_repair" in args
+        if tool_name == "tw.refresh_daily_price" and not quantity_command and not args.get("trade_date"):
             args = {**args, "trade_date": expected_daily_price_date().isoformat()}
         key = (
             tool_name,
@@ -1211,6 +1214,54 @@ def execute_tool_plan(
             )
             break
 
+        if quantity_command:
+            from time import monotonic
+            from app.jobs.backfill_tasks import admit_taiwan_quantity_repair
+
+            run = _empty_tool_run(step=step, definition=definition, status="blocked")
+            admission_started = perf_counter()
+            try:
+                gap = args["quantity_repair"]
+                if (tw_quantity_demand != (args.get("stock_id"), gap) or not isinstance(gap, dict)
+                        or args.get("requested_capabilities") != ["technical.indicators"]):
+                    raise ValueError("TW_QUANTITY_REQUIRES_SELECTED_TECHNICAL_EVIDENCE")
+                jobs, pending_from, blocked_dates, admission_error = admit_taiwan_quantity_repair(
+                    db, stock_id=args["stock_id"], start=date.fromisoformat(str(gap["from_date"])),
+                    end=date.fromisoformat(str(gap["to_date"])),
+                    deadline=monotonic() + budget["max_total_seconds"] - elapsed_seconds)
+                active = [job for job in jobs if job["status"] in job_service.ACTIVE_STATUSES]
+                external_fetches += int(any(not job["deduplicated"] for job in jobs))
+                if active:
+                    run.update(status="background_running", transport_status="background_running",
+                               request_status="background_in_progress", operation_status="pending", evidence_status="pending",
+                               job=active[0], background_completion_possible=True)
+                elif jobs:
+                    run.update(job=jobs[0], status="partial", transport_status="completed",
+                               operation_status="requires_readback", evidence_status="unverified")
+                elif not jobs and pending_from is None and not blocked_dates:
+                    run.update(status="success", transport_status="success",
+                               operation_status="succeeded", evidence_status="rebuild_required")
+                run["result_summary"] = {"external_call_count": 0, "jobs": jobs, "blocked_date_count": len(blocked_dates),
+                                         "unadmitted_from": str(pending_from) if pending_from else None}
+                if pending_from or len(active) != len(jobs) or (blocked_dates and not active):
+                    run["error"] = "TW_QUANTITY_ADMISSION_INCOMPLETE"
+                if admission_error:
+                    run["result_summary"]["unconfirmed"] = admission_error
+            except (ValueError, KeyError):
+                run["error"] = "TW_QUANTITY_REQUIRES_SELECTED_TECHNICAL_EVIDENCE"
+            except (job_service.JobExecutionCapacityFull, job_service.JobAdmissionClosed) as exc:
+                run["error"] = str(exc)
+            except OperationalError as exc:
+                db.rollback()
+                run.update(status="error", transport_status="error", operation_status="failed",
+                           error=getattr(exc.orig, "sqlite_errorname", None) or type(exc.orig).__name__)
+            run["ended_at"] = agentic_common._now().isoformat()
+            run["duration_ms"] = round((perf_counter() - admission_started) * 1000, 3)
+            runs.append(run)
+            _emit_tool_progress(progress_callback, tool_name=tool_name, status=run["status"],
+                                reason=step.get("reason"), external_fetch=True, writes_cache=True, error=run["error"])
+            continue
+
         if tool_name == "tw.refresh_intraday_bars":
             # This operation owns its canonical JobRun; never wrap it in a second
             # ai.tool_refresh or the generic detached deadline worker.
@@ -1247,7 +1298,10 @@ def execute_tool_plan(
                         "request_status": "background_in_progress" if active else "completed",
                         "external_fetch": True, "writes_cache": True,
                         "writes_market_cache": True, "writes_user_data": False,
-                        "result_summary": {}, "error": None if active or job.status == "success" else "TW_INTRADAY_DEMAND_INCOMPLETE",
+                        # Admission/reuse itself does not call a provider. The
+                        # original worker owns its external calls and receipts.
+                        "result_summary": {"external_call_count": 0},
+                        "error": None if active or job.status == "success" else "TW_INTRADAY_DEMAND_INCOMPLETE",
                         "background_completion_possible": active,
                         "job": {"job_id": job.id, "status": _public_job_status(job),
                                 "deduplicated": not created,
@@ -1473,4 +1527,6 @@ def execute_tool_plan(
             duration_ms=duration_ms,
         )
 
+    if tw_budget_usage is not None:
+        tw_budget_usage.update(calls=len(runs), external_fetches=external_fetches)
     return runs, warnings

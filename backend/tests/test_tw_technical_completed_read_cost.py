@@ -44,7 +44,13 @@ def test_equal_length_rolling_window_keeps_current_partial_separate_from_complet
     forming = intraday_end(_series_with_current_partial())
     forming = forming.model_copy(update={"bars": forming.bars[1:], "bar_states": forming.bar_states[1:]})
     assert len(forming.bars) == len(completed.bars)
-    reads = Mock(side_effect=lambda **kw: forming if kw.get("include_partial") else completed)
+    def read_bars(**kw):
+        if kw["interval"] != "1d" or not kw.get("include_partial"):
+            return completed
+        assert kw["from_time"].date() == forming.bars[-1].start_at.date()
+        assert kw["limit"] == 1
+        return forming.model_copy(update={"bars": forming.bars[-1:], "bar_states": forming.bar_states[-1:]})
+    reads = Mock(side_effect=read_bars)
     monkeypatch.setattr(technical_evidence, "TaiwanBarService", lambda db: SimpleNamespace(read_bars=reads))
     monkeypatch.setattr(technical_evidence, "taiwan_presentation_session",
                         lambda now: {"trade_date": forming.bars[-1].start_at.date()})

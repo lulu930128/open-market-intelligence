@@ -35,7 +35,7 @@ def seed(db):
     db.commit()
 
 
-def acquire(db, *, now=EARLY, body=None, route_state=None, venue="TWSE", trade_date=DAY):
+def acquire(db, *, now=EARLY, body=None, route_state=None, venue="TWSE", trade_date=DAY, max_external_calls=2):
     calls = []
     def fetch(route):
         calls.append(route.resource_id)
@@ -43,7 +43,7 @@ def acquire(db, *, now=EARLY, body=None, route_state=None, venue="TWSE", trade_d
     executor = TaiwanOfficialDailyAcquisitionExecutor(
         fetchers={TWSE_RWD_DAILY_RESOURCE_ID: fetch}, clock=lambda: now)
     result = refresh_taiwan_official_daily_venue(db, venue=venue, trade_date=trade_date,
-        requested_at=now, acquisition=executor, max_external_calls=2,
+        requested_at=now, acquisition=executor, max_external_calls=max_external_calls,
         refresh_published=False, route_state=route_state)
     return result, calls
 
@@ -145,6 +145,60 @@ def test_unavailable_early_payload_preserves_receipt_without_publishing(db, defe
     assert not read(db).bars
 
 
+def test_delayed_regular_only_response_preserves_earlier_qualified_bar_until_full_report(db):
+    seed(db)
+    acquire(db, max_external_calls=1)
+    early_row = db.query(MarketDailyPrice).filter_by(stock_id="2330").one()
+    original = early_row.raw_result_id
+    late, calls = acquire(db, now=FINAL, max_external_calls=1)
+    assert calls == [TWSE_RWD_DAILY_RESOURCE_ID]
+    assert not read(db, now=FINAL, research=False).bars
+    assert read(db, now=FINAL, research=True).bars
+    db.refresh(early_row)
+    assert early_row.raw_result_id == original and early_row.release_status == "regular_research"
+    assert "OFFICIAL_FINAL_PENDING" in late["limitations"]
+
+
+def test_confirm_etf_minutes_with_exact_regular_venue_report_at_visible_cutoff(db):
+    from hashlib import sha256
+    from app.market.daily_price_repository import _daily_report_url
+    from app.market.intraday_repository import TaiwanIntradayBarRepository
+    from app.market.trading_calendar import TAIWAN_TZ
+    from app.market_data.contracts import InstrumentKey
+
+    seed(db)
+    acquire(db, max_external_calls=1)
+    early_raw = db.query(RawFetchResult).one()
+    early_raw.url = _daily_report_url(TWSE_RWD_DAILY_RESOURCE_ID, DAY)
+    # Synthetic ETF in the recorded venue table, with a later full-scope
+    # report for the same symbol/date. The latter must never supply board lots.
+    def store_wire(at, *, regular, volume):
+        document = payload()
+        table = document["tables"][0]
+        table["data"][0][:3] = ["0050", "ETF", str(volume)]
+        if not regular:
+            table["notes"] = []
+        wire = json.dumps(document, ensure_ascii=False)
+        row = RawFetchResult(source_id=early_raw.source_id, fetched_at=at, url=early_raw.url,
+            raw_text=wire, content_hash=sha256(wire.encode()).hexdigest(), status_code=200,
+            parser_version=early_raw.parser_version)
+        db.add(row)
+        db.commit()
+        return row.id
+    first = EARLY + timedelta(minutes=1)
+    next_at = EARLY + timedelta(minutes=2)
+    regular_id = store_wire(first, regular=True, volume=3000)
+    store_wire(next_at, regular=False, volume=8123)
+    repo = TaiwanIntradayBarRepository(db)
+    close = first.astimezone(TAIWAN_TZ).replace(hour=13, minute=30)
+    instrument = InstrumentKey(symbol="0050", venue="TWSE", market="TW", instrument_type="etf")
+    row = TaiwanOfficialDailyBarRepository(db).twse_regular_close_receipt("0050", DAY, as_of=next_at)[1]
+    assert repo._closing_total_receipt(instrument, close, next_at, 0, close, row.close_price, 3) == regular_id
+    assert repo._closing_total_receipt(instrument, close, next_at, 0, close, row.close_price, 2) is None
+    assert repo._closing_total_receipt(instrument, close, next_at, 0, close, row.close_price + 1, 3) is None
+    assert repo._closing_total_receipt(instrument, close, EARLY, 0, close, row.close_price, 3) is None
+
+
 def test_final_reacquisition_resets_early_continuation_retains_scope_and_pit(db):
     seed(db)
     early, _ = acquire(db)
@@ -217,3 +271,86 @@ def test_final_tpex_secondary_remains_readable_in_canonical_and_freshness(db):
     assert result["parsed_count"] == 1 and len(calls) == 2
     assert TaiwanOfficialDailyBarRepository(db).load_market_universe(trade_date=tpex_day).bars
     assert read_taiwan_daily_freshness(db, stock_id="6488", expected_date=tpex_day, checked_at=NOW).latest_date == tpex_day
+
+
+def test_foreign_etf_keeps_ohlcv_until_receipt_can_supply_qualified_turnover(db):
+    from app.market.providers.tw_etf import ETF_PRODUCT_URLS, EtfReferenceReceipt
+    from app.market.tw_etf import _persist_etf_reference
+    from app.market_data.eod_coverage import compute_eod_coverage
+
+    db.add(StockMaster(stock_id="00636K", market="TWSE", instrument_type="etf", is_active=True))
+    db.commit()
+    body = payload()
+    table = body["tables"][0]
+    row = list(table["data"][0])
+    row[0:2] = ["00636K", "A50+U"]
+    table["data"] = [row]
+    table["notes"] = ["本統計資訊含一般、零股、盤後定價及鉅額交易，不含拍賣、標購。"]
+    from app.market.daily_price_repository import _daily_report_url
+    original_http = FakeResponse(text=json.dumps(body), url=_daily_report_url(TWSE_RWD_DAILY_RESOURCE_ID, DAY))
+    executor = TaiwanOfficialDailyAcquisitionExecutor(
+        fetchers={TWSE_RWD_DAILY_RESOURCE_ID: lambda _: original_http}, clock=lambda: FINAL)
+    refresh_taiwan_official_daily_venue(db, venue="TWSE", trade_date=DAY, requested_at=FINAL,
+        max_external_calls=1, refresh_published=False, acquisition=executor)
+    saved = db.query(MarketDailyPrice).filter_by(stock_id="00636K").one()
+    assert saved.close_price > 0 and saved.trade_volume > 0 and saved.trade_value is None
+    original = saved.raw_result_id
+    coverage = compute_eod_coverage(db, market="TW", expected_trade_date=DAY, taiwan_daily_qualifier=qualify_taiwan_eod_universe)
+    assert coverage.etf_turnover_pending == {"TWSE": ["00636K"]}
+    assert coverage.etf_coverage.current_count == 1 and not coverage.etf_detail()["postcondition_met"]
+    assert (coverage.etf_detail()["price_status"], coverage.etf_detail()["status"]) == ("healthy", "partial")
+
+    products = {"stat": "OK", "fields": ["上市日期", "證券代號", "證券簡稱", "發行人"],
+                "data": [["2017.10.24(美元)", "00636K(美元)", "A50+U(美元)", "issuer"]]}
+    at = FINAL + timedelta(minutes=2)
+    url = ETF_PRODUCT_URLS["TWSE"]
+    _persist_etf_reference(db, "TWSE", "products", DAY, EtfReferenceReceipt(url, "GET", json.dumps(products), at), url)
+    db.commit()
+    with patch("requests.sessions.Session.send", side_effect=AssertionError("unexpected provider acquisition")):
+        replay = refresh_taiwan_official_daily_venue(db, venue="TWSE", trade_date=DAY,
+            requested_at=at, max_external_calls=1, refresh_published=False, route_state={})
+    db.expire_all()
+    restored = db.query(MarketDailyPrice).filter_by(stock_id="00636K").one()
+    assert replay["external_call_count"] == 0 and restored.raw_result_id == original
+    assert restored.trade_value > 0
+    final = qualify_taiwan_eod_universe(db, trade_date=DAY)
+    assert final["etf_turnover_pending"] == {}
+    from app.market.service import list_stock_ohlc_chart_data
+    for timeframe in ("daily", "weekly", "monthly"):
+        chart = list_stock_ohlc_chart_data(db=db, stock_id="00636K", timeframe=timeframe, bars=1, to_date=DAY)
+        assert chart["trade_value_unit"] == chart["currency"] == "USD"
+        assert chart["points"][-1]["trade_value_unit"] == "USD"
+        assert chart["points"][-1]["trade_value"] == restored.trade_value
+
+
+def test_etf_catalog_survives_other_day_unit_table_and_reuses_exact_receipt(db, monkeypatch):
+    from datetime import timedelta
+    from app.market import tw_etf
+    from app.market.providers.tw_etf import EtfReferenceReceipt
+    from urllib.parse import urlencode
+
+    day = DAY
+    at = FINAL
+    products_url = tw_etf.ETF_PRODUCT_URLS["TWSE"]
+    url = tw_etf.ETF_DUAL_URLS["TWSE"] + "?" + urlencode({"date": day.strftime("%Y%m%d"), "response": "json"})
+    products = {"stat": "OK", "fields": ["上市日期", "證券代號", "證券簡稱", "發行人"],
+                "data": [["2017.10.24(美元)", "00636K(美元)", "A50+U(美元)", "issuer"]]}
+    dialog = {"stat": "OK", "tables": [{"title": "雙幣ETF代號對照及交易資訊",
+              "hints": "115年11月03日", "fields": ["代號", "簡稱", "幣別", "交易單位"] * 2,
+              "data": [["00636", "A50", "TWD", "1000", "00636K", "A50+U", "USD", "100"]]}]}
+    good = EtfReferenceReceipt(url, "GET", json.dumps(dialog), at)
+    dialog["tables"][0]["hints"] = "115年11月04日"
+    late = EtfReferenceReceipt(url, "GET", json.dumps(dialog), at + timedelta(days=1))
+    monkeypatch.setattr(tw_etf, "ETF_PRODUCT_URLS", {"TWSE": products_url})
+    monkeypatch.setattr(tw_etf, "taiwan_now", lambda: at + timedelta(days=1))
+    result = tw_etf.refresh_etf_listing_catalog(db, expected_date=day, fetch=lambda venue, kind, requested:
+        EtfReferenceReceipt(products_url, "GET", json.dumps(products), at + timedelta(days=1)) if kind == "products" else late)
+    assert result["TWSE"]["trading_unit_issue"] == "ETF_TRADING_UNIT_DATE_MISMATCH"
+    assert result["TWSE"]["status"] == "partial"
+    assert db.query(StockMaster).filter_by(stock_id="00636K").one().is_active
+    assert tw_etf.read_etf_trading_unit_report(db, "TWSE", day) is None
+    receipt_id = tw_etf._persist_etf_reference(db, "TWSE", "trading_units", day, good, tw_etf.ETF_DUAL_URLS["TWSE"])
+    db.commit()
+    assert tw_etf.read_etf_trading_unit_report(db, "TWSE", day)["00636K"] == ("USD", 100)
+    assert tw_etf.read_etf_trading_unit_report(db, "TWSE", day, cutoff=at - timedelta(seconds=1)) is None
+    assert tw_etf._persist_etf_reference(db, "TWSE", "trading_units", day, good, tw_etf.ETF_DUAL_URLS["TWSE"]) == receipt_id

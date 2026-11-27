@@ -90,6 +90,20 @@ class TaiwanPublicQuoteRepository:
         self._lineage_batch: dict[int, tuple | None] = {}
         self._price_states_batch: dict[str, dict] = {}
 
+    def session_evidence_revision(self, instrument, trade_date, requested_at):
+        """Version the visible quote/receipt links without decoding payloads on a cache hit."""
+        from hashlib import sha256
+        model = TaiwanStockQuoteSnapshot
+        rows = self._db.query(model.id, model.raw_result_id, model.received_at).join(
+            RawFetchResult, RawFetchResult.id == model.raw_result_id,
+        ).filter(
+            RawFetchResult.fetched_at <= _as_utc(requested_at),
+            model.stock_id == instrument.symbol, model.market == instrument.venue, model.trade_date == trade_date,
+            model.received_at <= _as_utc(requested_at),
+            model.quote_time <= _as_taiwan(requested_at).replace(tzinfo=None),
+        ).order_by(model.id)
+        return sha256(repr(rows.all()).encode()).hexdigest()
+
     def load_opening_quote_evidence(
         self, instrument: InstrumentKey, *, trade_date: date, requested_at: datetime,
     ) -> tuple[QuoteObservation, ...]:
@@ -134,16 +148,24 @@ class TaiwanPublicQuoteRepository:
                 return ()
             # A later HTTP receipt may carry the exchange's first execution
             # time even when the earliest positive quote was a price-only feed.
-            opening_rows = visible.filter(model.provider == "fugle_marketdata", model.total_volume_lots > 0).order_by(
-                model.quote_time.desc(), model.id.desc()).limit(8).all()
+            opening_rows = visible.filter(model.provider == "fugle_marketdata").order_by(
+                model.received_at, model.id).all()
+            # Only hydrate the distinct receipts that this instrument actually
+            # retained. Most sparse sessions have no matching Fugle quote.
+            receipt_ids = sorted({raw.id for _, raw, _ in opening_rows})
+            for offset in range(0, len(receipt_ids), 500):
+                self._db.query(RawFetchResult).options(load_only(
+                    RawFetchResult.id, RawFetchResult.content_hash, RawFetchResult.parser_version,
+                    RawFetchResult.raw_text)).filter(RawFetchResult.id.in_(receipt_ids[offset:offset + 500])).all()
             opening = tuple(read.observation for row, raw, source in opening_rows
                 if (read := self._decode_row(instrument, row, joined_lineage=(raw, source),
                     lineage_preloaded=True)).observation is not None
-                and read.observation.first_trade_at is not None)
+            )
             zero_observations = tuple(read.observation for row, raw, source in rows
                 if (read := self._decode_row(instrument, row,
                     joined_lineage=(raw, source), lineage_preloaded=True)).observation is not None)
-            return zero_observations + ((qualified_positive,) if qualified_positive is not None else ()) + opening
+            evidence = zero_observations + ((qualified_positive,) if qualified_positive is not None else ()) + opening
+            return tuple({q.lineage.observation_id: q for q in evidence}.values())
 
     def preload_quote_candidates(
         self, instruments: tuple[InstrumentKey, ...], *, requested_at: datetime,
@@ -392,6 +414,11 @@ class TaiwanPublicQuoteRepository:
                     else _as_taiwan(row.quote_time).date())
                 if data.get("symbol") == instrument.symbol and payload_date == row.trade_date:
                     cumulative = fugle_cumulative_fields(data, trade_date=row.trade_date, received_at=_as_utc(row.received_at))
+                    if trade_state is TradeObservationState.UNKNOWN and row.last_price is None:
+                        from hashlib import sha256
+                        opened = cumulative.get("first_trade_at")
+                        cumulative = ({"first_trade_at": opened} if opened == _as_taiwan(row.quote_time)
+                            and sha256(raw.raw_text.encode("utf-8")).hexdigest() == raw.content_hash else {})
             except (ValueError, TypeError, AttributeError):
                 pass  # Missing totals do not invalidate the independent price observation.
         price_limits = None

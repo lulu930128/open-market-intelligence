@@ -14,6 +14,7 @@ from app.db.models import (
     WatchlistItem,
 )
 from app.market.taiwan_market_state import SUPPORTED_MARKETS
+from app.market.tw_universe import effective_venue_departures
 from app.market.tw_realtime_lease_platform import (
     summarize_taiwan_realtime_quote_leases,
 )
@@ -44,7 +45,7 @@ class TaiwanTierATargetPlan(CanonicalModel):
     eligible_count: int = Field(ge=0)
     selected_count: int = Field(ge=0)
     skipped_count: int = Field(ge=0)
-    max_symbols: int = Field(gt=0)
+    max_symbols: int | None = Field(default=None, gt=0)
     configured_symbol_count: int = Field(ge=0)
     skipped_targets: tuple[dict[str, Any], ...] = ()
     selection_diagnostics: tuple[dict[str, Any], ...] = ()
@@ -181,17 +182,13 @@ def resolve_taiwan_tier_a_target_plan(
     }:
         raise ValueError("unsupported Taiwan Tier-A operation profile")
 
-    hard_cap = max(
-        min(
-            int(
-                max_symbols
-                if max_symbols is not None
-                else settings.scheduler_taiwan_intraday_bar_max_symbols
-            ),
-            100,
-        ),
-        1,
-    )
+    # An explicit command/canary bound applies to that command. The natural
+    # intraday cadence retains every eligible obligation across admissions.
+    hard_cap = max_symbols
+    if hard_cap is None and operation_profile != "production_intraday":
+        hard_cap = settings.scheduler_taiwan_intraday_bar_max_symbols
+    if hard_cap is not None:
+        hard_cap = max(1, int(hard_cap))
     configured = _normalized_symbols(
         configured_symbols
         if configured_symbols is not None
@@ -231,6 +228,7 @@ def resolve_taiwan_tier_a_target_plan(
             else []
         )
     }
+    departed = effective_venue_departures(db, list(masters.values()))
     eligible: list[str] = []
     skipped_targets: list[dict[str, Any]] = []
     for symbol in ordered_candidates:
@@ -243,6 +241,10 @@ def resolve_taiwan_tier_a_target_plan(
                     "origins": origins_by_symbol[symbol],
                 }
             )
+            continue
+        if symbol in departed:
+            skipped_targets.append({"stock_id": symbol, "reason": "official_venue_delisting",
+                "effective_date": departed[symbol].isoformat(), "origins": origins_by_symbol[symbol]})
             continue
         if not master.is_active:
             skipped_targets.append(
@@ -285,7 +287,7 @@ def resolve_taiwan_tier_a_target_plan(
         profile_semantics = "watchlist_fallback_canary_from_canonical_plan"
 
     selected = profile_eligible[:hard_cap]
-    for symbol in profile_eligible[hard_cap:]:
+    for symbol in profile_eligible[len(selected):]:
         skipped_targets.append(
             {
                 "stock_id": symbol,
@@ -359,7 +361,8 @@ def intraday_materialization_policy() -> dict[str, object]:
         "background_enabled": settings.enable_taiwan_intraday_bar_scheduler,
         "background_interval_seconds": settings.scheduler_taiwan_intraday_bar_interval_seconds,
         "background_max_symbols": settings.scheduler_taiwan_intraday_bar_max_symbols,
-        "scope": "bounded_priority_universe",
+        "background_max_symbols_scope": "per_scheduler_admission",
+        "scope": "eligible_tier_a_universe",
         "read_policy": "cache_only",
         "live_guaranteed": False,
         "live_eligibility_basis": "canonical_current_session_coverage",

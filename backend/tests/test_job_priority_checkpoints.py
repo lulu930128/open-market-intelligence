@@ -18,6 +18,23 @@ from test_job_period_checkpoints import database, price_provider  # noqa: F401
 from test_job_cooperative_quiescence import make_job, snapshot, wait_idle
 
 
+def test_radar_job_receipt_distinguishes_saved_scopes_from_pending_outcomes(monkeypatch):
+    coverage = {"complete": True, "covered_count": 77, "pending_evaluation_count": 18}
+    receipts = []
+    monkeypatch.setattr(backfill_tasks, "period_checkpoint_arguments", lambda *a, **kw: {})
+    monkeypatch.setattr(backfill_tasks, "run_watchlist_radar_automation",
+                        lambda **kw: {"status": "partial_success", "coverage": coverage, "error_count": 0})
+    monkeypatch.setattr(backfill_tasks, "run_tracked_job",
+                        lambda job_id, worker: receipts.append(worker(None, lambda *args: None)))
+    backfill_tasks.run_watchlist_radar_auto_snapshot_job(
+        1, None, "action", True, True, 30, 100, False, 30, date(2026, 11, 26), 10, True,
+    )
+    receipt = receipts[0]
+    assert receipt["status"] == "partial"
+    assert "77" in receipt["message"] and "18" in receipt["message"]
+    assert receipt["coverage"] == coverage
+
+
 def setup_daily(monkeypatch):
     days = [date(2026, 1, 2), date(2026, 1, 5)]
     monkeypatch.setattr(daily, "_list_metric_sources", lambda db, **_: db.query(m.SourceRegistry).filter(m.SourceRegistry.id == 1).all())
@@ -160,7 +177,8 @@ def test_price_release_universe_becomes_empty_is_not_completed(database, monkeyp
     price_provider(monkeypatch, venue, lambda _: service.request_job_pause())
     task = getattr(backfill_tasks, f"run_{venue}_daily_price_job")
     job_id = make_job(database)
-    service.submit_job_task(task, job_id, "2330", date(2026, 1, 1), date(2026, 2, 28),
+    symbol = "2330" if venue == "twse" else "3105"
+    service.submit_job_task(task, job_id, symbol, date(2026, 1, 1), date(2026, 2, 28),
                             1 if venue == "twse" else 2, 0.0, False)
     wait_idle()
     monkeypatch.setattr(backfill, "expected_daily_price_date", lambda: date(2025, 12, 31))

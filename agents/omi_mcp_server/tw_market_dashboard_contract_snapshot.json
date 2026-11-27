@@ -930,6 +930,18 @@
             "default": null,
             "title": "Group Key"
           },
+          "indicative_event_freshness": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Indicative Event Freshness"
+          },
           "intraday_research_usable": {
             "default": false,
             "title": "Intraday Research Usable",
@@ -959,6 +971,19 @@
             ],
             "default": null,
             "title": "Last Trade Recency"
+          },
+          "latest_ranked_receipt_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Latest Ranked Receipt At"
           },
           "lineage": {
             "additionalProperties": true,
@@ -1044,6 +1069,19 @@
             "default": null,
             "title": "Observation Received Freshness"
           },
+          "oldest_ranked_receipt_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Oldest Ranked Receipt At"
+          },
           "price_semantics": {
             "anyOf": [
               {
@@ -1059,6 +1097,19 @@
           "provisional": {
             "title": "Provisional",
             "type": "boolean"
+          },
+          "reconfirmed_indicative_count": {
+            "anyOf": [
+              {
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Reconfirmed Indicative Count"
           },
           "stale_member_count": {
             "default": 0,
@@ -2015,7 +2066,7 @@
     "title": "TaiwanMarketDashboardRead",
     "type": "object"
   },
-  "digest": "70f8c58a057d66a668600890fc8d13328dd6332bde9dd148895e5aa7ae1a49ea",
+  "digest": "2c60ce00cdc9ba8e30996cca6f7ad6a4b8427876149308192399653196bc6109",
   "schema_version": "omi.mcp.tw_market_dashboard_snapshot.v1",
   "stock_detail_contract_version": "omi.tw_stock_dashboard_detail.v2",
   "stock_detail_output_schema": {
@@ -2620,6 +2671,18 @@
       },
       "TaiwanDashboardIntradayChartPointRead": {
         "properties": {
+          "bar_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Bar Type"
+          },
           "close": {
             "anyOf": [
               {
@@ -2631,6 +2694,31 @@
             ],
             "default": null,
             "title": "Close"
+          },
+          "display_eligible": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Display Eligible"
+          },
+          "evidence_event_time": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Evidence Event Time"
           },
           "finalized": {
             "default": false,
@@ -2678,6 +2766,18 @@
             "default": null,
             "title": "Low"
           },
+          "market_event": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Market Event"
+          },
           "open": {
             "anyOf": [
               {
@@ -2689,6 +2789,42 @@
             ],
             "default": null,
             "title": "Open"
+          },
+          "price_semantics": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Price Semantics"
+          },
+          "provider": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Provider"
+          },
+          "source": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Source"
           },
           "time": {
             "format": "date-time",
@@ -5215,6 +5351,18 @@
                 "default": null,
                 "title": "Group Key"
               },
+              "indicative_event_freshness": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Indicative Event Freshness"
+              },
               "intraday_research_usable": {
                 "default": false,
                 "title": "Intraday Research Usable",
@@ -5244,6 +5392,19 @@
                 ],
                 "default": null,
                 "title": "Last Trade Recency"
+              },
+              "latest_ranked_receipt_at": {
+                "anyOf": [
+                  {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Latest Ranked Receipt At"
               },
               "lineage": {
                 "additionalProperties": true,
@@ -5329,6 +5490,19 @@
                 "default": null,
                 "title": "Observation Received Freshness"
               },
+              "oldest_ranked_receipt_at": {
+                "anyOf": [
+                  {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Oldest Ranked Receipt At"
+              },
               "price_semantics": {
                 "anyOf": [
                   {
@@ -5344,6 +5518,19 @@
               "provisional": {
                 "title": "Provisional",
                 "type": "boolean"
+              },
+              "reconfirmed_indicative_count": {
+                "anyOf": [
+                  {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Reconfirmed Indicative Count"
               },
               "stale_member_count": {
                 "default": 0,
@@ -6113,6 +6300,18 @@
           },
           "TaiwanDashboardIntradayChartPointRead": {
             "properties": {
+              "bar_type": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Bar Type"
+              },
               "close": {
                 "anyOf": [
                   {
@@ -6124,6 +6323,31 @@
                 ],
                 "default": null,
                 "title": "Close"
+              },
+              "display_eligible": {
+                "anyOf": [
+                  {
+                    "type": "boolean"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Display Eligible"
+              },
+              "evidence_event_time": {
+                "anyOf": [
+                  {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Evidence Event Time"
               },
               "finalized": {
                 "default": false,
@@ -6171,6 +6395,18 @@
                 "default": null,
                 "title": "Low"
               },
+              "market_event": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Market Event"
+              },
               "open": {
                 "anyOf": [
                   {
@@ -6182,6 +6418,42 @@
                 ],
                 "default": null,
                 "title": "Open"
+              },
+              "price_semantics": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Price Semantics"
+              },
+              "provider": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Provider"
+              },
+              "source": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Source"
               },
               "time": {
                 "format": "date-time",
@@ -6981,6 +7253,7 @@
               },
               "timeframe": {
                 "enum": [
+                  "today",
                   "daily",
                   "weekly",
                   "monthly"

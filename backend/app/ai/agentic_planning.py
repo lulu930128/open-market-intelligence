@@ -713,6 +713,15 @@ def plan_us_stock_tools(
         normalized_intraday_interval = "1m"
 
     if requested_capabilities is not None:
+        # Generic quote selections may also include intraday.bars. A dated
+        # close-only question needs no minute IO. Preserve explicitly selected
+        # bars and questions asking for both the close and a session series.
+        if (requested_trade_date and requests_us_daily_close(question)
+                and not force_selected_capabilities and "quote.snapshot" in requested_capabilities
+                and not any(word in question.casefold() for word in
+                            ("minute", "intraday", "premarket", "pre-market", "after-hours",
+                             "postmarket", "1m", "5m", "盤前", "盤中", "盤後", "分鐘", "分時", "分k"))):
+            requested_capabilities = tuple(c for c in requested_capabilities if c != "intraday.bars")
         return _normalize_plan(
             _selected_us_plan(
                 symbol=normalized_symbol,
@@ -790,6 +799,11 @@ def plan_tw_stock_tools(
         steps: list[dict[str, Any]] = []
         seen_tools: set[str] = set()
         for capability in requested_capabilities:
+            if capability == "technical.indicators" and (gap := gaps.get("daily_quantity_gap")):
+                steps.append({"tool": "tw.refresh_daily_price", "args": {"stock_id": normalized_stock_id,
+                    "quantity_repair": gap, "requested_capabilities": [capability]},
+                    "reason": "Resolve missing official share volume in the selected indicator input window."})
+                continue
             mapping = TW_CAPABILITY_REFRESH_TOOLS.get(capability)
             if mapping is None:
                 continue

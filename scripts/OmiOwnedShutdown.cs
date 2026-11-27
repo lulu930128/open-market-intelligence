@@ -126,6 +126,7 @@ namespace Omi.OwnedShutdown {
         public StopEvidence LastStop { get; private set; }
         Dictionary<string,string> confirmedStopReceipt;
         Dictionary<string,string> failedStartupReceipt;
+        Task<string> pendingStartupFrame;
         bool failedStartRecoveryAttempted;
         bool retirementAttempted;
         Task<StopEvidence> boundedStop;
@@ -236,7 +237,13 @@ namespace Omi.OwnedShutdown {
                     child = Process.GetProcessById(Int32.Parse(frame["child_pid"])); var handle = child.Handle;
                     if (Wire.Created(child) != frame["child_created"]) { child.Dispose(); child = null; }
                 } catch { child = null; }
-                frame = Wire.Read(runner.StandardOutput, Math.Max(1, 100000 - (int)startupClock.ElapsedMilliseconds));
+                // Keep this original pipe read if observation times out. The runner
+                // can finish SQLite recovery and publish its exact exit much later.
+                pendingStartupFrame = runner.StandardOutput.ReadLineAsync();
+                if (!pendingStartupFrame.Wait(Math.Max(1, 100000 - (int)startupClock.ElapsedMilliseconds)))
+                    throw new TimeoutException("CHANNEL_TIMEOUT");
+                frame = Wire.Decode(pendingStartupFrame.Result);
+                pendingStartupFrame = null;
             }
             if (ConfirmStartupExit(frame)) return;
             identity = frame;
@@ -269,6 +276,16 @@ namespace Omi.OwnedShutdown {
         public bool RefreshStartupExit() {
             // No new read/command and no port inference. A startup timeout may
             // converge later only from the originally retained exact handles.
+            var lateFrame = pendingStartupFrame;
+            if (lateFrame != null && lateFrame.Status == TaskStatus.RanToCompletion && child != null &&
+                (StartupFailure == "OWNED_START_UNKNOWN" || StartupExitConfirmed)) {
+                try {
+                    if (child.HasExited && runner.HasExited) {
+                        pendingStartupFrame = null;
+                        ConfirmStartupExit(Wire.Decode(lateFrame.Result));
+                    }
+                } catch { /* An invalid late frame grants no recovery authority. */ }
+            }
             if (StartupExitConfirmed) return true;
             if (StartupFailure != "OWNED_START_UNKNOWN" || child == null) return false;
             try {
@@ -586,8 +603,20 @@ namespace Omi.OwnedShutdown {
                 // Read-only inspector: timeout refuses before STOP; never kill a
                 // maintenance worker or reuse an unobserved reply as authority.
                 if (!inspector.WaitForExit(20000) || !output.Wait(500) || !error.Wait(500) ||
-                    inspector.ExitCode != 0 || output.Result.Length > 16384)
+                    output.Result.Length > 16384)
                     throw new IOException("RESTART_COMPATIBILITY_NOT_ATTESTED");
+                if (inspector.ExitCode != 0) {
+                    // A completed negative proof is diagnostic only. Never accept
+                    // a successful assertion from an unsuccessful inspector.
+                    if (inspector.ExitCode != 2)
+                        throw new IOException("RESTART_COMPATIBILITY_NOT_ATTESTED");
+                    var proof = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(output.Result);
+                    object contract, compatible;
+                    if (proof == null || !proof.TryGetValue("contract", out contract) ||
+                        !Object.Equals(contract, "omi.start-compatibility.v1") ||
+                        !proof.TryGetValue("compatible", out compatible) || !Object.Equals(compatible, false))
+                        throw new IOException("RESTART_COMPATIBILITY_NOT_ATTESTED");
+                }
                 return output.Result;
             }
         }

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timezone
 from decimal import Decimal
 from time import monotonic
 from zoneinfo import ZoneInfo
@@ -22,11 +22,13 @@ from app.market.providers.tw_official_daily import (
     TW_FULL_MARKET_DAILY_DATASET_ID,
     TW_OFFICIAL_DAILY_DESCRIPTORS,
     parse_twse_official_daily_payload,
+    parser_version_for_resource,
     parse_twse_rwd_official_daily_payload,
     parse_tpex_official_daily_payload,
     parse_tpex_dated_daily_payload,
     source_name_for_resource,
     satisfies_daily_volume_request,
+    FULL_SHARE_ACTIVITY_DESCRIPTORS,
     TWSE_DAILY_RESOURCE_ID,
     TWSE_RWD_DAILY_RESOURCE_ID,
     TPEX_DAILY_RESOURCE_ID,
@@ -620,6 +622,52 @@ class TaiwanDailyRefreshDateUnavailable(ValueError):
     """The requested date cannot be acquired by the completed-daily owner."""
 
 
+def _retained_tpex_corrections(repository, trade_date, requested_at, qualified_bars, *, include_missing=False):
+    """Select changed rows from a newer receipt of the same dated official report."""
+    descriptor = next(item for item in TW_OFFICIAL_DAILY_DESCRIPTORS if item.resource_id == TPEX_DATED_DAILY_RESOURCE_ID)
+    source = source_name_for_resource(descriptor.resource_id)
+    existing = {bar.instrument.symbol: bar for bar in qualified_bars if bar.lineage.source == source}
+    if not existing and not include_missing:
+        return None, set()
+    receipt = repository.stored_daily_repair_receipt(descriptor, trade_date, as_of=requested_at)
+    if receipt is None:
+        return None, set()
+    candidates = {symbol: bar for symbol, bar in existing.items()
+                  if bar.lineage.fetched_at and bar.lineage.fetched_at < receipt.fetched_at
+                  and bar.lineage.content_hash != receipt.content_hash}
+    if not candidates:
+        return (receipt if include_missing else None), set()
+    try:
+        parsed = parse_tpex_dated_daily_payload(receipt.raw_text, target_symbols=frozenset(candidates), expected_date=trade_date)
+    except (TypeError, ValueError):
+        # Ineligible for correction. Normal acquisition retains its diagnostics.
+        return None, set()
+    changed = set()
+    for record in parsed.records:
+        bar = candidates[record.symbol]
+        if (record.open_price, record.high_price, record.low_price, record.close_price,
+            record.trade_volume, record.trade_value, record.transaction_count, record.price_change) != (
+            bar.open_price, bar.high_price, bar.low_price, bar.close_price,
+            bar.volume.value if bar.volume else None, bar.turnover_value, bar.trade_count, bar.price_change):
+            changed.add(record.symbol)
+    return receipt, changed
+
+
+def _etf_turnover_pending(bar):
+    from app.market.providers.tw_etf import daily_turnover_currency
+    return (bar.instrument.instrument_type == InstrumentType.ETF and bar.turnover_value is None
+            and bar.volume is not None and bar.volume.value > 0
+            and daily_turnover_currency("etf", bar.instrument.symbol) is None)
+
+
+def _daily_etf_units(db, instruments, venue, day, cutoff):
+    from app.market.providers.tw_etf import daily_turnover_currency
+    from app.market.tw_etf import read_etf_turnover_references
+    if any(daily_turnover_currency(i.instrument_type, i.symbol) is None for i in instruments):
+        return read_etf_turnover_references(db, venue, day, cutoff=cutoff)
+    return {}
+
+
 def refresh_taiwan_official_daily(
     db: Session,
     *,
@@ -695,9 +743,17 @@ def refresh_taiwan_official_daily(
             f"reaches {trade_date.isoformat()}."
         ),
     )
+    units = _daily_etf_units(db, (requirement.target.instrument,), venue, trade_date, effective_requested_at)
+    if historical and not repair_missing and acquisition is None and venue == "TPEX":
+        repository = TaiwanOfficialDailyBarRepository(db)
+        qualified = repository.load_market_universe(trade_date=trade_date, venue=venue, include_etf=True,
+                                                    symbols=(normalized_stock_id,))
+        receipt, corrections = _retained_tpex_corrections(repository, trade_date, effective_requested_at, qualified.bars)
+        if corrections:
+            acquisition = TaiwanOfficialDailyAcquisitionExecutor(trading_units=units, stored_receipt=lambda route, day: receipt)
     if repair_missing and acquisition is None:
         repository = TaiwanOfficialDailyBarRepository(db)
-        acquisition = TaiwanOfficialDailyAcquisitionExecutor(stored_receipt=lambda route, day:
+        acquisition = TaiwanOfficialDailyAcquisitionExecutor(trading_units=units, stored_receipt=lambda route, day:
             repository.stored_daily_repair_receipt(route, day, as_of=effective_requested_at))
         # A frozen OpenAPI daily-close snapshot can answer its original session
         # even after the live endpoint rolls over. Verify the symbol and date
@@ -715,13 +771,13 @@ def refresh_taiwan_official_daily(
                     snapshot = None
                 if snapshot and any(record.trade_date == trade_date for record in snapshot.records):
                     descriptors = (close_descriptor,)
-                    acquisition = TaiwanOfficialDailyAcquisitionExecutor(stored_receipt=lambda route, day: close_receipt)
+                    acquisition = TaiwanOfficialDailyAcquisitionExecutor(trading_units=units, stored_receipt=lambda route, day: close_receipt)
     return TaiwanOfficialDailyPlatform(
         reader=TaiwanCompletedDailyCandidateReader(
             TaiwanOfficialDailyBarRepository(db)
         ),
         transaction=TaiwanOfficialDailyTransaction(db),
-        acquisition=acquisition,
+        acquisition=acquisition or TaiwanOfficialDailyAcquisitionExecutor(trading_units=units),
         descriptors=descriptors,
     ).refresh_instrument(requirement)
 
@@ -739,6 +795,9 @@ def refresh_taiwan_official_daily_venue(
     max_external_calls: int = 2,
     route_state: dict[str, object] | None = None,
     monthly_repair_symbols: tuple[str, ...] = (),
+    odd_lot_lanes_due: tuple[str, ...] = (),
+    etf_trading_units_due: bool = False,
+    tpex_status_due: bool = False,
 ) -> dict[str, object]:
     """Refresh one official venue receipt through the existing daily owner.
 
@@ -756,8 +815,22 @@ def refresh_taiwan_official_daily_venue(
         raise ValueError("requested_at must be timezone-aware")
     if timeout_seconds < 1 or max_external_calls < 1:
         raise ValueError("official venue refresh requires a positive remaining time/call budget")
+    if tpex_status_due:
+        if normalized_venue != "TPEX":
+            raise ValueError("Dated TPEx status requires its original venue")
+        from app.market.tw_corporate_events import refresh_tpex_daily_status
+        db.rollback()
+        status = refresh_tpex_daily_status(trade_date, timeout_seconds=timeout_seconds,
+                                          complete_after=taiwan_daily_price_release_at(trade_date))
+        ok = status["status"] in {"success", "skipped_current"}
+        return {"external_call_count": status["request_count"], "fetch_status": "success" if ok else "error",
+                "parse_status": "success" if ok else "error", "status_report": status,
+                "error_message": status.get("error_type")}
+    if etf_trading_units_due:
+        from app.market.tw_etf import refresh_etf_trading_units
+        return refresh_etf_trading_units(db, normalized_venue, trade_date, timeout_seconds=timeout_seconds)
     instruments: dict[str, InstrumentKey] = {}
-    for stock in list_taiwan_daily_collection_universe(db, markets=(normalized_venue,)):
+    for stock in list_taiwan_daily_collection_universe(db, markets=(normalized_venue,), trade_date=trade_date):
         stock_venue = str(stock.market or "").strip().upper()
         if stock_venue != normalized_venue:
             continue
@@ -775,20 +848,31 @@ def refresh_taiwan_official_daily_venue(
     # EOD continuation is scoped by the existing date/universe checkpoint. The
     # canonical repository owns qualification; never refetch/overwrite its current
     # members merely because another symbol in this venue remains unresolved.
-    if route_state is not None:
+    corrections = set()
+    corrected_receipt = None
+    if route_state is not None and not odd_lot_lanes_due:
         repository = TaiwanOfficialDailyBarRepository(
             db, allow_early_regular=effective_requested_at < taiwan_daily_price_release_at(trade_date),
         )
         # Reuse the bounded canonical reader; its explicit symbol limit is 500.
         symbols = tuple(instruments)
+        qualified_bars = []
         for offset in range(0, len(symbols), 500):
             qualified = repository.load_market_universe(trade_date=trade_date, include_etf=True,
                 venue=normalized_venue, symbols=symbols[offset:offset + 500])
-            for bar in qualified.bars:
+            qualified_bars.extend(qualified.bars)
+        if refresh_daily and normalized_venue == "TPEX" and acquisition is None:
+            corrected_receipt, corrections = _retained_tpex_corrections(
+                repository, trade_date, effective_requested_at, qualified_bars,
+                include_missing=any(_etf_turnover_pending(bar) for bar in qualified_bars)
+                    or bool(set(instruments).difference(bar.instrument.symbol for bar in qualified_bars)))
+        for bar in qualified_bars:
+            if bar.instrument.symbol not in corrections and not _etf_turnover_pending(bar):
                 instruments.pop(bar.instrument.symbol, None)
         refresh_daily = refresh_daily and bool(instruments)
 
-    if normalized_venue == "TWSE" and monthly_repair_symbols and refresh_daily and not refresh_published:
+    if (normalized_venue == "TWSE" and monthly_repair_symbols and refresh_daily
+            and not refresh_published and not odd_lot_lanes_due):
         from app.market.backfill import repair_twse_monthly_session
         results = []
         external_calls = 0
@@ -845,6 +929,28 @@ def refresh_taiwan_official_daily_venue(
             f"{trade_date.isoformat()} and commit atomically."
         ),
     )
+    if odd_lot_lanes_due and not early_attempt:
+        from app.market.providers.tw_official_daily import fetch_odd_lot_receipt
+        if any(lane not in ("intraday", "after") for lane in odd_lot_lanes_due):
+            raise ValueError("Unknown odd-lot trading session")
+        # One original venue action releases its read transaction before HTTP.
+        db.rollback()
+        receipts = []
+        for lane in dict.fromkeys(odd_lot_lanes_due):
+            remaining = timeout_seconds - (monotonic() - started_at)
+            if len(receipts) >= max_external_calls or remaining <= 0:
+                break
+            receipts.append(fetch_odd_lot_receipt(normalized_venue, lane, trade_date, remaining))
+        if not receipts:
+            raise TimeoutError("EOD odd-lot acquisition deadline reached")
+        parsed = all(not r.error_message for r in receipts)
+        persistence = TaiwanOfficialDailyTransaction(db).persist_bar_acquisition(requirement, BarAcquisitionResult(
+            summary=AcquisitionSummary(attempted=True, status=AcquisitionStatus.COMPLETED if parsed else AcquisitionStatus.PARTIAL,
+                external_calls=len(receipts)), receipts=tuple(receipts)))
+        return {"external_call_count": len(receipts), "raw_result_ids": list(persistence.raw_result_ids),
+                "raw_result_id": persistence.raw_result_ids[-1], "fetch_status": "success",
+                "parse_status": "success" if parsed else "error", "activity_reports": [r.resource_id for r in receipts],
+                "error_message": next((r.error_message for r in receipts if r.error_message), None)}
     plan = plan_refresh_acquisition_v1(
         requirement.model_copy(update={"max_provider_attempts": 3, "max_external_calls": 3}),
         TW_OFFICIAL_DAILY_DESCRIPTORS,
@@ -866,7 +972,9 @@ def refresh_taiwan_official_daily_venue(
 
     repository = TaiwanOfficialDailyBarRepository(db)
     executor = acquisition or TaiwanOfficialDailyAcquisitionExecutor(
-        stored_receipt=(lambda route, day: repository.stored_daily_repair_receipt(
+        trading_units=_daily_etf_units(db, instruments.values(), normalized_venue, trade_date, effective_requested_at),
+        stored_receipt=(lambda route, day: corrected_receipt
+            if corrected_receipt and route.resource_id == corrected_receipt.resource_id else repository.stored_daily_repair_receipt(
             route, day, as_of=effective_requested_at)) if route_state is not None else None,
     )
     companion_routes = ()
@@ -914,6 +1022,13 @@ def refresh_taiwan_official_daily_venue(
         # An unfinished round must reach the secondary/companion before replaying.
         if route_keys <= attempted_resources:
             attempted_resources.clear()
+    if corrections:
+        # An already-retained, newly revised dated receipt requires no provider call.
+        attempted_resources.discard(TPEX_DATED_DAILY_RESOURCE_ID)
+    if corrected_receipt and refresh_daily:
+        # Reuse the same qualified dated report for missing members before
+        # spending the deadline on latest-only endpoints for a historical day.
+        daily_routes = tuple(sorted(daily_routes, key=lambda route: route.resource_id != TPEX_DATED_DAILY_RESOURCE_ID))
     daily_routes = tuple(route for route in daily_routes if route.resource_id not in attempted_resources)
     companion_routes = tuple(route for route in companion_routes if route.resource_id not in attempted_resources)
     acquired = executor.acquire_dataset_routes(
@@ -1034,7 +1149,7 @@ def qualify_taiwan_eod_universe(
 ) -> dict[str, object]:
     """Batch eligibility port for shared coverage; no refresh or per-stock resolver."""
     batch = TaiwanOfficialDailyBarRepository(db).load_market_universe(trade_date=trade_date)
-    collection = list_taiwan_daily_collection_universe(db)
+    collection = list_taiwan_daily_collection_universe(db, trade_date=trade_date)
     etfs = [item for item in collection if str(item.instrument_type).lower() != "stock"]
     etf_bars = []
     etf_rejections = []
@@ -1052,8 +1167,13 @@ def qualify_taiwan_eod_universe(
     for symbol, reason in (*batch.rejection_reasons, *etf_rejections):
         reasons.setdefault(symbol, []).append(reason)
     qualified = {bar.instrument.symbol for bar in (*batch.bars, *etf_bars)}
-    universe = list_taiwan_stock_universe(db)
+    universe = [item for item in collection if str(item.instrument_type).lower() == "stock"]
     unresolved = {item.stock_id for item in collection if item.stock_id not in qualified}
+    unresolved_types = {item.stock_id: str(item.instrument_type).lower() for item in collection if item.stock_id in unresolved}
+    venues = {item.stock_id: str(item.market).upper() for item in collection if item.stock_id in unresolved}
+    day_activity = {}
+    activity_receipts = {}
+    observed_prices = set()
     parser_by_source = {
         source_name_for_resource(TWSE_DAILY_RESOURCE_ID): parse_twse_official_daily_payload,
         source_name_for_resource(TWSE_RWD_DAILY_RESOURCE_ID): parse_twse_rwd_official_daily_payload,
@@ -1104,21 +1224,43 @@ def qualify_taiwan_eod_universe(
                 continue
             diagnostic["payload_status"] = "expected_date_observed"
             diagnostic["observed_symbol_count"] = len(dated_records | dated_rejections.keys())
+            all_rows_identified = diagnostic["observed_symbol_count"] == parsed.input_row_count
             diagnostic["symbol_reasons"] = {}
             # Each official report is an independent observation. Only its most
             # recent successful exact-date revision can support source exhaustion.
-            if (source.source_name not in latest_report_reasons and raw.status_code == 200
+            if (latest_report_reasons.get(source.source_name, {}).get("payload_status") != "expected_date_observed"
+                    and raw.status_code == 200
                     and not raw.error_message and repository.verifies_report(raw, report_resources[source.source_name], trade_date)
-                    and len(dated_records) + len(dated_rejections) == parsed.input_row_count
+                    and all_rows_identified
                     and dated_records):
                 latest_report_reasons[source.source_name] = diagnostic
+                resource = report_resources[source.source_name]
+                observed_prices.update(symbol for symbol in dated_records if venues.get(symbol) == parsed.venue)
+                if (resource in FULL_SHARE_ACTIVITY_DESCRIPTORS
+                        and parsed.venue in FULL_SHARE_ACTIVITY_DESCRIPTORS[resource].venue_scope
+                        and raw.parser_version == parser_version_for_resource(resource)
+                        and raw.fetched_at.replace(tzinfo=timezone.utc) >= taiwan_daily_price_release_at(trade_date)):
+                    activity = {}
+                    for item in parsed.rejected_rows:
+                        if (item.trade_date != trade_date or item.activity is None
+                                or venues.get(item.symbol) != parsed.venue):
+                            continue
+                        volume, turnover, count = item.activity
+                        activity[item.symbol] = dict(volume=volume, turnover=turnover, count=count,
+                                                     instrument_type=unresolved_types[item.symbol])
+                        day_activity.setdefault(item.symbol, set()).add(item.activity)
+                        activity_receipts.setdefault(item.symbol, []).append({"id": raw.id, "sha256": raw.content_hash})
+                    if activity:
+                        diagnostic.update(full_share_activity=activity, resource_id=resource, venue=parsed.venue,
+                                          trade_date=trade_date.isoformat(), content_hash=raw.content_hash)
 
             for member in collection:
                 if member.stock_id not in unresolved or str(member.market).upper() != parsed.venue:
                     continue
                 reason = ("PROVIDER_" + dated_rejections[member.stock_id] if member.stock_id in dated_rejections
                           else "PROVIDER_ROW_NOT_CANONICALLY_MATERIALIZED" if member.stock_id in dated_records
-                          else "SYMBOL_ABSENT_FROM_DATED_PROVIDER_PAYLOAD")
+                          else "SYMBOL_ABSENT_FROM_DATED_PROVIDER_PAYLOAD" if all_rows_identified
+                          else "PROVIDER_REPORT_ROW_IDENTITY_INCOMPLETE")
                 reasons.setdefault(member.stock_id, []).append(reason)
                 diagnostic["symbol_reasons"][member.stock_id] = reason
     # The TPEx monthly route reports lots. These are the two full-share
@@ -1146,9 +1288,48 @@ def qualify_taiwan_eod_universe(
                 reports[resource] = {"raw_result_id": report["raw_result_id"], "reason": reason}
         if TWSE_RWD_DAILY_RESOURCE_ID in reports:
             twse_reports[symbol] = reports
+    dispositions = {}
+    odd_lot_lanes_due = {}
+    odd_reports = {}
+    for symbol, counts in day_activity.items():
+        state = ("CONFLICTED_EVIDENCE" if len(counts) != 1 else
+                 "VERIFIED_NO_TRADE" if counts == {(0, 0, 0)} else "TRADE_ACTIVITY_WITHOUT_PRICE")
+        reasons.setdefault(symbol, []).append(state)
+        if len(counts) != 1 or symbol in observed_prices:
+            continue
+        totals = next(iter(counts))
+        venue = venues[symbol]
+        proof = {"venue": venue, "trade_date": trade_date.isoformat(), "symbol": symbol,
+                 "scope": "regular_board_lot_ohlc", "full_share_activity": totals,
+                 "consolidated_receipts": activity_receipts[symbol]}
+        if totals == (0, 0, 0):
+            dispositions[symbol] = {**proof, "reason": "VERIFIED_NO_TRADE"}
+        elif all(value > 0 for value in totals):
+            if venue not in odd_reports:
+                odd_reports[venue] = {lane: repository.odd_lot_activity(venue, trade_date, lane)
+                                      for lane in ("intraday", "after")}
+            reports = odd_reports[venue]
+            missing = [lane for lane, report in reports.items() if report is None]
+            if missing:
+                odd_lot_lanes_due[venue] = missing
+            elif all(r[2].get(symbol) is not None for r in reports.values()):
+                summed = tuple(map(sum, zip(*(r[2][symbol] for r in reports.values()), strict=True)))
+                if summed == totals:
+                    dispositions[symbol] = {**proof, "reason": "VERIFIED_ODD_LOT_ONLY",
+                        "lanes": {lane: {"raw_result_id": r[0], "sha256": r[1], "activity": r[2][symbol]}
+                                  for lane, r in reports.items()}}
+    from app.market.tw_corporate_events import _dated_tpex_status_receipt, taiwan_session_suspensions
+    suspension_candidates = {code: venues[code] for code in unresolved if code not in observed_prices
+                             and not day_activity.get(code, set()).difference({(0, 0, 0)})}
+    dispositions.update(taiwan_session_suspensions(suspension_candidates, trade_date, available_at=datetime.now(TAIWAN_TZ)))
+    require_tpex_status = any(venue == "TPEX" and code in exhausted and
+                              dispositions.get(code, {}).get("reason") != "OFFICIAL_SUSPENSION"
+                              for code, venue in suspension_candidates.items())
     monthly_evidence = twse_monthly_repair_evidence(db, twse_reports, trade_date)
     monthly_targets = []
     for symbol, reports in twse_reports.items():
+        if symbol in dispositions:
+            continue
         month = monthly_evidence.get(symbol)
         if month and month["reason"] != "MONTH_ROW_AVAILABLE":
             if len(reports) == 2:
@@ -1158,13 +1339,37 @@ def qualify_taiwan_eod_universe(
     from app.market.official_breadth_platform import read_taiwan_official_breadth
 
     published_breadth = {}
-    for venue in (sorted({str(item.market).upper() for item in universe} & {"TWSE", "TPEX"})
+    for venue in (sorted({str(item.market).upper() for item in (*universe, *etfs)} & {"TWSE", "TPEX"})
                   if include_published else ()):
         resolved = read_taiwan_official_breadth(db, venue=venue, trade_date=trade_date,
                                              allow_universe_fallback=False)
         observation = resolved.resolved.breadth
         published_breadth[venue] = bool(observation is not None and observation.published_limits is not None)
+    from app.market.providers.tw_etf import daily_turnover_currency
+    from app.market.tw_etf import read_etf_trading_unit_report, read_etf_turnover_references
+    needs_reference = {code for code in observed_prices if code in etf_symbols
+                       and daily_turnover_currency("etf", code) is None}
+    # Replay any already-priced rows first. An unavailable currency report for
+    # a handful of dual listings must not stall an entire venue's daily bars.
+    currency_venues = {venues[c] for c in needs_reference} - {venues[c] for c in observed_prices - needs_reference}
+    turnover_pending = {}
+    references = {}
+    for bar in etf_bars:
+        code, venue = bar.instrument.symbol, bar.instrument.venue
+        if not _etf_turnover_pending(bar):
+            continue
+        turnover_pending.setdefault(venue, []).append(code)
+        if venue not in references:
+            references[venue] = read_etf_turnover_references(db, venue, trade_date)
+        if not daily_turnover_currency("etf", code, references[venue], instrument_name=bar.instrument_name):
+            currency_venues.add(venue)
     return {
+        "collection_dispositions": dispositions, "odd_lot_lanes_due": odd_lot_lanes_due,
+        "tpex_status_due": bool(require_tpex_status and datetime.now(TAIWAN_TZ) >= taiwan_daily_price_release_at(trade_date)
+            and not _dated_tpex_status_receipt(
+            trade_date, complete_after=taiwan_daily_price_release_at(trade_date))),
+        "etf_unit_venues_due": sorted(v for v in currency_venues if read_etf_trading_unit_report(db, v, trade_date) is None),
+        "etf_turnover_pending": {venue: sorted(set(codes)) for venue, codes in turnover_pending.items()},
         "etf_scope": {
             "members": tuple({"symbol": item.stock_id, "venue": str(item.market).upper()} for item in etfs),
             "qualified_symbols": tuple(bar.instrument.symbol for bar in etf_bars),

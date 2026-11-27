@@ -694,7 +694,7 @@ def _provider_failure_scopes(
                 key: deepcopy(node[key])
                 for key in (
                     "node", "status", "reason_code", "error_type",
-                    "duration_ms", "timeout_seconds",
+                    "duration_ms", "timeout_seconds", "sqlite_errorcode", "sqlite_errorname",
                 )
                 if key in node
             },

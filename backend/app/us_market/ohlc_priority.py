@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from time import monotonic
 from typing import Callable, Iterable
 
@@ -11,12 +11,13 @@ from sqlalchemy import func
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app.db.models import PortfolioHolding, USWatchlistGroup, USWatchlistItem
+from app.db.models import PortfolioHolding, USDailyPrice, USStockMaster, USWatchlistGroup, USWatchlistItem
 from app.db.session import SessionLocal
 from app.portfolio.service import normalize_market
 from app.us_market.daily_ohlcv_platform import USDailyOhlcvPlatform
 from app.us_market.daily_rollout import build_us_daily_operation_rollout_state
 from app.us_market.daily_market_state import expected_us_completed_daily_state
+from app.us_market.market_data.descriptors import US_DAILY_PROVIDER_DESCRIPTORS
 from app.us_market.symbols import normalize_us_symbol
 
 
@@ -87,9 +88,17 @@ def list_us_priority_ohlc_critical_symbols(db: Session) -> tuple[str, ...]:
     return tuple(ordered)
 
 
+def _daily_revisions(db, symbols, basis, bars):
+    rows = (db.query(USDailyPrice.symbol, func.count(USDailyPrice.id), func.max(USDailyPrice.updated_at))
+            .filter(USDailyPrice.symbol.in_(symbols),
+                    USDailyPrice.trade_date.between(basis - timedelta(days=max(14, bars * 3)), basis))
+            .group_by(USDailyPrice.symbol))
+    return {symbol: [count, updated.isoformat() if updated else None] for symbol, count, updated in rows}
+
+
 def reconcile_us_priority_ohlc(
     *,
-    max_runtime_seconds: int = 600,
+    max_runtime_seconds: int | None = None,
     max_symbols: int = 20,
     max_external_calls: int = 20,
     max_provider_attempts: int = 2,
@@ -104,17 +113,19 @@ def reconcile_us_priority_ohlc(
     continuation_remaining_count: int | None = None,
     continuation=None,
     resume_state=None,
+    batch_research_history: bool = False,
+    previous_pass: dict | None = None,
 ) -> dict:
     """Run a bounded priority read and optional explicit Shared-platform repair."""
 
-    if max_runtime_seconds <= 0:
+    if max_runtime_seconds is not None and max_runtime_seconds <= 0:
         raise ValueError("max_runtime_seconds must be greater than 0.")
     if max_symbols <= 0:
         raise ValueError("max_symbols must be greater than 0.")
     if max_external_calls <= 0:
         raise ValueError("max_external_calls must be greater than 0.")
-    if max_provider_attempts <= 0 or max_provider_attempts > 2:
-        raise ValueError("max_provider_attempts must be between 1 and 2.")
+    if max_provider_attempts <= 0:
+        raise ValueError("max_provider_attempts must be positive.")
     if continuation_remaining_count is not None and continuation_remaining_count < 1:
         raise ValueError("continuation_remaining_count must be positive.")
 
@@ -122,7 +133,6 @@ def reconcile_us_priority_ohlc(
     expected_date = to_date or expected_us_completed_daily_state(now=decision_time).expected_trade_date
 
     resolved_session_factory = session_factory or SessionLocal
-    resolved_platform_factory = platform_factory or USDailyOhlcvPlatform
     universe_db = resolved_session_factory()
     try:
         base_universe_symbols = list_us_priority_ohlc_symbols(universe_db)
@@ -136,6 +146,17 @@ def reconcile_us_priority_ohlc(
         universe_symbols = tuple(
             dict.fromkeys((*base_universe_symbols, *normalized_required_symbols))
         )
+        inactive = set()
+        if expected_date == expected_us_completed_daily_state(now=decision_time).expected_trade_date:
+            inactive = {s for s, in universe_db.query(USStockMaster.symbol).filter(
+                USStockMaster.symbol.in_(universe_symbols), USStockMaster.is_active.is_(False),
+                USStockMaster.listing_source == "nasdaq_trader",
+                USStockMaster.updated_at <= decision_time.astimezone(timezone.utc))}
+            # A newly verified delisting changes eligibility for the next pass.
+            # Keep already reserved members in this dated ledger, including its
+            # counters and cursor. The OwnerWork identity still detects other drift.
+            reserved_members = set(resume_state["identity"]["universe"]) if resume_state else set()
+            universe_symbols = tuple(s for s in universe_symbols if s not in inactive or s in reserved_members)
         base_critical_symbols = list_us_priority_ohlc_critical_symbols(universe_db)
         critical_symbols = tuple(
             symbol
@@ -155,6 +176,10 @@ def reconcile_us_priority_ohlc(
     if len(critical_symbols) >= max_symbols:
         pinned_symbols = ()
         rotatable_symbols = critical_symbols + rotatable_symbols
+    elif continuation_remaining_count is not None and cursor_symbol in rotatable_symbols:
+        # The saved suffix belongs to the same dated pass. Its prefix was
+        # already audited. A new pass starts with the critical symbols again.
+        pinned_symbols = ()
     normalized_cursor = normalize_us_symbol(cursor_symbol)
     if normalized_cursor and normalized_cursor in rotatable_symbols:
         cursor_index = rotatable_symbols.index(normalized_cursor)
@@ -168,34 +193,37 @@ def reconcile_us_priority_ohlc(
     rotated_symbols = rotated_symbols[:remaining]
     symbols = pinned_symbols + rotated_symbols
     run_symbols = symbols[:max_symbols]
+    from app.config import settings
+    batch_research_history = bool(batch_research_history and repair and settings.alpaca_api_key_id
+                                  and settings.alpaca_api_secret_key and platform_factory is None)
+    if resume_state and len(resume_state["identity"]["options"]) == 5:
+        batch_research_history = False  # Finish the originally reserved legacy pass.
+    bars_needed = PRIORITY_DAILY_RESEARCH_CONTRACT.minimum_bar_count
+    if batch_research_history:
+        from app.us_market.observation_research import history_requirement
+        bars_needed = max(bars_needed, history_requirement())
     identity = dict(contract=repr(PRIORITY_DAILY_RESEARCH_CONTRACT), date=expected_date.isoformat(),
         release=expected_us_completed_daily_state(now=decision_time).expected_trade_date.isoformat(),
         universe=list(universe_symbols),
-        budget=dict(symbols=max_symbols, calls=max_external_calls, runtime=max_runtime_seconds, attempts=max_provider_attempts),
+        budget=dict(symbols=max_symbols, calls=max_external_calls, runtime=max_runtime_seconds,
+                    attempts=max_external_calls if batch_research_history else max_provider_attempts),
         options=[list(critical_symbols), list(normalized_required_symbols), normalized_cursor,
                  continuation_remaining_count, repair])
+    if batch_research_history:
+        identity["options"].append({"batch_research_history": bars_needed})
     work = OwnerWork("us_priority_symbols", identity, list(run_symbols),
         continuation=continuation, resume_state=resume_state,
         context={"rotatable": list(rotatable_symbols), "remaining": remaining, "cursor": normalized_cursor or None,
                  "stopped_reason": "complete_scan"})
     run_symbols = tuple(work.state["items"])
-    operation_rollout = (
-        build_us_daily_operation_rollout_state(
-            symbols=run_symbols,
-            max_symbols=max(len(run_symbols), 1),
-            changed_at=requested_at,
-        )
-        if run_symbols and platform_factory is None
-        else None
-    )
-    if platform_factory is None:
-        def _rollout_platform_factory(db: Session) -> USDailyOhlcvPlatform:
-            return USDailyOhlcvPlatform(
-                db,
-                rollout_state=operation_rollout,
-            )
-
-        resolved_platform_factory = _rollout_platform_factory
+    from app.us_market.market_data.descriptors import ALPACA_BATCH_DAILY_DESCRIPTOR
+    equities = [s for s in run_symbols if s not in PRIORITY_US_INDEX_SYMBOLS and s not in inactive]
+    from app.us_market.providers.alpaca import ALPACA_BAR_PAGE_SIZE
+    # Fit the consumer warmup in one provider page per group. A large
+    # watchlist can then checkpoint between groups and share worker time.
+    width = min(ALPACA_BATCH_DAILY_DESCRIPTOR.max_symbols_per_call,
+                max(1, ALPACA_BAR_PAGE_SIZE // bars_needed))
+    groups = {equities[i]: equities[i:i + width] for i in range(0,len(equities),width)} if batch_research_history else {}
     tick = monotonic()
     outcomes = [row["outcome"] for row in work.state["results"]]
     unresolved = [row["unresolved"] for row in outcomes if row["unresolved"] is not None]
@@ -208,13 +236,15 @@ def reconcile_us_priority_ohlc(
     for index, symbol in enumerate(run_symbols[len(work.state["results"]):], start=len(work.state["results"]) + 1):
         if unknown_usage:
             break
-        if work.state["elapsed"] + monotonic() - tick >= max_runtime_seconds:
+        if max_runtime_seconds is not None and work.state["elapsed"] + monotonic() - tick >= max_runtime_seconds:
             stopped_reason = "runtime_budget_exhausted"
             break
         if progress_callback is not None:
             progress_callback(index - 1, max(len(run_symbols), 1), f"Checking priority US OHLC {symbol}.")
         remaining_external_calls = max_external_calls - work.state["totals"]["calls"]
-        reserved = min(max_provider_attempts, remaining_external_calls) if repair else 0
+        reserved = min(max_provider_attempts, remaining_external_calls, len(US_DAILY_PROVIDER_DESCRIPTORS)) if repair and symbol not in inactive else 0
+        if symbol in groups:
+            reserved = remaining_external_calls
         # Reserve before opening the chart Session; never write the Job ledger
         # while an opaque Shared read/ensure scope still holds a transaction.
         work.begin(reserved)
@@ -222,6 +252,7 @@ def reconcile_us_priority_ohlc(
         unresolved_item = None
         history_satisfied = False
         repaired = False
+        evidence_revision = None
         used = 0
         acquiring = False
         try:
@@ -229,13 +260,25 @@ def reconcile_us_priority_ohlc(
         except Exception as exc:
             raise OwnerOutcomeUnknown("US_PRIORITY_SESSION_OPEN_UNKNOWN") from exc
         try:
-            platform = resolved_platform_factory(chart_db)
+            # The per-instrument fallback only acquires this frozen target. Its
+            # local grant must not impose a canary size limit on the whole pass.
+            platform = platform_factory(chart_db) if platform_factory else USDailyOhlcvPlatform(
+                chart_db, rollout_state=build_us_daily_operation_rollout_state(
+                    symbols=[symbol], max_symbols=1, changed_at=requested_at))
+            depth = bars_needed if batch_research_history and symbol in equities else PRIORITY_DAILY_RESEARCH_CONTRACT.minimum_bar_count
+            if symbol in groups and reserved:
+                from app.us_market.history_platform import ensure_symbol_history
+                acquiring = True
+                batch = ensure_symbol_history(chart_db, symbols=groups[symbol], basis=expected_date, bars=depth,
+                                              max_external_calls=reserved)
+                used = batch["external_calls"]
+                acquiring = False
             platform_result = platform.read(symbol=symbol,
-                bars=PRIORITY_DAILY_RESEARCH_CONTRACT.minimum_bar_count,
-                to_date=to_date, now=requested_at)
+                bars=depth, to_date=to_date,
+                now=datetime.now(timezone.utc) if batch_research_history and symbol in equities else requested_at)
             history_satisfied = bool(platform_result.temporal_postcondition_satisfied
                 and platform_result.coverage_postcondition_satisfied)
-            if not history_satisfied and repair and reserved > 0:
+            if not history_satisfied and repair and reserved > 0 and not (batch_research_history and symbol in equities):
                 acquiring = True
                 platform_result = platform.ensure_history_coverage(symbol=symbol,
                     bars=PRIORITY_DAILY_RESEARCH_CONTRACT.minimum_bar_count,
@@ -248,8 +291,10 @@ def reconcile_us_priority_ohlc(
                 history_satisfied = bool(platform_result.temporal_postcondition_satisfied
                     and platform_result.coverage_postcondition_satisfied)
                 repaired = history_satisfied
-            elif not history_satisfied and repair:
+            elif not history_satisfied and repair and not reserved:
                 stopped_reason = "external_call_budget_exhausted"
+            if history_satisfied:
+                evidence_revision = _daily_revisions(chart_db, (symbol,), expected_date, bars_needed).get(symbol, [0, None])
         except Exception as exc:
             try:
                 chart_db.rollback()
@@ -273,7 +318,8 @@ def reconcile_us_priority_ohlc(
                 "coverage_status": platform_result.projection.get("coverage_status"),
                 "latest_trade_date": platform_result.projection.get("latest_trade_date"),
                 "expected_trade_date": platform_result.projection.get("expected_trade_date"),
-                "reason": "shared_core_postcondition_unsatisfied" if repair else "repair_not_requested"}
+                "reason": ("inactive_official_listing" if symbol in inactive else
+                           "shared_core_postcondition_unsatisfied" if repair else "repair_not_requested")}
             unresolved.append(unresolved_item)
             stopped_reason = "shared_core_postcondition_unsatisfied"
         rotated = symbol in rotatable_symbols
@@ -284,7 +330,8 @@ def reconcile_us_priority_ohlc(
         tick = monotonic()
         work.finish(dict(checked=1, satisfied=int(history_satisfied), repaired=int(repaired),
                          calls=used, rotated=int(rotated)),
-                    dict(error=error, unresolved=unresolved_item, usage_unknown=unknown_usage))
+                    dict(error=error, unresolved=unresolved_item, usage_unknown=unknown_usage,
+                         evidence_revision=evidence_revision))
         work.notify("save")
         work.notify("checkpoint")
         if progress_callback is not None:
@@ -300,11 +347,22 @@ def reconcile_us_priority_ohlc(
         and len(run_symbols) < len(symbols)
     ):
         stopped_reason = "symbol_budget_exhausted"
-    status = (
-        "completed"
-        if checked_count == len(universe_symbols) and not unresolved and not errors
-        else "partial"
-    )
+    from app.research.trade_proposal import content_hash
+    audit_identity = content_hash([expected_date.isoformat(), list(universe_symbols), bars_needed])
+    previous = previous_pass or {}
+    checks = dict(previous.get("checks", {})) if previous.get("identity") == audit_identity else {}
+    revisions = dict(previous.get("revisions", {})) if checks else {}
+    for row in work.state["results"]:
+        checks[row["item"]] = bool(row["delta"]["satisfied"])
+        revisions[row["item"]] = row["outcome"].get("evidence_revision")
+    if any(checks.values()):
+        with resolved_session_factory() as audit_db:
+            latest = _daily_revisions(audit_db, tuple(checks), expected_date, bars_needed)
+        for symbol, satisfied in checks.items():
+            if satisfied and revisions.get(symbol) != latest.get(symbol, [0, None]):
+                checks[symbol] = False
+    qualified = sum(checks.values())
+    status = "completed" if qualified == len(universe_symbols) and universe_symbols else "partial"
     return {
         "status": status,
         "dataset_id": PRIORITY_DAILY_RESEARCH_CONTRACT.dataset_id,
@@ -313,6 +371,7 @@ def reconcile_us_priority_ohlc(
         "critical_symbol_count": len(critical_symbols),
         "rotatable_symbol_count": len(rotatable_symbols),
         "contract": {
+            **({"equity_consumer_bars": bars_needed} if batch_research_history else {}),
             "timeframe": PRIORITY_DAILY_RESEARCH_CONTRACT.timeframe,
             "bars": PRIORITY_DAILY_RESEARCH_CONTRACT.minimum_bar_count,
             "minimum_observation_count": (
@@ -325,6 +384,10 @@ def reconcile_us_priority_ohlc(
             ),
         },
         "universe_count": len(universe_symbols),
+        "inactive_listing_symbols": sorted(inactive),
+        "pass_audit": {"identity": audit_identity, "checks": checks, "revisions": revisions,
+                       "basis": "per_symbol_canonical_read_at_audit",
+                       "checked_count": len(checks), "satisfied_count": qualified},
         "expected_trade_date": expected_date.isoformat(),
         "run_target_count": len(run_symbols),
         "checked_count": checked_count,
@@ -335,8 +398,8 @@ def reconcile_us_priority_ohlc(
         "external_call_count": None if unknown_usage else provider_call_count,
         "external_call_budget_used": provider_call_count,
         "provider_call_count": None if unknown_usage else provider_call_count,
-        "unresolved_count": max(len(universe_symbols) - satisfied_count, 0),
-        "unscanned_count": max(len(universe_symbols) - checked_count, 0),
+        "unresolved_count": len(universe_symbols) - qualified,
+        "unscanned_count": len(universe_symbols) - len(checks),
         "continuation_remaining_count": max(remaining - rotated_checked, 0),
         "continuation_required": bool(
             repair and rotated_checked > 0 and remaining > rotated_checked

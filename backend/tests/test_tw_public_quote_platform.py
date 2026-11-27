@@ -15,7 +15,6 @@ from sqlalchemy.orm import Session
 from app.db.models import (
     Base,
     DataQualityCheck,
-    MarketDailyPrice,
     RawFetchResult,
     SourceRegistry,
     StockMaster,
@@ -44,7 +43,9 @@ from app.market.quote_depth import read_taiwan_quote_evidence_projection
 from app.market.schemas import TaiwanStockQuoteDepthRead
 from app.market.trading_calendar import TAIWAN_TZ
 from app.market.tw_realtime_capabilities import TW_REALTIME_SOURCE_BINDINGS
-from app.sources.defaults import TWSE_DAILY_TRADING_SOURCE_NAME
+from app.market.daily_ohlcv_acquisition import TaiwanOfficialDailyAcquisitionExecutor
+from app.market.daily_ohlcv_platform import refresh_taiwan_official_daily_venue
+from app.market.providers.tw_official_daily import TWSE_RWD_DAILY_RESOURCE_ID
 from app.market_data.contracts import (
     AuthorityClass,
     BreadthPriceState,
@@ -978,6 +979,34 @@ def test_non_trading_day_reads_previous_session_without_false_today_promotion(
     assert after_new_completed_session["status"] == "unavailable"
 
 
+def _publish_official_close(
+    db: Session, symbol: str, close: float, at: datetime, *,
+    ohl: tuple[float, float, float] | None = None,
+) -> None:
+    template = FIXTURE_PATH.with_name("twse_mi_index_allbut0999_excerpt_20260827.json")
+    wire = json.loads(template.read_text(encoding="utf-8"))["payload"]
+    wire["date"] = at.strftime("%Y%m%d")
+    table = wire["tables"][0]
+    table["title"] = "每日收盤行情"
+    opening, high, low = ohl or (close, close, close)
+    row = {
+        "證券代號": symbol, "證券名稱": symbol, "成交股數": "1000000",
+        "成交筆數": "1000", "成交金額": str(close * 1000000),
+        "開盤價": str(opening), "最高價": str(high), "最低價": str(low), "收盤價": str(close),
+    }
+    table["data"] = [[row.get(field, "--") for field in table["fields"]]]
+    response = FakeResponse(json.dumps(wire, ensure_ascii=False))
+    response.url = "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX"
+    acquisition = TaiwanOfficialDailyAcquisitionExecutor(
+        fetchers={TWSE_RWD_DAILY_RESOURCE_ID: lambda _route: response}, clock=lambda: at,
+    )
+    result = refresh_taiwan_official_daily_venue(
+        db, venue="TWSE", trade_date=at.date(), requested_at=at, acquisition=acquisition, max_external_calls=1,
+    )
+    assert result["parsed_count"] == 1
+    assert result["replaced_trade_dates"] == [at.date()]
+
+
 def test_official_daily_reconciles_session_close_and_wins_on_mismatch(
     db: Session,
 ) -> None:
@@ -991,38 +1020,7 @@ def test_official_daily_reconciles_session_close_and_wins_on_mismatch(
             datetime(2026, 8, 25, 5, 34, tzinfo=timezone.utc),
         ),
     )
-    source = SourceRegistry(
-        source_name=TWSE_DAILY_TRADING_SOURCE_NAME,
-        source_type="api",
-        category="market_data",
-        priority=10,
-        parser_type="twse_daily_trading",
-        reliability_level="official",
-    )
-    db.add(source)
-    db.flush()
-    raw = RawFetchResult(
-        source_id=source.id,
-        fetched_at=datetime(2026, 8, 25, 7, 16, tzinfo=timezone.utc),
-        content_hash="official-20260825",
-        parser_version="twse.stock_day_all.v1",
-        raw_text="[]",
-    )
-    db.add(raw)
-    db.flush()
-    daily = MarketDailyPrice(
-        source_id=source.id,
-        raw_result_id=raw.id,
-        stock_id="2330",
-        trade_date=datetime(2026, 8, 25).date(),
-        open_price=2355.0,
-        high_price=2400.0,
-        low_price=2350.0,
-        close_price=2400.0,
-        trade_volume=12_789_000,
-    )
-    db.add(daily)
-    db.commit()
+    _publish_official_close(db, "2330", 2400, datetime(2026, 8, 25, 15, 16, tzinfo=TAIWAN_TZ))
 
     matched = read_taiwan_quote_evidence_projection(
         db=db,
@@ -1037,8 +1035,7 @@ def test_official_daily_reconciles_session_close_and_wins_on_mismatch(
     assert matched["official_close_available"] is True
     assert float(matched["last_price"]) == 2400.0
 
-    daily.close_price = 2399.0
-    db.commit()
+    _publish_official_close(db, "2330", 2399, datetime(2026, 8, 25, 15, 20, 30, tzinfo=TAIWAN_TZ))
     mismatched = read_taiwan_quote_evidence_projection(
         db=db,
         stock_id="2330",
@@ -1081,39 +1078,7 @@ def test_3711_acceptance_is_independent_of_fixed_capture_universe(
         nf="日月光投資控股股份有限公司",
         **{"@": "3711.tw", "%": "13:30:00", "^": "20260827"},
     )
-    source = SourceRegistry(
-        source_name=TWSE_DAILY_TRADING_SOURCE_NAME,
-        source_type="api",
-        category="market_data",
-        priority=10,
-        parser_type="twse_daily_trading",
-        reliability_level="official",
-    )
-    db.add(source)
-    db.flush()
-    official_raw = RawFetchResult(
-        source_id=source.id,
-        fetched_at=datetime(2026, 8, 27, 1, 0, tzinfo=timezone.utc),
-        content_hash="3711-previous-official",
-        parser_version="twse.stock_day_all.v1",
-        raw_text="[]",
-    )
-    db.add(official_raw)
-    db.flush()
-    db.add(
-        MarketDailyPrice(
-            source_id=source.id,
-            raw_result_id=official_raw.id,
-            stock_id="3711",
-            trade_date=datetime(2026, 8, 26).date(),
-            open_price=588.0,
-            high_price=595.0,
-            low_price=585.0,
-            close_price=592.0,
-            trade_volume=9_000_000,
-        )
-    )
-    db.commit()
+    _publish_official_close(db, "3711", 592, datetime(2026, 8, 26, 15, 20, tzinfo=TAIWAN_TZ))
 
     acquired = acquire_taiwan_session_close(
         db,

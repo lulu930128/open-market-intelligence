@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta
+from functools import partial
 import json
 
 import pytest
@@ -24,11 +25,18 @@ from test_tw_session_answers import market_response
 NOW = datetime(2026, 8, 26, 8, 45, tzinfo=TAIWAN_TZ)
 
 
+@pytest.fixture
+def preopen_clock(monkeypatch):
+    # Both the requested word "today" and the observed quotes use this session.
+    monkeypatch.setattr(tools, "_now", lambda: NOW)
+    monkeypatch.setattr(query_plan, "requested_tw_session_date", partial(query_plan.requested_tw_session_date, now=NOW))
+
+
 @pytest.mark.parametrize("symbol", ["2330", "2344"])
 @pytest.mark.parametrize("kind", ["natural", "explicit", "mixed", "cache_only"])
 @pytest.mark.parametrize("shadow", [False, True])
 @pytest.mark.parametrize("mode", ["auto", "data_only"])
-def test_public_ask_reads_real_canonical_auction(db, monkeypatch, symbol, kind, shadow, mode):
+def test_public_ask_reads_real_canonical_auction(db, monkeypatch, preopen_clock, symbol, kind, shadow, mode):
     import requests
     network_calls = []
     def reject_network(*args, **kwargs):
@@ -44,7 +52,6 @@ def test_public_ask_reads_real_canonical_auction(db, monkeypatch, symbol, kind, 
     monkeypatch.setattr(settings, "omi_atlas_shadow_enabled", shadow)
     from app.ai.market_context import atlas_context
     monkeypatch.setattr(atlas_context, "read_shadow_context", lambda **kwargs: {"status": "unavailable"})
-    monkeypatch.setattr(tools, "_now", lambda: NOW)
     raw = json.loads(_payload(trial=True))
     raw["msgArray"][0]["c"] = symbol
     raw["msgArray"][0]["ch"] = f"tse_{symbol}.tw"
@@ -168,6 +175,37 @@ def test_indicative_ranking_allows_bounded_observation_delay(db, delay, eligible
     assert not db.dirty
 
 
+@pytest.mark.parametrize("provider,peer_age,receipt_age,eligible", [
+    ("twse_mis", 1, 8, True), ("twse_mis", 120, 8, False),
+    ("twse_mis", 1, 91, False), ("twse_mis", -1, 8, False), ("other", 1, 8, False),
+])
+def test_old_trial_price_requires_its_current_mis_batch(db, provider, peer_age, receipt_age, eligible):
+    ids = auction_states(db)
+    received = NOW - timedelta(seconds=receipt_age)
+    event_at = NOW - timedelta(minutes=8)
+    for state in db.query(TaiwanIntradayStockState).all():
+        state.event_time = event_at
+        state.component_sources_json = json.dumps([{
+            "provider": provider, "raw_result_id": "raw_fetch_result:123",
+            "event_at": event_at.isoformat(), "received_at": received.isoformat(),
+            "indicative_batch_event": (received - timedelta(seconds=peer_age)).isoformat(),
+        }])
+    db.commit()
+    result = build_tw_intraday_screening_snapshot(db, generated_at=NOW,
+        parameters={"lane": "indicative", "universe": {"stock_ids": ids}})
+    groups = build_tw_intraday_group_snapshots(db, generated_at=NOW)["hot_groups"]
+    assert bool(result["rows"]) is eligible
+    assert groups["facts_usable_for_ranking"] is eligible
+    assert not result["decision_usable"] and not groups["decision_usable"]
+    if eligible:
+        compact = decision_envelope_v4._brief_capability_summary("market.hot_groups", groups)
+        sector = next(row for row in compact["groups"] if row["classified_count"] == 3)
+        assert sector["reconfirmed_indicative_count"] == 3
+        assert sector["indicative_event_freshness"] in {"delayed", "stale"}
+        assert sector["observation_received_freshness"] == "current"
+        assert sector["oldest_ranked_receipt_at"] == sector["latest_ranked_receipt_at"]
+
+
 @pytest.mark.parametrize("failure", ["stale", "prior_date", "future", "missing_reference", "missing_lineage"])
 def test_indicative_invalid_observations_cannot_rank(db, failure):
     ids = auction_states(db)
@@ -223,10 +261,9 @@ def test_generic_preopen_breadth_separates_formal_trade_and_auction(companion):
     assert ("431 / 109 / 156" in answer) is companion
 
 
-def test_public_market_ask_projects_indicative_without_provider_io(db, monkeypatch):
+def test_public_market_ask_projects_indicative_without_provider_io(db, monkeypatch, preopen_clock):
     import requests
     auction_states(db)
-    monkeypatch.setattr(tools, "_now", lambda: NOW)
     monkeypatch.setattr(settings, "omi_atlas_shadow_enabled", False)
     def reject(*args, **kwargs):
         raise AssertionError("cache-only must not acquire")

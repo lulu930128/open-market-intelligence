@@ -121,7 +121,8 @@ def sync_us_sic_coverage(db: Session, *, request: USSicCoverageSyncRequest,
 
 
 def sync_us_sic_classification(db: Session, *, request: USSicSyncRequest,
-                               progress_callback: Callable | None = None) -> USSicSyncResult:
+                               progress_callback: Callable | None = None,
+                               submissions_by_symbol: dict[str, tuple[dict, str]] | None = None) -> USSicSyncResult:
     # Revalidate even for internal callers using model_construct; no bypass of bounds.
     request = USSicSyncRequest.model_validate(request.model_dump())
     from app.us_market.service import _require_sec_user_agent
@@ -150,13 +151,18 @@ def sync_us_sic_classification(db: Session, *, request: USSicSyncRequest,
             reason = "NOT_ELIGIBLE_ORDINARY_STOCK"
         elif cik is None:
             reason = "MISSING_OR_INVALID_CIK"
+        elif submissions_by_symbol is not None and symbol not in submissions_by_symbol:
+            reason = "SUBMISSIONS_PAYLOAD_UNAVAILABLE"
         else:
-            fetch_count += 1
             try:
-                payload, source_url = sec.fetch_sec_submissions_payload(
-                    cik=cik, sec_user_agent=user_agent,
-                    timeout_seconds=max(1, min(30, settings.us_market_http_timeout_seconds)),
-                )
+                if submissions_by_symbol is not None:
+                    payload, source_url = submissions_by_symbol[symbol]
+                else:
+                    fetch_count += 1
+                    payload, source_url = sec.fetch_sec_submissions_payload(
+                        cik=cik, sec_user_agent=user_agent,
+                        timeout_seconds=max(1, min(30, settings.us_market_http_timeout_seconds)),
+                    )
             except ProviderHttpError as exc:
                 reason = f"SOURCE_FAILED:{exc.status}"
             except USMarketDataFetchError:

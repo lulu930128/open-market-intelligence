@@ -18,7 +18,7 @@ from app.db.models import (
 )
 from app.market.daily_price_repository import TaiwanOfficialDailyBarRepository
 from app.market.trading_calendar import next_taiwan_trading_day
-from app.market.tw_daily_freshness import read_taiwan_daily_freshness
+from app.market.tw_daily_freshness import latest_taiwan_daily_date
 from app.watchlists.radar_rule_contract import (
     RADAR_V1_FROZEN_AT,
     RADAR_V1_LIFECYCLE_STATUS,
@@ -668,7 +668,7 @@ def get_radar_v2_outcome_summary(
     )
     by_evaluation = {row.evaluation_id: row for row in outcome_rows}
     stock_ids = sorted({row.stock_id for row in observations})
-    latest_available_trade_date = read_taiwan_daily_freshness(db).latest_date
+    latest_available_trade_date = latest_taiwan_daily_date(db)
     expected_dates_by_evaluation: dict[int, list[date]] = {}
     for observation in observations:
         if observation.evaluation_id is None:

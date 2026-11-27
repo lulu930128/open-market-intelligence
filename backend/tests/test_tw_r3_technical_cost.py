@@ -16,7 +16,7 @@ from app.market import taiwan_industries, tw_bar_identity, technical_evidence
 from app.market.daily_price_repository import TaiwanOfficialDailyBarRepository as Repository
 from app.market_data.candidate_repository import CandidateReadLimitExceeded
 from app.sources.defaults import TWSE_DAILY_TRADING_SOURCE_NAME, TWSE_RWD_DAILY_TRADING_SOURCE_NAME
-from test_tw_daily_candidate_repository import db, _source_and_raw, _daily_row  # noqa: F401
+from test_tw_daily_candidate_repository import db, _source_and_raw, _materialized_daily_row  # noqa: F401
 
 CUTOFF = datetime(2026, 8, 24, 10, tzinfo=timezone.utc)
 
@@ -29,9 +29,9 @@ def sector_rows(db):
     for code in ('2330','2317'):
         db.add(StockMaster(stock_id=code, stock_name='fixture', market='TWSE', instrument_type='stock', industry='半導體業', is_active=True))
         for i, day in enumerate(dates):
-            db.add(_daily_row(source=early, raw=raw, stock_id=code, trade_date=day,
+            db.add(_materialized_daily_row(source=early, raw=raw, stock_id=code, trade_date=day,
                 close_price=100 + i / 10))
-            db.add(_daily_row(source=late, raw=late_raw, stock_id=code, trade_date=day,
+            db.add(_materialized_daily_row(source=late, raw=late_raw, stock_id=code, trade_date=day,
                 close_price=100 if i == 0 else 1000, high_price=2000))
     db.commit(); db.expunge_all()
     return dates
@@ -108,7 +108,7 @@ def test_identity_canonicalization_retains_exact_bytes_without_scalar_mapping_ch
     assert not scalar_checks
     encode = lambda item: json.dumps(item, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode('utf-8')
     assert encode(actual) == encode(expected)
-    assert tw_bar_identity._digest(payload) == sha256(encode(expected)).hexdigest()
+    assert tw_bar_identity._normalized_digest(actual) == sha256(encode(expected)).hexdigest()
     actual[0]['day_state']['reasons'].append('mutation')
     assert payload[0]['day_state']['reasons']==['unknown','not_received']
 
@@ -120,16 +120,16 @@ def test_batch_independent_qualification_and_late_membership_fixture(db):
     first, second, empty = date(2026,8,20), date(2026,8,21), date(2026,8,22)
     for code, active in [('2330',True), ('2317',True), ('9999',False)]:
         db.add(StockMaster(stock_id=code, stock_name='fixture', market='TWSE', instrument_type='stock', industry='半導體業', is_active=active))
-    winner = _daily_row(source=preferred, raw=preferred_receipt, trade_date=first, close_price=108)
+    winner = _materialized_daily_row(source=preferred, raw=preferred_receipt, trade_date=first, close_price=108)
     rows = [winner,
-        _daily_row(source=primary, raw=receipt, trade_date=first, close_price=100),
-        _daily_row(source=preferred, raw=preferred_receipt, trade_date=first, stock_id='2317', close_price=1000),  # invalid OHLC
-        _daily_row(source=unqualified, raw=bad_receipt, trade_date=first, close_price=109),
-        _daily_row(source=primary, raw=receipt, trade_date=second, close_price=105),
-        _daily_row(source=primary, raw=receipt, trade_date=second, stock_id='2317', close_price=100),
-        _daily_row(source=primary, raw=receipt, trade_date=first, stock_id='9999')]
+        _materialized_daily_row(source=primary, raw=receipt, trade_date=first, close_price=100),
+        _materialized_daily_row(source=preferred, raw=preferred_receipt, trade_date=first, stock_id='2317', close_price=1000),  # invalid OHLC
+        _materialized_daily_row(source=unqualified, raw=bad_receipt, trade_date=first, close_price=109),
+        _materialized_daily_row(source=primary, raw=receipt, trade_date=second, close_price=105),
+        _materialized_daily_row(source=primary, raw=receipt, trade_date=second, stock_id='2317', close_price=100),
+        _materialized_daily_row(source=primary, raw=receipt, trade_date=first, stock_id='9999')]
     db.add_all(rows); db.commit()
-    winner_id, receipt_id = winner.id, preferred_receipt.id
+    winner_id, receipt_id = winner.id, winner.raw_result_id
     result = Repository(db, available_at=CUTOFF).load_market_universe_history(trade_dates=(empty,second,first))
     assert [(bar.instrument.symbol,bar.close_price) for bar in result[first].bars] == [('2330',Decimal(108))]
     assert result[first].bars[0].lineage.observation_id == f'market_daily_price:{winner_id}'
@@ -185,11 +185,14 @@ def test_actual_history_identity_matches_frozen_algorithm(db, monkeypatch, tmp_p
     source, raw = _source_and_raw(db, source_name=TWSE_DAILY_TRADING_SOURCE_NAME, parser_type='twse_daily', priority=10)
     db.add(StockMaster(stock_id='2330', stock_name='fixture', market='TWSE', instrument_type='stock', is_active=True))
     end = date(2026,8,21)
-    db.add_all([_daily_row(source=source, raw=raw, trade_date=end-timedelta(days=i), close_price=100+i%10) for i in range(size)])
+    db.add_all([_materialized_daily_row(source=source, raw=raw, trade_date=end-timedelta(days=i), close_price=100+i%10) for i in range(size)])
     db.commit(); db.expunge_all()
     request = dict(instrument_id='2330', interval='1d', limit=size, requested_at=CUTOFF, include_partial=False)
     service = TaiwanBarService(db)
-    with patch.object(tw_bar_identity, '_canonical', reference_canonical):
+    def oracle_digest(payload):
+        canonical = reference_canonical(payload)
+        return sha256(json.dumps(canonical, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    with patch.object(tw_bar_identity, '_normalized_digest', oracle_digest):
         expected = service.read_bars(**request).model_dump(mode='json')
     with taiwan_bar_read_scope():
         actual = service.read_bars(**request)

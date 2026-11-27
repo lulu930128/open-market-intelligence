@@ -19,6 +19,7 @@ from app.market_data.contracts import (
     BarFinalization,
     CanonicalModel,
     EvidenceFreshness,
+    MarketIndexObservation,
     ObservationState,
     SourceLineage,
 )
@@ -222,6 +223,18 @@ def completed_bar_is_current(
     return False
 
 
+def required_observation_state(observation, requirement: DataRequirementV2 | None) -> ObservationState:
+    state = getattr(observation, "state", ObservationState.AVAILABLE)
+    # Index records have separate optional amount and volume roles. A qualified
+    # price/change projection can use a partial record without changing its state.
+    if (state is ObservationState.PARTIAL and isinstance(observation, MarketIndexObservation)
+            and observation.market.value == "TW" and requirement is not None
+            and (observation.previous_close_reference or observation.provider_reported_previous_close)
+            and set(requirement.quality.required_fields) == {"close_value", "price_change", "trade_date", "lineage.event_at"}):
+        return ObservationState.AVAILABLE
+    return state
+
+
 def evaluate_candidate_quality(
     observation: CanonicalModel,
     *,
@@ -241,7 +254,7 @@ def evaluate_candidate_quality(
     facts_usable = True
     research_usable = True
 
-    state = getattr(observation, "state", ObservationState.AVAILABLE)
+    state = required_observation_state(observation, requirement)
     if state is ObservationState.MISSING:
         reasons.append(QualityReasonCode.OBSERVATION_MISSING)
         limitations.append("The candidate observation is missing.")

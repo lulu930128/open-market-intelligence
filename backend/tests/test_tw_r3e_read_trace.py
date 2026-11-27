@@ -1,20 +1,94 @@
 """Serving trace is numeric, connection-local, failure-retaining and non-semantic."""
 import json
+import sqlite3
+from time import monotonic, sleep
 from datetime import date, datetime
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
-from sqlalchemy.pool import StaticPool
+from sqlalchemy.pool import NullPool, StaticPool
 
 from app.ai import read_execution
 from app.ai.capability_resolution_registry import CapabilityReadNode, TW_STOCK_READ_NODES
 from app.db import read_diagnostics as trace
 from app.market import technical_evidence
 from test_tw_capability_read_execution import dependencies, read
+
+
+@pytest.mark.parametrize("start_after_deadline", [False, True])
+def test_tw_native_deadline_interrupts_sql_and_releases_connection(db, start_after_deadline):
+    execution = read_execution.ReadExecution(db, (
+        CapabilityReadNode("technical_evidence", timeout_seconds=0.08),
+        CapabilityReadNode("next"),
+    ))
+
+    def long_sum(reader):
+        if start_after_deadline:
+            sleep(0.12)
+        else:
+            # Exercise the native in-flight interrupt independently of the
+            # VM fallback that covers the between-statement race.
+            reader.connection().connection.driver_connection.set_progress_handler(None, 0)
+        return reader.execute(text(
+            "WITH RECURSIVE x(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM x WHERE n<100000000) "
+            "SELECT sum(n) FROM x"
+        )).scalar()
+
+    start = monotonic()
+    assert execution.run("technical_evidence", long_sum) is None
+    assert monotonic() - start < 2
+    failure = execution.runs[0]
+    assert failure["status"] == "timeout" and failure["native_deadline_signalled"]
+    if start_after_deadline:
+        assert failure["error_type"] == "TimeoutError" and "sqlite_errorcode" not in failure
+        assert failure["sql_execute"]["count"] == 0
+        assert failure["deadline_interrupt_observed"] is False
+    else:
+        assert failure["sqlite_errorcode"] == 9 and failure["deadline_interrupt_observed"]
+    assert execution.run("next", lambda reader: reader.execute(text("SELECT 42")).scalar()) == 42
+
+
+def test_finished_tw_reader_cannot_interrupt_the_next_pooled_query(db):
+    execution = read_execution.ReadExecution(db, (CapabilityReadNode("technical_evidence", timeout_seconds=0.1),))
+    assert execution.run("technical_evidence", lambda reader: reader.execute(text("SELECT 1")).scalar()) == 1
+    with db.get_bind().connect() as connection:
+        raw = connection.connection.driver_connection
+        def wait_past_old_deadline(value):
+            sleep(0.12)
+            return value
+        raw.create_function("wait_past_old_deadline", 1, wait_past_old_deadline)
+        assert connection.exec_driver_sql(
+            "SELECT wait_past_old_deadline(1) UNION ALL SELECT 2").scalars().all() == [1, 2]
+
+
+def test_late_statement_lock_wait_uses_remaining_budget(monkeypatch):
+    uri = "file:/omi-tw-late-read-busy?vfs=memdb"
+    writer = sqlite3.connect(uri, uri=True)
+    engine = create_engine("sqlite://", creator=lambda: sqlite3.connect(uri, uri=True), poolclass=NullPool)
+    try:
+        writer.execute("CREATE TABLE item(value INTEGER)")
+        # Advance the node's logical clock while its connection is between statements.
+        clock = [50.0]
+        monkeypatch.setattr(read_execution, "monotonic", lambda: clock[0])
+        with Session(engine) as db:
+            execution = read_execution.ReadExecution(db, (CapabilityReadNode("technical_evidence", timeout_seconds=1),))
+            def lookup(reader):
+                reader.execute(text("SELECT 42")).scalar()
+                writer.execute("BEGIN EXCLUSIVE")
+                clock[0] += .95
+                assert 0 < reader.execute(text("PRAGMA busy_timeout")).scalar() <= 51
+                return reader.execute(text("SELECT value FROM item")).all()
+            assert execution.run("technical_evidence", lookup) is None
+            assert execution.runs[0]["sqlite_errorcode"] == sqlite3.SQLITE_BUSY
+            assert not execution.runs[0]["deadline_interrupt_observed"]
+    finally:
+        writer.rollback()
+        writer.close()
+        engine.dispose()
 
 
 @pytest.fixture
@@ -129,7 +203,9 @@ def test_interrupt_provenance_and_failed_phase_survive(db, monkeypatch, kind):
                 monkeypatch.setattr(read_execution, 'monotonic', lambda: execution.deadline + 1)
                 return {'data': 'retained only before deadline gate'}
             if kind == 'external_interrupt':
-                session.connection().connection.driver_connection.set_progress_handler(lambda: 1, 1)
+                raw = session.connection().connection.driver_connection
+                event.listen(session.connection(), "before_cursor_execute",
+                             lambda *args: raw.set_progress_handler(lambda: 1, 1), once=True)
             session.execute(text('WITH RECURSIVE x(n) AS (VALUES(1) UNION ALL '
                 'SELECT n+1 FROM x WHERE n<100000000) SELECT sum(n) FROM x')).scalar()
     assert execution.run('technical_evidence', reader, {}) == {}
@@ -185,6 +261,40 @@ def test_public_v4_failure_contains_actual_owner_phase_and_sql_trace(db, depende
 
 from test_tw_daily_candidate_repository import db as canonical_db
 from test_tw_technical_read_reuse import NOW, seed
+
+
+@pytest.mark.parametrize("deadline_reached", [True, False])
+def test_weekly_busy_preserves_daily_only_after_deadline(canonical_db, monkeypatch, deadline_reached):
+    import time
+    from app.market.tw_bar_service import TaiwanBarService
+    seed(canonical_db)
+    clock = [50.0]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    canonical_db.info["read_node_deadline"] = 51.0
+    read_bars = TaiwanBarService.read_bars
+    def locked_weekly(service, **kwargs):
+        if kwargs["interval"] == "1w":
+            clock[0] = 51.1 if deadline_reached else 50.1
+            raw_error = sqlite3.OperationalError("database is locked")
+            raw_error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+            raw_error.sqlite_errorname = "SQLITE_BUSY"
+            raise DBAPIError(None, None, raw_error)
+        return read_bars(service, **kwargs)
+    monkeypatch.setattr(TaiwanBarService, "read_bars", locked_weekly)
+    def read_snapshot():
+        return technical_evidence.build_tw_stock_technical_evidence(db=canonical_db, stock_id="2330",
+            to_date=date(2026,8,21), requested_capabilities={"technical.indicators"},
+            technical_scope={"intervals":["1d","1w"], "include_partial":False},
+            corporate_event_history={"cache_status":"degraded","events":[]})
+    if not deadline_reached:
+        with pytest.raises(DBAPIError):
+            read_snapshot()
+        return
+    result = read_snapshot()
+    partial = canonical_db.info["completed_interval_subset"]
+    assert (partial["completed_intervals"], partial["pending_intervals"]) == (["1d"], ["1w"])
+    assert (partial["sqlite_errorcode"], partial["sqlite_errorname"]) == (5, "SQLITE_BUSY")
+    assert result["indicators"]["timeframes"]["daily"]["completed"] is not None
 
 
 @pytest.mark.parametrize('historical,relative', [(False, True), (True, False)])

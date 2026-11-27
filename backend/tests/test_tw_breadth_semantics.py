@@ -16,10 +16,10 @@ from test_tw_current_market_platform import _db, _binding
 from test_tw_breadth_convergence import NOW, message
 
 
-def acquire(db, payload, now=NOW):
+def acquire(db, payload, now=NOW, *, status="available"):
     adapter = CurrentBreadthAdapter(
         _binding("twse_mis", "twse_mis_live_breadth", TW_CURRENT_BREADTH_CAPABILITY_ID),
-        lambda *_: CurrentMarketProviderPayload(payload=payload, status="available", url="https://example.test", external_calls=0),
+        lambda *_: CurrentMarketProviderPayload(payload=payload, status=status, url="https://example.test", external_calls=0),
         clock=lambda: now,
     )
     return refresh_taiwan_current_breadth(db, venue="TWSE", requested_at=now,
@@ -174,8 +174,11 @@ def test_receipt_after_rescue_io_is_visible_to_refresh_canonical_reread():
         )
         result = refresh_taiwan_current_breadth(db, venue="TWSE", requested_at=NOW,
             descriptors=(TWSE_MIS_CURRENT_BREADTH_DESCRIPTOR,),
-            acquisition=TaiwanCurrentBreadthAcquisitionExecutor((adapter,)))
+            acquisition=TaiwanCurrentBreadthAcquisitionExecutor((adapter,)),
+            completion_clock=lambda: received + timedelta(seconds=1))
         assert result.resolved.breadth is not None, result.model_dump()
+        assert result.requirement.requested_at == NOW
+        assert result.resolution_at == received + timedelta(seconds=1)
         assert result.resolved.breadth.lineage.received_at == received
         assert result.resolved.breadth.lineage.event_at == NOW + timedelta(seconds=2)
         assert result.resolved.breadth.price_states["2330"].price_as_of == NOW + timedelta(seconds=2)

@@ -39,6 +39,7 @@ from app.market_data.policies import DataPurpose, RealtimePolicy
 from app.market_data.quality_policy import completed_bar_is_current
 from app.us_market.daily_ohlcv_acquisition import _failure_health, _health, _unique
 from app.us_market.market_data.descriptors import (
+    ALPACA_MINUTE_RESOURCE_ID,
     MASSIVE_INDEX_INTRADAY_RESOURCE_ID,
     MASSIVE_INDEX_QUOTE_RESOURCE_ID,
     TWELVE_INTRADAY_RESOURCE_ID,
@@ -47,6 +48,7 @@ from app.us_market.market_data.descriptors import (
     YAHOO_QUOTE_RESOURCE_ID,
 )
 from app.us_market.providers.canonical import (
+    canonical_alpaca_stock_bars_payload,
     canonical_massive_index_aggregates_payload,
     canonical_massive_index_snapshot_payload,
     canonical_twelve_data_intraday_payload,
@@ -64,6 +66,7 @@ from app.us_market.providers.twelve_data import (
     fetch_twelve_data_time_series_payload,
 )
 from app.us_market.providers.yahoo import fetch_yahoo_chart_payload
+from app.us_market.providers.alpaca import fetch_alpaca_stock_bars_payload
 from app.us_market.trading_calendar import US_MARKET_TIMEZONE
 
 
@@ -126,6 +129,17 @@ class USIntradayAcquisitionExecutor:
         if not isinstance(requirement.target, InstrumentTarget):
             raise ValueError("US intraday acquisition requires instrument target")
         symbol = requirement.target.instrument.symbol
+        if route.resource_id == ALPACA_MINUTE_RESOURCE_ID:
+            request = requirement.request
+            assert isinstance(request, BarCapabilityRequest)
+            end = min(request.end_at - timedelta(microseconds=1), self._clock() - timedelta(minutes=15))
+            if end <= request.start_at:
+                raise ValueError("ALPACA_DELAYED_SIP_NOT_RELEASED")
+            return fetch_alpaca_stock_bars_payload(
+                symbol=symbol, timeframe="1Min", start=request.start_at, end=end, limit=10000,
+                feed="sip", adjustment="raw", sort="asc", timeout_seconds=route.timeout_seconds,
+                api_key_id=self._settings.alpaca_api_key_id, api_secret_key=self._settings.alpaca_api_secret_key,
+            )
         if route.resource_id in {YAHOO_QUOTE_RESOURCE_ID, YAHOO_INTRADAY_RESOURCE_ID}:
             range_value = "1d"
             if isinstance(requirement.request, BarCapabilityRequest):
@@ -217,6 +231,9 @@ class USIntradayAcquisitionExecutor:
         fetched_at: datetime,
     ):
         assert isinstance(requirement.target, InstrumentTarget)
+        if route.resource_id == ALPACA_MINUTE_RESOURCE_ID:
+            return canonical_alpaca_stock_bars_payload(instrument=requirement.target.instrument,
+                payload=payload, fetched_at=fetched_at, interval="1m")
         if route.resource_id in {YAHOO_QUOTE_RESOURCE_ID, YAHOO_INTRADAY_RESOURCE_ID}:
             return canonical_yahoo_chart_payload(
                 instrument=requirement.target.instrument,
@@ -357,6 +374,7 @@ class USIntradayAcquisitionExecutor:
                     "massive.indices.snapshot" if route.resource_id == MASSIVE_INDEX_QUOTE_RESOURCE_ID else
                     f"massive.indices.aggregates.{requirement.request.interval}" if route.resource_id == MASSIVE_INDEX_INTRADAY_RESOURCE_ID else
                     "yahoo.chart.1m" if route.provider_key == "yahoo_chart" else
+                    ALPACA_MINUTE_RESOURCE_ID if route.resource_id == ALPACA_MINUTE_RESOURCE_ID else
                     "twelve_data.quote" if quote else
                     f"twelve_data.time_series.{requirement.request.interval}"
                 )
@@ -365,6 +383,7 @@ class USIntradayAcquisitionExecutor:
                     "massive.indices.snapshot.v3" if route.resource_id == MASSIVE_INDEX_QUOTE_RESOURCE_ID else
                     "massive.indices.aggregates.v2" if route.resource_id == MASSIVE_INDEX_INTRADAY_RESOURCE_ID else
                     "yahoo.chart.v8" if route.provider_key == "yahoo_chart" else
+                    "alpaca.stock_bars.v2" if route.resource_id == ALPACA_MINUTE_RESOURCE_ID else
                     "twelve_data.quote.v1" if quote else
                     "twelve_data.time_series.v1"
                 )

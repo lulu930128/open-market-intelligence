@@ -254,6 +254,13 @@ def execute_tool_stages(
         tw_refresh_capabilities = tuple(
             cap for cap in (selected_v4_capabilities or ()) if cap in supported
         )
+    if (scope_type == "stock" and "technical.indicators" in (selected_v4_capabilities or ())
+            and not continuation_selected and "intraday.bars" in
+            ((current_freshness or {}).get("repair_dependencies") or {}).get("technical.indicators", ())):
+        tw_refresh_capabilities = tuple(dict.fromkeys((*tw_refresh_capabilities, "intraday.bars")))
+    if (scope_type == "stock" and "technical.indicators" in (selected_v4_capabilities or ())
+            and (current_freshness or {}).get("daily_quantity_gap")):
+        tw_refresh_capabilities = tuple(dict.fromkeys((*tw_refresh_capabilities, "technical.indicators")))
     if (
         scope_type == "stock"
         and refresh_before_answer_enabled(payload)

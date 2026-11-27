@@ -2,8 +2,11 @@ from __future__ import annotations
 
 from calendar import monthrange
 from dataclasses import dataclass, field
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
+from zoneinfo import ZoneInfo
 import hashlib
+import json
 import re
 from typing import Any
 
@@ -18,6 +21,8 @@ TWSE_PROVIDER = "twse_openapi"
 TPEX_PROVIDER = "tpex_openapi"
 MOPS_PROVIDER = "mops"
 RESOURCE = "tw_corporate_events"
+TWSE_DELISTING_URL = "https://www.twse.com.tw/rwd/zh/company/suspendListing"
+TPEX_DELISTING_URL = "https://www.tpex.org.tw/www/zh-tw/company/deListed"
 
 TWSE_EX_DIVIDEND_URL = (
     "https://openapi.twse.com.tw/v1/exchangeReport/TWT48U_ALL"
@@ -269,6 +274,20 @@ def _history_event_label(value: Any) -> str:
     return f"除{label}"
 
 
+def _reported_adjustment_inputs(table, row, identity_fields):
+    fields = table.get("fields")
+    expected = [*identity_fields, "除權息前收盤價", "除權息參考價"]
+    if not isinstance(fields, list) or fields[:5] != expected:
+        return {}
+    try:
+        prices = [Decimal(str(value).replace(",", "")) for value in row[3:5]]
+    except InvalidOperation:
+        return {}
+    if len(prices) != 2 or not all(p.is_finite() and p > 0 for p in prices):
+        return {}
+    return {"adjustment_inputs": {"preclose": str(prices[0]), "reference_price": str(prices[1])}}
+
+
 def parse_twse_ex_dividend_history(payload: Any) -> list[dict[str, Any]]:
     if not isinstance(payload, dict) or str(payload.get("stat") or "").upper() != "OK":
         raise ValueError("TWSE historical ex-dividend API returned an invalid payload.")
@@ -295,6 +314,7 @@ def parse_twse_ex_dividend_history(payload: Any) -> list[dict[str, Any]]:
             source_name="TWSE 除權除息計算結果表",
         )
         if entry is not None:
+            entry.update(_reported_adjustment_inputs(payload, row, ("資料日期", "股票代號", "股票名稱")))
             entries.append(entry)
     if rows and not entries:
         raise ValueError("TWSE historical ex-dividend API returned no usable rows.")
@@ -332,6 +352,7 @@ def parse_tpex_ex_dividend_history(payload: Any) -> list[dict[str, Any]]:
             source_name="TPEx 除權除息計算結果表",
         )
         if entry is not None:
+            entry.update(_reported_adjustment_inputs(tables[0], row, ("除權息日期", "代號", "名稱")))
             entries.append(entry)
     if rows and not entries:
         raise ValueError("TPEx historical ex-dividend API returned no usable rows.")
@@ -589,6 +610,134 @@ def parse_mops_conferences(
     return entries
 
 
+def _delisting_page(venue, url, params, timeout_seconds):
+    response = get(url, provider=TWSE_PROVIDER if venue == "TWSE" else TPEX_PROVIDER,
+        resource=RESOURCE, target=f"{venue}:delistings", timeout_seconds=timeout_seconds, params=params)
+    response.raise_for_status()
+    response.encoding = "utf-8"
+    raw = response.text
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+    receipt_id = f"{venue}.delisting:{digest}"
+    fetched_at = datetime.now(timezone.utc).isoformat()
+    return json.loads(raw), dict(receipt_id=receipt_id, fetched_at=fetched_at, content_hash=digest,
+                                 url=response.url, raw_text=raw)
+
+
+def fetch_venue_delistings(*, venue: str, year: int, timeout_seconds: float):
+    is_twse = venue == "TWSE"
+    url = TWSE_DELISTING_URL if is_twse else TPEX_DELISTING_URL
+    params = {"response": "json"} if is_twse else {"response": "json", "date": str(year)}
+    report, receipt = _delisting_page(venue, url, params, timeout_seconds)
+    if is_twse:
+        if report.get("title") != "終止上市公司" or not report.get("data"):
+            raise ValueError("TWSE_DELISTING_REPORT_MISSING")
+        table = report
+        cols = [table["fields"].index(f) for f in ("上市編號", "公司名稱", "終止上市日期")]
+        total = len(table["data"])
+    else:
+        if report.get("stat") != "ok" or report.get("date") != str(year) or len(report.get("tables", [])) != 1:
+            raise ValueError("TPEX_DELISTING_REPORT_MISMATCH")
+        table = report["tables"][0]
+        cols = [table["fields"].index(f) for f in ("股票代號", "公司名稱", "終止上櫃日期")]
+        total = int(table["totalCount"])
+    receipts = []
+    entries = []
+    while True:
+        receipts.append(receipt)
+        lineage = dict(provider=TWSE_PROVIDER if is_twse else TPEX_PROVIDER, source=f"{venue.lower()}_official_delisting",
+            authority="exchange", fetched_at=receipt["fetched_at"], raw_receipt_id=receipt["receipt_id"],
+            content_hash=receipt["content_hash"])
+        for row in table["data"]:
+            code, name, effective = (row[i].strip() for i in cols)
+            day = _parse_market_date(effective)
+            if not day or not code or not name or (not is_twse and day.year != year):
+                raise ValueError("DELISTING_REPORT_ROW_INVALID")
+            entries.append(dict(event_id=f"{venue}:{code}:delisting:{day}", stock_id=code, stock_name=name,
+                market=venue, event_type="delisting", start_date=day.isoformat(), end_date=day.isoformat(),
+                lineage=lineage, source_url=receipt["url"]))
+        if len(entries) == total:
+            break
+        if is_twse or not table["data"] or len(entries) > total:
+            raise ValueError("DELISTING_REPORT_INCOMPLETE")
+        paging = {"paging-table": 0, "paging-size": len(table["data"]), "paging-offset": len(entries)}
+        table, receipt = _delisting_page(venue, url, {**params, **paging}, timeout_seconds)
+        if table.get("stat") != "ok" or table.get("date") != str(year) or table.get("totalCount") != total:
+            raise ValueError("DELISTING_REPORT_CHANGED_DURING_PAGING")
+    if len({entry["event_id"] for entry in entries}) != total:
+        raise ValueError("DELISTING_REPORT_DUPLICATE")
+    return dict(entries=entries, request_count=len(receipts), raw_receipts=receipts)
+
+
+PRICE_REFERENCE_REPORTS = {
+    ("TWSE", "capital_reduction"): ("https://www.twse.com.tw/rwd/zh/reducation/TWTAUU", date(2011, 1, 1)),
+    ("TWSE", "par_change"): ("https://www.twse.com.tw/rwd/zh/change/TWTB8U", date(2019, 1, 1)),
+    ("TWSE", "etf_split_or_reverse"): ("https://www.twse.com.tw/rwd/zh/split/TWTCAU", date(2024, 1, 1)),
+    ("TPEX", "capital_reduction"): ("https://www.tpex.org.tw/www/zh-tw/bulletin/revivt", date(2013, 1, 1)),
+    ("TPEX", "par_change"): ("https://www.tpex.org.tw/www/zh-tw/bulletin/pvChgRslt", date(2019, 9, 9)),
+    ("TPEX", "etf_split"): ("https://www.tpex.org.tw/www/zh-tw/bulletin/etfSplitRslt", date(2021, 6, 1)),
+    ("TPEX", "etf_reverse_split"): ("https://www.tpex.org.tw/www/zh-tw/bulletin/etfRvsRslt", date(2021, 6, 1)),
+}
+
+
+def fetch_price_reference_history(*, venue: str, family: str, date_from: date, date_to: date, timeout_seconds: float):
+    """Exchange resumption price report. Keep the exact requested interval and receipt."""
+    url, earliest = PRICE_REFERENCE_REPORTS[venue, family]
+    if not earliest <= date_from <= date_to:
+        raise ValueError("PRICE_REFERENCE_OUTSIDE_REPORT_HISTORY")
+    fmt = "%Y%m%d" if venue == "TWSE" else "%Y/%m/%d"
+    response = get(url, provider=TWSE_PROVIDER if venue == "TWSE" else TPEX_PROVIDER,
+        resource=RESOURCE, target=f"{venue}:{family}:{date_from}:{date_to}",
+        params={"startDate": date_from.strftime(fmt), "endDate": date_to.strftime(fmt), "response": "json"},
+        timeout_seconds=timeout_seconds)
+    response.raise_for_status()
+    response.encoding = "utf-8"
+    raw = response.text
+    result = json.loads(raw)
+    start, end = date_from.strftime("%Y%m%d"), date_to.strftime("%Y%m%d")
+    if str(result.get("stat", "")).lower() != "ok":
+        raise ValueError("PRICE_REFERENCE_ARCHIVE_UNCONFIRMED")
+    if venue == "TWSE":
+        table = result
+        echo = (result.get("params") or {}) if family == "par_change" else result
+        scope_matches = (echo.get("strDate" if family == "capital_reduction" else "startDate"),
+                         echo.get("endDate")) == (start, end)
+        price_fields = ("停止買賣前收盤價格", "恢復買賣參考價")
+        code_field = "ETF代號" if family.startswith("etf_") else "股票代號"
+    else:
+        tables = result.get("tables") or []
+        table = tables[0] if len(tables) == 1 else {}
+        scope_matches = (result.get("date") == f"{start}~{end}" and isinstance(table.get("data"), list)
+                         and table.get("totalCount") == len(table["data"]))
+        price_fields = ("最後交易日之收盤價格", "減資恢復買賣開始日參考價格" if family == "capital_reduction" else "恢復買賣開始參考價")
+        code_field = "股票代號" if family == "capital_reduction" else "證券代號"
+    if not scope_matches or not isinstance(table.get("data"), list):
+        raise ValueError("PRICE_REFERENCE_ARCHIVE_SCOPE_MISMATCH")
+    columns = [table["fields"].index(name) for name in ("恢復買賣日期", code_field, *price_fields)]
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+    fetched = datetime.now(timezone.utc).isoformat()
+    receipt_id = f"tw.{family}:{venue}:{start}:{end}:{digest}"
+    lineage = dict(provider=TWSE_PROVIDER if venue == "TWSE" else TPEX_PROVIDER,
+        source=f"official_{family}_reference", authority="exchange", fetched_at=fetched,
+        raw_receipt_id=receipt_id, content_hash=digest)
+    entries = []
+    for row in table["data"]:
+        effective, code, prior, reference = [row[i] for i in columns]
+        day = _parse_market_date(effective)
+        if not day or not date_from <= day <= date_to or not isinstance(code, str) or not code.strip():
+            raise ValueError("PRICE_REFERENCE_ARCHIVE_ROW_INVALID")
+        entries.append(dict(event_id=f"{venue}:{family}:{code}:{day}",
+            event_type="capital_reduction" if family == "capital_reduction" else "price_basis_change", subtype=family,
+            start_date=day.isoformat(), end_date=day.isoformat(), stock_id=code.strip(), market=venue,
+            source_url=response.url, lineage=lineage, adjustment_inputs={
+                "preclose": str(prior).replace(",", ""), "reference_price": str(reference).replace(",", "")}))
+    window = dict(window_id=f"{venue}:{family}:{start}:{end}", event_types=[family],
+        scope="venue_etfs" if family.startswith("etf_") else "venue_ordinary_stocks",
+        market=venue, start_date=date_from.isoformat(), end_date=date_to.isoformat(),
+        complete=True, lineage=lineage)
+    return dict(entries=entries, evidence_windows=[window], request_count=1,
+        raw_receipts=[dict(receipt_id=receipt_id, url=response.url, fetched_at=fetched, raw_text=raw, content_hash=digest)])
+
+
 def fetch_twse_ex_dividends(*, timeout_seconds: int = 20) -> list[dict[str, Any]]:
     payload = get_json(
         TWSE_EX_DIVIDEND_URL,
@@ -611,13 +760,47 @@ def fetch_tpex_ex_dividends(*, timeout_seconds: int = 20) -> list[dict[str, Any]
     return parse_tpex_ex_dividends(payload)
 
 
+def ex_dividend_report_complete(report, venue, first, last, row_count):
+    start, end = first.strftime("%Y%m%d"), last.strftime("%Y%m%d")
+    if venue == "TWSE":
+        return ((report.get("strDate"), report.get("endDate")) == (start, end)
+                and (report.get("fields") or [])[:3] == ["資料日期", "股票代號", "股票名稱"]
+                and str(report.get("title", "")).endswith("除權除息計算結果表")
+                and isinstance(report.get("data"), list) and len(report["data"]) == row_count)
+    table = (report.get("tables") or [{}])[0]
+    return (report.get("date") == f"{start}~{end}" and (table.get("fields") or [])[:3] == ["除權息日期", "代號", "名稱"]
+            and isinstance(table.get("data"), list) and len(table["data"]) == table.get("totalCount") == row_count)
+
+
+class _ExDividendRows(list):
+    """List-compatible history result retaining the single underlying venue report."""
+
+    def __init__(self, entries, response, *, venue, first, last):
+        raw = response.text
+        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+        fetched = datetime.now(timezone.utc).isoformat()
+        ref = f"{venue}:ex_dividend:{first}:{last}:{digest}"
+        report = response.json()
+        complete = ex_dividend_report_complete(report, venue, first, last, len(entries))
+        self.raw_receipt = dict(receipt_id=ref, url=response.url, content_hash=digest, market=venue,
+                                date_from=first.isoformat(), date_to=last.isoformat(),
+                                complete=complete, fetched_at=fetched, raw_text=raw)
+        source = f"{venue.lower()}_ex_dividend_history"
+        for entry in entries:
+            if entry["market"] != venue or not first <= entry["start_date"] <= last:
+                raise ValueError("EX_DIVIDEND_REPORT_SCOPE_CONFLICT")
+            entry["lineage"] = dict(provider=entry["provider"], source=source, authority="exchange",
+                                    raw_receipt_id=ref, content_hash=digest, fetched_at=fetched)
+        super().__init__(entries)
+
+
 def fetch_twse_ex_dividend_history(
     *,
     date_from: date,
     date_to: date,
     timeout_seconds: int = 20,
 ) -> list[dict[str, Any]]:
-    payload = get_json(
+    response = get(
         TWSE_EX_DIVIDEND_HISTORY_URL,
         provider=TWSE_PROVIDER,
         resource=RESOURCE,
@@ -629,7 +812,18 @@ def fetch_twse_ex_dividend_history(
             "response": "json",
         },
     )
-    return parse_twse_ex_dividend_history(payload)
+    response.raise_for_status()
+    response.encoding = "utf-8"
+    payload = response.json()
+    if (date_from <= date_to < datetime.now(ZoneInfo("Asia/Taipei")).date()
+            and isinstance(payload, dict)
+            and payload.get("stat") == "很抱歉，沒有符合條件的資料!"
+            and payload.get("data") in (None, []) and not payload.get("error")
+            and set(payload) <= {"stat", "data", "date", "total"} and payload.get("total") in (None, 0)):
+        rows = []
+    else:
+        rows = parse_twse_ex_dividend_history(payload)
+    return _ExDividendRows(rows, response, venue="TWSE", first=date_from, last=date_to)
 
 
 def fetch_tpex_ex_dividend_history(
@@ -657,7 +851,8 @@ def fetch_tpex_ex_dividend_history(
     )
     response.raise_for_status()
     response.encoding = "utf-8"
-    return parse_tpex_ex_dividend_history(response.json())
+    return _ExDividendRows(parse_tpex_ex_dividend_history(response.json()), response,
+                           venue="TPEX", first=date_from, last=date_to)
 
 
 def _month_windows(as_of: date, count: int) -> list[tuple[int, int]]:

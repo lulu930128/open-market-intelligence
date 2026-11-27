@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
+import json
 import unittest
 from unittest.mock import Mock, patch
 
 import pytest
+
 
 from app.jobs import scheduler
 from app.market import tw_corporate_events
@@ -40,6 +42,83 @@ from app.routers import market as market_router
 
 TEST_TMP_ROOT = Path(__file__).resolve().parents[2] / ".tmp" / "corporate-event-tests"
 TEST_TMP_ROOT.mkdir(parents=True, exist_ok=True)
+
+
+def test_twse_history_empty_reply_is_scoped_to_closed_window(monkeypatch):
+    empty = {"stat": "很抱歉，沒有符合條件的資料!"}
+    monkeypatch.setattr(corporate_event_provider, "get", lambda url, **kwargs: SimpleNamespace(
+        text=json.dumps(empty), json=lambda: empty, url=url, raise_for_status=lambda: None))
+    fetch = corporate_event_provider.fetch_twse_ex_dividend_history
+    assert fetch(date_from=date(2017, 1, 3), date_to=date(2017, 1, 3)) == []
+    with pytest.raises(ValueError):
+        fetch(date_from=date.max, date_to=date.max)
+    empty["data"] = [["unexpected"]]
+    with pytest.raises(ValueError):
+        fetch(date_from=date(2017, 1, 3), date_to=date(2017, 1, 3))
+
+
+def test_verified_ex_rights_pair_preserves_wire_and_ignores_opening_reference(tmp_path, monkeypatch):
+    from app.market_data.contracts import InstrumentKey
+
+    day = date(2025, 7, 18)
+    payload = {"stat": "OK", "fields": ["資料日期", "股票代號", "股票名稱", "除權息前收盤價",
+                "除權息參考價", "權值+息值", "權/息", "開盤競價基準"],
+               "data": [["114年07月18日", "6541", "sample", "53.50", "52.95", ".55", "權", "53.50"]]}
+    def fetch(url, **kwargs):
+        return SimpleNamespace(text=json.dumps(payload), json=lambda: payload, url=url, raise_for_status=lambda: None)
+    monkeypatch.setattr(corporate_event_provider, "get", fetch)
+    rows = corporate_event_provider.fetch_twse_ex_dividend_history(date_from=day, date_to=day)
+    assert rows[0]["adjustment_inputs"] == {"preclose": "53.50", "reference_price": "52.95"}
+    at = datetime.now(timezone.utc)
+    path = tmp_path / "events.json"
+    tw_corporate_events._write_refresh(updates={"twse_ex_dividend_history": {"entries": rows, "merge_entries": True,
+        "raw_receipts": [rows.raw_receipt], "coverage_start": day, "coverage_end": day}}, errors={}, attempted_at=at, path=path)
+    inst = InstrumentKey(market="TW", venue="TWSE", symbol="6541", instrument_type="stock")
+    def read():
+        return tw_corporate_events.read_taiwan_instrument_event_evidence(instrument=inst, available_at=at, path=path)
+    assert read()["events"][0]["lineage"].content_hash == rows.raw_receipt["content_hash"]
+    def revision():
+        return tw_corporate_events.taiwan_corporate_event_semantic_revision(cache_path=path, available_at=at)
+    original = revision()
+    cached = json.loads(path.read_text("utf-8"))
+    evidence = cached["providers"]["twse_ex_dividend_history"]
+    observed = (at - timedelta(seconds=1)).isoformat()
+    evidence["entries"][0]["lineage"]["fetched_at"] = observed
+    evidence["raw_receipts"][0]["fetched_at"] = observed
+    path.write_text(json.dumps(cached), encoding="utf-8")
+    tw_corporate_events.invalidate_taiwan_corporate_event_cache()
+    assert read()["events"] and revision() == original
+    evidence["raw_receipts"][0]["raw_text"] = "{}"
+    path.write_text(json.dumps(cached), encoding="utf-8")
+    tw_corporate_events.invalidate_taiwan_corporate_event_cache()
+    assert not read()["events"] and read()["limitations"]
+    assert revision() != original
+    payload["fields"][4] = "開盤競價基準"
+    assert "adjustment_inputs" not in parse_twse_ex_dividend_history(payload)[0]
+
+
+def test_interleaved_annual_backfills_preserve_disjoint_years_and_newer_correction(tmp_path):
+    path = tmp_path / "annual.json"
+    provider = "twse_ex_dividend_history"
+
+    def write(year, event_id, minute):
+        update = {"attempted_years": [year], "coverage_years": [year],
+                  "coverage_start": date(year, 1, 1), "coverage_end": date(year, 12, 31),
+                  "entries": [{"event_id": event_id, "start_date": date(year, 3, 1)}]}
+        return tw_corporate_events._write_refresh(updates={provider: update}, errors={},
+            attempted_at=datetime(2026, 11, 25, 4, minute, tzinfo=timezone.utc), path=path)["providers"][provider]
+
+    write(2017, "new-history", 15)
+    write(2022, "current-window", 12)
+    merged = write(2017, "older-correction", 10)
+    assert merged["coverage_years"] == [2017, 2022]
+    assert {row["event_id"] for row in merged["entries"]} == {"new-history", "current-window"}
+    assert merged["coverage_start"] == "2017-01-01" and merged["coverage_end"] == "2022-12-31"
+    scoped = tw_corporate_events._provider_cache_status(merged,
+        now=datetime(2026, 11, 25, 4, 16, tzinfo=timezone.utc), archive=True, require_annual_proof=True,
+        date_from=date(2017, 1, 1), date_to=date(2022, 12, 31))
+    assert scoped["unverified_years"] == [2018, 2019, 2020, 2021]
+    assert scoped["coverage_evidence_status"] == "degraded"
 
 
 @pytest.mark.parametrize("new_start,new_end,expected_start,expected_end", [

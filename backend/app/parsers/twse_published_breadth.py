@@ -14,6 +14,10 @@ TPEX_AGGREGATE_SCOPE = "tpex_published_stock_and_share_conversion_rights"
 TPEX_STOCK_SCOPE_NOTE = "標的物:等價與鉅額成交之股票、換股權利證書，不含可轉債、認購售權證、認股權憑證及不動產受益憑證"
 
 
+class PublishedBreadthNoData(ValueError):
+    """The venue explicitly returned no aggregate for the requested date."""
+
+
 class PublishedStockBreadth(CanonicalModel):
     venue: Literal["TWSE", "TPEX"] = "TWSE"
     trade_date: date
@@ -42,6 +46,9 @@ def parse_tpex_published_breadth(raw_text: str, *, trade_date: date) -> Publishe
     preserve that mixed category rather than assert ordinary valid_no_trade.
     """
     payload = json.loads(raw_text.lstrip("\ufeff"))
+    if (isinstance(payload, dict) and payload.get("date") == trade_date.strftime("%Y%m%d")
+            and payload.get("stat") == "查無資料，請重新輸入日期查詢。" and not payload.get("tables")):
+        raise PublishedBreadthNoData("OFFICIAL_AGGREGATE_NO_DATA_FOR_DATE")
     if not isinstance(payload, dict) or payload.get("stat") != "ok":
         raise ValueError("TPEX_AGGREGATE_RESPONSE_INVALID")
     if payload.get("date") != trade_date.strftime("%Y%m%d"):

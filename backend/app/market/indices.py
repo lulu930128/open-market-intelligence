@@ -4785,6 +4785,7 @@ def _attach_completed_data_core_evidence(
     *,
     requested_at: datetime | None = None,
     allow_universe_fallback: bool = True,
+    indices_only: bool = False,
 ) -> dict:
     from app.market.tw_dashboard_data_core import attach_taiwan_dashboard_data_core
 
@@ -4794,6 +4795,7 @@ def _attach_completed_data_core_evidence(
             payload,
             requested_at=requested_at,
             allow_universe_fallback=allow_universe_fallback,
+            indices_only=indices_only,
         )
     )
 
@@ -4803,6 +4805,7 @@ def _shared_current_market_summary(
     *,
     requested_at: datetime | None = None,
     allow_universe_fallback: bool = True,
+    indices_only: bool = False,
 ) -> dict:
     from app.market.tw_current_market_platform import (
         project_taiwan_current_trade_value,
@@ -4829,30 +4832,36 @@ def _shared_current_market_summary(
             index_id=index_id,
             requested_at=now,
         )
-        breadth_result = read_taiwan_current_breadth(
-            db,
-            venue=venue,
-            requested_at=now,
-        )
         current = project_taiwan_current_index(index_result)
-        amount = project_taiwan_current_trade_value(read_taiwan_current_index(
-            db, index_id=index_id, requested_at=now, require_trade_value=True))
-        breadth = project_taiwan_current_breadth(breadth_result)
-        completed_auctions = read_taiwan_completed_auction_breadth(
-            db, venue=venue, requested_at=now,
-        )
-        breadth_lanes = read_taiwan_breadth_lanes(db, venue=venue, requested_at=now)
-        breadth["latest_completed_auctions"] = completed_auctions
-        breadth_lanes["current_registered"] = breadth
-        if breadth.get("status") == "missing":
-            breadth_payload = None
-        else:
-            breadth_payload = breadth
-        if breadth_lanes["selected_lane"] == "official_daily":
-            breadth_payload = (
-                breadth_lanes["official_daily"]
-                if breadth_lanes["status"] == "selected" else None
+        amount = {}
+        breadth = {}
+        breadth_payload = None
+        completed_auctions = []
+        breadth_lanes = {}
+        if not indices_only:
+            amount = project_taiwan_current_trade_value(read_taiwan_current_index(
+                db, index_id=index_id, requested_at=now, require_trade_value=True))
+            breadth_result = read_taiwan_current_breadth(
+                db,
+                venue=venue,
+                requested_at=now,
             )
+            breadth = project_taiwan_current_breadth(breadth_result)
+            completed_auctions = read_taiwan_completed_auction_breadth(
+                db, venue=venue, requested_at=now,
+            )
+            breadth_lanes = read_taiwan_breadth_lanes(db, venue=venue, requested_at=now)
+            breadth["latest_completed_auctions"] = completed_auctions
+            breadth_lanes["current_registered"] = breadth
+            if breadth.get("status") == "missing":
+                breadth_payload = None
+            else:
+                breadth_payload = breadth
+            if breadth_lanes["selected_lane"] == "official_daily":
+                breadth_payload = (
+                    breadth_lanes["official_daily"]
+                    if breadth_lanes["status"] == "selected" else None
+                )
         close = _as_float(current.get("close"))
         change = _as_float(current.get("change"))
         previous_close = _as_float(current.get("previous_close"))
@@ -4951,6 +4960,7 @@ def _shared_current_market_summary(
                 "market": venue,
                 "symbol": config["symbol"],
                 "source": current.get("source") or "unavailable",
+                "provider": current.get("provider"),
                 "as_of": current.get("as_of"),
                 "time": current.get("trade_date"),
                 "open": None,
@@ -4958,6 +4968,11 @@ def _shared_current_market_summary(
                 "low": None,
                 "close": close,
                 "previous_close": previous_close,
+                "previous_close_trade_date": current.get("previous_close_trade_date"),
+                "previous_close_source": current.get("previous_close_source"),
+                "previous_close_provider": current.get("previous_close_provider"),
+                "previous_close_authority": current.get("previous_close_authority"),
+                "previous_close_finalization": current.get("previous_close_finalization"),
                 "change": change,
                 "change_pct": change_pct,
                 "volume": None,
@@ -4997,7 +5012,7 @@ def _shared_current_market_summary(
             "acquisition_policy": "cache_only",
         },
         requested_at=now,
-        allow_universe_fallback=allow_universe_fallback,
+        allow_universe_fallback=allow_universe_fallback, indices_only=indices_only,
     )
     resolved_items: list[dict] = []
     for raw_item in payload.get("indices") or []:
@@ -5128,13 +5143,14 @@ def get_market_index_summary(
     *,
     requested_at: datetime | None = None,
     allow_universe_fallback: bool = True,
+    indices_only: bool = False,
 ) -> dict:
     if force_refresh:
         logger.warning(
             "Deprecated force_refresh on GET market index summary was ignored; use the explicit POST refresh route."
         )
     return _shared_current_market_summary(db, requested_at=requested_at,
-                                          allow_universe_fallback=allow_universe_fallback)
+                                          allow_universe_fallback=allow_universe_fallback, indices_only=indices_only)
 
 
 def refresh_market_index_summary(
@@ -5161,7 +5177,7 @@ def refresh_current_market_index_snapshots(db: Session) -> dict:
     )
 
 
-def refresh_current_market_breadth_snapshots(db: Session) -> dict:
+def refresh_current_market_breadth_snapshots(db: Session, *, venue: str | None = None) -> dict:
     """Refresh full-universe breadth on its independent bounded cadence."""
 
     return _refresh_current_market_summary(
@@ -5169,6 +5185,7 @@ def refresh_current_market_breadth_snapshots(db: Session) -> dict:
         refresh_indices=False,
         refresh_breadth=True,
         refresh_daily_stats=False,
+        breadth_venue=venue,
     )
 
 
@@ -5249,6 +5266,7 @@ def _refresh_current_market_summary(
     refresh_indices: bool,
     refresh_breadth: bool,
     refresh_daily_stats: bool,
+    breadth_venue: str | None = None,
 ) -> dict:
     from app.market.tw_current_market_operations import (
         build_current_market_executors,
@@ -5280,7 +5298,7 @@ def _refresh_current_market_summary(
                     completion_clock=lambda: datetime.now(TAIPEI_TZ),
                 )
             refresh_limitations.extend(index_result.limitations)
-        if refresh_breadth:
+        if refresh_breadth and (breadth_venue is None or config["market"] == breadth_venue):
             with current_market_summary_phase(db, f"breadth_refresh_{config['market']}"):
                 breadth_result = refresh_taiwan_current_breadth(
                     db,

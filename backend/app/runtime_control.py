@@ -118,9 +118,18 @@ def launcher_request(action: str, *, request_id: str | None = None,
     for method in (kernel.ReadFile, kernel.WriteFile):
         method.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD,
                            ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p]
-    handle = kernel.CreateFileW(name, 0xC0000000, 0, None, 3, 0, None)
-    if handle == ctypes.c_void_p(-1).value:
-        raise OSError("CONTROLLER_UNAVAILABLE")
+    deadline = time.monotonic() + 2
+    kernel.WaitNamedPipeW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD]
+    while True:
+        handle = kernel.CreateFileW(name, 0xC0000000, 0, None, 3, 0, None)
+        if handle != ctypes.c_void_p(-1).value:
+            break
+        remaining = int((deadline - time.monotonic()) * 1000)
+        if action != "Status" or ctypes.get_last_error() != 231 or remaining <= 0:  # ERROR_PIPE_BUSY
+            raise OSError("CONTROLLER_UNAVAILABLE")
+        if not kernel.WaitNamedPipeW(name, remaining):
+            raise OSError("CONTROLLER_UNAVAILABLE")
+
     try:
         actual_pid = wintypes.ULONG()
         if (not kernel.GetNamedPipeServerProcessId(handle, ctypes.byref(actual_pid))
@@ -141,7 +150,6 @@ def launcher_request(action: str, *, request_id: str | None = None,
         sent = wintypes.DWORD()
         if not kernel.WriteFile(handle, payload, len(payload), ctypes.byref(sent), None) or sent.value != len(payload):
             raise OSError("PIPE_WRITE_FAILED")
-        deadline = time.monotonic() + 2
         result = bytearray()
         while time.monotonic() < deadline and len(result) <= MAX_MESSAGE:
             buffer = ctypes.create_string_buffer(4096)

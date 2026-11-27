@@ -154,6 +154,22 @@ def test_us_quality_is_preserved_without_taiwan_day_state_projection():
     assert "quality_projection" not in result
 
 
+def test_v5_incomplete_intraday_window_keeps_owner_coverage_and_time():
+    from test_ai_implemented_feature_contracts import response_for, public
+    response = response_for(["technical.indicators"])
+    response["result"]["data"]["compact"]["technical_indicators"] = {
+        "schema_version": "tw.technical.indicators.v5", "status": "partial", "stock_id": "3105",
+        "timeframes": {"15m": {"completed": {"close": 404.5}, "corporate_action": {"coverage_status": "complete"}}},
+        "coverage_status": "partial", "decision_usable": False,
+        "freshness": {"status": "partial", "observed_session_date": "2026-11-25", "is_current": False,
+                      "latest_data_date": "2026-11-25T12:15:00+08:00", "refresh_recommended": True},
+    }
+    evidence = public(response)["evidence"]
+    quality = evidence["capability_status"]["technical.indicators"]
+    assert quality["coverage_status"] == quality["freshness_status"] == "partial"
+    assert "coverage_partial" in quality["reason_codes"]
+
+
 def test_index_technical_without_stock_corporate_contract_keeps_coverage():
     from test_ai_implemented_feature_contracts import response_for, public
 

@@ -12,10 +12,22 @@ from test_tw_daily_candidate_repository import db, _source_and_raw, _daily_row  
 NOW = datetime(2026, 8, 26, 0, tzinfo=timezone.utc)
 
 def seed(db):
+    import hashlib
+    import json
+    from app.market.backfill import _TWSE_MONTH_FIELDS, _build_twse_stock_day_url
     source, raw = _source_and_raw(db, source_name=TWSE_DAILY_TRADING_SOURCE_NAME, parser_type='twse_daily', priority=10)
     raw.status_code = 200
+    raw.url = _build_twse_stock_day_url("2330", date(2026, 8, 1))
+    raw.parser_version = "twse_stock_day_v1"
+    raw.raw_text = json.dumps({"stat": "OK", "title": "115年08月 2330 fixture", "fields": _TWSE_MONTH_FIELDS,
+        "data": [[f"115/08/{day}", "1000000", "105000000", "100", "110", "95", "105", "5", "1000"]
+                 for day in (20, 21)]}, ensure_ascii=False)
+    raw.content_hash = hashlib.sha256(raw.raw_text.encode()).hexdigest()
     db.add(StockMaster(stock_id='2330', market='TWSE', stock_name='fixture', instrument_type='stock'))
-    db.add_all([_daily_row(source=source, raw=raw, trade_date=date(2026, 8, day)) for day in (20, 21)])
+    for day in (20, 21):
+        row = _daily_row(source=source, raw=raw, trade_date=date(2026, 8, day))
+        row.trade_value, row.transaction_count, row.price_change = 105000000, 1000, 5
+        db.add(row)
     db.commit()
     db.expunge_all()
 
@@ -46,6 +58,20 @@ def test_completed_inputs_reuse_keeps_full_interval_outputs_and_request_bounds(d
     with taiwan_bar_read_scope():
         assert service.read_bars(**requests[0]).model_dump(mode='json') == expected[0]
     assert len(calls) == 6
+
+
+def test_overlapping_technical_windows_read_only_unseen_dates_and_keep_exact_results(db):
+    from test_tw_daily_candidate_repository import _query
+    seed(db)
+    shared = TaiwanOfficialDailyBarRepository(db, available_at=NOW, request_reads={})
+    standalone = TaiwanOfficialDailyBarRepository(db, available_at=NOW)
+    bounds = [(20, 20), (19, 21), (21, 21), (22, 23)]
+    with patch.object(shared, "_stored_daily_rows", wraps=shared._stored_daily_rows) as read:
+        for start, end in bounds:
+            query = _query(start_date=date(2026, 8, start), end_date=date(2026, 8, end))
+            assert shared.load_daily_bars(query) == standalone.load_daily_bars(query)
+    assert [(call.args[1].day, call.args[2].day) for call in read.call_args_list] == [
+        (20, 20), (19, 19), (21, 21), (22, 23)]
 
 def test_technical_evidence_opens_read_scope_with_one_receipt_cutoff(db, monkeypatch, tmp_path):
     from app.config import settings

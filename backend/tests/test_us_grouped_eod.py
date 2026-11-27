@@ -1,7 +1,9 @@
 """Offline grouped EOD -> canonical persistence -> US snapshot acceptance."""
 from datetime import date, datetime, time, timezone
 from decimal import Decimal
+from urllib.parse import urlencode
 from unittest.mock import Mock
+
 
 import pytest
 from sqlalchemy import event, create_engine, inspect, text
@@ -22,6 +24,30 @@ from app.us_market.providers.canonical import canonical_massive_grouped_daily_pa
 from app.us_market.sector_distribution import read_us_sector_distribution
 from app.us_market.trading_calendar import US_MARKET_TIMEZONE
 from test_us_sector_distribution import stock, profile, NOW, DAY, PREVIOUS
+
+
+def test_alpaca_universe_batches_preserve_every_symbol_and_fit_raw_receipts():
+    from app.market_data.integration_contracts import RawFetchReceiptV1
+    from app.us_market.history_acquisition import daily_symbol_batches
+    from app.us_market.providers.alpaca import alpaca_batch_request
+    from app.us_market.trading_calendar import US_MARKET_TIMEZONE
+
+    symbols = ["BRK.A", "BRK.B", *(f"LISTED{i}" for i in range(6200))]
+    day = date(2026, 11, 24)
+    batches = list(daily_symbol_batches(symbols, day=day, max_symbols=20000))
+    assert [s for batch in batches for s in batch] == symbols
+    assert len(batches) == 1
+    for batch in batches:
+        url, params = alpaca_batch_request(symbols=batch, start=day, end=day, resource="bars",
+                                          end_at=datetime.combine(day, time(16), US_MARKET_TIMEZONE))
+        requested = url + "?" + urlencode(params)
+        evidence = dict(provider="alpaca", source="alpaca.sip.stock_bars.1d", resource_id="daily",
+                        fetched_at=NOW, method="GET", status_code=200, content_hash="a"*64, parser_version="v2")
+        assert RawFetchReceiptV1(**evidence, url=requested).url == requested
+        with pytest.raises(ValueError, match="receipt URL"):
+            RawFetchReceiptV1(**evidence, url=requested + "&other=" + "x"*2048)
+        with pytest.raises(ValueError, match="receipt URL"):
+            RawFetchReceiptV1(**evidence, url=url + "?other=" + "x"*2048)
 
 
 @pytest.fixture
@@ -195,10 +221,14 @@ def test_missing_snapshot_is_unknown_and_old_snapshot_stays_stale(db):
 
 def test_grouped_job_uses_existing_owner_and_no_symbol_repair(db, monkeypatch):
     from app.jobs import eod_coverage as jobs
+    monkeypatch.setattr("app.us_market.catalog_store.refresh_eod_halts", lambda *a, **k: {"status": "observed", "external_call_count": 0})
+    monkeypatch.setattr(jobs.settings, "massive_api_key", "test")
+    monkeypatch.setattr(jobs.settings, "alpaca_api_key_id", "")
     acquired = Mock(return_value={"status": "complete", "external_call_count": 1})
     published = Mock(return_value={"status": "partial"})
     monkeypatch.setattr(owner, "refresh_grouped_daily", acquired)
     monkeypatch.setattr(owner, "publish_distribution", published)
+    monkeypatch.setattr(jobs, "_us_finra_file_state", lambda *args: {"status": "not_yet_due"})
     monkeypatch.setattr(jobs, "reconcile_eod_coverage", Mock(side_effect=AssertionError("no per-symbol fallback")))
     outcomes = []
     monkeypatch.setattr(jobs.job_service, "run_tracked_job", lambda job_id, worker: outcomes.append(worker(db, Mock())))
@@ -207,10 +237,113 @@ def test_grouped_job_uses_existing_owner_and_no_symbol_repair(db, monkeypatch):
     assert outcomes[0]["external_call_count"] == 1
 
 
+def test_eod_reverse_split_preserves_price_and_compares_on_same_share_basis(db):
+    import hashlib
+    import json
+    from app.market_data.integration_contracts import RawFetchReceiptV1
+    from app.us_market.corporate_action_history import persist_coverage
+    from app.us_market.sector_distribution import build_us_sector_distribution
+    stock(db, "A")
+    profile(db, "A")
+    db.commit()
+    for day, close in ((PREVIOUS, 10), (DAY, 51)):
+        data = payload(day)
+        data["results"][0].update(o=close, h=close+1, l=close-1, c=close)
+        acquired, _ = executor(data)
+        owner.refresh_grouped_daily(db, trade_date=day, now=NOW, acquisition=acquired)
+    action = {"kind": "reverse_splits", "symbol": "A", "id": "split", "process_date": str(DAY),
+              "ex_date": str(DAY), "old_rate": 5, "new_rate": 1, "requested_symbol": "A"}
+    body = json.dumps({"corporate_actions": {"reverse_splits": [action]}, "next_page_token": None})
+    receipt = RawFetchReceiptV1(provider="alpaca", source="alpaca.corporate_actions",
+        resource_id="alpaca.corporate_actions.history", url="https://data.alpaca.markets/v1/corporate-actions?symbols=A",
+        fetched_at=NOW, status_code=200, method="GET", raw_text=body, content_hash=hashlib.sha256(body.encode()).hexdigest(),
+        parser_version="alpaca.corporate_actions.v1")
+    ids = persist_coverage(db, symbols=["A"], start=PREVIOUS, end=DAY, receipts=[receipt], events=[action])
+    assert persist_coverage(db, symbols=["A"], start=PREVIOUS, end=DAY, receipts=[receipt], events=[action]) == ids
+    snapshot = build_us_sector_distribution(db, now=NOW)
+    assert snapshot.coverage["corporate_action_interval"]["covered_symbols"] == 1
+    assert snapshot.avg_return_pct == pytest.approx(2)
+    assert snapshot.sectors[0].members[0]["reason"] == "COMPLETED_SAME_SOURCE_SPLIT_NORMALIZED_PRICE_RETURN"
+    assert [r.close_price for r in db.query(USDailyPrice).order_by(USDailyPrice.trade_date)] == [10, 51]
+
+
+def test_nasdaq_halt_xml_without_http_charset_preserves_utf8_receipt(monkeypatch):
+    from app.us_market.providers import nasdaq
+    from requests import Response
+
+    xml = ('\ufeff<?xml version="1.0" encoding="UTF-8"?><rss xmlns:n="http://www.nasdaqtrader.com/">'
+           '<channel><description>NASDAQ Trade Halts</description>'
+           '<pubDate>Wed, 25 Nov 2026 15:22:48 GMT</pubDate><n:numItems>0</n:numItems></channel></rss>')
+    response = Response()
+    response._content = xml.encode("utf-8")
+    response.encoding = "ISO-8859-1"
+    monkeypatch.setattr(nasdaq, "provider_get", Mock(return_value=response))
+    body = nasdaq.fetch_trade_halts(timeout_seconds=5)
+    assert body.encode("utf-8") == response.content
+    assert nasdaq.parse_trade_halts(body) == (datetime(2026, 11, 25, 15, 22, 48, tzinfo=timezone.utc), [])
+
+
+def test_eod_halt_receipt_requires_full_regular_session_and_matching_venue(db, monkeypatch):
+    from app.us_market.catalog_store import read_eod_halts, refresh_eod_halts
+    from app.us_market.providers import nasdaq
+    from datetime import timedelta
+    from email.utils import format_datetime
+
+    day = date(2026, 8, 28)
+    pub = datetime(2026, 8, 28, 21, tzinfo=timezone.utc)
+    def item(symbol, venue, start, resumed):
+        fields = {"IssueSymbol": symbol, "Market": venue, "ReasonCode": "T12",
+                  "HaltDate": "08/28/2026", "HaltTime": start, "ResumptionDate": "08/28/2026" if resumed else "",
+                  "ResumptionTradeTime": resumed}
+        return "<item>" + "".join(f"<n:{k}>{v}</n:{k}>" for k, v in fields.items()) + "</item>"
+    body = ('<rss xmlns:n="http://www.nasdaqtrader.com/"><channel><description>NASDAQ Trade Halts</description>'
+            f'<pubDate>{format_datetime(pub)}</pubDate><n:numItems>5</n:numItems>'
+            + item("HALT", "NASDAQ", "09:29:00", "") + item("OTHER", "NYSE", "09:00:00", "")
+            + item("LATE", "NASDAQ", "16:05:00", "") + item("BACK", "NASDAQ", "08:00:00", "09:15:00")
+            + item("AMERICAN", "AMEX", "09:00:00", "")
+            + '</channel></rss>')
+    fetch = Mock(return_value=body)
+    monkeypatch.setattr(nasdaq, "fetch_trade_halts", fetch)
+    monkeypatch.setattr("app.us_market.catalog_store.utc_now", lambda: pub + timedelta(seconds=1))
+    for symbol in ("HALT", "OTHER", "LATE", "BACK"):
+        stock(db, symbol)
+    stock(db, "AMERICAN", exchange="NYSE American")
+    db.commit()
+    result = refresh_eod_halts(db, day, now=pub, timeout_seconds=5)
+    raw = db.get(RawFetchResult, result["raw_result_id"])
+    cutoff = raw.fetched_at.replace(tzinfo=timezone.utc)
+    assert read_eod_halts(db, day, cutoff - timedelta(microseconds=1))["status"] == "unverified"
+    assert refresh_eod_halts(db, day, now=cutoff, timeout_seconds=5)["external_call_count"] == 0
+    assert fetch.call_count == 1
+    evidence = owner.publish_distribution(db, trade_date=day, now=cutoff)["coverage"]
+    assert evidence["regular_session_halts"]["without_session_price"] == ["AMERICAN", "HALT"]
+    assert evidence["halt_without_price_count"] == 2 and evidence["inventory_missing_count"] == 5
+    assert evidence["price_status_accounted_count"] == 2 and not evidence["price_acquisition_complete"]
+
+
+def test_finra_reuses_only_matching_committed_file_count_and_hash(db):
+    import json
+    from app.jobs import eod_coverage as jobs
+    from app.db.models import JobRun, USShortVolumeDaily
+
+    release = datetime.combine(DAY, time(18), US_MARKET_TIMEZONE)
+    assert jobs._us_finra_file_state(db, DAY, release.replace(hour=17))["status"] == "not_yet_due"
+    receipt = {"status": "success", "fetched_count": 2, "raw_payload_hash": "a" * 64}
+    db.add(JobRun(job_type=jobs.MARKET_EOD_COVERAGE_RECONCILE_JOB_TYPE, target="US:full_market_stock_universe",
+        status="success", result_json=json.dumps({"trade_date": DAY.isoformat(), "finra_short_volume": receipt})))
+    for symbol in ("ONE", "TWO"):
+        assert jobs._us_finra_file_state(db, DAY, release)["status"] == "due"
+        db.add(USShortVolumeDaily(provider="finra", trade_date=DAY, symbol=symbol, raw_payload_hash="a" * 64))
+        db.commit()
+    assert jobs._us_finra_file_state(db, DAY, release)["external_call_count"] == 0
+
+
 def test_grouped_job_wont_replay_forbidden_or_unknown_date(db, monkeypatch):
     import json
     from app.db.models import JobRun
     from app.jobs import eod_coverage as jobs
+    monkeypatch.setattr(jobs.settings, "massive_api_key", "test")
+    monkeypatch.setattr(jobs.settings, "alpaca_api_key_id", "")
     from app.jobs.job_types import MARKET_EOD_COVERAGE_RECONCILE_JOB_TYPE
     db.add(JobRun(job_type=MARKET_EOD_COVERAGE_RECONCILE_JOB_TYPE,
         target="US:full_market_stock_universe", status="failed",
@@ -235,6 +368,33 @@ def test_grouped_request_rejects_tw_or_read_only():
     for args in ({"market": "TW"}, {"market": "US", "repair": False}):
         with pytest.raises(ValidationError):
             EODCoverageReconcileRequest(grouped_daily=True, **args)
+
+
+def test_receipted_batch_omissions_use_instrument_gateway_and_reuse_checked_windows(db, monkeypatch):
+    import json
+    from app.jobs import eod_coverage as jobs
+    from app.db.models import JobRun
+
+    gaps = [{"symbol": "TEST", "date": d.isoformat(), "reason": "ALPACA_NO_DAILY_BAR_IN_RESPONSE",
+             "raw_result_ids": [9]} for d in (PREVIOUS, DAY)]
+    gaps.append({"symbol": "NO_PROOF", "date": DAY.isoformat(), "http_status": 429})
+    check = Mock(return_value={"status": "partial", "projection": {}, "external_call_count": 1,
+        "raw_result_ids": [10], "provider_health": [{"provider": "yahoo", "detail_code": "EXPECTED_SESSION_NOT_OBSERVED"}]})
+    monkeypatch.setattr(owner, "refresh_symbol", check)
+    result = jobs._repair_us_batch_omissions(db, 90, DAY, gaps, NOW, None)
+    check.assert_called_once_with(db, symbol="TEST", expected_trade_date=DAY, require_comparison=True,
+                                  excluded_providers=("alpaca",))
+    assert result[0]["source_window_checked"] and result[0]["raw_result_ids"] == [10]
+    row = JobRun(job_type=jobs.MARKET_EOD_COVERAGE_RECONCILE_JOB_TYPE, target="US:full_market_stock_universe",
+        status="success", started_at=NOW, result_json=json.dumps({"trade_date": DAY.isoformat(), "instrument_fallback": result}))
+    db.add(row)
+    db.commit()
+    original = row.id
+    replay = jobs._repair_us_batch_omissions(db, 91, DAY, gaps, NOW, None)
+    assert check.call_count == 1 and replay[0]["evidence_job_id"] == original and replay[0]["external_call_count"] == 0
+
+    jobs._repair_us_batch_omissions(db, 92, DAY, [gaps[0]], NOW, None)
+    assert check.call_args.kwargs["excluded_providers"] == ()
 
 
 def test_uncertain_commit_without_rows_stays_unknown(db, monkeypatch):

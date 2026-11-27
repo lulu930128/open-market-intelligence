@@ -40,6 +40,8 @@ def rig(monkeypatch):
         "scheduler_us_intraday_materializer_max_symbols": 2,
         "scheduler_us_active_equity_materializer_max_external_calls": 4,
         "scheduler_us_intraday_materializer_max_external_calls": 4,
+        "scheduler_us_active_equity_materializer_max_provider_calls": 1,
+        "scheduler_us_intraday_materializer_max_provider_calls": 1,
     }.items():
         monkeypatch.setattr(settings, name, value)
 

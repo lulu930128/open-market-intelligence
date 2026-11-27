@@ -71,6 +71,10 @@ def resolve_us_instrument_identity(db: Session, symbol: str) -> USInstrumentIden
         .filter(USStockMaster.symbol == normalized)
         .first()
     )
+    return us_stock_identity(stock, normalized)
+
+
+def us_stock_identity(stock, normalized: str) -> USInstrumentIdentity:
     venue = str(getattr(stock, "exchange", None) or "").strip().upper()
     if stock is None or not venue:
         raise USInstrumentIdentityUnavailableError(

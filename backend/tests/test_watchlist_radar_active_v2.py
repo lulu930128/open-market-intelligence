@@ -11,14 +11,11 @@ from sqlalchemy.orm import Session
 
 from app.db.models import (
     Base,
-    MarketDailyPrice,
-    RawFetchResult,
     RadarFeatureSnapshot,
     RadarOutcomePath,
     RadarRuleEvaluation,
     RadarSignalEvent,
     RadarUniverseObservation,
-    SourceRegistry,
     StockMaster,
     WatchlistGroup,
 )
@@ -56,7 +53,44 @@ from app.watchlists.radar_shadow_v2_service import (
     evaluate_pending_radar_v2_outcomes,
 )
 from app.watchlists import radar_automation, radar_outcome_v2_service
-from app.sources.defaults import TWSE_DAILY_TRADING_SOURCE_NAME
+from test_tw_public_quote_platform import _publish_official_close
+
+
+def test_snapshot_reserves_writer_and_reuses_committed_scope_after_contention(tmp_path):
+    import sqlite3
+    from sqlalchemy import event
+    from app.db.write_coordination import run_with_sqlite_write_retry
+
+    path = tmp_path / "scope.sqlite"
+    engine = create_engine("sqlite:///" + path.as_posix(), connect_args={"timeout": 0.01})
+    holder = sqlite3.connect(path)
+    holder.execute("pragma journal_mode=WAL")
+    Base.metadata.create_all(engine)
+    codes = []
+    @event.listens_for(engine, "handle_error")
+    def release(ctx):
+        codes.append(ctx.original_exception.sqlite_errorcode)
+        assert ctx.statement == "BEGIN IMMEDIATE"
+        holder.rollback()
+
+    try:
+        with Session(engine) as db:
+            db.add(WatchlistGroup(id=7, group_name="scope fixture"))
+            db.commit()
+            item = _source_item("1100", signal_keys=[], source_rank=1)
+            active = build_radar_v2_active_projection(radar=_base_radar(item), universe_items=[item])
+            def persist():
+                return persist_radar_v2_active(db=db, radar=active, group_id=7, mode="action")
+            holder.execute("BEGIN IMMEDIATE")
+            first = run_with_sqlite_write_retry(db, persist, reset_session_before_attempt=True, reserve_writer=True)
+            repeated = run_with_sqlite_write_retry(db, persist, reset_session_before_attempt=True, reserve_writer=True)
+            assert codes == [sqlite3.SQLITE_BUSY]
+            assert first["evaluation_ids"] == repeated["evaluation_ids"]
+            assert first["snapshot_run_id"] == repeated["snapshot_run_id"]
+            assert first["evaluation_created_count"] == 1 and repeated["evaluation_created_count"] == 0
+    finally:
+        holder.close()
+        engine.dispose()
 
 
 def test_radar_slice_sqlite_lock_rolls_back_and_recovers(tmp_path):
@@ -100,20 +134,6 @@ def _add_canonical_daily_bar(
     trade_date: date,
     close_price: float = 99.0,
 ) -> None:
-    source = (
-        db.query(SourceRegistry)
-        .filter(SourceRegistry.source_name == TWSE_DAILY_TRADING_SOURCE_NAME)
-        .one_or_none()
-    )
-    if source is None:
-        source = SourceRegistry(
-            source_name=TWSE_DAILY_TRADING_SOURCE_NAME,
-            source_type="official",
-            category="market_daily_price",
-            reliability_level="official",
-        )
-        db.add(source)
-        db.flush()
     if (
         db.query(StockMaster)
         .filter(StockMaster.stock_id == stock_id)
@@ -129,33 +149,9 @@ def _add_canonical_daily_bar(
                 is_active=True,
             )
         )
-    raw = RawFetchResult(
-        source_id=source.id,
-        fetched_at=datetime.combine(
-            trade_date,
-            datetime.min.time(),
-            tzinfo=timezone.utc,
-        ).replace(hour=8),
-        method="GET",
-        content_hash=f"radar-daily-{stock_id}-{trade_date.isoformat()}",
-        parser_version="radar-test-v1",
-    )
-    db.add(raw)
-    db.flush()
-    db.add(
-        MarketDailyPrice(
-            source_id=source.id,
-            raw_result_id=raw.id,
-            trade_date=trade_date,
-            stock_id=stock_id,
-            stock_name=stock_id,
-            open_price=100.0,
-            high_price=103.0,
-            low_price=97.0,
-            close_price=close_price,
-            trade_volume=1_000_000,
-        )
-    )
+        db.flush()
+    at = datetime.combine(trade_date, datetime.min.time(), tzinfo=timezone.utc).replace(hour=8)
+    _publish_official_close(db, stock_id, close_price, at, ohl=(100.0, 103.0, 97.0))
 
 def _source_item(
     stock_id: str,
@@ -1090,7 +1086,7 @@ class WatchlistRadarActiveV2Tests(unittest.TestCase):
 
             due_evaluation = add_evaluation(
                 db,
-                stock_id="DUE1",
+                stock_id="2330",
                 signal_trade_date=date(2026, 8, 6),
                 snapshot_date=date(2026, 8, 6),
                 source_rank=1,
@@ -1098,7 +1094,7 @@ class WatchlistRadarActiveV2Tests(unittest.TestCase):
             db.add(
                 RadarOutcomePath(
                     evaluation_id=due_evaluation.id,
-                    stock_id="DUE1",
+                    stock_id="2330",
                     signal_trade_date=date(2026, 8, 6),
                     horizon_trading_days=1,
                     horizon_end_trade_date=date(2026, 8, 7),
@@ -1121,7 +1117,7 @@ class WatchlistRadarActiveV2Tests(unittest.TestCase):
             )
             _add_canonical_daily_bar(
                 db,
-                stock_id="DUE1",
+                stock_id="2330",
                 trade_date=date(2026, 8, 7),
                 close_price=103.0,
             )

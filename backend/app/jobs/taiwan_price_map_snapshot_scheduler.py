@@ -66,6 +66,7 @@ def produce_taiwan_price_map_snapshots(*, session_factory: Callable = SessionLoc
               "repair_admission_errors": 0}
     # Continuation signal only, not evidence usability. Research validates the
     # published payload separately; optional monthly cannot substitute weekly.
+    published_keys = set()
     report["pending_timeframes"] = []
     def pending(timeframe):
         report["pending_timeframes"] = sorted(set(report["pending_timeframes"]) | {timeframe})
@@ -164,8 +165,7 @@ def produce_taiwan_price_map_snapshots(*, session_factory: Callable = SessionLoc
         if report["attempted"] >= batch_size or monotonic() - started >= time_budget_seconds:
             for _, remaining_timeframe in ordered[index:]:
                 pending(remaining_timeframe)
-            logger.info("Price Map bounded production: %s", report)
-            return report
+            break
         now = clock()
         parameters = get_technical_analysis_parameters()
         corporate_revision = read_price_map_external_revision()
@@ -192,8 +192,10 @@ def produce_taiwan_price_map_snapshots(*, session_factory: Callable = SessionLoc
                 else:
                     row = db.get(TaiwanPriceMapSnapshot, (stock_id, timeframe), populate_existing=True)
                     publication_status = row.status
+                    publication_basis = row.basis_date
                 db.commit()
             if published:
+                published_keys.add((publication_basis, stock_id))
                 counts = report["publication_status_counts"]
                 counts[publication_status] = counts.get(publication_status, 0) + 1
                 if publication_status == "partial" or stock_id in pending_repairs:
@@ -220,6 +222,13 @@ def produce_taiwan_price_map_snapshots(*, session_factory: Callable = SessionLoc
                         raise
                     logger.warning("Price Map failure receipt busy, claim awaits lease expiry stock=%s timeframe=%s",
                                    stock_id, timeframe)
+    if published_keys:
+        from app.jobs.tw_fixed_research import wake_after_publication
+        try:
+            wake_after_publication(session_factory, published_keys, clock())
+        except Exception as exc:
+            report["fixed_research_wakeup_error"] = type(exc).__name__
+            logger.exception("Committed Price Map publication awaits fixed research reconciliation")
     logger.info("Price Map bounded production: %s", report)
     return report
 

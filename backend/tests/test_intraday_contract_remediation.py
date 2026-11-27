@@ -981,6 +981,28 @@ class IntradayContractRemediationTests(unittest.TestCase):
         self.assertEqual(series["interval_status"], "unsupported")
         self.assertTrue(any("without relabeling" in item for item in compact["warnings"]))
 
+    def test_sparse_tw_minutes_follow_canonical_window_without_masking_timestamp_errors(self) -> None:
+        day = "2026-11-25"
+        points = [{"time": f"{day}T{clock}:00+08:00"} for clock in ("09:16", "11:37", "11:39", "11:42", "13:24")]
+        coverage = {
+            "contract_version": "tw.bar.current_session_coverage.v2", "trade_date": day,
+            "expected_from": f"{day}T09:00:00+08:00", "expected_to": f"{day}T13:25:00+08:00",
+            "expected_bucket_count": 265, "observed_bucket_count": 265,
+            "snapshot_bar_count": 5, "missing_bucket_count": 0, "missing_ranges": [],
+        }
+        series = {"interval": "1m", "points": points, "expected_trade_date": day, "series_coverage": coverage}
+        result = _continuity_summary({"series": {"1m": series}}, market="TW")
+        self.assertEqual(result["issues"], [])
+        self.assertEqual(result["canonical_covered_gap_count"], 4)
+        for change in ({"missing_bucket_count": 13}, {"observed_bucket_count": 252},
+                       {"trade_date": "2026-11-24"}, {"contract_version": None},
+                       {"snapshot_bar_count": 265}, {"expected_to": f"{day}T11:30:00+08:00"}):
+            with self.subTest(change=change):
+                result = _continuity_summary({**series, "series_coverage": {**coverage, **change}}, market="TW")
+                self.assertIn("missing_interval", result["issues"])
+        result = _continuity_summary({**series, "points": [*points, points[-1], points[0]]}, market="TW")
+        self.assertEqual(set(result["issues"]), {"duplicate_timestamp", "non_monotonic_timestamp"})
+
     def test_taiwan_closing_auction_gap_requires_session_evidence(self) -> None:
         with_evidence = _continuity_summary(
             {

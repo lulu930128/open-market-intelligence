@@ -19,6 +19,7 @@ from app.db.session import get_db
 from app.market.trading_calendar import TAIWAN_TZ
 from app.routers import ai, market, tw_market_bars, tw_market_dashboard
 from test_tw_early_regular_daily import DAY, EARLY, FINAL, seed, acquire, payload
+from test_tw_public_quote_platform import _publish_official_close
 
 
 class FrozenDatetime(datetime):
@@ -63,9 +64,7 @@ def consumer(monkeypatch):
         seed(db)
         # Synthetic prior-day storage state only, not a historical source claim.
         # The current early payload/receipt remains the recorded 11/03 excerpt.
-        prior = payload()
-        prior["date"] = (DAY - timedelta(days=1)).strftime("%Y%m%d")
-        acquire(db, now=FINAL - timedelta(days=1), body=prior, trade_date=DAY - timedelta(days=1))
+        _publish_official_close(db, "2330", 2300, (FINAL - timedelta(days=1)).astimezone(TAIWAN_TZ))
         acquire(db)
         app = FastAPI()
         app.include_router(market.router, prefix="/api/market")
@@ -76,6 +75,7 @@ def consumer(monkeypatch):
         monkeypatch.setattr("app.market.daily_ohlcv_platform.datetime", FrozenDatetime)
         monkeypatch.setattr("app.market.tw_bar_service.datetime", FrozenDatetime)
         monkeypatch.setattr("app.market.tw_market_dashboard.datetime", FrozenDatetime)
+        monkeypatch.setattr("app.ai.market_date_request.datetime", FrozenDatetime)
         monkeypatch.setattr("app.market.trading_calendar.taiwan_now", lambda now=None: (now or EARLY).astimezone(TAIWAN_TZ))
         monkeypatch.setattr("app.ai.tools._now", lambda: EARLY)
         def forbidden(*args, **kwargs): raise AssertionError("Consumer attempted public HTTP acquisition")
@@ -87,6 +87,21 @@ def consumer(monkeypatch):
         yield OfflineClient(app), db, statements
         event.remove(engine, "before_cursor_execute", capture)
     engine.dispose()
+
+
+def test_final_prior_bar_retains_its_release_but_not_current_decision_authority(consumer, monkeypatch):
+    client, _, _ = consumer
+    prior = DAY - timedelta(days=1)
+    monkeypatch.setattr("app.market.service.expected_daily_price_date", lambda: DAY)
+    current = client.get("/api/market/ohlc/2330", params={"bars": 1}).json()
+    assert current["latest_data_date"] == prior.isoformat() and current["expected_data_date"] == DAY.isoformat()
+    assert current["official_final"] and current["research_usable"]
+    assert current["freshness_status"] == "stale" and current["refresh_recommended"]
+    assert not current["decision_usable"] and "stale_latest_date" in current["limitations"]
+
+    historical = client.get("/api/market/ohlc/2330", params={"bars": 1, "to_date": prior.isoformat()}).json()
+    assert historical["expected_data_date"] == historical["latest_data_date"] == prior.isoformat()
+    assert historical["decision_usable"] and "stale_latest_date" not in historical["limitations"]
 
 
 def mcp_server():
@@ -220,6 +235,34 @@ def test_completed_daily_full_scan_uses_early_and_preserves_history_gate(session
         assert evidence["rows"][0]["observation"]["trade_date"] == DAY.isoformat()
         assert evidence["rows"][0]["observation"]["price_semantics"] == "official_regular_session_research_close"
         assert evidence["rows"][0]["decision_usable"] is False and not evidence["decision_usable"]
+
+
+def test_bounded_tw_quote_preserves_official_close_and_older_trade_identity():
+    from app.ai.decision_envelope_v4 import _fit_budget
+
+    close = {
+        "quote_semantics": "official_close",
+        "official_close_status": "confirmed",
+        "official_close_price": "511.0",
+        "official_close_trade_date": "2026-11-26",
+        "official_close_source": "TWSE RWD Daily Trading",
+    }
+    trade = {
+        "last_trade_time": "2026-11-26T12:13:14+08:00",
+        "last_trade_price": 513.0,
+        "selected_provider": "fugle_marketdata",
+    }
+    quote = {"price": 511.0, **close, **trade, "selection_reason": "provider diagnostic " * 2000}
+    response = _fit_budget(
+        {"target": {"market": "TW", "id": "3711"}, "evidence": {"data": {"quote.snapshot": quote}}},
+        selection={"required": ["quote.snapshot"], "requested_max_response_bytes": 32768,
+                   "max_response_bytes": 32768},
+    )
+    projected = response["evidence"]["data"]["quote.snapshot"]
+    assert projected["price"] == 511.0
+    assert {key: projected.get(key) for key in close} == close
+    assert {key: projected.get(key) for key in trade} == trade
+    assert response["projection"]["budget_met"]
 
 
 from test_tw_price_map_screening import sessions  # noqa: E402,F401

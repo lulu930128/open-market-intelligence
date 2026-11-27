@@ -266,29 +266,32 @@ class USDailyOhlcvPlatform:
             coverage_postcondition_satisfied=coverage_postcondition,
         )
 
-    def read_market_pair(self, *, expected_date: date, now: datetime) -> dict:
+    def read_market_pair(self, *, expected_date: date, now: datetime, members=None) -> dict:
         """Batch IO, unchanged candidate reader and Gateway selection per identity."""
         from app.db.models import USStockMaster
         from app.market_data.contracts import InstrumentKey, InstrumentType, Market
         from app.us_market.catalog_store import us_common_stock_universe_filters
 
+        if members is None:
+            members = self._db.query(USStockMaster.symbol, USStockMaster.exchange).filter(*us_common_stock_universe_filters()).all()
+            identities = [(row.symbol, row.exchange) for row in members]
+        else:
+            identities = [(member.symbol, member.venue) for member in members]
         repository = USDailyBarRepository(self._db)
         repository.preload_market_pair(start_date=previous_us_trading_day(expected_date, include_value=False),
-                                      end_date=expected_date, available_at=now)
+                                      end_date=expected_date, available_at=now,
+                                      member_symbols=[symbol for symbol, _ in identities])
         platform = USDailyOhlcvPlatform(self._db)
         platform._reader = USCompletedDailyCandidateReader(repository)
-        members = self._db.query(USStockMaster.symbol, USStockMaster.exchange).filter(*us_common_stock_universe_filters()).all()
-        if len(members) > 20_000:
-            raise ValueError("US market pair exceeds universe bound")
         results = {}
-        for member in members:
-            if not member.exchange:
-                results[member.symbol] = None
+        for symbol, venue in identities:
+            if not venue or venue == "UNKNOWN":
+                results[symbol] = None
                 continue
             identity = USInstrumentIdentity(instrument=InstrumentKey(market=Market.US,
-                symbol=member.symbol, venue=member.exchange, instrument_type=InstrumentType.STOCK),
+                symbol=symbol, venue=venue, instrument_type=InstrumentType.STOCK),
                 identity_source="us_stock_master", volume_applicability="required")
-            results[member.symbol] = platform._run(symbol=member.symbol, bars=2, now=now,
+            results[symbol] = platform._run(symbol=symbol, bars=2, now=now,
                 to_date=expected_date, allow_acquisition=False, identity=identity)
         return results
 
@@ -326,10 +329,10 @@ class USDailyOhlcvPlatform:
         bars: int = 90,
         now: datetime | None = None,
         to_date: date | None = None,
-        max_provider_calls: int = 2,
+        max_provider_calls: int | None = None,
     ) -> USDailyPlatformResult:
-        if max_provider_calls < 1 or max_provider_calls > 2:
-            raise ValueError("max_provider_calls must be between 1 and 2")
+        if max_provider_calls is not None and max_provider_calls < 1:
+            raise ValueError("max_provider_calls must be positive")
         require_us_daily_acquisition_enabled(
             symbol,
             state=self._rollout_state,
@@ -340,7 +343,7 @@ class USDailyOhlcvPlatform:
             now=now or datetime.now(timezone.utc),
             to_date=to_date,
             allow_acquisition=True,
-            max_provider_calls=max_provider_calls,
+            max_provider_calls=min(max_provider_calls or len(self._descriptors), len(self._descriptors)),
             require_history_coverage=False,
         )
 
@@ -351,12 +354,12 @@ class USDailyOhlcvPlatform:
         bars: int,
         now: datetime | None = None,
         to_date: date | None = None,
-        max_provider_calls: int = 2,
+        max_provider_calls: int | None = None,
     ) -> USDailyPlatformResult:
         """Explicitly ensure one provider-coherent completed Daily history."""
 
-        if max_provider_calls < 1 or max_provider_calls > 2:
-            raise ValueError("max_provider_calls must be between 1 and 2")
+        if max_provider_calls is not None and max_provider_calls < 1:
+            raise ValueError("max_provider_calls must be positive")
         require_us_daily_acquisition_enabled(
             symbol,
             state=self._rollout_state,
@@ -367,7 +370,7 @@ class USDailyOhlcvPlatform:
             now=now or datetime.now(timezone.utc),
             to_date=to_date,
             allow_acquisition=True,
-            max_provider_calls=max_provider_calls,
+            max_provider_calls=min(max_provider_calls or len(self._descriptors), len(self._descriptors)),
             require_history_coverage=True,
         )
 
@@ -381,7 +384,7 @@ def refresh_us_daily_ohlcv(
     rollout_state: CapabilityRolloutState | None = None,
     to_date: date | None = None,
     bars: int | None = None,
-    max_provider_calls: int = 2,
+    max_provider_calls: int | None = None,
 ) -> dict:
     """Run the canonical explicit refresh and retain the legacy command shape."""
 

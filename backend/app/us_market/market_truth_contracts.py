@@ -531,6 +531,8 @@ class USIntradaySeriesProjection(CanonicalModel):
     continuity: Literal["complete", "partial", "missing", "not_applicable"]
     regular_session_completed: bool = False
     regular_session_coverage: USRegularSessionCoverage | None = None
+    requested_session_coverage: dict = Field(default_factory=dict)
+    scoped_observation: USObservation | None = None
     limitations: tuple[str, ...] = ()
 
     @field_validator("evaluated_at")

@@ -43,7 +43,7 @@ def get_setting_payload(
         raise
 
 
-def save_setting_payload(
+def stage_setting_payload(
     db: Session,
     setting_key: str,
     payload: Mapping[str, Any],
@@ -66,7 +66,14 @@ def save_setting_payload(
         row.value_json = value_json
         row.source = source
         row.description = description
+    return row
 
+
+def save_setting_payload(
+    db: Session, setting_key: str, payload: Mapping[str, Any], *,
+    source: str = "user", description: str | None = None,
+) -> AppSetting:
+    row = stage_setting_payload(db, setting_key, payload, source=source, description=description)
     try:
         db.commit()
     except SQLAlchemyError:

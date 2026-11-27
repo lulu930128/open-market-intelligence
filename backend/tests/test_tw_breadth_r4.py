@@ -58,6 +58,19 @@ def test_late_future_resume_keeps_per_venue_slot_and_returns_once():
         io.reset_io_slots()
 
 
+def test_local_caller_deadlines_do_not_open_other_venue_circuit(clock, monkeypatch):
+    def bounded(fetch, seconds, batch, **kwargs):
+        if kwargs["exchange"] == "tse":
+            clock.seconds += seconds
+            raise io.AcquisitionDeadlineExceeded("TWSE_MIS_ACQUISITION_DEADLINE")
+        return [message(code) for code in batch]
+    monkeypatch.setattr(provider, "bounded_fetch", bounded)
+    for _ in range(3):
+        assert provider._fetch_messages(CODES[:1], "TWSE", 20) == ([], 1, 1)
+    rows, failures, calls = provider._fetch_messages(CODES[:1], "TPEX", 20)
+    assert len(rows) == calls == 1 and not failures
+
+
 def test_resume_deadline_does_not_free_slot_or_relabel_worker_timeout():
     release=Event()
     def fetch(**kwargs):

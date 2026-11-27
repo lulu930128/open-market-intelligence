@@ -5,7 +5,7 @@ import re
 from typing import Any
 
 from app.ai import capability_contract
-from app.ai.market_date_request import requested_tw_close_date
+from app.ai.market_date_request import requested_tw_close_date, requested_tw_session_date
 from app.ai.capability_resolution_registry import compile_tw_stock_read_plan
 from app.ai.market_payload_contract import PAYLOAD_LEVELS
 from app.ai.question_capabilities import has_market_hot_group_intent
@@ -1236,6 +1236,10 @@ def build_query_plan(
         excluded_capabilities=excluded_selection_capabilities,
     )
     selection["capability_selection_mode"] = capability_selection_mode
+    if scope_type in {"market", "stock", "tw_index"} and str(target_market or "TW").upper() in {"TW", "TWSE", "TPEX"}:
+        session_day = requested_tw_session_date(payload.question, explicit_value=params.get("trade_date"))
+        if session_day is not None:
+            selection["requested_session_date"] = session_day.isoformat()
     if has_explicit_capability_selection and scope_type == "stock" and (
         set(selection["required"]) - {"target.identity", "data.freshness"} == {"daily.ohlcv"}
     ):

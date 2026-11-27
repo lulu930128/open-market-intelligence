@@ -55,14 +55,23 @@ def period_checkpoint_arguments(db, owner: str, *, yield_after_period: bool = Fa
     resume_state = saved["state"] if saved and saved.get("owner") == owner else None
 
     def checkpoint(evidence):
+        retry_current = evidence.pop("retry_current_scope", False)
         evidence = {**evidence, "job_id": token.job_id,
                     "binding": period_binding(token.task_identity, token.task_args)}
         checkpoint_after_transaction(db, evidence)
+        if owner in {"twse_price_month", "tpex_price_month"} and yield_after_period and not retry_current:
+            latest = evidence["state"]["results"][-1] if evidence["state"]["results"] else {}
+            if (latest.get("status") == "skipped_existing" and latest.get("canonical_qualified") is True
+                    and latest.get("external_call_count") == 0 and latest.get("inserted_count") == 0):
+                return
+        if (owner == "tpex_price_month" and yield_after_period and evidence["current"] == evidence["total"]
+                and evidence["state"]["results"] and evidence["state"]["results"][-1].get("provider_retry_at")):
+            raise JobPaused(evidence, reason="tpex_daily_provider_retry")
         # Use the same durable cursor and completion callback as restart resume.
         # Requeue at the executor tail only after this scope's Session closes.
         if (yield_after_period and evidence["current"] < evidence["total"]
-                and evidence["current"] > (resume_state["completed"] if resume_state else 0)):
-            raise JobPaused(evidence, reason="work_slice")
+                and (retry_current or evidence["current"] > (resume_state["completed"] if resume_state else 0))):
+            raise JobPaused(evidence, reason="sqlite_contention" if retry_current else "work_slice")
 
     return {"checkpoint": checkpoint, "resume_state": resume_state}
 

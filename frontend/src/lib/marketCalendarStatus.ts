@@ -70,13 +70,39 @@ export type MarketCalendarStatusEnvelope = {
 
 const snapshots: Partial<Record<MarketCode, MarketCalendarMarketStatus>> = {};
 
+const twCalendarListeners = new Set<() => void>();
+
+export function subscribeTaiwanPresentationDate(listener: () => void) {
+  twCalendarListeners.add(listener);
+  return () => { twCalendarListeners.delete(listener); };
+}
+
+export function taiwanPresentationDate(now = Date.now()): string | null {
+  const session = snapshots.tw?.presentation_session;
+  return session && Date.parse(session.next_transition_at) > now ? session.trade_date : null;
+}
+
+let transitionTimer: ReturnType<typeof setTimeout> | undefined;
+
 export function setMarketCalendarStatusSnapshot(
   market: MarketCode,
   status: MarketCalendarMarketStatus | null | undefined
 ) {
   if (!status) return;
 
+  const previous = snapshots[market];
+  if (previous && Date.parse(status.checked_at) < Date.parse(previous.checked_at)) return;
   snapshots[market] = status;
+  if (market === "tw") {
+    clearTimeout(transitionTimer);
+    for (const listener of twCalendarListeners) listener();
+    const transition = Date.parse(status.presentation_session?.next_transition_at ?? "");
+    if (transition > Date.now()) {
+      transitionTimer = setTimeout(() => {
+        for (const listener of twCalendarListeners) listener();
+      }, transition - Date.now() + 1);
+    }
+  }
 }
 
 export function setMarketCalendarStatusEnvelope(

@@ -63,11 +63,15 @@ def test_explicit_all_methods_captured_quality_remains_lossless_with_typed_budge
     restored = expand(projected, projected['shared_evidence'])
     for key in ('timeframes', 'methods', 'input_quality', 'warnings', 'read_scope'):
         assert restored[key] == original[key]
-    result = fit(candidate, 65536)
+    # A snapshot may summarize audit details; an explicit field selection
+    # requires the full selected quality and its referenced evidence.
+    fields = ["timeframes", "methods", "input_quality", "warnings", "read_scope", "shared_evidence"]
+    result = fit(candidate, 65536, fields=fields)
     assert not result['ok']
     assert result['error']['code'] == 'RESPONSE_BUDGET_TOO_SMALL'
     assert result['error']['minimum_required_bytes'] > 65536
-    assert fit(candidate, 131072)['ok']
+    assert fit(candidate, 131072, fields=fields)['ok']
+    assert fit(candidate, 65536)['ok']
 
 
 def test_existing_implicit_three_period_capture_still_fits_64k():

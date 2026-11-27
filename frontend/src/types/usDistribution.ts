@@ -21,7 +21,7 @@ export type USDistributionGroup = {
 
 export type USSectorDistribution = {
   schema_version: "us.market.sector_distribution.v1" | "us.market.sector_distribution.v2";
-  status: "partial" | "unavailable"; market: "US";
+  status: "complete" | "partial" | "unavailable"; market: "US";
   as_of: string | null; expected_trade_date: string; reference_trade_date: string;
   evaluated_at: string; data_mode: "eod_market_snapshot"; sample_only: boolean;
   freshness_status: "current" | "stale" | "missing";

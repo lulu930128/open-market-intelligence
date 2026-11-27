@@ -19,6 +19,8 @@ TW_CURRENT_BREADTH_DATASET_ID = "tw.market_breadth.current"
 TW_CURRENT_INDEX_CAPABILITY_ID = "market.index.snapshot"
 TW_INDEX_INTRADAY_CAPABILITY_ID = "market.index.intraday"
 TW_CURRENT_BREADTH_CAPABILITY_ID = "market.breadth.current"
+# One scan window per venue matches the current-breadth freshness contract.
+TW_CURRENT_BREADTH_WINDOW_SECONDS = 60
 FUGLE_INDEX_PREVIOUS_CLOSE_LINEAGE_LIMITATION = (
     "FUGLE_INDEX_PREVIOUS_CLOSE_INPUT_LINEAGE_NOT_PERSISTED"
 )
@@ -166,9 +168,7 @@ TWSE_MIS_CURRENT_BREADTH_DESCRIPTOR = _descriptor(
     live=True,
     sessions=_LIVE_SESSIONS,
     max_external_calls=20,
-    # A sequential full-universe scan must fit the existing 40s requirement,
-    # rather than inherit the single-index request's 20s route ceiling.
-    max_timeout_seconds=40,
+    max_timeout_seconds=TW_CURRENT_BREADTH_WINDOW_SECONDS,
     limitations=("PUBLIC_BEST_EFFORT_NO_SLA", "COVERAGE_MAY_BE_PARTIAL"),
 )
 

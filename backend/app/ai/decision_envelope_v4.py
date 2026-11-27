@@ -798,7 +798,7 @@ def _compact_fill_jobs(
     *,
     limit: int,
 ) -> list[dict[str, Any]]:
-    return [
+    compact = [
         {
             key: deepcopy(job[key])
             for key in (
@@ -809,6 +809,8 @@ def _compact_fill_jobs(
                 "operation_status",
                 "evidence_status",
                 "deduplicated",
+                "from_date",
+                "to_date",
                 "status_url",
                 "resolution_type",
                 "reason",
@@ -818,6 +820,11 @@ def _compact_fill_jobs(
         for job in _list(fill_plan.get("jobs"))[:limit]
         if isinstance(job, dict)
     ]
+
+    for job in _list(fill_plan.get("jobs"))[limit:]:
+        if isinstance(job, dict) and job.get("job_id") and job.get("from_date") and job.get("to_date"):
+            compact.append({key: job[key] for key in ("job_id", "from_date", "to_date")})
+    return compact
 
 
 def _compact_already_attempted_actions(
@@ -1770,6 +1777,55 @@ def _brief_capability_summary(
 ) -> Any:
     if not isinstance(value, dict):
         return value
+    if capability_id == "fundamentals.financials":
+        contract = _dict(value.get("financial_contract"))
+        if contract.get("contract_version") == "omi.financial.v1" and _dict(contract.get("target")).get("market") == "US":
+            normalized = _dict(contract.get("normalized"))
+            derived = _dict(contract.get("derived"))
+            latest = {metric: rows[-1:] for metric, rows in _dict(normalized.get("metrics")).items()
+                      if isinstance(rows, list) and rows}
+            fact_ids = {row.get("source_fact_id") for rows in latest.values() for row in rows if isinstance(row, dict)}
+            derived_summary = _summary_dict(derived, fields=("status", "ttm", "latest_balance", "debt_total", "net_debt"))
+            for name in ("ttm", "latest_balance"):
+                for item in _dict(derived_summary.get(name)).values():
+                    fact_ids.update(_list(_dict(item).get("input_fact_ids")))
+            for item in (derived_summary.get("debt_total"), derived_summary.get("net_debt"), contract.get("valuation")):
+                fact_ids.update(_list(_dict(item).get("input_fact_ids")))
+            brief = {**contract,
+                     "as_reported": {k: v for k, v in _dict(contract.get("as_reported")).items() if k != "facts"},
+                     "normalized": {"status": normalized.get("status"), "metrics": latest},
+                     "derived": derived_summary,
+                     "source_refs": [ref for ref in _list(contract.get("source_refs"))
+                                     if isinstance(ref, dict) and (ref.get("fact_id") in fact_ids or ref.get("fact_id") is None)],
+                     "projection_level": "summary"}
+            return {**value, "financial_contract": brief, "projection_level": "summary"}
+    if capability_id in {"market.hot_groups", "market.sectors"} and value.get("snapshot_id"):
+        key = "groups" if capability_id == "market.hot_groups" else "items"
+        fields = ("group_id", "group_name", "sector_id", "name", "mean_return_pct", "change_pct", "trade_date", "member_count",
+                  "classified_count", "unknown_count", "valid_no_trade_count", "ranking_eligible",
+                  "intraday_research_usable", "decision_usable")
+        if value.get("lane") == "indicative":
+            fields += ("indicative_event_freshness", "observation_received_freshness",
+                       "reconfirmed_indicative_count", "oldest_ranked_receipt_at", "latest_ranked_receipt_at")
+        return {**{k: v for k, v in value.items() if k != key},
+                key: [_summary_dict(row, fields=fields) for row in value.get(key) or []],
+                "projection_level": "summary"}
+    if capability_id == "market.breadth" and isinstance(value.get("markets"), dict):
+        fields = ("market", "status", "trade_date", "as_of", "source", "scope", "advance_count",
+                  "decline_count", "unchanged_count", "limit_up_count", "limit_down_count",
+                  "classified_count", "unknown_count", "universe_count", "not_received_count",
+                  "valid_no_trade_count", "trade_value", "trade_value_unit", "decision_usable")
+        return {**{k: v for k, v in value.items() if k not in {"markets", "latest_completed_auctions"}},
+                "markets": {market: _summary_dict(row, fields=fields)
+                           for market, row in value["markets"].items()}, "projection_level": "summary"}
+    if capability_id == "market.indices" and value.get("mixed_trade_dates") is not None:
+        fields = ("index_id", "name", "value", "change", "change_pct", "trade_date", "as_of",
+                  "market_session", "source", "provider", "quote_semantics", "current_for_requested_session",
+                  "previous_close", "change_reference", "reference_trade_date", "research_usable",
+                  "decision_usable", "coverage_status", "limitations", "warnings")
+        return {**{k: v for k, v in value.items() if k != "items"},
+                "items": [_summary_dict(row, fields=fields) for row in value.get("items") or []],
+                "projection_level": "summary"}
     if capability_id == "target.identity":
         return {
             **_summary_dict(
@@ -2229,7 +2285,9 @@ def _brief_capability_summary(
             "projection_level": "summary",
         }
     if capability_id == "technical.indicators":
-        if value.get("projection_version") == "tw.technical.read.v2" or value.get("read_error"):
+        if (value.get("projection_version") == "tw.technical.read.v2" or value.get("read_error")
+                or (value.get("projection_level") in {"snapshot_summary", "snapshot_values"}
+                    and _dict(value.get("read_scope")).get("revision"))):
             # This is already a bounded Market-owned numerical projection.
             # Core page contents and requested method values are indivisible.
             return deepcopy(value)
@@ -2648,6 +2706,19 @@ def _apply_response_budget_error(
             ),
         }
     )
+    execution = _dict(envelope.get("execution"))
+    reconciliation = _dict(execution.get("refresh_reconciliation"))
+    acquisition_receipts = {}
+    for cap, item in _dict(reconciliation.get("capabilities")).items():
+        acquisition = _dict(_dict(item).get("primary_reader_acquisition"))
+        if acquisition.get("attempted"):
+            acquisition_receipts[cap] = {"status": acquisition.get("status"),
+                "external_calls": acquisition.get("external_calls"),
+                "persistence": _summary_dict(_dict(acquisition.get("persistence")),
+                    fields=("attempted", "committed", "raw_result_ids"))}
+    jobs = _list(_dict(_dict(envelope.get("continuation")).get("fill_plan")).get("jobs"))
+    receipts = {"provider_acquisitions": acquisition_receipts, "jobs": [_summary_dict(_dict(job),
+        fields=("job_id", "status", "operation", "deduplicated", "status_url")) for job in jobs]}
     envelope.clear()
     envelope.update(
         {
@@ -2699,6 +2770,7 @@ def _apply_response_budget_error(
                 ],
             },
             "execution": {
+                **({"refresh_receipts": receipts} if acquisition_receipts or jobs else {}),
                 "selection": {
                     "required": required,
                     "max_response_bytes": max_bytes,
@@ -3078,6 +3150,18 @@ def _compact_to_required_core(
         "auto_executed": fill_plan.get("auto_executed", False),
         "projection_truncated": True,
     }
+    if (_dict(required_core.get("technical.indicators")).get("projection_level") == "snapshot_values"
+            and len(required_core) > 1):
+        _compact_snapshot_metadata(envelope)
+        trace = _dict(query_plan_contract.get("read_execution"))
+        if trace.get("before_fill"):
+            def phase(read):
+                return {"duration_ms": read.get("duration_ms"), "nodes": [
+                    _summary_dict(row, fields=("node", "status", "duration_ms", "reason_code", "sqlite_errorcode"))
+                    for row in read.get("nodes", [])]}
+
+            envelope["execution"]["query_plan"]["read_execution"] = {
+                **phase(trace), "before_fill": phase(trace["before_fill"])}
     envelope["continuation"] = (
         {"fill_plan": compact_fill_plan}
         if (
@@ -3107,6 +3191,60 @@ def _compact_to_required_core(
         compact_actions[index]["invoke"] = deepcopy(invoke)
         if _json_bytes(envelope) > max_bytes:
             compact_actions[index].pop("invoke", None)
+
+
+def _compact_snapshot_metadata(envelope):
+    """Reference per-capability status when an explicit budget needs the numerical core."""
+    evidence = envelope["evidence"]
+    technical = evidence["data"]["technical.indicators"]
+    # Snapshot callers receive method values, reasons and window eligibility in
+    # place. Full audit scopes and calculation parameters have a pinned detail read.
+    if technical.get("detail_read"):
+        technical["qualification_detail_ref"] = "detail_read"
+        for frame in technical["timeframes"].values():
+            quality = frame.get("input_quality", {})
+            frame["input_quality"] = _summary_dict(quality, fields=("status", "numeric_status", "basis_status",
+                "research_usable", "decision_usable", "required_bars", "methods", "warnings", "reason_codes"))
+            if window := quality.get("decision_window"):
+                frame["input_quality"]["decision_window"] = _summary_dict(window, fields=("continuous", "eligible"))
+        technical.pop("decision_window_defaults", None)
+    for cap, item in evidence["quality"]["capabilities"].items():
+        evidence["quality"]["capabilities"][cap] = _summary_dict(item, fields=(
+            "status", "facts_usable", "decision_usable", "issues"))
+    for cap, item in evidence["freshness_by_capability"].items():
+        evidence["freshness_by_capability"][cap] = _summary_dict(item, fields=(
+            "status", "latest", "current_for_requested_session", "mixed_as_of", "canonical_status_ref"))
+    for item in evidence["manifest"]["capabilities"]:
+        for key in ("refresh_strategy", "fill_operation", "refresh_possible_now",
+                    "refresh_requires_market_open", "writes_market_cache"):
+            item.pop(key, None)
+    rec = envelope.get("execution", {}).get("refresh_reconciliation") or {}
+    for cap, item in (rec.get("capabilities") or {}).items():
+        if any(item.get(key) for key in ("attempted", "primary_reader_attempted", "provider_fetch_attempted",
+                "primary_reader_acquisition", "tool_run_attempted", "tool_statuses", "refresh_outcomes")):
+            rec["capabilities"][cap] = {key: val for key, val in item.items() if key in {
+                "attempted", "primary_reader_attempted", "provider_fetch_attempted", "tool_run_attempted",
+                "primary_reader_acquisition", "tool_succeeded", "cache_hit", "not_attempted_reason",
+                "tool_statuses", "refresh_outcomes", "reconciliation", "remaining_fill_action"}
+                and val is not None and val != []}
+            acquisition = rec["capabilities"][cap].get("primary_reader_acquisition")
+            if isinstance(acquisition, dict):
+                for attempt in acquisition.get("resource_attempts") or []:
+                    if isinstance(attempt, dict) and attempt.get("resource_health"):
+                        attempt["resource_health"] = [_summary_dict(health, fields=("resource_id", "operational",
+                            "connection", "entitlement", "freshness", "checked_at", "detail_code", "cooldown_until"))
+                            for health in attempt["resource_health"] if isinstance(health, dict)]
+            continue
+        # A sibling's provider receipt does not imply this capability attempted a fetch.
+        # Keep signed fill action IDs and exceptions to common request policy.
+        rec["capabilities"][cap] = {"attempted": False, **{key: val for key, val in item.items()
+            if (key in {"cache_hit", "refresh_requested", "refresh_allowed", "provider_fetch_requested",
+                        "not_attempted_reason"} and val != rec.get(key))
+            or (key in {"remaining_fill_action", "reconciliation"} and val)}}
+    rec["capability_projection"] = "common_request_fields_and_per_capability_exceptions"
+    for cap, item in evidence["capability_status"].items():
+        evidence["capability_status"][cap] = {key: val for key, val in item.items()
+            if val is not None or key in {"trade_date", "event_time"}}
 
 
 def _fit_budget(
@@ -3211,6 +3349,77 @@ def _fit_budget(
         max_bytes=ceiling_bytes,
     )
     minimum_required_envelope_bytes = _json_bytes(minimum_candidate)
+    if (minimum_required_envelope_bytes > max_bytes and "technical.indicators" in required_core
+            and not explicit_fields.get("technical.indicators")):
+        from app.market.tw_workspace_research import summarize_technical_snapshot
+        compact = summarize_technical_snapshot(required_core["technical.indicators"])
+        if compact.get("projection_level") == "snapshot_summary":
+            required_core["technical.indicators"] = compact
+            minimum_candidate = deepcopy(envelope)
+            _compact_to_required_core(minimum_candidate, required_core=required_core,
+                                      required=required, max_bytes=ceiling_bytes)
+            minimum_required_envelope_bytes = _json_bytes(minimum_candidate)
+    if minimum_required_envelope_bytes > max_bytes:
+        for capability, keys in {
+            "quote.snapshot": ("status", "price", "latest_price", "last_trade_price", "last_trade_time",
+                "trade_date", "previous_close", "change", "change_pct", "currency", "volume", "volume_unit",
+                "volume_scope", "volume_status", "volume_decision_usable", "volume_reconciliation",
+                "trade_state", "trade_recency", "provider_snapshot_freshness", "facts_usable", "research_usable",
+                "decision_usable", "price_decision_usable", "fallback_used", "price_available",
+                "selected_provider", "selected_source", "selected_event_at", "event_time", "received_at",
+                "price_semantics", "source_status", "change_reference_type", "change_reference_trade_date",
+                "limitations", "warnings"),
+            "technical.price_map": ("version", "market", "stock_id", "status", "decision_usable", "generated_at",
+                "basis_revision", "requested_timeframe", "structure_timeframe", "structure_input_usable",
+                "observation_semantics", "reference", "nearest_upside", "nearest_downside", "missing", "warnings",
+                "limitations", "source_refs"),
+            "technical.relative_strength": ("status", "as_of", "horizons", "benchmark", "method", "freshness",
+                "aligned_trade_date_count", "stock_latest_date", "benchmark_latest_date", "decision_usable",
+                "reason", "limitations", "warnings", "source_refs"),
+        }.items():
+            full = required_core.get(capability)
+            if not isinstance(full, dict) or explicit_fields.get(capability):
+                continue
+            if capability == "quote.snapshot" and _dict(envelope.get("target")).get("market") == "TW":
+                # The official headline and the last provider trade can have different clocks and prices.
+                keys += ("quote_semantics", "session_phase", "official_close_status", "official_close_price",
+                         "official_close_trade_date", "official_close_source")
+            compact = _summary_dict(full, fields=keys)
+            if full.get("corporate_action"):
+                compact["corporate_action"] = _summary_dict(_dict(full.get("corporate_action")),
+                    fields=("coverage_status", "adjustment_status", "price_basis", "coverage_start", "coverage_end"))
+            if capability == "technical.relative_strength" and full.get("sector"):
+                compact["sector"] = _summary_dict(full["sector"], fields=("status","identity","method","horizons",
+                    "as_of","member_count","observed_member_count","coverage","reason"))
+            compact["detail_capability"] = capability
+            compact["projection_level"] = "summary"
+            required_core[capability] = compact
+        if "technical.indicators" in required_core and not explicit_fields.get("technical.indicators"):
+            from app.market.tw_workspace_research import summarize_technical_snapshot
+            required_core["technical.indicators"] = summarize_technical_snapshot(
+                data["technical.indicators"], values_only=True)
+        minimum_candidate = deepcopy(envelope)
+        _compact_to_required_core(minimum_candidate, required_core=required_core, required=required, max_bytes=max_bytes)
+        minimum_required_envelope_bytes = _json_bytes(minimum_candidate)
+    # Preserve the ranking order, universe coverage and at least one result for
+    # each requested group surface. Explicit projections keep every requested row.
+    group_lists = {cap: (core, key, len(core[key]))
+                   for cap, key in (("market.sectors", "items"), ("market.hot_groups", "groups"))
+                   if isinstance(core := required_core.get(cap), dict)
+                   and isinstance(core.get(key), list) and not explicit_fields.get(cap)
+                   and not _dict(selection.get("parameters")).get(cap)}
+    while minimum_required_envelope_bytes > max_bytes and group_lists:
+        candidates = [(len(core[key]), cap) for cap, (core, key, _) in group_lists.items()
+                      if len(core[key]) > 1]
+        if not candidates:
+            break
+        _, cap = max(candidates)
+        core, key, total = group_lists[cap]
+        core[key].pop()
+        core["row_coverage"] = {"available": total, "returned": len(core[key]),
+                                "detail_capability": cap}
+        minimum_candidate["evidence"]["data"][cap] = core
+        minimum_required_envelope_bytes = _json_bytes(minimum_candidate)
     if (
         budget_source == "payload_default_adaptive"
         and minimum_required_envelope_bytes > default_max_bytes
@@ -3732,6 +3941,27 @@ def _fit_budget(
         )[-4:]
         projection["trimmed_lists"] = {}
         projection["truncated"] = True
+
+    if (_json_bytes(envelope) > max_bytes and not explicit_fields and
+            _dict(required_core.get("technical.indicators")).get("projection_level") == "snapshot_values"):
+        # Provider failures and pending jobs vary in size. Give the required
+        # numeric observations and their receipts precedence over mirrored audit metadata.
+        core_evidence = envelope["evidence"]
+        technical = core_evidence["data"]["technical.indicators"]
+        if technical.get("detail_read"):
+            technical.pop("parameter_contract", None)
+            technical["parameter_detail_ref"] = "detail_read"
+        quality = core_evidence["quality"]
+        for cap, item in quality.get("capabilities", {}).items():
+            quality["capabilities"][cap] = {"canonical_status_ref": f"evidence.capability_status.{cap}",
+                                            **_summary_dict(item, fields=("issues",))}
+        for name in ("background_source_health", "historical_provider_events"):
+            rows = envelope["limitations"].get(name) or []
+            if rows and "diagnostics.source_health" not in required:
+                envelope["limitations"][name] = [_summary_dict(item, fields=("market", "provider", "resource",
+                    "resource_id", "status", "detail_code", "reason_code", "observed_at"))
+                    if isinstance(item, dict) else item for item in rows]
+        mark_field("response.duplicate_audit_metadata")
 
     if _json_bytes(envelope) > max_bytes:
         minimum_required_bytes = max(

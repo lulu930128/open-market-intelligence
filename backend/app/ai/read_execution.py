@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from math import ceil
 import sqlite3
+from threading import Timer
 from time import monotonic, thread_time
 from typing import Any, Callable, Iterator
 
+from sqlalchemy import event
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import DBAPIError
 
@@ -25,6 +28,8 @@ def _bounded_read_session(db: Session, deadline: float, timings: dict[str, Any])
     try:
         with Session(bind=db.get_bind(), autoflush=False, expire_on_commit=False) as reader:
             raw = None
+            deadline_timer = None
+            before_statement = None
             query_only = busy_timeout = None
             try:
                 connection = reader.connection()
@@ -39,13 +44,46 @@ def _bounded_read_session(db: Session, deadline: float, timings: dict[str, Any])
                         if expired:
                             timings["deadline_interrupt_observed"] = True
                         return int(expired)
-                    raw.set_progress_handler(progress, 1000)
+                    if timings.get("node") in {"technical_evidence", "price_map"}:
+                        # Large TW sector reads can cross 15 million VM instructions.
+                        # Calling Python every 1000 instructions contended on the GIL
+                        # for longer than the SQL itself. interrupt() is SQLite's
+                        # cross-thread cancellation API; this timer never uses Session.
+                        def interrupt():
+                            timings["native_deadline_signalled"] = True
+                            raw.interrupt()
+
+                        timer = Timer(max(0.0, deadline - monotonic()), interrupt)
+                        timer.daemon = True
+                        timer.start()
+                        deadline_timer = timer
+                        # An interrupt delivered between statements is a no-op.
+                        def prepare_statement(*args):
+                            remaining = deadline - monotonic()
+                            if remaining <= 0 or timings.get("native_deadline_signalled"):
+                                raise TimeoutError("Read node deadline exceeded before SQL execution")
+                            # SQLite's busy handler sleeps outside the VM. An interrupt
+                            # cannot shorten a busy timeout inherited from session setup.
+                            raw.execute(f"PRAGMA busy_timeout={ceil(remaining * 1000)}").close()
+
+                        event.listen(connection, "before_cursor_execute", prepare_statement)
+                        before_statement = prepare_statement
+                        # Cover the race between starting the statement and its first VM step.
+                        raw.set_progress_handler(progress, 1_000_000)
+                    else:
+                        raw.set_progress_handler(progress, 1000)
                 timings["connection_setup_ms"] = round((monotonic() - setup_started) * 1000, 3)
+                reader.info["read_node_deadline"] = deadline
                 reader.info[PHASE_TRACE_KEY] = timings.setdefault("phases", [])
                 with connection_execute_trace(connection, deadline, timings):
                     yield reader
             finally:
                 reader.info.pop(PHASE_TRACE_KEY, None)
+                if deadline_timer is not None:
+                    deadline_timer.cancel()
+                    deadline_timer.join()
+                if before_statement is not None:
+                    event.remove(connection, "before_cursor_execute", before_statement)
                 if raw is not None:
                     raw.set_progress_handler(None, 0)
                     if busy_timeout is not None:
@@ -87,9 +125,12 @@ class ReadExecution:
                 reader_started = monotonic()
                 try:
                     value = read(reader)
+                    if node_id == "technical_evidence" and reader.info.get("completed_interval_subset"):
+                        record.update(status="partial", reason_code="TECHNICAL_INTERVAL_DEADLINE",
+                                      **reader.info["completed_interval_subset"])
                 finally:
                     record["reader_ms"] = round((monotonic() - reader_started) * 1000, 3)
-            if monotonic() >= deadline:
+            if monotonic() >= deadline and record["status"] != "partial":
                 raise TimeoutError("Read node deadline exceeded")
         except Exception as exc:
             value = default
@@ -108,6 +149,8 @@ class ReadExecution:
                     # Only publish a known SQLite constant matching this code.
                     if isinstance(name, str) and name.startswith("SQLITE_") and vars(sqlite3).get(name) == code:
                         record["sqlite_errorname"] = name
+        if record.get("sqlite_errorcode") == sqlite3.SQLITE_INTERRUPT and record.get("native_deadline_signalled"):
+            record["deadline_interrupt_observed"] = True
         record["duration_ms"] = round((monotonic() - started) * 1000, 3)
         record["wall_ms"] = record["duration_ms"]
         record["thread_cpu_ms"] = round((thread_time() - cpu_started) * 1000, 3)

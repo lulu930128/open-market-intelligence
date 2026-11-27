@@ -4,10 +4,12 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from time import monotonic, sleep
 
 from sqlalchemy import tuple_
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
+from app.db.write_coordination import SQLITE_WRITE_RETRY_DELAYS_SECONDS, is_sqlite_locked_error
 
 from app.db.models import (
     MarketIntradayBar,
@@ -55,11 +57,13 @@ def _stored_utc(value: datetime) -> datetime:
     return value.astimezone(timezone.utc)
 
 
-def _bar_row_matches(row: MarketIntradayBar, incoming: dict[str, object]) -> bool:
+def _bar_row_matches(row: MarketIntradayBar, incoming: dict[str, object], *, batch: bool = False) -> bool:
     for key, value in incoming.items():
         current = getattr(row, key)
         if key == "bar_time":
             current = _stored_utc(current)
+        elif batch and key == "source_url" and current:
+            current = current.partition("?")[0]
         if current != value:
             return False
     return True
@@ -124,13 +128,17 @@ class _USRawReceiptTransaction:
             self._db.flush()
         elif source.parser_type not in {None, receipt.parser_version}:
             raise ValueError("US receipt parser conflicts with registered source")
-        raw = (
+        query = (
             self._db.query(RawFetchResult)
             .filter(RawFetchResult.source_id == source.id)
             .filter(RawFetchResult.content_hash == receipt.content_hash)
             .filter(RawFetchResult.parser_version == receipt.parser_version)
-            .first()
         )
+        if receipt.source == "alpaca.sip.stock_bars.1m":
+            # Identical empty bars on two distinct requests certify different
+            # symbols/minutes. Preserve the actual URL for both.
+            query = query.filter(RawFetchResult.url == receipt.url)
+        raw = query.first()
         created = raw is None
         if raw is None:
             raw = RawFetchResult(
@@ -258,8 +266,54 @@ class USIntradayBarTransaction:
         retry_snapshot = not (self._db.new or self._db.dirty or self._db.deleted)
         return self._persist_bar_acquisition_attempt(requirement, acquisition, retry_snapshot=retry_snapshot)
 
+    def persist_minute_page(self, requirements, acquisition, *, timings=None):
+        from app.us_market.market_data.descriptors import ALPACA_BATCH_MINUTE_DESCRIPTOR
+        if not requirements or len(acquisition.receipts) != 1 or acquisition.receipts[0].resource_id != ALPACA_BATCH_MINUTE_DESCRIPTOR.resource_id:
+            raise ValueError("US minute batch receipt mismatch")
+        for symbol, item in requirements.items():
+            if (not isinstance(item.target, InstrumentTarget) or item.target.instrument.symbol != symbol
+                    or not isinstance(item.request, BarCapabilityRequest) or item.request.capability_id != "intraday.bars"
+                    or item.request.interval != "1m"):
+                raise ValueError("US minute batch requirement mismatch")
+        for bar in acquisition.observations:
+            item = requirements.get(bar.instrument.symbol)
+            if (item is None or item.target.instrument != bar.instrument
+                    or bar.start_at < item.request.start_at or bar.end_at > item.request.end_at):
+                raise ValueError("US minute batch observation outside request")
+        return self._persist_bar_acquisition_attempt(next(iter(requirements.values())), acquisition,
+            retry_snapshot=not (self._db.new or self._db.dirty or self._db.deleted), batch_requirements=requirements,
+            timings=timings)
+
+    @staticmethod
+    def _lineage_fields(bar, source, raw, receipt, parser):
+        return dict(source_id=source.id, raw_result_id=raw.id, provider=receipt.provider,
+                    source=receipt.source, authority=bar.lineage.authority.value, raw_contract_version=parser,
+                    event_at=_utc(bar.lineage.event_at), received_at=_utc(bar.lineage.received_at or receipt.fetched_at),
+                    fetched_at=_utc(receipt.fetched_at), finalization=bar.finalization.value, source_interval=bar.interval,
+                    provider_timeframe=receipt.provider_timeframe.value if receipt.provider_timeframe is not None else None,
+                    calculation_version=None, component_raw_result_ids_json=None, updated_at=utc_now())
+
+    def _insert_new_minute_rows(self, connection, new_rows):
+        """Return keys from SQLite itself; RETURNING order is not an identity guarantee."""
+        table = MarketIntradayBar.__table__
+        inserted = connection.execute(table.insert().returning(
+            table.c.id, table.c.provider, table.c.stock_id, table.c.interval, table.c.bar_time),
+            [record[-1] for record in new_rows.values()])
+        ids = {(provider, symbol, interval, _stored_utc(stamp)): bar_id
+               for bar_id, provider, symbol, interval, stamp in inserted}
+        if ids.keys() != new_rows.keys():
+            raise ValueError("US_MINUTE_BATCH_INSERT_IDENTITY_MISMATCH")
+        lineages, states = [], []
+        for key, (bar, source, raw, receipt, parser, _) in new_rows.items():
+            lineages.append(dict(bar_id=ids[key], **self._lineage_fields(bar, source, raw, receipt, parser)))
+            states.append(dict(bar_id=ids[key], observed_fetched_at=_utc(receipt.fetched_at),
+                               observed_content_hash=receipt.content_hash))
+        connection.execute(MarketIntradayBarLineage.__table__.insert(), lineages)
+        connection.execute(USIntradayObservationState.__table__.insert(), states)
+
     def _persist_bar_acquisition_attempt(
-        self, requirement: DataRequirementV2, acquisition: BarAcquisitionResult, *, retry_snapshot: bool,
+        self, requirement: DataRequirementV2, acquisition: BarAcquisitionResult, *, retry_snapshot: bool, batch_requirements=None,
+        timings=None,
     ) -> PersistenceSummary:
         if not isinstance(requirement.target, InstrumentTarget) or not isinstance(requirement.request, BarCapabilityRequest) or requirement.request.capability_id != "intraday.bars":
             raise ValueError("US intraday transaction capability mismatch")
@@ -280,8 +334,20 @@ class USIntradayBarTransaction:
             # an existing caller transaction or discard its pending ORM work.
             connection = self._db.connection()
             if connection.dialect.name == "sqlite" and not connection.connection.driver_connection.in_transaction:
-                connection.exec_driver_sql("BEGIN IMMEDIATE")
+                admission_started = monotonic()
+                for delay in (*SQLITE_WRITE_RETRY_DELAYS_SECONDS, None):
+                    try:
+                        connection.exec_driver_sql("BEGIN IMMEDIATE")
+                        break
+                    except OperationalError as exc:
+                        if delay is None or not is_sqlite_locked_error(exc):
+                            raise
+                        # BEGIN failed before any receipt read/write; retry this
+                        # reservation only, retaining the acquired provider data.
+                        sleep(delay)
                 owns_physical_transaction = True
+                if timings is not None:
+                    timings["sqlite_writer_admission_seconds"] += monotonic() - admission_started
             for receipt in acquisition.receipts:
                 key = (receipt.provider, receipt.source)
                 if key in stored:
@@ -292,7 +358,8 @@ class USIntradayBarTransaction:
                 receipts_written += int(created)
             prepared = []
             for bar in acquisition.observations:
-                if bar.instrument != requirement.target.instrument or bar.instrument.market is not Market.US or bar.interval != requirement.request.interval:
+                target = batch_requirements[bar.instrument.symbol] if batch_requirements else requirement
+                if bar.instrument != target.target.instrument or bar.instrument.market is not Market.US or bar.interval != target.request.interval:
                     raise ValueError("US intraday observation identity mismatch")
                 _validate_intraday_bar_identity(bar)
                 matched = stored.get((bar.lineage.provider, bar.lineage.source))
@@ -326,7 +393,9 @@ class USIntradayBarTransaction:
                     "volume_status": bar.volume_status,
                     "trade_value": int(bar.turnover_value) if bar.turnover_value is not None else None,
                     "source": receipt.source,
-                    "source_url": receipt.url,
+                    # Full multi-symbol URL and page identity are already on
+                    # immutable raw lineage. Store the resource URL per bar.
+                    "source_url": receipt.url.partition("?")[0] if batch_requirements else receipt.url,
                 }
                 prepared.append((bar, source, raw, receipt, parser, incoming))
 
@@ -341,7 +410,7 @@ class USIntradayBarTransaction:
             )
             if len(set(storage_keys)) != len(storage_keys):
                 raise ValueError("duplicate canonical observation identity")
-            existing_rows = (
+            existing_rows = [row for offset in range(0, len(storage_keys), 500) for row in (
                 self._db.query(MarketIntradayBar)
                 .filter(
                     tuple_(
@@ -349,13 +418,11 @@ class USIntradayBarTransaction:
                         MarketIntradayBar.stock_id,
                         MarketIntradayBar.interval,
                         MarketIntradayBar.bar_time,
-                    ).in_(storage_keys)
+                    ).in_(storage_keys[offset:offset + 500])
                 )
                 .populate_existing()
                 .all()
-                if storage_keys
-                else []
-            )
+            )]
             rows_by_key = {
                 (
                     row.provider,
@@ -365,6 +432,12 @@ class USIntradayBarTransaction:
                 ): row
                 for row in existing_rows
             }
+            new_batch_rows = {}
+            if batch_requirements and connection.dialect.name == "sqlite" and connection.dialect.insert_executemany_returning:
+                new_batch_rows = {key: record for key, record in zip(storage_keys, prepared) if key not in rows_by_key}
+                if new_batch_rows:
+                    self._insert_new_minute_rows(connection, new_batch_rows)
+                    written += len(new_batch_rows)
             # Read stored provenance before any bar mutation. Keep both lookups
             # batched; refresh identity-map instances from the pinned snapshot.
             stored_lineages = (
@@ -394,6 +467,8 @@ class USIntradayBarTransaction:
                     bar.interval,
                     _utc(bar.start_at),
                 )
+                if storage_key in new_batch_rows:
+                    continue
                 row = rows_by_key.get(storage_key)
                 lineage = lineages_by_bar_id.get(row.id) if row is not None else None
                 observed_at = None
@@ -413,7 +488,7 @@ class USIntradayBarTransaction:
                     if observed_at == receipt_at and observed_hash != receipt.content_hash:
                         raise ValueError("US_INTRADAY_RECEIPT_TIME_CONFLICT")
                 advance_observation = observed_at is None or receipt_at > observed_at
-                is_unchanged = row is not None and _bar_row_matches(row, incoming)
+                is_unchanged = row is not None and _bar_row_matches(row, incoming, batch=bool(batch_requirements))
                 if row is None:
                     row = MarketIntradayBar(**incoming)
                     self._db.add(row)
@@ -466,32 +541,18 @@ class USIntradayBarTransaction:
                     lineage = MarketIntradayBarLineage(bar_id=row.id)
                     self._db.add(lineage)
                     lineages_by_bar_id[row.id] = lineage
-                lineage.source_id = source.id
-                lineage.raw_result_id = raw.id
-                lineage.provider = receipt.provider
-                lineage.source = receipt.source
-                lineage.authority = bar.lineage.authority.value
-                lineage.raw_contract_version = parser
-                lineage.event_at = _utc(bar.lineage.event_at)
-                lineage.received_at = _utc(bar.lineage.received_at or receipt.fetched_at)
-                lineage.fetched_at = _utc(receipt.fetched_at)
-                lineage.finalization = bar.finalization.value
-                lineage.source_interval = bar.interval
-                lineage.provider_timeframe = (
-                    receipt.provider_timeframe.value
-                    if receipt.provider_timeframe is not None
-                    else None
-                )
-                lineage.calculation_version = None
-                lineage.component_raw_result_ids_json = None
-                lineage.updated_at = utc_now()
+                for key, value in self._lineage_fields(bar, source, raw, receipt, parser).items():
+                    setattr(lineage, key, value)
                 written += int(not is_unchanged or not lineage_compatible)
             # Complete DML before entering commit, so a known snapshot upgrade
             # failure can be rolled back and retried without guessing whether
             # commit started. No commit-phase error is eligible for recovery.
             self._db.flush()
             commit_started = True
+            commit_at = monotonic()
             self._db.commit()
+            if timings is not None:
+                timings["sqlite_commit_seconds"] += monotonic() - commit_at
         except Exception as exc:
             self._db.rollback()
             if (
@@ -506,13 +567,18 @@ class USIntradayBarTransaction:
                 # the Session's new/dirty/deleted collections are now empty.
                 # Reuse only acquired input; rebuild all ORM reads/counters.
                 # This does not perform acquisition or retry an unknown commit.
-                return self._persist_bar_acquisition_attempt(requirement, acquisition, retry_snapshot=False)
+                options = {}
+                if batch_requirements is not None:
+                    options["batch_requirements"] = batch_requirements
+                if timings is not None:
+                    options["timings"] = timings
+                return self._persist_bar_acquisition_attempt(requirement, acquisition, retry_snapshot=False, **options)
             raise
         if written:
             # Invalidate at the commit boundary, before Gateway reread/projection.
             from app.us_market.intraday_read_model_cache import invalidate_us_intraday_read_cache
 
-            for symbol in {bar.instrument.symbol for bar, *_rest in row_records}:
+            for symbol in {bar.instrument.symbol for bar, *_rest in row_records}.union(key[1] for key in new_batch_rows):
                 invalidate_us_intraday_read_cache(symbol)
         return PersistenceSummary(
             attempted=True,

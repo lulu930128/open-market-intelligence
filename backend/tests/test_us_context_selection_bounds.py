@@ -36,6 +36,19 @@ def _intraday_payload() -> dict:
     }
 
 
+def test_financial_currency_follows_reported_units_and_preserves_mixed_facts():
+    from app.ai.market_context.us_context import _financial_payload
+
+    metrics = {"metrics": [{"unit": "JPY"}, {"unit": "JPY/shares"}, {"unit": "shares"}]}
+    yen = _financial_payload(None, metrics)
+    assert yen["currency"] == yen["source_amount_unit"] == "JPY"
+    assert yen["normalized_amount_unit"] is None
+    assert yen["per_share_unit"] == "JPY/share"
+    mixed = _financial_payload({"normalized": {"facts": [{"unit": "USD"}]}}, metrics)
+    assert mixed["currency"] is None and mixed["per_share_unit"] is None
+    assert mixed["normalized_amount_unit"] == "USD" and mixed["sec_fundamentals"] == metrics
+
+
 def test_intraday_only_context_skips_unselected_research_resources() -> None:
     db = MagicMock()
     db.query.return_value.filter.return_value.first.return_value = None

@@ -92,11 +92,16 @@ def reuse_taiwan_technical_calculation(calculate):
         if key not in reads:
             reads[key] = calculate(self, bars, *args, **{**kwargs, "response_limit": None})
         # Downstream projections may mutate dictionaries inside frozen models.
-        result = reads[key].model_copy(deep=True)
+        result = reads[key]
         if response_limit is not None:
             points = result.points[-response_limit:]
             result = result.model_copy(update={"points": points, "response_point_count": len(points)})
-        return result
+        # These two fields are calculation-owned plain Python data. Pydantic's
+        # Python serializer detaches their containers while preserving dates,
+        # tuples and numerics. Keep typed nested models on the normal copy path.
+        point_data = result.model_dump(mode="python", include={"points", "input_quality"})
+        detached = result.model_copy(update={"points": (), "input_quality": {}}).model_copy(deep=True)
+        return detached.model_copy(update=point_data)
 
     return wrapped
 
@@ -114,6 +119,7 @@ from app.market.public_quote_platform import (
 from app.market.trading_calendar import (
     TAIWAN_SESSION_CLOSE_TIME,
     TAIWAN_SESSION_OPEN_TIME,
+    TAIWAN_CLOSING_AUCTION_TIME,
     TAIWAN_TZ,
     has_taiwan_calendar_year,
     is_taiwan_trading_day,
@@ -545,7 +551,7 @@ def _current_session_snapshot_phase(
         )
     if status is TaiwanCurrentSessionCoverageStatus.PARTIAL_WINDOW:
         return (
-            TaiwanCurrentSessionSnapshotPhase.WARMING,
+            TaiwanCurrentSessionSnapshotPhase.DEGRADED if observed_bucket_count else TaiwanCurrentSessionSnapshotPhase.WARMING,
             "TW_CHART_SNAPSHOT_PARTIAL_WINDOW",
         )
     return (
@@ -581,7 +587,8 @@ def _current_session_coverage(
     status = (
         TaiwanCurrentSessionCoverageStatus.MISSING
         if expected and not observed
-        else TaiwanCurrentSessionCoverageStatus.COMPLETE_PREFIX
+        else (TaiwanCurrentSessionCoverageStatus.COMPLETE_SESSION if session_closed
+              else TaiwanCurrentSessionCoverageStatus.COMPLETE_PREFIX)
         if expected and missing_count == 0
         else TaiwanCurrentSessionCoverageStatus.SPARSE
         if first_covered and last_covered
@@ -630,7 +637,11 @@ def _current_session_coverage(
         snapshot_bar_count=len(snapshot_bars),
         snapshot_available_from=snapshot_available_from,
         snapshot_available_to=snapshot_available_to,
-        snapshot_reason_codes=(snapshot_reason,),
+        snapshot_reason_codes=(snapshot_reason, "TW_CHART_VERIFIED_NO_TRADE")
+        if expected and not snapshot_bars and all(
+            item.status == BarBucketCoverageStatus.VERIFIED_NO_TRADE for item in expected
+        )
+        else (snapshot_reason,),
         expected_from=expected_from,
         expected_to=expected_to,
         expected_bucket_count=len(expected),
@@ -864,14 +875,10 @@ class TaiwanBarService:
         storage_revision = TaiwanIntradayBarRepository(self._db).current_session_storage_revision(
             instrument_id=instrument_id, from_time=from_time, to_time=to_time,
         )
-        opening_evidence = TaiwanPublicQuoteRepository(self._db).load_opening_quote_evidence(
-            resolve_taiwan_instrument(self._db, instrument_id),
-            trade_date=trade_date, requested_at=local_now,
-        )
         if storage_revision is not None:
-            storage_revision = hashlib.sha256((storage_revision + "|" + "|".join(
-                item.model_dump_json() for item in opening_evidence
-            )).encode()).hexdigest()
+            quote_revision = TaiwanPublicQuoteRepository(self._db).session_evidence_revision(
+                resolve_taiwan_instrument(self._db, instrument_id), trade_date, local_now)
+            storage_revision = hashlib.sha256((storage_revision + "|" + quote_revision).encode()).hexdigest()
         cached = self._recent_current_session_snapshot(
             instrument_id=instrument_id,
             interval=requested_interval,
@@ -881,6 +888,12 @@ class TaiwanBarService:
             local_now=local_now,
             storage_revision=storage_revision,
         )
+        # A venue day report can corroborate (or correct) an empty regular session
+        # without any minute-bar write. Re-read those dependencies after publication.
+        if cached is not None and not cached.bars:
+            from app.market.taiwan_rules import taiwan_daily_price_release_at
+            if local_now >= taiwan_daily_price_release_at(trade_date):
+                cached = None
         if cached is not None and not bypass_snapshot_cache and (
             cached.history.requested_to.replace(second=0, microsecond=0)
             == to_time.replace(second=0, microsecond=0)
@@ -1136,10 +1149,20 @@ class TaiwanBarService:
     def analysis_daily_prices(self, bars, *, anchor: date, requested_at: datetime):
         """The same bounded owner is used by full analysis and cheap projections."""
         from app.market.tw_corporate_events import taiwan_analysis_event_history, adjust_taiwan_daily_analysis_prices
+        reads = _request_bar_reads.get()
+        # Different period aggregations can share the very same frozen daily
+        # observations, knowledge cutoff and corporate-action anchor.
+        key = ("analysis_daily_basis", id(self._db), requested_at, anchor, tuple(map(id, bars)))
+        if reads is not None and key in reads:
+            _, adjusted, basis = reads[key]
+            return adjusted, deepcopy(basis)
         history = (taiwan_analysis_event_history(instrument=bars[0].instrument,
             start=bars[0].start_at.astimezone(TAIWAN_TZ).date(), anchor=anchor, available_at=requested_at)
             if bars else {})
-        return adjust_taiwan_daily_analysis_prices(bars, history=history, anchor=anchor)
+        adjusted, basis = adjust_taiwan_daily_analysis_prices(bars, history=history, anchor=anchor)
+        if reads is not None:
+            reads[key] = (bars, adjusted, deepcopy(basis))
+        return adjusted, basis
 
     @exchange_calendar_read_scope()
     @_deduplicate_request_read
@@ -1220,7 +1243,24 @@ class TaiwanBarService:
             limitations.extend(trading_policy.reason_codes)
         covered_sessions = 0
         current_coverage: TaiwanCurrentSessionCoverage | None = None
+        reads = _request_bar_reads.get()
+        repository = TaiwanIntradayBarRepository(self._db)
         for trade_date in trade_dates:
+            current_session = bool(trade_date == presentation_date and (
+                _session_scope is TaiwanBarSessionScope.CURRENT_SESSION or current_observing))
+            session_key = ("intraday_resolution", id(self._db), instrument_id, now,
+                           trade_date, current_session)
+            if reads is not None and _current_session_base_snapshot is None and session_key in reads:
+                session_bars, session_coverage, manifest, notes, counted, snapshot = reads[session_key]
+                base_bars.extend(session_bars)
+                base_coverage.extend(session_coverage)
+                manifests.append(manifest)
+                limitations.extend(notes)
+                covered_sessions += counted
+                if snapshot is not None:
+                    current_coverage = snapshot
+                continue
+            notes_start = len(limitations)
             session_trading_policy = trading_policy
             if trade_date != now.date() and instrument.instrument_type is not InstrumentType.INDEX:
                 session_trading_policy = resolve_taiwan_instrument_trading_policy(
@@ -1229,13 +1269,6 @@ class TaiwanBarService:
                 )
                 if not session_trading_policy.market_semantics_usable:
                     limitations.extend(session_trading_policy.reason_codes)
-            current_session = bool(
-                trade_date == presentation_date
-                and (
-                    _session_scope is TaiwanBarSessionScope.CURRENT_SESSION
-                    or current_observing
-                )
-            )
             requirement = _session_requirement(
                 instrument=instrument,
                 trade_date=trade_date,
@@ -1247,7 +1280,7 @@ class TaiwanBarService:
             if reusable is None:
                 result = MarketDataGateway().resolve_bars(
                     requirement,
-                    reader=TaiwanIntradayBarRepository(self._db),
+                    reader=repository,
                 )
                 if not isinstance(result.resolved, ResolvedBarSeries):
                     raise RuntimeError("Taiwan Bar gateway returned non-Bar payload")
@@ -1255,15 +1288,18 @@ class TaiwanBarService:
             else:
                 resolved_session_bars = reusable.bars
             session_bars = tuple(
-                item
+                item.model_copy(update={"finalization": BarFinalization.PROVISIONAL})
+                if item.start_at <= now < item.end_at else item
                 for item in resolved_session_bars
-                if is_taiwan_continuous_time_bar_start(item.start_at)
+                if item.start_at <= now and is_taiwan_continuous_time_bar_start(item.start_at)
             )
             if len(session_bars) != len(resolved_session_bars):
                 limitations.append("TW_CLOSING_AUCTION_TIME_BAR_REJECTED")
             if session_bars:
-                covered_sessions += 1
                 base_bars.extend(session_bars)
+            expected_elapsed = int((min(now, datetime.combine(trade_date, TAIWAN_CLOSING_AUCTION_TIME, tzinfo=TAIWAN_TZ))
+                - datetime.combine(trade_date, TAIWAN_SESSION_OPEN_TIME, tzinfo=TAIWAN_TZ)).total_seconds() // 60)
+            sparse = len(session_bars) < expected_elapsed
             session_coverage = continuous_session_coverage(
                 session_bars,
                 trade_date=trade_date,
@@ -1271,16 +1307,30 @@ class TaiwanBarService:
                 trading_policy=session_trading_policy,
                 as_of=now,
                 instrument=instrument,
+                reconciled_empty_minutes=repository.reconciled_empty_minutes(
+                    instrument, trade_date, now, session_bars) if sparse else None,
                 opening_quote_evidence=(
                     TaiwanPublicQuoteRepository(self._db).load_opening_quote_evidence(
                         instrument, trade_date=trade_date, requested_at=now)
-                    if current_session and (not session_bars or session_bars[0].start_at.time() > TAIWAN_SESSION_OPEN_TIME)
+                    if sparse
                     else ()
                 ),
             )
+            expected_buckets = [item for item in session_coverage if item.expected_by_trading_policy]
+            proven_empty = bool(expected_buckets) and all(
+                item.status is BarBucketCoverageStatus.VERIFIED_NO_TRADE for item in expected_buckets)
+            if session_bars or proven_empty:
+                covered_sessions += 1
             base_coverage.extend(session_coverage)
+            # The current unclosed minute can have real trades. Keep it out
+            # of the completed-prefix manifest, but pass its observation to
+            # aggregation so it is counted once in the provisional bucket.
+            active_coverage = observed_trade_coverage(
+                tuple(bar for bar in session_bars if bar.start_at <= now < bar.end_at),
+                trading_policy_version=TAIWAN_TRADING_POLICY_VERSION)
+            base_coverage.extend(active_coverage)
 
-            if current_session:
+            if trade_date == presentation_date:
                 current_coverage = _current_session_coverage(
                     session_coverage,
                     instrument=instrument,
@@ -1306,7 +1356,7 @@ class TaiwanBarService:
             )
             coverage_status = (
                 TaiwanHistoryStatus.MISSING
-                if not session_bars
+                if not session_bars and not proven_empty
                 else TaiwanHistoryStatus.PARTIAL
                 if missing_count or not session_trading_policy.market_semantics_usable
                 else TaiwanHistoryStatus.READY
@@ -1349,6 +1399,10 @@ class TaiwanBarService:
                 )
             )
             limitations.extend(result.limitations)
+            if reads is not None and _current_session_base_snapshot is None:
+                reads[session_key] = (session_bars, (*session_coverage, *active_coverage), manifests[-1],
+                    tuple(limitations[notes_start:]), int(bool(session_bars or proven_empty)),
+                    current_coverage if trade_date == presentation_date else None)
 
         ordered_base = tuple(sorted(base_bars, key=lambda item: item.start_at))
         ordered_coverage = tuple(
@@ -1379,24 +1433,28 @@ class TaiwanBarService:
             if item.bucket_start < requested_to and item.bucket_end > requested_from
         )
         if current_coverage is not None:
+            current_bars = tuple(bar for bar in snapshot_bars
+                                 if _aware_taipei(bar.start_at).date() == current_coverage.trade_date)
+            current_buckets = tuple(item for item in outward_coverage
+                                    if _aware_taipei(item.bucket_start).date() == current_coverage.trade_date)
             snapshot_identity = build_taiwan_bar_series_identity(
                 instrument=instrument,
                 requested_interval=requested_interval,
                 base_interval="1m",
-                bars=snapshot_bars,
-                coverage=outward_coverage,
+                bars=current_bars,
+                coverage=current_buckets,
                 aggregation_version=aggregation_version,
                 state={"scope": "current_session_snapshot"},
             )
             current_coverage = current_coverage.model_copy(
                 update={
                     "snapshot_revision": snapshot_identity.series_revision,
-                    "snapshot_bar_count": len(snapshot_bars),
+                    "snapshot_bar_count": len(current_bars),
                     "snapshot_available_from": (
-                        snapshot_bars[0].start_at if snapshot_bars else None
+                        current_bars[0].start_at if current_bars else None
                     ),
                     "snapshot_available_to": (
-                        snapshot_bars[-1].end_at if snapshot_bars else None
+                        current_bars[-1].end_at if current_bars else None
                     ),
                 }
             )
@@ -1467,6 +1525,8 @@ class TaiwanBarService:
         for item in outward_bars:
             coverage = coverage_by_start.get(item.start_at)
             missing = getattr(coverage, "missing_evidence_count", 0)
+            if isinstance(coverage, BarBucketCoverage) and coverage.status is BarBucketCoverageStatus.MISSING_EVIDENCE:
+                missing = 1
             complete = coverage is not None and missing == 0 and item.start_at.astimezone(TAIWAN_TZ).date() in usable_dates
             ready = complete and item.finalization in {BarFinalization.FINAL, BarFinalization.CORRECTED}
             outward_states.append(TaiwanBarOutwardState(
@@ -1498,7 +1558,8 @@ class TaiwanBarService:
     def _completed_daily_inputs(self, repository, requirement: DataRequirementV2):
         """Share exact completed-day evidence only inside the existing read scope."""
         reads = _request_bar_reads.get()
-        key = ("completed_daily_inputs", id(self._db), requirement.model_dump_json())
+        key = ("completed_daily_inputs", id(self._db), repository._price_only_research,
+               repository._allow_early_regular, requirement.model_dump_json())
         if reads is not None and key in reads:
             return reads[key]
         with repository.completed_daily_candidate_read_scope():
@@ -1552,9 +1613,12 @@ class TaiwanBarService:
             if anchor > min(upper_day, now.date()):
                 raise ValueError("Analysis anchor exceeds event-date bound")
         instrument = resolve_taiwan_instrument(self._db, instrument_id)
+        reads = _request_bar_reads.get()
         repository = TaiwanOfficialDailyBarRepository(
             self._db,
-            available_at=now,
+            receipt_replays=reads.setdefault(("receipt_replays", id(self._db), now), {}) if reads is not None else None,
+            request_reads=reads,
+            available_at=now, price_only_research=price_view == "analysis",
             allow_early_regular=(include_partial or allow_early_regular) and requested_interval == "1d",
         )
         base_row_limit = min(
@@ -1585,12 +1649,17 @@ class TaiwanBarService:
         if from_time is not None:
             requested_from = _aware_taipei(from_time)
         else:
-            latest_start = repository.latest_candidate_start_date(
-                instrument=instrument,
-                end_date=requested_to.date(),
-                max_rows=base_row_limit,
-                include_observed_history=True,
-            )
+            horizon_key = ("observed_daily_horizon", id(self._db), instrument, now, requested_to.date(),
+                           base_row_limit, repository._allow_early_regular)
+            if reads is not None and horizon_key in reads:
+                latest_start = reads[horizon_key]
+            else:
+                latest_start = repository.latest_candidate_start_date(
+                    instrument=instrument, end_date=requested_to.date(), max_rows=base_row_limit,
+                    include_observed_history=True,
+                )
+                if reads is not None:
+                    reads[horizon_key] = latest_start
             requested_from = (
                 datetime.combine(latest_start, time.min, tzinfo=TAIWAN_TZ)
                 if latest_start is not None
@@ -1610,6 +1679,13 @@ class TaiwanBarService:
         result, completed_bars, day_states, metadata = self._completed_daily_inputs(repository, requirement)
         base_bars = list(completed_bars)
         from app.market.tw_daily_day_state import TaiwanDailyState
+        from app.market.taiwan_rules import expected_daily_price_date
+        completed_through = expected_daily_price_date(
+            now=now, allow_early_regular=repository._allow_early_regular)
+        # A requested calendar day can still be forming. Its minute overlay
+        # has its own coverage; it is not an overdue official daily input.
+        day_states = tuple(item for item in day_states if item.trade_date <= completed_through
+                           or item.state is not TaiwanDailyState.MISSING_EVIDENCE)
         nontrading_dates = frozenset(item.trade_date for item in day_states
             if item.state is TaiwanDailyState.INSTRUMENT_SUSPENDED)
         expected_sessions = tuple(item.trade_date for item in day_states if item.confirmed_expected_session)
@@ -1739,6 +1815,9 @@ class TaiwanBarService:
                             persisted=False,
                             source_interval="1m",
                             technical_eligible=False,
+                            missing_evidence_count=current_1m.current_session_coverage.missing_bucket_count
+                                if current_1m.current_session_coverage else None,
+                            gap_reason=None if coverage_complete else "DAILY_COMPONENT_COVERAGE_INCOMPLETE",
                         )
                     )
 
@@ -1781,6 +1860,7 @@ class TaiwanBarService:
                 base.start_at.astimezone(TAIWAN_TZ).date() for base in ordered_base
             }
             period_technical_eligible = _period_technical_eligibility(paired)
+            earliest_component_date = min(component_dates, default=None)
             listing_profile = None
             listing_profile_read = False
 
@@ -1799,13 +1879,13 @@ class TaiwanBarService:
                     if requested_interval == "1w"
                     else (first.replace(day=28) + timedelta(days=4)).replace(day=1) - timedelta(days=1)
                 )
-                last = min(period_end, current_date, anchor or requested_to.astimezone(TAIWAN_TZ).date())
+                last = min(period_end, current_date, completed_through,
+                           anchor or requested_to.astimezone(TAIWAN_TZ).date())
                 if not all(has_taiwan_calendar_year(year) for year in range(first.year, last.year + 1)):
                     # Weekday fallback cannot prove historical holiday gaps.
                     return None
                 missing = set(_trading_dates(first, last)) - nontrading_dates - component_dates
-                earliest = min(component_dates)
-                if any(day < earliest for day in missing):
+                if earliest_component_date is not None and any(day < earliest_component_date for day in missing):
                     if not listing_profile_read:
                         from app.market.tw_company_profile import read_taiwan_company_profile
                         listing_profile = read_taiwan_company_profile(self._db,instrument.symbol)
@@ -1815,7 +1895,7 @@ class TaiwanBarService:
                     if fetched is not None:
                         fetched = _aware_taipei(fetched if fetched.tzinfo else fetched.replace(tzinfo=timezone.utc))
                     if (profile and profile.lineage_complete and fetched and fetched <= now
-                            and profile.listed_date and profile.listed_date <= earliest):
+                            and profile.listed_date and profile.listed_date <= earliest_component_date):
                         # A completed IPO month contains only the instrument's
                         # actual sessions. This never manufactures pre-IPO bars,
                         # excuses post-listing holes, or changes the full seed.
@@ -1856,7 +1936,8 @@ class TaiwanBarService:
             outward_bars,
             trading_policy_version="tw.trading_policy.daily.v1",
         )
-        last_requested_day = min((requested_to - timedelta(microseconds=1)).date(), current_date, anchor or current_date)
+        last_requested_day = min((requested_to - timedelta(microseconds=1)).date(),
+                                 current_date, completed_through, anchor or current_date)
         requested_dates = [day for day in expected_sessions
                            if requested_from.date() <= day <= last_requested_day]
         calendar_unknown = sum(item.market_open is None for item in day_states
@@ -1897,7 +1978,7 @@ class TaiwanBarService:
             bars=outward_bars,
             coverage=coverage,
             aggregation_version=aggregation_version,
-            state={
+            json_state={
                 "history_status": history_status.value,
                 "day_states": [item.model_dump(mode="json") for item in day_states],
                 "bar_states": [item.model_dump(mode="json") for item in outward_states],
@@ -2024,7 +2105,8 @@ def project_taiwan_index_intraday_bars(
             {
                 "time": bar.start_at.isoformat(),
                 "bar_time": bar.start_at.isoformat(),
-                "event_time": bar.end_at.isoformat(),
+                "event_time": bar.lineage.event_at.isoformat() if bar.lineage.event_at else None,
+                "bucket_end": bar.end_at.isoformat(),
                 "price": float(bar.close_price),
                 "close": float(bar.close_price),
                 "provider": bar.lineage.provider,

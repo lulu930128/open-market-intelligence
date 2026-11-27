@@ -6,6 +6,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Any, Callable
 
 from sqlalchemy.orm import Session
+from sqlalchemy.exc import DBAPIError
 
 from app.ai import evidence_builder, technical_analysis
 from app.ai.capability_resolution_registry import (
@@ -213,19 +214,25 @@ def _requested_price_map(
         return None, "technical.price_map candidate_close must be numeric."
     if candidate_close is not None and candidate_close <= 0:
         return None, "technical.price_map candidate_close must be greater than zero."
+    params = market_data_params or {}
+    requested_day = parse_market_trade_date(params.get("requested_session_date") or params.get("trade_date"))
+    now = dependencies.now()
     try:
         return (
             dependencies.build_tw_stock_price_map(
                 db=db,
                 stock_id=stock_id,
                 candidate_close=candidate_close,
-                now=dependencies.now(),
+                now=now,
+                **({"as_of_date": requested_day} if requested_day and requested_day < now.astimezone(TAIPEI_TZ).date() else {}),
                 timeframe=str(price_map_parameters.get("timeframe") or "daily"),
             ),
             None,
         )
     except Exception as exc:
-        return None, f"Canonical Price Map unavailable: {exc}"
+        if isinstance(exc, (DBAPIError, TimeoutError)) and "read_node_deadline" in getattr(db, "info", {}):
+            raise
+        return None, f"Canonical Price Map unavailable: map calculation failed ({type(exc).__name__})"
 
 
 def _attach_price_map_to_compact(
@@ -418,7 +425,7 @@ def _compact_intraday_bars(
         else {}
     )
     cached_fallback_allowed = params.get("fallback_to_cached") is not False
-    requested_trade_date = parse_market_trade_date(params.get("trade_date"))
+    requested_trade_date = parse_market_trade_date(params.get("requested_session_date") or params.get("trade_date"))
     scope, expected_trade_date, read_bounds = taiwan_requested_bar_scope(
         requested_trade_date,
         requested_at=_contract_datetime((calendar_status or {}).get("checked_at")),
@@ -1160,6 +1167,28 @@ def _stock_decision_evidence(
     )
 
 
+def _quote_for_session(db: Session, stock_id: str, dependencies: TaiwanStockDependencies,
+                       session_date: date | None, now: datetime, *,
+                       acquire: bool = False, capabilities: tuple[str, ...] | None = None) -> dict | None:
+    kwargs: dict[str, Any] = {"db": db, "stock_id": stock_id}
+    if session_date:
+        from app.market.trading_calendar import has_taiwan_calendar_year, is_taiwan_trading_day
+
+        today = now.astimezone(TAIPEI_TZ).date()
+        if session_date > today or not has_taiwan_calendar_year(session_date.year) or not is_taiwan_trading_day(session_date):
+            return None
+        if session_date < today:
+            acquire = False
+            kwargs["requested_at"] = datetime.combine(session_date, time.max, tzinfo=TAIPEI_TZ)
+    if acquire:
+        result = dependencies.acquire_taiwan_quote_evidence(**kwargs, requested_capabilities=capabilities)
+    else:
+        result = dependencies.read_taiwan_quote_evidence(**kwargs)
+    if result and session_date and _contract_date_text(result.get("trade_date")) != session_date.isoformat():
+        return None
+    return result
+
+
 def read_stock_quote_context(
     db: Session,
     stock_id: str,
@@ -1183,9 +1212,13 @@ def read_stock_quote_context(
         else None
     )
     company_profile = _company_profile_payload(stock, stock_profile)
+    params = market_data_params if isinstance(market_data_params, dict) else {}
+    session_date = parse_market_trade_date(params.get("requested_session_date") or params.get("trade_date"))
+    now = dependencies.now()
+    historical = session_date is not None and session_date < now.astimezone(TAIPEI_TZ).date()
     latest_daily_evidence = dependencies.read_taiwan_latest_daily_evidence(
         db,
-        normalized_stock_id,
+        normalized_stock_id, **({"to_date": session_date} if historical else {}),
     )
     latest_daily = _latest_daily_value(latest_daily_evidence)
     if latest_daily is None:
@@ -1196,7 +1229,7 @@ def read_stock_quote_context(
         latest_daily=latest_daily,
         calendar_status=calendar_status,
         missing=missing,
-        warnings=warnings,
+        warnings=warnings, requested_trade_date=session_date if historical else None,
     )
     expected_trade_date = official_daily_release["expected_trade_date"]
     latest_trade_date = official_daily_release["latest_trade_date"]
@@ -1206,7 +1239,7 @@ def read_stock_quote_context(
         and str(latest_trade_date) < str(expected_trade_date)
     )
 
-    params = market_data_params if isinstance(market_data_params, dict) else {}
+
     requested_domain_values = tuple(
         dict.fromkeys(
             str(value).strip().lower()
@@ -1222,7 +1255,7 @@ def read_stock_quote_context(
         )
     )
     requested_domains = set(requested_domain_values)
-    external_fetch_allowed = params.get("external_fetch_allowed") is True
+    external_fetch_allowed = params.get("external_fetch_allowed") is True and not historical
     cached_fallback_allowed = params.get("fallback_to_cached") is not False
     requested_provider_values = (
         params.get("providers") if isinstance(params.get("providers"), list) else []
@@ -1244,29 +1277,20 @@ def read_stock_quote_context(
     quote_error: str | None = None
     if quote_requested and (external_fetch_allowed or cached_fallback_allowed):
         try:
-            quote_reader = (
-                dependencies.acquire_taiwan_quote_evidence
-                if external_fetch_allowed
-                else dependencies.read_taiwan_quote_evidence
+            quote_depth = _quote_for_session(
+                db, normalized_stock_id, dependencies, session_date, now,
+                acquire=external_fetch_allowed, capabilities=_requested_quote_evidence_capabilities(params),
             )
-            quote_kwargs: dict[str, Any] = {
-                "db": db,
-                "stock_id": normalized_stock_id,
-            }
-            if external_fetch_allowed:
-                quote_kwargs["requested_capabilities"] = (
-                    _requested_quote_evidence_capabilities(params)
-                )
-            quote_depth = quote_reader(
-                **quote_kwargs,
-            )
+            if session_date is not None and not quote_depth:
+                missing.append("quote")
+                quote_error = "Requested session quote unavailable"
         except Exception as exc:
             quote_error = str(exc) or type(exc).__name__
             warnings.append(f"Taiwan public last-trade quote unavailable: {quote_error}")
             missing.append("quote")
 
     quote = _compact_quote_snapshot(
-        latest_daily=latest_daily,
+        latest_daily=None if session_date and not quote_depth else latest_daily,
         quote_depth=quote_depth,
         quote_error=quote_error,
         session_phase=calendar_status.get("phase"),
@@ -1275,7 +1299,7 @@ def read_stock_quote_context(
         live_quote_requested=live_quote_requested,
     )
     quote_freshness = quote.get("freshness") if isinstance(quote.get("freshness"), dict) else {}
-    if quote_depth is None:
+    if quote_depth is None and session_date is None:
         quote_freshness.update(
             {
                 "status": "missing"
@@ -1289,6 +1313,10 @@ def read_stock_quote_context(
                 "source_error": quote_error,
             }
         )
+    if session_date:
+        quote["requested_trade_date"] = session_date.isoformat()
+        if historical:
+            quote["is_realtime"] = False
     quote["freshness"] = quote_freshness
     quote["official_daily_release"] = official_daily_release
     quote["market_status"] = market_status_from_session(calendar_status)
@@ -2281,13 +2309,16 @@ def read_stock_context(
     fundamentals_applicable = not (
         stock is not None and is_taiwan_etf(getattr(stock, "instrument_type", None), stock_id=normalized_stock_id)
     )
-    requested_trade_date = parse_market_trade_date(params.get("trade_date"))
+    requested_session = parse_market_trade_date(params.get("requested_session_date") or params.get("trade_date"))
+    local_now = dependencies.now().astimezone(TAIPEI_TZ)
+    historical_day = requested_session if requested_session and requested_session < local_now.date() else None
+    requested_trade_date = parse_market_trade_date(params.get("trade_date")) or historical_day
     latest_daily_evidence = read("latest_daily", lambda read_db: dependencies.read_taiwan_latest_daily_evidence(
         read_db, normalized_stock_id, to_date=requested_trade_date,
     ))
     latest_daily = _latest_daily_value(latest_daily_evidence)
-    latest_institutional = read("institutional", lambda read_db: dependencies.market_service.get_latest_stock_institutional_trade(read_db, normalized_stock_id))
-    latest_margin = read("margin", lambda read_db: dependencies.market_service.get_latest_stock_margin_trade(read_db, normalized_stock_id))
+    latest_institutional = read("institutional", lambda read_db: dependencies.market_service.get_latest_stock_institutional_trade(read_db, normalized_stock_id, **({"to_date": historical_day} if historical_day else {})))
+    latest_margin = read("margin", lambda read_db: dependencies.market_service.get_latest_stock_margin_trade(read_db, normalized_stock_id, **({"to_date": historical_day} if historical_day else {})))
     shareholding = read("shareholding", lambda read_db: dependencies.market_service.list_latest_stock_shareholding_distribution(read_db, normalized_stock_id), [])
     revenue_history = read("revenue", lambda read_db: dependencies.market_service.list_stock_monthly_revenue_history(
         db=read_db, stock_id=normalized_stock_id, limit=revenue_months,
@@ -2419,13 +2450,8 @@ def read_stock_context(
     quote_depth: dict[str, Any] | None = None
     quote_error: str | None = None
     quote_requested = "quote" in plan
-    quote_time = {}
-    if requested_trade_date and {cap for cap in requested_capabilities if cap.startswith("quote.")} == {"quote.session_close"}:
-        from app.market.trading_calendar import TAIWAN_TZ
-        if requested_trade_date < dependencies.now().astimezone(TAIWAN_TZ).date():
-            quote_time["requested_at"] = datetime.combine(requested_trade_date, time.max, tzinfo=TAIWAN_TZ)
-    quote_depth = read("quote", lambda read_db: dependencies.read_taiwan_quote_evidence(
-        db=read_db, stock_id=normalized_stock_id, **quote_time,
+    quote_depth = read("quote", lambda read_db: _quote_for_session(
+        read_db, normalized_stock_id, dependencies, requested_session, local_now,
     ))
     if quote_requested and quote_depth is None:
         quote_error = "Selected quote read unavailable"
@@ -2441,7 +2467,7 @@ def read_stock_context(
     )
 
     quote = _compact_quote_snapshot(
-        latest_daily=latest_daily,
+        latest_daily=None if requested_session and not quote_depth else latest_daily,
         quote_depth=quote_depth,
         quote_error=quote_error,
         session_phase=market_calendar_status.get("phase"),
@@ -2449,6 +2475,10 @@ def read_stock_context(
         is_trading_day=market_calendar_status.get("is_trading_day"),
         live_quote_requested=quote_requested,
     )
+    if requested_session:
+        quote["requested_trade_date"] = requested_session.isoformat()
+        if historical_day:
+            quote["is_realtime"] = False
     quote["market_status"] = market_status_from_session(market_calendar_status)
     quote["timezone"] = market_calendar_status.get("timezone") or "Asia/Taipei"
     market_session = (
@@ -2511,13 +2541,19 @@ def read_stock_context(
         if dependencies.build_tw_stock_technical_evidence is None:
             return {}
         def build(selected, scope):
+            # A sibling node (e.g. price_map) resolves its own inputs. Expanding
+            # its acquisition dependencies here requests unselected indicators.
+            technical_outputs = {
+                capability for capability in selected
+                if "technical_evidence" in TW_CAPABILITY_READ_NODES.get(capability, ())
+            }
             try:
                 result = dependencies.build_tw_stock_technical_evidence(
                 db=read_db, stock_id=normalized_stock_id, corporate_event_history=corporate_event_history,
                 current_quote=quote if quote_requested else None,
                 intraday_points=list((intraday_series.get("1m") or {}).get("points") or []),
                 market_calendar_status=market_calendar_status, to_date=requested_trade_date,
-                requested_capabilities=set(capability_dependency_closure(selected)),
+                requested_capabilities=set(capability_dependency_closure(technical_outputs)),
                 technical_scope=scope, max_response_bytes=params.get("technical_response_bytes") or 65536,
                 legacy_full=params.get("payload_level") == "full" and not technical_scope,
                 )
@@ -2840,6 +2876,15 @@ def read_stock_context(
             "decision_usable": chart.get("decision_usable"), "limitations": chart.get("limitations") or [],
             "latest": _json_value(chart.get("latest_data_date")), "refresh_recommended": status in {"missing", "stale"},
         }
+    indicator_freshness = (technical_evidence.get("indicators") or {}).get("freshness") or {}
+    if "technical.indicators" in requested_capabilities and "observed_session_date" in indicator_freshness:
+        compact_payload["freshness_by_capability"]["technical.indicators"] = {
+            **indicator_freshness, "dataset": "tw.intraday.1m",
+            "latest": indicator_freshness.get("latest_data_date"),
+            "trade_date": indicator_freshness.get("observed_session_date"),
+            "expected": indicator_freshness.get("expected_session_date"),
+            "event_time": indicator_freshness.get("latest_data_date"),
+        }
     compact_payload["freshness_by_capability"] = {
         key: value for key, value in compact_payload["freshness_by_capability"].items()
         if key in requested_capabilities
@@ -2863,6 +2908,8 @@ def read_stock_context(
     )
     failed_capabilities = {capability for capability in requested_capabilities
                           if any(run["status"] != "completed" and run["node"] in compile_tw_stock_read_plan([capability])
+                                 and not (capability == "technical.indicators" and run["node"] == "technical_evidence"
+                                          and run["status"] == "partial" and run.get("completed_intervals"))
                                  and not (capability == "technical.structure" and independent_structure
                                           and run["node"] == "technical_reports")
                                  for run in execution.runs)}
@@ -2884,6 +2931,11 @@ def read_stock_context(
         "missing": list(dict.fromkeys(missing)), "warnings": list(dict.fromkeys(warnings)),
     }
     envelope["read_execution"] = execution.diagnostics()
+    if indicator_freshness.get("expected_session_date") and indicator_freshness.get("refresh_recommended"):
+        envelope["freshness"]["repair_dependencies"] = {"technical.indicators": ["intraday.bars"]}
+    if "technical.indicators" in requested_capabilities and indicator_freshness.get("daily_quantity_gap"):
+        envelope["freshness"]["daily_quantity_gap"] = indicator_freshness["daily_quantity_gap"]
+        envelope["freshness"]["refresh_recommended"] = True
     return _with_evidence_passport(
         envelope,
         analysis=technical_analysis,

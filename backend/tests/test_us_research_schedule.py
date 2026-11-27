@@ -48,7 +48,8 @@ def test_default_registration_and_disabled_opt_out(monkeypatch):
     monkeypatch.setattr(scans.settings, "enable_us_watchlist_research_scheduler", True)
     assert _add_us_watchlist_research_job(fake)
     _, kwargs = calls[0]
-    assert kwargs["id"] == scans.JOB_TYPE and kwargs["max_instances"] == 1 and kwargs["coalesce"]
+    assert kwargs["id"] == "us_watchlist_research" and kwargs["max_instances"] == 1 and kwargs["coalesce"]
+    assert calls[0][0][0] is scans.run_scheduled_scan
     trigger = kwargs["trigger"]
     now = datetime(2026, 11, 27, 18, 14, tzinfo=timezone.utc)
     assert trigger.get_next_fire_time(None, now).isoformat() == "2026-11-27T13:15:00-05:00"

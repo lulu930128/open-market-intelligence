@@ -157,6 +157,23 @@ def _full_market_checkpoint(
     )
 
 
+def latest_taiwan_daily_date(db: Session, *, checked_at: datetime | None = None) -> date | None:
+    """Date-only projection for the official full-market lane, including partial coverage."""
+    now = checked_at or datetime.now(TAIWAN_TZ)
+    expected = expected_daily_price_date(now=now)
+    checkpoint = _full_market_checkpoint(db, expected_date=expected, checked_at=now)
+    if checkpoint is not None:
+        return checkpoint.latest_data_date
+    repo = TaiwanOfficialDailyBarRepository(db, available_at=now)
+    price = repo._price_rows(trade_dates=(expected,), end_date=expected)
+    current = _release_qualified_query(
+        db, expected_date=expected, available_at=now, price=price,
+    ).with_entities(price.trade_date).first()
+    if current:
+        return current[0]
+    return read_taiwan_daily_freshness(db, checked_at=now, expected_date=expected).latest_date
+
+
 def read_taiwan_daily_freshness(
     db: Session,
     *,
@@ -327,6 +344,7 @@ def read_taiwan_daily_freshness_batch(
 __all__ = [
     "TW_DAILY_DATASET_ID",
     "TaiwanDailyFreshnessEvidence",
+    "latest_taiwan_daily_date",
     "read_taiwan_daily_freshness",
     "read_taiwan_daily_freshness_batch",
 ]

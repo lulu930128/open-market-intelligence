@@ -1,8 +1,10 @@
 """Official instrument lifecycle adapter; persistence belongs to corporate events."""
-from datetime import date, datetime, time, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from dataclasses import dataclass
 from hashlib import sha256
+import json
 import re
+from time import monotonic
 from urllib.parse import urlparse
 
 from bs4 import BeautifulSoup
@@ -20,6 +22,183 @@ class OfficialSuspensionInterval:
     observation: TradingStatusObservation
 
 TWSE_ANNOUNCEMENTS_URL = "https://www.twse.com.tw/en/announcement/announcement/list.html"
+TWSE_ANNOUNCEMENTS_REPORT = "https://www.twse.com.tw/rwd/en/announcement/announcement?response=json"
+TWSE_DATED_ANNOUNCEMENTS = "https://www.twse.com.tw/rwd/zh/announcement/announcement"
+TPEX_STATUS_REPORTS = {
+    "daily": "https://www.tpex.org.tw/www/zh-tw/afterTrading/chtm",
+    "capital": "https://www.tpex.org.tw/www/zh-tw/bulletin/decap",
+}
+
+
+def fetch_tpex_status_report(kind, timeout_seconds, *, trade_date=None):
+    from app.market.providers._http import get
+    params = {"response": "json"}
+    if trade_date is not None:
+        if kind != "daily":
+            raise ValueError("TPEX_STATUS_UNDATED_REPORT")
+        params["date"] = trade_date.strftime("%Y/%m/%d")
+    resp = get(TPEX_STATUS_REPORTS[kind], params=params, provider="tpex",
+        resource="tw_corporate_events", target="venue_suspensions", timeout_seconds=timeout_seconds)
+    resp.raise_for_status()
+    raw = resp.content.decode("utf-8-sig")
+    digest = sha256(raw.encode()).hexdigest()
+    receipt = dict(receipt_id=f"tpex.status:{kind}:{digest}", url=resp.url, raw_text=raw,
+                   content_hash=digest, fetched_at=datetime.now(timezone.utc).isoformat())
+    body = json.loads(raw)
+    day = datetime.strptime(body["date"], "%Y%m%d").date()
+    if trade_date is not None and day != trade_date:
+        raise ValueError("TPEX_STATUS_TRADE_DATE_MISMATCH")
+    receipt["report_day"] = day.isoformat()
+    tables = body.get("tables", [])
+    title = "變更交易、分盤交易、管理股票與停止交易資訊" if kind == "daily" else "櫃檯買賣中心減資預告表"
+    if (body.get("stat") != "ok" or len(tables) != 1 or tables[0].get("title") != title
+            or tables[0].get("totalCount") != len(tables[0]["data"])):
+        raise ValueError("TPEX_STATUS_SCOPE_UNCONFIRMED")
+    events = []
+    seen = set()
+    def roc_day(value):
+        if not re.fullmatch(r"\d{7}", value):
+            raise ValueError("TPEX_SUSPENSION_DATE_INVALID")
+        return date(int(value[:3])+1911, int(value[3:5]), int(value[5:]))
+    for values in tables[0]["data"]:
+        row = dict(zip(tables[0]["fields"], values, strict=True))
+        symbol = row["證券代號" if kind == "daily" else "代號"].strip()
+        if not symbol or symbol in seen:
+            raise ValueError("TPEX_STATUS_DUPLICATE_IDENTITY")
+        seen.add(symbol)
+        if kind == "daily":
+            if row["停止交易"] not in ("Ｙ", "Y"):
+                continue
+            start = end = day
+        else:
+            if not row["停止買賣日期"] or not row["恢復買賣日期"]:
+                continue  # No published bounded suspension interval yet.
+            start = roc_day(row["停止買賣日期"])
+            end = roc_day(row["恢復買賣日期"]) - timedelta(days=1)
+            if end < start:
+                raise ValueError("TPEX_SUSPENSION_DATES_CONFLICT")
+            if start > day:
+                continue
+            end = min(end, day)
+        lineage = dict(provider="tpex", source=title, authority="exchange", fetched_at=receipt["fetched_at"],
+                       raw_receipt_id=receipt["receipt_id"], content_hash=digest)
+        events.append(dict(event_id=f"TPEX:{kind}:{start}:{symbol}", event_type="suspension",
+            stock_id=symbol, market="TPEX", status="suspended", start_date=start.isoformat(), end_date=end.isoformat(),
+            source_url=resp.url, lineage=lineage, report_day=day.isoformat()))
+    return dict(entries=events, raw_receipts=[receipt], evidence_windows=[], request_count=1, report_day=str(day))
+
+
+def _notice_day(value):
+    match = re.fullmatch(r"(?:中華)?(?:民國)?(\d{2,3})年(\d{1,2})月(\d{1,2})日", value.strip())
+    if match is None:
+        raise ValueError("SUSPENSION_NOTICE_DATE_UNCONFIRMED")
+    year, month, day = map(int, match.groups())
+    return date(year + 1911, month, day)
+
+
+def _notice_fields(body):
+    fields, rows = body.get("fields", []), body.get("data", [])
+    if str(body.get("stat")).lower() != "ok" or not fields or len(set(fields)) != len(fields):
+        raise ValueError("SUSPENSION_NOTICE_SCHEMA_UNCONFIRMED")
+    return [dict(zip(fields, row, strict=True)) for row in rows]
+
+
+def _terminal_listing_dates(row, symbol, roc):
+    """Return only dates explicitly assigned to the departing security."""
+    content = row.get("公告事項", "")
+    if "終止上市" not in row["主旨"] or "停止買賣開始日期" not in content:
+        return []
+    identities = re.findall(r"終止上市證券代號、簡稱及辦理股務機構[：:]\s*[（(]一[）)]代號[：:]\s*([A-Z0-9]+)", content)
+    if identities != [symbol]:
+        return []
+    dates = [re.findall(r"(?:^|\n)\s*[一二三四五六七八九十]+、" + label + r"[：:]\s*" + roc, content)
+             for label in ("最後交易日期", "停止買賣開始日期", "終止上市日期")]
+    if any(len(matches) != 1 for matches in dates):
+        return []
+    traded, stopped, departed = (_notice_day(matches[0]) for matches in dates)
+    if not (_notice_day(row["發文日期"]) <= traded < stopped < departed):
+        raise ValueError("SUSPENSION_NOTICE_INTERVAL_CONFLICT")
+    return [("suspension", "suspended", stopped, departed - timedelta(days=1)),
+            ("delisting", "delisted", departed, departed)]
+
+
+def _notice_events(row, *, subject, reference, instrument, receipt):
+    if (row.get("主旨") != subject or row.get("發文字號") != reference
+            or "臺灣證券交易所" not in row.get("發文機關", "")):
+        raise ValueError("SUSPENSION_NOTICE_IDENTITY_MISMATCH")
+    ids = re.findall(r"(?:證券|公司|股票)代號[：:]\s*([A-Z0-9]+)", subject)
+    if ids != [instrument.symbol]:
+        return []
+    content = row.get("公告事項", "")
+    roc = r"((?:民國)?\d{2,3}年\d{1,2}月\d{1,2}日)"
+    span = re.findall(r"(?:受益憑證停止在市場買賣日期|停止股票市場買賣日期)[：:]\s*(?:自)?" + roc + r"起?至" + roc, content)
+    resume = re.findall(r"(?:新受益憑證|新股票)[^。\n]*上市開始買賣[^。\n]*終止上市日期[：:]\s*" + roc, content)
+    if span and resume:
+        if len(span) != 1 or len(resume) != 1:
+            raise ValueError("SUSPENSION_NOTICE_INTERVAL_AMBIGUOUS")
+        first, last = map(_notice_day, span[0])
+        resumed = _notice_day(resume[0])
+        if first > last or resumed <= last or _notice_day(row["發文日期"]) > resumed:
+            raise ValueError("SUSPENSION_NOTICE_INTERVAL_CONFLICT")
+        transitions = [("suspension", "suspended", first, last), ("resume", "tradable", resumed, resumed)]
+    else:
+        transitions = _terminal_listing_dates(row, instrument.symbol, roc)
+    lineage = dict(provider="twse_rwd", source="TWSE official listing announcement", authority="exchange",
+        fetched_at=receipt["fetched_at"], raw_receipt_id=receipt["receipt_id"], content_hash=receipt["content_hash"])
+    base = dict(stock_id=instrument.symbol, market="TWSE", source_url=receipt["url"], lineage=lineage,
+                announcement_number=reference)
+    return [{**base, "event_id": f"{reference}:{instrument.symbol}:{kind}", "event_type": kind,
+             "status": status, "start_date": lo.isoformat(), "end_date": hi.isoformat()}
+            for kind, status, lo, hi in transitions]
+
+
+def fetch_twse_dated_suspensions(*, instrument, start_date, end_date, timeout_seconds):
+    """Discover exact-symbol listing notices within the supplied publication window."""
+    from app.market.providers._http import get
+    receipts, events = [], []
+    deadline = monotonic() + timeout_seconds
+
+    def fetch(path, params):
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            raise TimeoutError("SUSPENSION_NOTICE_DEADLINE")
+        resp = get(path, params={**params, "response": "json"}, provider="twse_rwd", resource="instrument_announcement",
+                   target=instrument.symbol, timeout_seconds=remaining, allow_redirects=False)
+        resp.raise_for_status()
+        raw = resp.content.decode("utf-8-sig")
+        digest = sha256(raw.encode()).hexdigest()
+        receipt = dict(receipt_id="tw.venue_notice:" + digest, url=resp.url, raw_text=raw,
+                       content_hash=digest, fetched_at=datetime.now(timezone.utc).isoformat())
+        receipts.append(receipt)
+        return json.loads(raw), receipt
+
+    report, _ = fetch(TWSE_DATED_ANNOUNCEMENTS, {"startDate": start_date.strftime("%Y%m%d"),
+        "endDate": end_date.strftime("%Y%m%d"), "keyword": instrument.symbol})
+    rows = _notice_fields(report)
+    if report.get("total") != len(rows):
+        raise ValueError("SUSPENSION_NOTICE_LIST_INCOMPLETE")
+    candidates = []
+    for row in rows:
+        subject = row["主旨"]
+        if not re.search(r"(?:分割|面額變更|減資|停止買賣)", subject):
+            continue
+        if re.search(r"修正|更正|撤銷|取消|廢止", subject):
+            raise ValueError("SUSPENSION_NOTICE_CORRECTION_REQUIRES_RECONCILIATION")
+        if re.findall(r"(?:證券|公司|股票)代號[：:]\s*([A-Z0-9]+)", subject) != [instrument.symbol]:
+            continue
+        if not start_date <= _notice_day(row["發文日期"]) <= end_date or not re.fullmatch(r"[0-9A-Fa-f]+", row["id"]):
+            raise ValueError("SUSPENSION_NOTICE_LIST_SCOPE_MISMATCH")
+        candidates.append(row)
+    for candidate in candidates:
+        detail, raw = fetch(TWSE_DATED_ANNOUNCEMENTS + "_detail", {"id": candidate["id"]})
+        values = _notice_fields(detail)
+        if len(values) != 1:
+            raise ValueError("SUSPENSION_NOTICE_DETAIL_AMBIGUOUS")
+        events.extend(_notice_events(values[0], subject=candidate["主旨"], reference=candidate["發文字號"],
+                                     instrument=instrument, receipt=raw))
+    return dict(status="success" if events else "unresolved", entries=events, raw_receipts=receipts,
+                evidence_windows=[], request_count=len(receipts),
+                reason=None if events else "OFFICIAL_INSTRUMENT_HISTORY_NOT_IN_RESPONSE")
 
 
 def parse_twse_instrument_announcements(*, text, url, instrument, fetched_at, receipt_id):
@@ -30,18 +209,35 @@ def parse_twse_instrument_announcements(*, text, url, instrument, fetched_at, re
     """
     if urlparse(url).hostname not in {"www.twse.com.tw", "wwwc.twse.com.tw"}:
         raise ValueError("HISTORICAL_STATUS_UNTRUSTED_OR_UNSUPPORTED_SOURCE")
-    soup = BeautifulSoup(text, "html.parser")
-    rows = soup.select("tr") or [soup]
     events = []
     limitations = []
-    for row in rows:
-        plain = " ".join(row.get_text(" ", strip=True).split())
+    if url == TWSE_ANNOUNCEMENTS_REPORT:
+        report = json.loads(text)
+        fields = report.get("fields") or []
+        if report.get("stat") != "ok" or "Subject" not in fields or not isinstance(report.get("data"), list):
+            raise ValueError("HISTORICAL_STATUS_ANNOUNCEMENT_SCHEMA_UNKNOWN")
+        column = fields.index("Subject")
+        subjects = []
+        for row in report["data"]:
+            if not isinstance(row, list) or len(row) <= column or not isinstance(row[column], str):
+                raise ValueError("HISTORICAL_STATUS_ANNOUNCEMENT_SCHEMA_UNKNOWN")
+            if instrument.symbol in row[column]:
+                subjects.append(row[column])
+        if report.get("total") != len(report["data"]):
+            limitations.append("OFFICIAL_ANNOUNCEMENT_LIST_PARTIAL")
+    else:
+        soup = BeautifulSoup(text, "html.parser")
+        if soup.select_one('form[data-api="/announcement/announcement"]') and not soup.select_one("tr"):
+            raise ValueError("OFFICIAL_ANNOUNCEMENT_HTML_SHELL")
+        subjects = [row.get_text(" ", strip=True) for row in (soup.select("tr") or [soup])]
+    for subject in subjects:
+        plain = " ".join(subject.split())
         if not re.search(r"\bcode\s*[:：]\s*" + re.escape(instrument.symbol) + r"\b", plain, re.I):
             continue
         if not re.search(r"Trading of the old (?:stocks|shares) will be suspended", plain, re.I):
             continue
         try:
-            interval = parse_twse_suspension_notice(text=str(row), url=url, instrument=instrument,
+            interval = parse_twse_suspension_notice(text=plain, url=url, instrument=instrument,
                 fetched_at=fetched_at, receipt_id=receipt_id)
         except ValueError as error:
             limitations.append(str(error))
@@ -77,7 +273,7 @@ def fetch_taiwan_instrument_events(*, instrument, start_date, end_date, timeout_
         return {"status": "unresolved", "reason": "OFFICIAL_INSTRUMENT_HISTORY_ACQUISITION_UNAVAILABLE",
                 "entries": [], "raw_receipts": [], "evidence_windows": [], "request_count": 0}
     from app.market.providers._http import get
-    response = get(TWSE_ANNOUNCEMENTS_URL, provider="twse_openapi",
+    response = get(TWSE_ANNOUNCEMENTS_REPORT, provider="twse_openapi",
         resource="tw_corporate_events", target=instrument.symbol, timeout_seconds=timeout_seconds)
     response.raise_for_status()
     response.encoding = "utf-8"

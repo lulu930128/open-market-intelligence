@@ -74,7 +74,7 @@ class TaiwanTechnicalResearchRead(BaseModel):
     version: Literal["omi.tw_stock_research.technical.v2"] = "omi.tw_stock_research.technical.v2"
     projection: Literal["technical"] = "technical"
     stock_id: str
-    timeframe: Literal["daily", "weekly", "monthly"]
+    timeframe: Literal["today", "daily", "weekly", "monthly"]
     cache_only: Literal[True] = True
     max_bytes: int
     technical: dict[str, Any]
@@ -216,6 +216,108 @@ def project_technical_audit_summary(value: Any) -> Any:
             }
         else:
             result[key] = project_technical_audit_summary(item)
+    return result
+
+
+def summarize_technical_snapshot(value: dict[str, Any], *, values_only: bool = False) -> dict[str, Any]:
+    """Keep selected numeric points and their qualifications; audit detail is revision-pinned."""
+    scope = value.get("read_scope") or {}
+    if value.get("projection_level") == "snapshot_values":
+        return value
+    if ((scope.get("requested") or {}).get("view") != "snapshot" or not scope.get("revision")
+            or not value.get("timeframes") or value.get("read_page")):
+        return value
+    shared = value.get("shared_evidence") or {}
+
+    def resolve(item):
+        if isinstance(item, dict):
+            source = shared.get(item.get("shared_ref"), item)
+            return {key: resolve(child) for key, child in source.items() if key != "shared_ref"}
+        if isinstance(item, list):
+            return [resolve(child) for child in item]
+        return item
+
+    def fields(item, keys):
+        return {key: resolve(item[key]) for key in keys if key in item}
+
+    result = fields(value, ("schema_version", "status", "stock_id", "decision_usable", "as_of",
+        "price_basis", "currency", "price_unit", "freshness", "warnings", "missing", "source_refs",
+        "bar_series_revision", "technical_revision", "algorithm_version", "parameter_contract",
+        "coverage_status", "read_scope", "detail_read"))
+    result["projection_level"] = "snapshot_summary"
+    result["timeframes"] = {}
+    for name, period in value["timeframes"].items():
+        frame = fields(period, ("timeframe", "period", "freshness", "decision_snapshot", "available_bars",
+            "completed_bars", "interval", "reason_codes", "research_usable", "decision_usable", "completed", "current_partial"))
+        quality = resolve(period.get("input_quality") or {})
+        frame["input_quality"] = fields(quality, ("status", "research_usable", "decision_usable",
+            "available_bars", "required_bars", "missing_trading_day_count", "warnings", "reason_codes",
+            "availability", "history_coverage", "decision_window"))
+        availability = frame["input_quality"].get("availability") or {}
+        methods = availability.get("methods")
+        if isinstance(methods, dict):
+            columns = list(dict.fromkeys(key for row in methods.values() for key in row))
+            scopes = []
+            rows = []
+            for method, data in methods.items():
+                values = []
+                for key in columns:
+                    item = data.get(key)
+                    if key == "input_scope" and item is not None:
+                        if item not in scopes:
+                            scopes.append(item)
+                        item = scopes.index(item)
+                    values.append(item)
+                rows.append([method, *values])
+            availability.pop("methods")
+            availability["method_table"] = {"columns": ["method", *columns], "rows": rows,
+                                            "input_scopes": scopes}
+        frame["corporate_action"] = fields(resolve(period.get("corporate_action") or {}),
+            ("coverage_status", "status", "reason_codes", "warnings"))
+        if values_only:
+            quality = frame["input_quality"]
+            availability = quality.pop("availability", {})
+            quality["numeric_status"] = availability.get("numeric_status")
+            quality["basis_status"] = availability.get("basis_status")
+            if (scope.get("requested") or {}).get("indicators"):
+                table = availability.get("method_table") or {}
+                columns = table.get("columns", [])
+                keys = ("method", "numeric_status", "research_usable", "reason_codes")
+                positions = [columns.index(key) for key in keys if key in columns]
+                quality["methods"] = {"columns": [columns[i] for i in positions],
+                                      "rows": [[row[i] for i in positions] for row in table.get("rows", [])]}
+            quality.pop("history_coverage", None)
+            # The current period has not closed. Return its observed price and
+            # clock; provisional method values remain in the revision-pinned
+            # snapshot. All completed method values remain available here.
+            partial = frame.get("current_partial")
+            if isinstance(partial, dict) and not (scope.get("requested") or {}).get("indicators"):
+                frame["current_partial"] = fields(partial, ("time", "close", "volume", "volume_unit",
+                    "bar_status", "price_basis", "currency", "change", "change_pct", "release_status",
+                    "source", "raw_receipt_id", "trading_scope", "volume_semantics", "official_daily_confirmed"))
+                frame["current_partial_projection"] = "observation_only"
+            for kind in ("completed", "current_partial"):
+                point = frame.get(kind)
+                if isinstance(point, dict) and point.get("parameter_contract") == result.get("parameter_contract"):
+                    point.pop("parameter_contract", None)
+        result["timeframes"][name] = frame
+    if values_only:
+        result["projection_level"] = "snapshot_values"
+        result["read_scope"] = fields(scope, ("version", "revision", "receipt_cutoff", "effective_methods",
+                                              "effective_intervals", "requested"))
+        # Point units and price basis stay on each observation. The window
+        # qualification separately identifies any shared defaults.
+        windows = [window for frame in result["timeframes"].values()
+                   if isinstance(window := frame["input_quality"].get("decision_window"), dict)]
+        if len(windows) >= 2:
+            keys = ("missing_intraday_bucket_count", "calendar_unknown_day_count", "missing_trading_day_count", "required_bars")
+            defaults = {key: windows[0][key] for key in keys if windows[0].get(key) is not None
+                        and all(row.get(key) == windows[0][key] for row in windows)}
+            if defaults:
+                result["decision_window_defaults"] = defaults
+                for row in windows:
+                    for key in defaults:
+                        del row[key]
     return result
 
 

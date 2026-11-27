@@ -24,6 +24,19 @@ def test_every_reachable_submission_has_explicit_replay_policy():
     }
     assert all(row["submissions"] and row["owner_evidence"] for row in result["tasks"])
 
+    # Both venues share one native quantity-admission call. Retain the call
+    # site on each existing worker, even when other paths also submit it.
+    source = "backend/app/jobs/backfill_tasks.py"
+    tree = ast.parse((ROOT / source).read_text(encoding="utf-8"))
+    admission = next(n for n in tree.body if getattr(n, "name", None) == "admit_taiwan_quantity_repair")
+    sink, = [n for n in ast.walk(admission) if isinstance(n, ast.Call)
+             and ast.unparse(n.func) == "jobs.enqueue_job"]
+    venue_workers = {row["task"] for row in result["tasks"] if any(
+        ref["path"] == source and ref["line"] == sink.lineno for ref in row["submissions"])}
+    assert venue_workers == {"app.jobs.backfill_tasks.run_twse_daily_price_job",
+                             "app.jobs.backfill_tasks.run_tpex_daily_price_job"}
+
+
 
 def test_running_period_allowlist_matches_wired_entrypoints():
     path = ROOT / "backend/app/jobs/backfill_tasks.py"

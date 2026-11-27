@@ -64,7 +64,7 @@ def test_production_actual_trade_is_factual_regardless_of_execution_age(db, age,
     assert row["last_trade_recency"] == freshness
     assert row["observation_received_freshness"] == "current"
     assert row["observation_age_seconds"] == age
-    assert row["intraday_research_usable"] is (age <= 90)
+    assert row["intraday_research_usable"]  # Same-session direction with a fresh source receipt.
     assert row["decision_usable"] is (age <= 90)
     assert row["execution_grade_usable"] is False
     if age > 90:
@@ -132,7 +132,7 @@ def test_group_factual_coverage_and_dashboard_quality_share_owner(db):
     assert group["coverage_ratio"] == 1
     assert group["freshness_member_counts"] == {"current": 1, "delayed": 1, "stale": 1, "latest_completed_session": 0}
     assert group["lineage"]["oldest_event_time"] == NOW - timedelta(seconds=900)
-    assert not group["intraday_research_usable"] and not group["decision_usable"]
+    assert group["intraday_research_usable"] and not group["decision_usable"]
     projected = TaiwanDashboardGroupRead.model_validate(_project_hot_groups_for_dashboard(groups, session_phase="regular")[0])
     assert projected.facts_usable_for_ranking
     assert projected.freshness_member_counts == group["freshness_member_counts"]
@@ -214,10 +214,10 @@ def test_only_proven_legacy_scopes_join_5d_20d_baselines_without_writes(db, hist
 
 
 @pytest.mark.parametrize("invalid,reason", [
-    ("full_market", "canonical_scope_mismatch"), ("active_ordinary_stock_universe", "canonical_scope_mismatch"),
+    ("full_market", "raw_scope_mismatch"), ("active_ordinary_stock_universe", "raw_scope_mismatch"),
     ("semantics", "trade_value_semantic_mismatch"), ("authority", "authority_mismatch"),
     ("lineage", "unusable_value_or_lineage"), ("unverified_version", "canonical_scope_mismatch"),
-    ("wrong_source", "canonical_scope_mismatch"),
+    ("wrong_source", "raw_scope_mismatch"),
 ])
 def test_volume_comparison_rejects_non_equivalent_history_with_specific_diagnostics(db, invalid, reason):
     rows = persist_volume(db, date(2026, 9, 21))
@@ -242,6 +242,9 @@ def test_volume_comparison_rejects_non_equivalent_history_with_specific_diagnost
     diagnostic = result["baseline_diagnostics"]
     assert diagnostic["usable_sample_count"] == 0
     assert diagnostic[reason] == 1
-    assert reason in diagnostic["sessions"][0]["exclusion_reasons"]
+    # Raw scope differences can also occur across comparable legacy aliases.
+    # These inconsistent rows fail the underlying value/lineage check.
+    exclusion = "unusable_value_or_lineage" if reason == "raw_scope_mismatch" else reason
+    assert exclusion in diagnostic["sessions"][0]["exclusion_reasons"]
     assert result["same_time_baseline_5d"]["pace_ratio"] is None
     assert not result["same_time_baseline_20d"]["decision_usable"]

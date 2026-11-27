@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import date, datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -14,6 +15,40 @@ from app.ai.market_context import taiwan_stock
 from app.ai.read_execution import ReadExecution
 from app.ai.schemas import AiAskRequest
 from app.db.models import StockMaster
+
+
+@pytest.mark.parametrize("budget,capabilities,expected", [
+    ({}, ["technical.relative_strength", "technical.price_map"], 45),
+    ({"max_total_seconds": 12}, ["technical.relative_strength", "technical.price_map"], 12),
+    ({}, ["technical.price_map"], 25),
+])
+def test_selected_price_map_graph_honors_read_and_caller_budget(db, dependencies, budget, capabilities, expected):
+    from app.ai import ask as ask_module
+    StockMaster.__table__.create(db.get_bind())
+    db.add(StockMaster(stock_id="2328",stock_name="fixture",market="TWSE",instrument_type="stock"))
+    db.commit()
+    observed = []
+    def inspect(**kw):
+        observed.append(kw["market_data_params"]["read_budget_seconds"])
+        return read(db, dependencies, capabilities)
+    request = AiAskRequest(contract_version="omi.decision.v4", question="2328 selected Taiwan research",
+        target={"type":"tw_stock","id":"2328"}, mode="data_only", output="evidence_only",
+        selection={"include":capabilities}, tool_budget=budget, realtime_policy="cache_only",
+        allow_llm=False, allow_external_fetch=False, allow_write=False)
+    with patch.object(ask_module.tools, "read_stock_context", side_effect=inspect), \
+         patch.object(ask_module.portfolio_service, "get_position_context_for_scope", return_value={}):
+        ask_module.ask(db, request)
+    assert len(observed) == 1 and expected - 4 < observed[0] <= expected
+
+
+def test_price_map_sql_failure_preserves_driver_code_without_private_statement(db, dependencies):
+    def fail(*, db, **kwargs):
+        db.execute(text("select * from PRIVATE_price_map_missing"))
+    dependencies = replace(dependencies, build_tw_stock_price_map=fail)
+    result = read(db, dependencies, ["technical.price_map"])
+    node = next(n for n in result["read_execution"]["nodes"] if n["node"] == "price_map")
+    assert node["status"] == "error" and node["sqlite_errorname"] == "SQLITE_ERROR"
+    assert "PRIVATE_price_map_missing" not in str(result)
 
 
 @pytest.fixture
@@ -201,6 +236,21 @@ def test_combined_technical_read_reuses_identical_intent_but_not_different_scope
         assert call.kwargs["technical_scope"]["calculation_limit"]==1800
 
 
+@pytest.mark.parametrize("explicit_indicators", [False, True])
+def test_price_map_inputs_are_scoped_to_their_own_read_node(db, dependencies, explicit_indicators):
+    selected = ["technical.relative_strength", "technical.price_map", "chips.institutional"]
+    if explicit_indicators:
+        selected.append("technical.indicators")
+    with patch.object(taiwan_stock, "_requested_price_map", return_value=({}, None)) as price_map:
+        result = read(db, dependencies, selected)
+    assert {"technical_evidence", "price_map"} <= set(nodes(result))
+    price_map.assert_called_once()
+    technical = dependencies.build_tw_stock_technical_evidence.call_args.kwargs["requested_capabilities"]
+    assert {"technical.relative_strength", "market.indices", "daily.ohlcv"} <= technical
+    assert "technical.price_map" not in technical
+    assert ("technical.indicators" in technical) is explicit_indicators
+
+
 def test_sql_deadline_is_enforced_and_next_node_has_clean_read_session(db):
     execution = ReadExecution(db, (CapabilityReadNode("slow", timeout_seconds=0.02), CapabilityReadNode("fast")))
     assert execution.run("slow", lambda session: session.execute(text(
@@ -365,7 +415,11 @@ def test_graph_quote_acquisition_respects_request_authority_and_budget(db, overr
 
 
 @pytest.mark.parametrize("failure", [None, TimeoutError("bounded")])
-def test_graph_quote_attempt_consumes_command_budget_before_other_fills(db, failure):
+@pytest.mark.parametrize("capabilities", [
+    ["quote.auction"],
+    ["quote.snapshot", "technical.relative_strength", "technical.price_map"],
+])
+def test_graph_quote_attempt_consumes_command_budget_before_other_fills(db, failure, capabilities):
     from app.ai import ask as ask_module
 
     StockMaster.__table__.create(db.get_bind())
@@ -375,7 +429,7 @@ def test_graph_quote_attempt_consumes_command_budget_before_other_fills(db, fail
         contract_version="omi.decision.v4", question="2328 auction",
         target={"type": "tw_stock", "id": "2328", "market": "TW"},
         mode="data_only", output="evidence_only", allow_external_fetch=True,
-        selection={"required": ["quote.auction"]}, realtime_policy="prefer_live",
+        selection={"required": capabilities}, realtime_policy="prefer_live",
         tool_budget={"max_calls": 1, "max_external_fetches": 1},
     )
     before = payload.model_dump()
@@ -390,7 +444,149 @@ def test_graph_quote_attempt_consumes_command_budget_before_other_fills(db, fail
         with pytest.raises(ToolStageReached):
             ask_module.ask(db, payload, server_policy=ask_module.AiAskServerPolicy(can_external_fetch=True))
     acquire.assert_called_once()
+    assert 0 < acquire.call_args.kwargs["timeout_seconds"] <= 25
     reader.assert_called_once()
     assert stage.call_args.kwargs["payload"].tool_budget["max_calls"] == 0
     assert stage.call_args.kwargs["payload"].tool_budget["max_external_fetches"] == 0
     assert payload.model_dump() == before
+
+
+@pytest.mark.parametrize("explicit_seconds", [None, 22])
+def test_live_minute_fill_plans_with_bars_then_reads_full_technical_seed_once(db, explicit_seconds):
+    from types import SimpleNamespace
+    from app.ai import ask as ask_module
+
+    StockMaster.__table__.create(db.get_bind())
+    db.add(StockMaster(stock_id="2328", stock_name="Test", market="TWSE", instrument_type="stock"))
+    db.commit()
+    payload = AiAskRequest(contract_version="omi.decision.v4", question="2328 minute indicators",
+        target={"type": "tw_stock", "id": "2328", "market": "TW"}, mode="data_only",
+        selection={"required": ["intraday.bars", "technical.indicators"],
+                   "parameters": {"technical.indicators": {"intervals": ["1m", "5m"]}}},
+        allow_external_fetch=True, realtime_policy="prefer_live",
+        tool_budget={"max_total_seconds": explicit_seconds} if explicit_seconds else {})
+    seen = []
+    deadlines = []
+    clock = [100.0]
+    class FinishedPlanning(BaseException):
+        pass
+
+    def read_once(*args, policy, **kwargs):
+        seen.append(policy["query_plan"]["selected_capabilities"])
+        deadlines.append(policy["request_deadline_monotonic"])
+        clock[0] = 118.0
+        if len(seen) == 2:
+            raise FinishedPlanning()
+        return "omi.read_stock_context", {"freshness": {"is_current": False, "refresh_recommended": True}}
+    stage = SimpleNamespace(tool_plan={}, tool_runs=[], freshness_result={}, warnings=[])
+    with patch.object(ask_module, "monotonic", side_effect=lambda: clock[0]), \
+            patch.object(ask_module.portfolio_service, "get_position_context_for_scope", return_value=None), \
+            patch.object(ask_module, "_read_data_only", side_effect=read_once), \
+            patch.object(ask_module.ask_stages, "execute_tool_stages", return_value=stage):
+        with pytest.raises(FinishedPlanning):
+            ask_module.ask(db, payload, server_policy=ask_module.AiAskServerPolicy(can_external_fetch=True))
+    assert "intraday.bars" in seen[0] and "technical.indicators" not in seen[0]
+    assert {"intraday.bars", "technical.indicators"} <= set(seen[1])
+    from app.ai.capability_resolution_registry import TW_STOCK_READ_NODES
+    read_seconds = TW_STOCK_READ_NODES["technical_evidence"].timeout_seconds
+    assert deadlines == ([122, 122] if explicit_seconds else [100 + read_seconds, 118 + read_seconds])
+
+
+@pytest.mark.parametrize("calls_left", [0, 1])
+def test_mixed_minute_daily_quantity_uses_only_remaining_authorized_budget(db, calls_left):
+    from types import SimpleNamespace
+    from app.ai import ask as ask_module
+
+    StockMaster.__table__.create(db.get_bind())
+    db.add(StockMaster(stock_id="3105", stock_name="fixture", market="TPEX", instrument_type="stock"))
+    db.commit()
+    payload = AiAskRequest(contract_version="omi.decision.v4", question="3105 PVO",
+        target={"type": "tw_stock", "id": "3105", "market": "TW"}, mode="data_only",
+        selection={"required": ["intraday.bars", "technical.indicators"],
+                   "parameters": {"technical.indicators": {"intervals": ["1m", "1d"]}}},
+        allow_external_fetch=True, realtime_policy="prefer_live",
+        tool_budget={"max_total_seconds": 25, "max_calls": 1 + calls_left, "max_external_fetches": 1 + calls_left})
+    gap = {"from_date": "2024-05-01", "to_date": "2024-05-31"}
+    first = {"is_current": False, "refresh_recommended": True}
+    last = {**first, "daily_quantity_gap": gap}
+    stage = SimpleNamespace(tool_plan={"budget_used": {"calls": 1, "external_fetches": 1}},
+        tool_runs=[{"tool": "tw.refresh_intraday_bars", "status": "background_running"}], freshness_result=first, warnings=[])
+    class AfterReads(Exception):
+        pass
+    with patch.object(ask_module.portfolio_service, "get_position_context_for_scope", return_value=None), \
+            patch.object(ask_module, "_read_data_only", side_effect=[("stock", {"freshness": first}), ("stock", {"freshness": last})]) as graph, \
+            patch.object(ask_module.ask_stages, "execute_tool_stages", return_value=stage), \
+            patch.object(ask_module.agentic_tools, "run_tw_stock_tool_session", return_value={
+                "tool_runs": [], "tool_plan": {"tool_plan": []}, "warnings": []}) as late, \
+            patch.object(ask_module.ask_stages, "apply_freshness_guard", side_effect=AfterReads):
+        with pytest.raises(AfterReads):
+            ask_module.ask(db, payload, server_policy=ask_module.AiAskServerPolicy(can_external_fetch=True))
+    assert graph.call_count == 2
+    assert late.call_count == calls_left
+    if calls_left:
+        args = late.call_args.kwargs
+        assert args["requested_capabilities"] == ("technical.indicators",)
+        assert args["existing_freshness"]["daily_quantity_gap"] == gap
+        assert args["raw_budget"]["max_calls"] == args["raw_budget"]["max_external_fetches"] == 1
+
+
+def test_scoped_minute_fill_keeps_canonical_observation_until_data_is_reread(db):
+    from app.ai import agentic_tools
+
+    gaps = {"is_current": False, "refresh_recommended": True}
+    with patch.object(agentic_tools, "scan_us_overnight_impact_gaps", side_effect=AssertionError("unrequested")), \
+            patch.object(agentic_tools.freshness, "check_stock_data_freshness", side_effect=AssertionError("unscoped")), \
+            patch.object(agentic_tools, "plan_tw_stock_tools", return_value=({"tool_plan": []}, [])), \
+            patch.object(agentic_tools, "execute_tool_plan", return_value=([{"status": "pending"}], [])):
+        result = agentic_tools.run_tw_stock_tool_session(db=db, stock_id="2330", question="minute",
+            target={"type": "tw_stock", "id": "2330"}, existing_freshness=gaps,
+            policy={"query_plan": {"reader_profile": "capability_graph"}}, raw_budget=None,
+            requested_capabilities=("intraday.bars",))
+    assert result["freshness"] == gaps
+    assert result["tool_runs"][0]["status"] == "pending"
+
+
+def test_compact_multiperiod_refresh_keeps_receipt_and_both_read_phases():
+    from app.ai.decision_envelope_v4 import _compact_to_required_core
+    from app.market.tw_workspace_research import summarize_technical_snapshot
+
+    period = {"input_quality": {"decision_window": {"eligible": False, "missing_trading_day_count": 0}},
+              "completed": {"close": 100, "volume_unit": "share"}}
+    snapshot = summarize_technical_snapshot({"read_scope": {"requested": {"view": "snapshot"}, "revision": "r"},
+        "timeframes": {"1m": period, "5m": period}}, values_only=True)
+    assert snapshot["decision_window_defaults"] == {"missing_trading_day_count": 0}
+    assert all(frame["completed"] == {"close": 100, "volume_unit": "share"} for frame in snapshot["timeframes"].values())
+    receipt = {"attempted": True, "persistence": {"committed": True, "raw_result_ids": [42]}}
+    envelope = {"evidence": {}, "execution": {"refresh_reconciliation": {"attempted": True, "refresh_requested": True,
+        "capabilities": {"quote.snapshot": {"primary_reader_acquisition": receipt},
+                         "technical.indicators": {"attempted": False, "remaining_fill_action": "fill_1"}}},
+        "query_plan": {"read_execution": {"nodes": [{"node": "technical_evidence", "status": "completed"}],
+                                         "before_fill": {"nodes": [{"node": "current_bars", "status": "completed"}]}}}}}
+    core = {"technical.indicators": snapshot, "quote.snapshot": {"price": 100}}
+    _compact_to_required_core(envelope, required_core=core, required=list(core), max_bytes=32768)
+    execution = envelope["execution"]
+    caps = execution["refresh_reconciliation"]["capabilities"]
+    assert caps["quote.snapshot"]["primary_reader_acquisition"] == receipt
+    assert caps["technical.indicators"] == {"attempted": False, "remaining_fill_action": "fill_1"}
+    trace = execution["query_plan"]["read_execution"]
+    assert trace["nodes"][0]["node"] == "technical_evidence"
+    assert trace["before_fill"]["nodes"][0]["node"] == "current_bars"
+
+    # Even an explicitly undersized response must identify accepted side effects.
+    from app.ai.decision_envelope_v4 import _apply_response_budget_error
+    envelope["continuation"] = {"fill_plan": {"jobs": [{"job_id": 71, "status": "running"}]}}
+    _apply_response_budget_error(envelope, projection={}, minimum_required_bytes=20000, max_bytes=4096)
+    receipts = envelope["execution"]["refresh_receipts"]
+    assert receipts["jobs"] == [{"job_id": 71, "status": "running"}]
+    assert receipts["provider_acquisitions"]["quote.snapshot"]["persistence"]["raw_result_ids"] == [42]
+
+
+def test_historical_session_bounds_quote_and_chips(db, dependencies):
+    dependencies.read_taiwan_quote_evidence.return_value = {"trade_date": "2026-09-29", "last_price": 100}
+    result = read(db, dependencies, ["quote.snapshot", "chips.institutional", "chips.margin"],
+                  requested_session_date="2026-09-24")
+    kwargs = dependencies.read_taiwan_quote_evidence.call_args.kwargs
+    assert kwargs["requested_at"].date() == date(2026, 9, 24)
+    assert dependencies.market_service.get_latest_stock_institutional_trade.call_args.kwargs["to_date"] == date(2026, 9, 24)
+    assert dependencies.market_service.get_latest_stock_margin_trade.call_args.kwargs["to_date"] == date(2026, 9, 24)
+    assert result["data"]["compact"]["quote"]["latest_price"] is None

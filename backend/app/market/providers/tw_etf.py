@@ -2,15 +2,16 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation
+import json
 import re
 from typing import Any
 
 from bs4 import BeautifulSoup
 from bs4.element import Tag
 
-from app.market.providers._http import DEFAULT_HEADERS, get_json, post
+from app.market.providers._http import DEFAULT_HEADERS, get, get_json, post
 
 
 TWSE_ETF_PROFILE_URL = "https://openapi.twse.com.tw/v1/opendata/t187ap47_L"
@@ -19,6 +20,151 @@ MOPS_ETF_NAV_URL = "https://mopsov.twse.com.tw/mops/web/ajax_t78sb35"
 
 class TaiwanEtfProviderError(RuntimeError):
     pass
+
+
+class EtfTradingUnitDateMismatch(TaiwanEtfProviderError):
+    pass
+
+
+ETF_PRODUCT_URLS = {
+    "TWSE": "https://www.twse.com.tw/rwd/zh/ETF/list",
+    "TPEX": "https://info.tpex.org.tw/api/etfFilter",
+}
+ETF_DUAL_URLS = {
+    "TWSE": "https://www.twse.com.tw/rwd/zh/tradingSystem/TWTBDU",
+    "TPEX": "https://www.tpex.org.tw/www/zh-tw/ETF/dualEtf",
+}
+
+
+@dataclass(frozen=True)
+class TaiwanEtfListing:
+    symbol: str
+    name: str
+    listed: date
+    issuer: str | None
+    trading_currency: str | None = None
+
+
+@dataclass(frozen=True)
+class EtfTurnoverReferences:
+    units: dict[str, tuple[str, int]]
+    listings: dict[str, TaiwanEtfListing]
+    trade_date: date
+
+
+@dataclass(frozen=True)
+class EtfReferenceReceipt:
+    url: str
+    method: str
+    raw_text: str
+    fetched_at: datetime
+
+
+def parse_etf_listings(venue: str, raw: str) -> dict[str, TaiwanEtfListing]:
+    body = json.loads(raw)
+    rows = body.get("data")
+    if not rows or not isinstance(rows, list):
+        raise TaiwanEtfProviderError("ETF_CATALOG_EMPTY")
+    result = {}
+    for row in rows:
+        if venue == "TWSE":
+            if body.get("stat") != "OK" or body.get("fields", [])[:4] != ["上市日期", "證券代號", "證券簡稱", "發行人"]:
+                raise TaiwanEtfProviderError("ETF_CATALOG_FIELDS_INVALID")
+            # Each currency listing has its own name, identifier and listing date.
+            dates, codes, names = (re.split(r"<br\s*/?>", cell, flags=re.I) for cell in row[:3])
+            issuer = row[3]
+        elif venue == "TPEX" and body.get("status") == "success":
+            dates, codes, names = [row["listingDate"]], [row["stockNo"]], [row["stockName"]]
+            issuer = row.get("issuer")
+        else:
+            raise TaiwanEtfProviderError("ETF_CATALOG_VENUE_UNCONFIRMED")
+        for value, code, name in zip(dates, codes, names, strict=True):
+            annotations = [match[1] for cell in ((value, code, name) if venue == "TWSE" else (name,))
+                           if (match := re.search(r"\((新臺幣|新台幣|美元|人民幣)\)$", cell.strip()))]
+            currencies = {"新臺幣": "TWD", "新台幣": "TWD", "美元": "USD", "人民幣": "CNY"}
+            currency_set = {currencies[label] for label in annotations}
+            if len(currency_set) > 1:
+                raise TaiwanEtfProviderError("ETF_CATALOG_CURRENCY_CONFLICT")
+            currency = next(iter(currency_set)) if len(annotations) == (3 if venue == "TWSE" else 1) else None
+            code = re.sub(r"\([^()]+\)$", "", code).strip()
+            day = _roc_date(value.split("(", 1)[0])
+            if not re.fullmatch(r"[0-9]{4,6}[A-Z]?", code) or code in result or not name.strip() or day is None:
+                raise TaiwanEtfProviderError("ETF_CATALOG_IDENTITY_INVALID")
+            result[code] = TaiwanEtfListing(code, name.strip(), day, issuer, currency)
+    return result
+
+
+def parse_etf_trading_units(raw: str, day: date) -> dict[str, tuple[str, int]]:
+    body = json.loads(raw)
+    tables = {table.get("title"): table for table in body.get("tables", [])}
+    dual = tables.get("雙幣ETF代號對照及交易資訊", {})
+    ymd = day.strftime("%Y%m%d")
+    # The historical query date and the currency-rate table may both differ
+    # from the date printed on the exchange's dual-security mapping.
+    dates = [str(dual[key]).strip() for key in ("hints", "subtitle") if dual.get(key)]
+    roc_year = day.year - 1911
+    month = f"0?{day.month}" if day.month < 10 else str(day.month)
+    dom = f"0?{day.day}" if day.day < 10 else str(day.day)
+    printed_date = rf"{roc_year}(?:年{month}月{dom}日|/{month}/{dom})"
+    if (str(body.get("stat")).lower() != "ok" or not dates
+            or dual.get("fields") != ["代號", "簡稱", "幣別", "交易單位"] * 2):
+        raise TaiwanEtfProviderError("ETF_TRADING_UNIT_SCOPE_UNCONFIRMED")
+    if body.get("date", ymd) != ymd or any(not re.fullmatch(printed_date, value) for value in dates):
+        raise EtfTradingUnitDateMismatch("ETF_TRADING_UNIT_DATE_MISMATCH")
+    result = {}
+    for row in dual["data"]:
+        if len(row) != 8 or row[2].strip() != "TWD" or row[6].strip() == "TWD":
+            raise TaiwanEtfProviderError("ETF_TRADING_UNIT_PAIR_INVALID")
+        for offset in (0, 4):
+            symbol = row[offset].strip()
+            currency = row[offset + 2].strip()
+            shares = int(row[offset + 3])
+            if symbol in result or not re.fullmatch(r"[A-Z]{3}", currency) or shares < 1:
+                raise TaiwanEtfProviderError("ETF_TRADING_UNIT_ROW_INVALID")
+            result[symbol] = (currency, shares)
+    return result
+
+
+def daily_turnover_currency(kind: str, symbol: str, units=None, *, instrument_name=None) -> str | None:
+    if kind != "etf":
+        return "TWD"
+    if isinstance(units, EtfTurnoverReferences):
+        entry = units.listings.get(symbol)
+        listed_currency = None
+        if entry and entry.listed <= units.trade_date and entry.trading_currency and instrument_name:
+            name = re.sub(r"\((新臺幣|新台幣|美元|人民幣)\)$", "", entry.name).strip()
+            if instrument_name.strip() in (name, entry.name):
+                listed_currency = entry.trading_currency
+        pair = units.units.get(symbol)
+        if pair and listed_currency and pair[0] != listed_currency:
+            return None
+        if pair or listed_currency:
+            return pair[0] if pair else listed_currency
+        units = None
+    if units and symbol in units:
+        return units[symbol][0]
+    # TWSE securities coding principles, section I.13: the separate
+    # foreign-currency ETF classes (e.g. K/C/V) need instrument evidence.
+    return "TWD" if re.fullmatch(r"00(?:\d{2,4}|\d{3}[ABDLRTU])", symbol) else None
+
+
+def fetch_etf_reference(venue: str, kind: str, day: date, *, timeout_seconds=None) -> EtfReferenceReceipt:
+    if kind == "products":
+        url = ETF_PRODUCT_URLS[venue]
+        method = "POST" if venue == "TPEX" else "GET"
+        params = {} if method == "POST" else {"response": "json"}
+    elif kind == "trading_units":
+        url = ETF_DUAL_URLS[venue]
+        method = "GET"
+        params = {"date": day.strftime("%Y%m%d" if venue == "TWSE" else "%Y/%m/%d"), "response": "json"}
+    else:
+        raise ValueError(f"Unknown ETF reference {kind}")
+    request = post if method == "POST" else get
+    response = request(url, provider=venue.lower(), resource=f"etf_{kind}", target=day.isoformat(),
+                         params=params, headers=DEFAULT_HEADERS,
+                         **({"timeout_seconds": timeout_seconds} if timeout_seconds is not None else {}))
+    response.raise_for_status()
+    return EtfReferenceReceipt(response.url, method, response.content.decode("utf-8-sig"), datetime.now(timezone.utc))
 
 
 @dataclass(frozen=True)

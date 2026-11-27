@@ -36,6 +36,7 @@ def test_actual_1103_tpex_receipt_date_ohlcv_and_canonical_lineage(db, receipt_i
     acquired_at = datetime.fromisoformat(receipt["received_at"])
     result = refresh_taiwan_official_daily_venue(
         db, venue="TPEX", trade_date=DAY, requested_at=acquired_at, refresh_published=False,
+        max_external_calls=1,  # Replay only the single archived response supplied below.
         acquisition=TaiwanOfficialDailyAcquisitionExecutor(
             fetchers={receipt["resource"]: lambda _: FakeResponse(text=raw, url=receipt["url"])},
             clock=lambda: acquired_at),
@@ -49,7 +50,11 @@ def test_actual_1103_tpex_receipt_date_ohlcv_and_canonical_lineage(db, receipt_i
     assert stored_receipt.source_id == bar.source_id and stored_receipt.url == receipt["url"]
     coverage = owner.compute_eod_coverage(db, market="TW", expected_trade_date=DAY,
                                         taiwan_daily_qualifier=qualify_taiwan_eod_universe)
-    assert coverage.current_symbols == {"6182"}
+    if receipt["resource"] == "tpex_mainboard_quotes":
+        assert bar.derivation_kind == "tpex_mainboard_reported"
+        assert "6182" in coverage.unresolved_symbols
+    else:
+        assert coverage.current_symbols == {"6182"}
     # The same received payload cannot be currentized for another date.
     next_day = refresh_taiwan_official_daily_venue(
         db, venue="TPEX", trade_date=date(2026, 11, 4), requested_at=acquired_at + timedelta(days=1),
@@ -84,7 +89,10 @@ def test_cron_wakes_same_job_at_exact_backoff_without_shortening_it(
         patch.object(scheduler, "SessionLocal", return_value=database),
         patch.object(scheduler, "expected_eod_trade_date", return_value=DAY),
         patch.object(scheduler, "enqueue_eod_coverage_reconcile") as enqueue,
-        patch.object(owner, "compute_eod_coverage", return_value=Mock(universe_hash="fixture")),
+        patch.object(owner, "compute_eod_coverage", return_value=Mock(
+            universe_hash="fixture", status="partial", postcondition_met=False,
+            exhausted_official_reports={},
+        )),
         patch.object(owner, "utc_now", return_value=now),
     ):
         scheduler._add_market_eod_coverage_reconcile_job(jobs)

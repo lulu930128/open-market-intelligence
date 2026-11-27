@@ -8,6 +8,7 @@ from typing import Any
 
 from sqlalchemy import func
 from sqlalchemy.orm import Session
+from app.config import settings
 
 from app.db.models import (
     USCorporateAction,
@@ -27,6 +28,7 @@ from app.us_market.daily_market_state import (
 )
 from app.us_market.daily_ohlcv_chart import read_us_daily_ohlcv_chart
 from app.us_market.corporate_event_schemas import USCorporateActionCoverageRead
+from app.us_market.corporate_action_history import analysis_prices, read_coverage
 from app.us_market.full_market_eod import US_FULL_MARKET_EOD_LIFECYCLE
 from app.us_market.classification import read_us_classification
 from app.us_market.resolved_reads import (
@@ -36,10 +38,50 @@ from app.us_market.resolved_reads import (
 from app.us_market.sources import normalize_us_symbol
 from app.us_market.trading_calendar import (
     expected_us_daily_price_date,
+    US_MARKET_TIMEZONE,
 )
 
 
 US_RESEARCH_SCHEMA_VERSION = "omi.us_market.research.v1"
+
+
+def _raw_daily_points(bars):
+    return [{
+        "time": datetime.fromisoformat(bar["end_at"]).astimezone(US_MARKET_TIMEZONE).date().isoformat(),
+        **{field: float(bar[field + "_price"]) for field in ("open", "high", "low", "close")},
+        "volume": float(bar["volume"]) if bar.get("volume") is not None else None,
+    } for bar in bars]
+
+
+def _relative_strength(db, points, basis, cutoff):
+    from app.us_market.history_platform import required_dates
+    benchmark = settings.us_equity_relative_strength_benchmark.strip().upper()
+    periods = 20
+    result = {"benchmark_symbol": benchmark or None, "period_sessions": periods,
+              "method": "symbol_return_minus_benchmark_return_percentage_points",
+              "status": "unavailable", "value": None}
+    if not benchmark or len(points) <= periods:
+        return result
+    try:
+        evidence = read_resolved_us_daily_bars_for_symbol(db, symbol=benchmark, bars=periods + 1,
+                                                          now=cutoff, expected_trade_date=basis)
+    except LookupError:
+        return result
+    rows = evidence.get("bars") or []
+    if not evidence.get("is_current") or not evidence.get("coverage_postcondition_satisfied") or not all(
+        row.get("price_basis") == "raw" for row in rows
+    ):
+        return result
+    dates = [str(day) for day in required_dates(basis, periods + 1)]
+    proof = read_coverage(db, symbol=benchmark, start=date.fromisoformat(dates[0]), end=basis, cutoff=cutoff)
+    reference, reasons = analysis_prices(_raw_daily_points(rows), proof, basis=basis)
+    sample = points[-len(dates):]
+    if reasons or [p["time"] for p in reference] != dates or [p["time"] for p in sample] != dates:
+        return result
+    return {**result, "status": "available", "from_date": dates[0], "to_date": dates[-1],
+            "value": 100 * (sample[-1]["close"] / sample[0]["close"] - reference[-1]["close"] / reference[0]["close"]),
+            "benchmark_provider": evidence["selected_provider"], "benchmark_checkpoint_id": proof["checkpoint_id"],
+            "price_basis": "corporate_action_adjusted_as_of_session"}
 
 
 def _coverage_gate(db: Session, *, expected_trade_date, now: datetime) -> dict[str, Any]:
@@ -206,6 +248,31 @@ def build_us_market_research(
         "fallback_used": daily_ohlcv.get("fallback_used"),
         "selection_reason": daily_ohlcv.get("selection_reason"),
     }
+    adjustment_reasons = []
+    relative_strength = None
+    if timeframe == "daily" and not is_index and resolved_bars and all(
+        bar.get("price_basis") == "raw" and bar.get("end_at") for bar in resolved_bars
+    ):
+        raw_points = _raw_daily_points(resolved_bars)
+        proof = read_coverage(db, symbol=normalized_symbol, start=date.fromisoformat(raw_points[0]["time"]),
+                              end=expected_trade_date, cutoff=resolved_now)
+        if proof["status"] == "complete":
+            corporate_action_evidence = USCorporateActionCoverageRead(
+                status="complete", observed_event_count=len(proof["events"]),
+                observed_event_scope="provider_query_interval", completeness_checkpoint=proof["checkpoint_id"],
+                raw_result_ids=proof["raw_result_ids"], from_date=proof["from_date"], to_date=proof["to_date"],
+                limitations=proof["limitations"], reason_codes=[],
+            )
+            adjusted, adjustment_reasons = analysis_prices(raw_points, proof, basis=expected_trade_date)
+            if not adjustment_reasons:
+                resolved_bars = adjusted
+                technical_profile = replace(technical_profile, price_basis="corporate_action_adjusted_as_of_session")
+                relative_strength = _relative_strength(db, adjusted, expected_trade_date, resolved_now)
+                if relative_strength["benchmark_symbol"]:
+                    technical_profile = replace(technical_profile, benchmark_symbol=relative_strength["benchmark_symbol"],
+                                                benchmark_status="configured_us_equity")
+            lineage["corporate_action_checkpoint_id"] = proof["checkpoint_id"]
+            warnings.extend(adjustment_reasons)
     indicators = build_technical_indicators(
         market="US",
         symbol=normalized_symbol,
@@ -219,7 +286,7 @@ def build_us_market_research(
             else "missing"
         ),
         resolved_facts_usable=daily_ohlcv.get("facts_usable") is True,
-        corporate_action_coverage=corporate_action_evidence.status,
+        corporate_action_coverage="adjustment_unresolved" if adjustment_reasons else corporate_action_evidence.status,
         lineage=lineage,
     )
     if to_date is not None:
@@ -242,6 +309,10 @@ def build_us_market_research(
         bars=resolved_bars,
         profile=technical_profile,
     )
+    if relative_strength is not None:
+        structure["relative_strength"] = relative_strength
+        if relative_strength["status"] != "available":
+            structure.setdefault("limitations", []).append("RELATIVE_STRENGTH_MATCHED_BENCHMARK_UNAVAILABLE")
     if to_date is not None:
         for key in ("requested_trade_date", "temporal_semantics", "request_status"):
             structure[key] = indicators[key]

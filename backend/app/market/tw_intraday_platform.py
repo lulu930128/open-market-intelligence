@@ -437,6 +437,7 @@ def refresh_taiwan_intraday_bars(
         desired_coverage_end_at=desired_coverage_end_at,
     )
     catalog = tuple(descriptors)
+    coverage_satisfied = None
     if target_trade_date is not None:
         from app.market.tw_bar_aggregation import continuous_session_coverage
         from app.market.tw_disposition import get_taiwan_disposition_status
@@ -446,15 +447,55 @@ def refresh_taiwan_intraday_bars(
         opening = TaiwanPublicQuoteRepository(db).load_opening_quote_evidence(
             instrument, trade_date=target_trade_date, requested_at=now)
         # Existing actual bars veto contradictory zero-cumulative evidence.
-        cached_bars = tuple(bar for candidate in TaiwanIntradayBarRepository(db)
-            .read_bar_candidates(requirement).candidates for bar in candidate.bars) if opening else ()
+        reader = TaiwanIntradayBarRepository(db)
+        needs_actual_minutes = opening or requirement.request.completed_only or (
+            interval == "1m" and desired_coverage_end_at is not None)
+        cached_bars = tuple(bar for candidate in reader.read_bar_candidates(requirement).candidates
+                            for bar in candidate.bars) if needs_actual_minutes else ()
+        reconciled = reader.reconciled_empty_minutes(instrument, target_trade_date, now, cached_bars)
         expected = continuous_session_coverage(cached_bars, trade_date=target_trade_date,
             trading_policy_version=TAIWAN_TRADING_POLICY_VERSION, trading_policy=trading_policy, as_of=now,
-            instrument=instrument, opening_quote_evidence=opening)
-        minimum = max(1, sum(item.expected_by_trading_policy
-                             and item.status is not BarBucketCoverageStatus.VERIFIED_NO_TRADE
-                             and item.bucket_end <= requirement.request.end_at
-                             for item in expected))
+            instrument=instrument, opening_quote_evidence=opening, reconciled_empty_minutes=reconciled)
+        required_buckets = [item for item in expected if item.expected_by_trading_policy
+                            and item.bucket_end <= requirement.request.end_at]
+        if (interval == "1m" and desired_coverage_end_at is not None and required_buckets
+                and policy is not RealtimePolicy.REQUIRE_LIVE and trading_policy.market_semantics_usable):
+            # A fixed elapsed prefix is a coverage obligation. A timestamp age
+            # measured against the caller's wall clock is a separate live fact.
+            def coverage_satisfied(resolved):
+                if not resolved.health.facts_usable or resolved.health.missing_fields:
+                    return False
+                bars = tuple(bar for bar in resolved.bars if bar.instrument == instrument
+                             and bar.interval == "1m" and bar.end_at <= requirement.request.end_at
+                             and bar.start_at.astimezone(TAIPEI_TZ).date() == target_trade_date
+                             and bar.lineage.raw_receipt_id and bar.lineage.content_hash
+                             and bar.finalization.value in {"final", "corrected"})
+                coverage = continuous_session_coverage(bars, trade_date=target_trade_date,
+                    trading_policy_version=TAIWAN_TRADING_POLICY_VERSION, trading_policy=trading_policy,
+                    as_of=now, instrument=instrument,
+                    opening_quote_evidence=opening, reconciled_empty_minutes=reconciled)
+                expected_rows = [item for item in coverage if item.expected_by_trading_policy
+                                 and item.bucket_end <= requirement.request.end_at]
+                return bool(expected_rows) and all(item.status in {
+                    BarBucketCoverageStatus.OBSERVED_TRADE, BarBucketCoverageStatus.VERIFIED_NO_TRADE,
+                } for item in expected_rows)
+        unverified = sum(item.status is not BarBucketCoverageStatus.VERIFIED_NO_TRADE
+                         for item in required_buckets)
+        cache_covers_target = (not unverified or (reconciled and all(
+            item.status in {BarBucketCoverageStatus.VERIFIED_NO_TRADE, BarBucketCoverageStatus.OBSERVED_TRADE}
+            for item in required_buckets)))
+        if (required_buckets and cache_covers_target and trading_policy.market_semantics_usable
+                and policy is not RealtimePolicy.REQUIRE_LIVE):
+            cached = build_taiwan_intraday_requirement(
+                instrument=instrument, interval=interval, range_value=range_value,
+                policy=RealtimePolicy.CACHE_ONLY, requested_at=now, acquiring=False,
+                target_trade_date=target_trade_date, desired_coverage_end_at=desired_coverage_end_at,
+            )
+            result = MarketDataGateway().resolve_bars(cached, reader=TaiwanIntradayBarRepository(db))
+            return result.model_copy(update={
+                "limitations": (*result.limitations, "TW_VERIFIED_NO_TRADE_COVERAGE"),
+            })
+        minimum = max(1, unverified)
         requirement = requirement.model_copy(update={"request": requirement.request.model_copy(update={
             "coverage": BarCoverageRequirement(minimum_bar_count=minimum)})})
     if acquisition_bounds is not None:
@@ -479,6 +520,7 @@ def refresh_taiwan_intraday_bars(
         acquisition_port=executor,
         transaction_port=TaiwanIntradayBarTransaction(db),
         route_resolution_gate=True,
+        coverage_satisfied=coverage_satisfied,
     )
 
 
@@ -588,7 +630,7 @@ def project_taiwan_intraday_bars(
                 coverage.expected_bucket_count if coverage.session_completed else None
             ),
             "first_bar_at": coverage.snapshot_available_from,
-            "last_bar_at": bars[-1].start_at if bars else None,
+            "last_bar_at": max((bar.start_at for bar in bars if bar.start_at.astimezone(TAIPEI_TZ).date() == coverage.trade_date), default=None),
             "observed_start": coverage.snapshot_available_from,
             "observed_end": coverage.snapshot_available_to,
             "expected_session_start": coverage.expected_from,

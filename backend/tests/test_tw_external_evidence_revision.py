@@ -201,6 +201,13 @@ def test_legacy_ex_dividend_receipt_cutoff_and_actual_event_fields_are_preserved
     save(); assert revision() == before
     entry["cash_dividend"] = 3
     save(); assert revision() != before
+    entry["market"] = "TPEX"
+    save()
+    assert not events.read_taiwan_instrument_event_evidence(instrument=INSTRUMENT, available_at=NOW)["events"]
+    entry.pop("market")
+    entry["adjustment_inputs"] = {"reference_price": 50}
+    save()
+    assert not events.read_taiwan_instrument_event_evidence(instrument=INSTRUMENT, available_at=NOW)["events"]
 
 
 def test_calendar_identical_verified_data_and_health_are_stable_but_facts_invalidate(caches):

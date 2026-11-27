@@ -6,9 +6,12 @@ from typing import Any, Callable
 
 from sqlalchemy.orm import Session
 
+from app.ai.market_date_request import parse_market_trade_date
 from app.ai.market_context.taiwan_projection import _with_evidence_passport
 from app.ai.market_context.taiwan_swing_research import read_research_capability
 from app.market.calendar_status import build_taiwan_calendar_status
+from app.market.taiwan_rules import taiwan_daily_price_release_at
+from app.market.trading_calendar import taiwan_presentation_session
 from app.market.tw_screening import build_tw_screening_snapshot
 from app.market.tw_price_map_screening import build_tw_price_map_screening_snapshot
 from app.market.tw_intraday_state import (
@@ -116,9 +119,12 @@ def read_tw_screening_context(
     hot_groups_requested = "market.hot_groups" in requested_capabilities
     sectors_requested = "market.sectors" in requested_capabilities
     calendar_status = build_taiwan_calendar_status(now=generated_at)
-    intraday_sector_session = str(
-        calendar_status.get("phase") or ""
-    ) in {"regular", "closing_auction"}
+    phase = str(calendar_status.get("phase") or "")
+    presentation = taiwan_presentation_session(generated_at)
+    requested_day = parse_market_trade_date(params.get("requested_session_date") or params.get("trade_date"))
+    same_session = requested_day in (None, presentation["trade_date"])
+    intraday_sector_session = same_session and (phase in {"regular", "closing_auction", "close_resolution"}
+        or (phase == "post_close" and generated_at < taiwan_daily_price_release_at(presentation["trade_date"])))
 
     daily_snapshot = (
         build_tw_screening_snapshot(
@@ -155,6 +161,7 @@ def read_tw_screening_context(
     group_snapshots = (
         build_tw_intraday_group_snapshots(
             db,
+            requested_trade_date=parse_market_trade_date(params.get("requested_session_date") or params.get("trade_date")),
             hot_group_limit=int(
                 (
                     capability_parameters.get("market.hot_groups")
@@ -521,7 +528,7 @@ def merge_tw_screening_context(
     intraday_sectors = screening_market.get("sectors")
     if (
         isinstance(intraday_sectors, dict)
-        and intraday_sectors.get("items")
+        and (intraday_sectors.get("items") or intraday_sectors.get("expected_observation_date"))
         and intraday_sectors.get("data_mode") == "intraday_rolling_state"
     ):
         merged_market = (

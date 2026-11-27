@@ -10,6 +10,8 @@ if TYPE_CHECKING:
     from app.watchlists.radar_outcome_v2_service import RadarOutcomeWorkSlice
 
 from sqlalchemy import and_, func
+from sqlalchemy.exc import OperationalError
+from app.db.write_coordination import is_sqlite_locked_error
 from sqlalchemy.orm import Session
 
 from app.db.models import (
@@ -25,7 +27,7 @@ from app.db.models import (
     utc_now,
 )
 from app.market.trading_calendar import TAIWAN_TZ
-from app.market.tw_daily_freshness import read_taiwan_daily_freshness
+from app.market.tw_daily_freshness import latest_taiwan_daily_date
 from app.market.tw_market_breadth_contract import TW_MARKET_BREADTH_VERSION
 from app.watchlists.radar_regime_v2 import (
     classify_instrument_regime,
@@ -1958,6 +1960,7 @@ def evaluate_pending_radar_v2_outcomes(
     *,
     db: Session,
     evaluation_ids: list[int] | None = None,
+    propagate_contention: bool = False,
     group_id: int | None = None,
     mode: str | None = None,
     limit: int = 200,
@@ -2057,6 +2060,8 @@ def evaluate_pending_radar_v2_outcomes(
                 )
         except Exception as exc:
             db.rollback()
+            if propagate_contention and isinstance(exc, OperationalError) and is_sqlite_locked_error(exc):
+                raise
             errors.append(
                 {
                     "phase": "initialize",
@@ -2080,10 +2085,7 @@ def evaluate_pending_radar_v2_outcomes(
         )
 
     with measure_outcome_phase(timing, "due_query"):
-        latest_available_trade_date = as_of_trade_date or read_taiwan_daily_freshness(
-            db,
-            checked_at=attempt_at,
-        ).latest_date
+        latest_available_trade_date = as_of_trade_date or latest_taiwan_daily_date(db, checked_at=attempt_at)
         query = (
             db.query(RadarOutcomePath)
             .join(
@@ -2192,6 +2194,8 @@ def evaluate_pending_radar_v2_outcomes(
                 )
         except Exception as exc:
             db.rollback()
+            if propagate_contention and isinstance(exc, OperationalError) and is_sqlite_locked_error(exc):
+                raise
             errors.append(
                 {
                     "phase": "reconcile",

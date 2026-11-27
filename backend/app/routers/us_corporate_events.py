@@ -38,7 +38,7 @@ def list_us_corporate_events_api(
     date_from: date | None = None,
     date_to: date | None = None,
     limit: int = Query(default=500, ge=1, le=1000),
-    offset: int = Query(default=0, ge=0, le=5000),
+    offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
 ):
     try:

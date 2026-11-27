@@ -914,6 +914,15 @@ class USSecSubmissionsFreshnessTests(unittest.TestCase):
         )
         self.assertTrue(snapshot.latest_relevant_filing.is_xbrl)
 
+    def test_foreign_annual_xbrl_is_a_filing_target_even_when_metrics_are_unsupported(self):
+        payload = json.loads(SUBMISSIONS_FIXTURE_PATH.read_text(encoding="utf-8"))
+        recent = payload["filings"]["recent"]
+        recent["form"] = ["6-K", "20-F"]
+        recent["isXBRL"] = [1, 1]
+        result = parse_sec_submissions(payload, source_url=SUBMISSIONS_SOURCE_URL)
+        self.assertEqual(result.latest_relevant_filing.form, "20-F")
+        self.assertEqual(result.latest_relevant_filing.accession_number, recent["accessionNumber"][1])
+
     def test_submissions_cache_survives_process_memory_reset(self) -> None:
         snapshot = parse_sec_submissions(
             json.loads(SUBMISSIONS_FIXTURE_PATH.read_text(encoding="utf-8")),

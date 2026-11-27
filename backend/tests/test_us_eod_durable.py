@@ -93,7 +93,7 @@ def test_cross_worker_atomic_admission(ledger, executor):
         assert len(json.loads(job.request_json)["attempts"]) == 1
 
 
-def test_restart_unknown_reservation_and_three_attempt_limit(ledger):
+def test_restart_protects_unknown_reservation_and_allows_new_resource(ledger):
     url, engine = ledger
     first = admission_worker(url)
     assert first["next_retry_at"] == (AFTER_HOURS + timedelta(minutes=15)).isoformat()
@@ -106,10 +106,11 @@ def test_restart_unknown_reservation_and_three_attempt_limit(ledger):
         with Session(engine) as db:
             owner._eod_finish(db, {**item, "reason": "provider_error"}, now=AFTER_HOURS + timedelta(minutes=minute))
     final = admission_worker(url, AFTER_HOURS + timedelta(hours=1))
-    assert final["reason"] == "retry_budget_exhausted"
+    assert final["reason"] == "reserved" and final["attempt_count"] == 4
     with Session(engine) as db:
         attempts = json.loads(db.query(JobRun).one().request_json)["attempts"]
-        assert len(attempts) == 3 and attempts[0]["outcome"] == "unknown"
+        assert len(attempts) == 4 and attempts[0]["outcome"] == "unknown"
+        assert len({a["planned_resource"]["resource_id"] for a in attempts}) == 4
 
 
 def test_active_reservation_never_expires_into_parallel_io(ledger):
@@ -259,20 +260,17 @@ def test_empty_or_unusable_success_is_not_complete():
     assert db.query(JobRun).one().status == "error"
 
 
-def test_retention_expiry_is_bounded_durable_and_never_complete(ledger):
+def test_unresolved_date_survives_retention_and_restart(ledger):
     url, engine = ledger
     admission_worker(url)
-    expired = owner.expire_us_intraday_obligations(
-        configured_symbols="SSO", now=AFTER_HOURS + timedelta(days=6),
-        session_factory=lambda: Session(engine))
-    assert len(expired) == 1 and expired[0]["unfillable_reason"] == "retention_expired"
-    assert expired[0]["next_retry_at"] is None and not expired[0]["postcondition_satisfied"]
+    for offset in (6, 7):
+        dates = owner.pending_us_intraday_dates(["SSO"], through=DAY+timedelta(days=offset),
+                                                session_factory=lambda: Session(engine))
+        assert dates[DAY] == ["SSO"]
+        assert all(owner.is_us_trading_day(day) for day in dates)
     with Session(engine) as db:
         request = json.loads(db.query(JobRun).one().request_json)
         assert len(request["attempts"]) == 1  # never refunds unknown IO
-    assert owner.expire_us_intraday_obligations(
-        configured_symbols="SSO", now=AFTER_HOURS + timedelta(days=7),
-        session_factory=lambda: Session(engine)) == []
 
 
 def test_missing_migration_owner_has_no_provider_io(ledger):
@@ -313,7 +311,7 @@ def test_symbol_fences_do_not_suppress_unrelated_aapl_publish():
 @pytest.mark.parametrize("now,latest", [
     (datetime(2026, 7, 6, 14, tzinfo=timezone.utc), "2026-07-02"),
     (datetime(2026, 11, 27, 18, 5, tzinfo=timezone.utc), "2026-11-27"),
-    (datetime(2026, 11, 27, 18, 4, tzinfo=timezone.utc), "2026-11-25"),
+    (datetime(2026, 11, 27, 17, 59, tzinfo=timezone.utc), "2026-11-25"),
     (datetime(2026, 3, 9, 19, tzinfo=timezone.utc), "2026-03-06"),
     (datetime(2026, 3, 9, 20, 5, tzinfo=timezone.utc), "2026-03-09"),
 ])
@@ -325,7 +323,9 @@ def test_scheduler_calendar_backlog_and_shared_budget(monkeypatch, now, latest):
         calls.append(kwargs)
         return {"reserved_external_call_count": kwargs["max_external_calls"], "results": []}
     monkeypatch.setattr(scheduler, "_load_eod_durable_snapshot", lambda **_: None)
-    monkeypatch.setattr(scheduler, "expire_us_intraday_obligations", lambda **_: [])
+    monkeypatch.setattr(owner, "pending_us_intraday_dates", lambda *a, **kw: {})
+    monkeypatch.setattr(scheduler.settings, "enable_us_dynamic_equity_materializer_universe", False)
+    monkeypatch.setattr(scheduler.settings, "scheduler_us_intraday_reconciliation_max_external_calls", 2)
     monkeypatch.setattr(scheduler, "reconcile_us_intraday_session", run)
     result = scheduler.reconcile_us_completed_intraday_bars(now=now)
     assert result["trade_dates"][0] == latest
@@ -347,26 +347,32 @@ def test_effective_health_is_memory_only_and_disabled_callback_no_io(monkeypatch
     from app.routers.system import health_check
     diagnostic = health_check()["runtime"]["us_intraday_reconciliation"]
     assert diagnostic["enabled"] is False and diagnostic["scheduler_registered"] is True
-    assert diagnostic["symbols"] == []
-    assert not diagnostic["universe"]["scope_valid"]
+    assert diagnostic["symbols"] == ["SSO", "AMD", "AAPL"]
+    assert diagnostic["universe"]["scope_valid"]
     assert diagnostic["configuration_source"] == "effective_process_settings"
     assert diagnostic["last_decision"]["reason"] == "disabled"
 
 
-def test_three_symbol_configuration_fails_closed_instead_of_starving_amd(monkeypatch):
+def test_three_symbol_configuration_visits_each_symbol_and_honors_explicit_command_bound(monkeypatch):
     monkeypatch.setattr(scheduler.settings, "enable_us_intraday_reconciliation", True)
     monkeypatch.setattr(scheduler.settings, "scheduler_us_intraday_reconciliation_symbols", "SSO,AAPL,AMD")
     def forbidden(*args, **kwargs):
         raise AssertionError("invalid configuration must not open DB or reserve")
-    monkeypatch.setattr(scheduler, "expire_us_intraday_obligations", forbidden)
-    monkeypatch.setattr(scheduler, "reconcile_us_intraday_session", forbidden)
+    monkeypatch.setattr(scheduler.settings, "enable_us_dynamic_equity_materializer_universe", False)
+    monkeypatch.setattr(scheduler.settings, "scheduler_us_intraday_reconciliation_max_symbols", None)
+    monkeypatch.setattr(owner, "pending_us_intraday_dates", lambda *a, **kw: {})
+    monkeypatch.setattr(scheduler, "_load_eod_durable_snapshot", lambda **kw: None)
+    calls = []
+    def visit(**kwargs):
+        calls.append(kwargs["configured_symbols"])
+        return {"reserved_external_call_count": 0, "results": []}
+    monkeypatch.setattr(scheduler, "reconcile_us_intraday_session", visit)
     result = scheduler.reconcile_us_completed_intraday_bars(now=AFTER_HOURS)
-    assert result["reason"] == "invalid_configuration"
-    assert result["universe"]["configured_symbol_sample"] == ["SSO", "AAPL", "AMD"]
-    assert scheduler.us_eod_runtime_summary()["configuration_status"] == "invalid_configuration"
+    assert calls and all(symbols == "SSO,AAPL,AMD" for symbols in calls)
+    assert result["scopes_checked"] and scheduler.us_eod_runtime_summary()["configuration_status"] == "configured"
     with pytest.raises(ValueError, match="INVALID_EXPLICIT_SCOPE"):
         owner.reconcile_us_intraday_session(
-            configured_symbols="SSO,AAPL,AMD", trade_date=DAY, now=AFTER_HOURS, session_factory=forbidden)
+            configured_symbols="SSO,AAPL,AMD", max_symbols=2, trade_date=DAY, now=AFTER_HOURS, session_factory=forbidden)
 
 
 def test_restart_loads_bounded_persisted_diagnostics_then_health_never_opens_db(ledger, monkeypatch):
@@ -375,6 +381,8 @@ def test_restart_loads_bounded_persisted_diagnostics_then_health_never_opens_db(
     with Session(engine) as db:
         owner._eod_finish(db, {**item, "reason": "provider_error"}, now=AFTER_HOURS)
     monkeypatch.setattr(scheduler.settings, "enable_us_intraday_reconciliation", True)
+    monkeypatch.setattr(scheduler.settings, "enable_us_dynamic_equity_materializer_universe", True)
+    monkeypatch.setattr(scheduler, "_equity_source_symbols", lambda **kw: {"watchlist": ("KO",)})
     monkeypatch.setattr(scheduler.settings, "scheduler_us_intraday_reconciliation_symbols", "SSO")
     monkeypatch.setattr(scheduler, "SessionLocal", lambda: Session(engine))
     monkeypatch.setattr(scheduler, "_EOD_LAST_DECISION", {})
@@ -387,6 +395,7 @@ def test_restart_loads_bounded_persisted_diagnostics_then_health_never_opens_db(
     monkeypatch.setattr(scheduler, "SessionLocal", lambda: pytest.fail("GET opened DB"))
     health = scheduler.us_eod_runtime_summary()
     assert health["scheduler_registered"]
+    assert health["universe"]["selected_count"] == 2 and set(health["symbols"]) == {"SSO", "KO"}
     assert health["last_decision"] == {} and health["last_decision_in_process_only"]
     persisted = health["persisted_jobs_snapshot"]
     assert persisted["snapshot_available"] and persisted["job_run_count"] == 1
@@ -426,34 +435,28 @@ def test_complete_requires_final_or_corrected_and_facts_usable(ledger, finalizat
         assert (db.query(JobRun).one().status == "success") is complete
 
 
-def test_durable_five_day_backlog_advances_after_latest_budget_exhausted(ledger, monkeypatch):
+def test_reconciliation_recovers_old_ledger_after_downtime(ledger, monkeypatch):
     _, engine = ledger
-    calls = []
-    missing = SimpleNamespace(result=SimpleNamespace(resolved=SimpleNamespace(
-        bars=(), health=SimpleNamespace(facts_usable=False))))
-    def acquire(**kwargs):
-        kwargs["before_acquire"](fixture_route(len(kwargs["excluded_providers"])))
-        calls.append((kwargs["symbol"], kwargs["trade_date"]))
-        return SimpleNamespace(result=SimpleNamespace())
-    platform = SimpleNamespace(read_intraday_bars_for_trade_date=lambda **_: missing,
-                               refresh_intraday_bars=acquire)
-    reconcile = owner.reconcile_us_intraday_session
-    expire = owner.expire_us_intraday_obligations
-    monkeypatch.setattr(scheduler.settings, "enable_us_intraday_reconciliation", True)
-    monkeypatch.setattr(scheduler.settings, "scheduler_us_intraday_reconciliation_symbols", "SSO,AMD")
-    monkeypatch.setattr(scheduler, "SessionLocal", lambda: Session(engine))
-    monkeypatch.setattr(scheduler, "expire_us_intraday_obligations", lambda **kw: expire(
-        **kw, session_factory=lambda: Session(engine)))
-    monkeypatch.setattr(scheduler, "reconcile_us_intraday_session", lambda **kw: reconcile(
-        **kw, session_factory=lambda: Session(engine), platform_factory=lambda _: platform))
-    for minute in (0, 15, 30, 45):
-        # All persistent reads use fresh Sessions, as after a coordinator restart.
-        result = scheduler.reconcile_us_completed_intraday_bars(now=AFTER_HOURS + timedelta(minutes=minute))
-        assert result["reserved_external_call_count"] == 2
-    assert len(calls) == 8
-    assert all(day == DAY for _, day in calls[:6])
-    assert all(day == DAY - timedelta(days=1) for _, day in calls[6:])
-    assert result["reason_counts"]["retry_budget_exhausted"] == 2
-    assert result["trade_dates"] == ["2026-10-08", "2026-10-07", "2026-10-06", "2026-10-05"]
+    earlier = DAY - timedelta(days=8)
     with Session(engine) as db:
-        assert db.query(JobRun).count() == 8
+        owner._eod_admit(db, symbol="SSO", trade_date=earlier, now=AFTER_HOURS - timedelta(days=8),
+                         evidence=MISSING, allow_call=True, planned_resource=fixture_route())
+    sessions = lambda: Session(engine)
+    monkeypatch.setattr(scheduler.settings, "enable_us_intraday_reconciliation", True)
+    monkeypatch.setattr(scheduler.settings, "enable_us_dynamic_equity_materializer_universe", False)
+    monkeypatch.setattr(scheduler.settings, "scheduler_us_intraday_reconciliation_symbols", "SSO,AMD")
+    monkeypatch.setattr(scheduler.settings, "scheduler_us_intraday_reconciliation_max_external_calls", 2)
+    monkeypatch.setattr(scheduler, "SessionLocal", sessions)
+    visited = []
+    def audit(**kwargs):
+        visited.append((kwargs["trade_date"], kwargs["session_scope"], kwargs["configured_symbols"]))
+        calls = int(kwargs["trade_date"] == earlier)
+        return {"reserved_external_call_count": calls, "results": []}
+    monkeypatch.setattr(scheduler, "reconcile_us_intraday_session", audit)
+    result = scheduler.reconcile_us_completed_intraday_bars(now=AFTER_HOURS)
+    assert (earlier, "all", "SSO") in visited and (earlier, "regular", "SSO") in visited
+    assert result["reserved_external_call_count"] == 2
+    assert all(owner.is_us_trading_day(day) for day, _, _ in visited)
+    with sessions() as db:
+        attempts = json.loads(db.query(JobRun).one().request_json)["attempts"]
+        assert len(attempts) == 1 and attempts[0]["outcome"] == "unknown"

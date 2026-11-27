@@ -90,7 +90,7 @@ US_MARKET_DATA_INTEGRATION_MANIFEST = USMarketDataIntegrationManifest(
         ),
         CanonicalAdapterRegistration(
             provider_key="alpaca",
-            capability_ids=("daily.ohlcv",),
+            capability_ids=("daily.ohlcv", "intraday.bars"),
             adapter=adapt_alpaca_stock_bars_payload,
         ),
         CanonicalAdapterRegistration(
@@ -117,7 +117,7 @@ US_MARKET_DATA_INTEGRATION_MANIFEST = USMarketDataIntegrationManifest(
         "MASSIVE_INDEX_HISTORY_BEGINS_2023_02_14_YAHOO_RETAINS_DEEP_HISTORY_FALLBACK",
         "MASSIVE_INDEX_REQUIRES_SIX_SYMBOL_ENTITLEMENT_GATE",
         "MASSIVE_INDEX_CANARY_ONLY_UNTIL_COVERAGE_GATE_PASSES",
-        "US_INTRADAY_MATERIALIZER_FEATURE_OFF_BOUNDED_CANARY_ONLY",
+        "US_EQUITY_MATERIALIZER_COVERAGE_DEPENDS_ON_RUNTIME_DEMAND_AND_CAPACITY",
         "US_MATERIALIZER_KEYED_CONCURRENCY_RUNTIME_ACCEPTANCE_PENDING",
         "RUNTIME_ADOPTION_AND_LIVE_PROVIDER_ACCEPTANCE_REMAIN_SEPARATE",
     ),

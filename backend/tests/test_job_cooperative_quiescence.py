@@ -469,8 +469,13 @@ def test_durable_paused_status_is_not_ack_until_session_and_future_exit(database
     def factory():
         db = original_factory()
         original_close = db.close
+        pause_flushed = False
+        @event.listens_for(db, "after_flush")
+        def observe_paused(session, _):
+            nonlocal pause_flushed
+            pause_flushed |= any(isinstance(row, JobRun) and row.status == "paused" for row in session.dirty)
         def close():
-            if any(isinstance(row, JobRun) and row.status == "paused" for row in db.identity_map.values()):
+            if pause_flushed:
                 closing.set()
                 assert close_release.wait(5)
             original_close()

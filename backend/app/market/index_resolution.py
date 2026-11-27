@@ -141,6 +141,7 @@ class ResolvedTaiwanIndexTruth(CanonicalModel):
     decision_usable: bool
     coverage_status: str
     research_usable: bool = False
+    limitations: tuple[str, ...] = ()
     candidates: tuple[TaiwanIndexTruthCandidate, ...]
     warnings: tuple[str, ...]
 
@@ -380,7 +381,7 @@ def _selection_reason(candidate: dict[str, Any]) -> str:
     }.get(candidate_kind, "same_trade_date_candidate_selected")
 
 
-def _active_candidate_key(candidate: dict[str, Any]) -> tuple[int, int, int, int, bool]:
+def _active_candidate_key(candidate: dict[str, Any]) -> tuple[int, int, int, int, bool, bool]:
     """Rank only eligible same-session observations, never completed closes.
 
     Direct observations outrank estimates. Live evidence outranks delayed
@@ -394,6 +395,7 @@ def _active_candidate_key(candidate: dict[str, Any]) -> tuple[int, int, int, int
         {"exchange": 3, "official_exchange": 3, "provider": 2,
          "vendor": 2, "broker": 2, "derived_proxy": 0, "derived": 0}.get(authority, 1),
         -candidate["age_seconds"],
+        bool(candidate.get("previous_close_trade_date") and candidate.get("previous_close_provider")),
         candidate["candidate"] == "intraday_last_trade",
     )
 
@@ -1125,9 +1127,11 @@ def resolve_taiwan_index_quote_state(
     )
     # A finalized proxy remains research evidence. Completion alone does not
     # establish exchange authority or an officially confirmed close.
-    research_usable = decision_usable
+    selected_observation = (snapshot.get("current_observation") or {}) if selected_candidate is summary_candidate else {}
+    current_quality = selected_observation.get("resolved_health") or {}
+    research_usable = decision_usable and current_quality.get("research_usable", True)
     decision_usable = bool(
-        decision_usable
+        research_usable
         and selected_authority != "derived_proxy"
         and (not completed_session_phase or selected_official_close_confirmed)
     )
@@ -1156,6 +1160,8 @@ def resolve_taiwan_index_quote_state(
         if selected_candidate is not None
         else "missing"
     )
+    if active_session_phase and current_quality.get("status") in {"partial", "stale"}:
+        freshness_status = current_quality["status"]
     selected_previous_close_status = _previous_close_status(
         selected_trade_date=selected_trade_date,
         previous_close=(
@@ -1325,6 +1331,8 @@ def resolve_taiwan_index_quote_state(
         "freshness_status": freshness_status,
         "decision_usable": decision_usable,
         "research_usable": research_usable,
+        "limitations": list(dict.fromkeys([*(selected_observation.get("limitations") or []),
+                                          *(current_quality.get("limitations") or [])])),
         "coverage_status": (
             "complete"
             if decision_usable and not warnings
@@ -1400,11 +1408,20 @@ def project_taiwan_index_headline(
         )
 
     if truth is not None:
+        current_index = (index_item.get("current_data_core") or {}).get("index") or {}
+        source_reference = (current_index.get("previous_close_reference") or {}) if truth.selected_candidate == "index_summary" else {}
         return {
             "index_id": truth.index_id or str(index_item.get("index_id") or ""),
             "status": truth.coverage_status,
             "value": truth.selected_value,
             "previous_close": truth.selected_previous_close,
+            "change_reference": {
+                "value": truth.selected_previous_close, "trade_date": truth.selected_previous_close_trade_date,
+                "status": truth.selected_previous_close_status, "source": truth.selected_previous_close_source,
+                "provider": truth.selected_previous_close_provider, "authority": truth.selected_previous_close_authority,
+                "finalization": truth.selected_previous_close_finalization, "basis": source_reference.get("basis"),
+                "raw_receipt_id": (source_reference.get("lineage") or {}).get("raw_receipt_id"),
+            },
             "change": truth.selected_change,
             "change_pct": truth.selected_change_pct,
             "event_time": truth.selected_event_time,
@@ -1431,7 +1448,7 @@ def project_taiwan_index_headline(
             "delivery_status": truth.delivery_status,
             "freshness_status": truth.freshness_status,
             "warnings": list(truth.warnings),
-            "limitations": [],
+            "limitations": list(truth.limitations),
             "compatibility_fallback": False,
             "compatibility_fallback_reason": None,
         }

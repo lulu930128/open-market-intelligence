@@ -260,7 +260,8 @@ def test_owned_snapshot_recovery_remains_bounded(db_engine, monkeypatch, failure
     assert _state(db_engine)[0] == (110 if failure_count == 1 else 100)
 
 
-def test_immediate_admission_timeout_fails_once_before_any_persistence_read(db_engine, monkeypatch):
+def test_immediate_admission_retries_only_the_reservation_before_any_persistence_read(db_engine, monkeypatch):
+    from app.db.write_coordination import SQLITE_WRITE_RETRY_DELAYS_SECONDS
     _persist(db_engine, _batch(0, "100"))
     with SessionLocal(bind=db_engine) as holder, SessionLocal(bind=db_engine) as contender:
         holder.query(MarketIntradayBar).one().close_price = 110
@@ -290,7 +291,7 @@ def test_immediate_admission_timeout_fails_once_before_any_persistence_read(db_e
         print(json.dumps({"probe": "admission_timeout", "sqlite_errorcode": caught.value.orig.sqlite_errorcode,
             "elapsed_seconds": monotonic() - started, "fixture_busy_timeout_ms": 80}))
         assert caught.value.orig.sqlite_errorcode == 5
-        assert statements == ["BEGIN IMMEDIATE"]
+        assert statements == ["BEGIN IMMEDIATE"] * (len(SQLITE_WRITE_RETRY_DELAYS_SECONDS) + 1)
         assert attempts == rollbacks == [True] and not contender.in_transaction()
         holder.commit()
     assert _state(db_engine)[0] == 110

@@ -826,8 +826,9 @@ def _read_data_only(
     if scope_type == "source_health":
         params = dict(payload.market_data_params)
         target_id = _request_target_id(payload)
-        if target_id and "market" not in params:
-            params["market"] = target_id
+        target_market = (payload.target or {}).get("market")
+        if "market" not in params and (target_market or target_id):
+            params["market"] = target_market or target_id
         return "omi.read_unified_source_health_context", agentic_tools.read_unified_source_health_context(
             db=db,
             market_data_params=params,

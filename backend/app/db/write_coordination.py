@@ -20,7 +20,11 @@ class SqliteWriteBusyError(RuntimeError):
 
 
 def is_sqlite_locked_error(error: BaseException) -> bool:
-    normalized = str(error).lower()
+    driver = getattr(error, "orig", error)
+    code = getattr(driver, "sqlite_errorcode", None)
+    if isinstance(code, int):
+        return code & 255 in (5, 6)  # SQLITE_BUSY / SQLITE_LOCKED and their extended codes
+    normalized = str(driver).lower()
     return (
         "database is locked" in normalized
         or "database table is locked" in normalized
@@ -44,6 +48,7 @@ def run_with_sqlite_write_retry(
     *,
     retry_delays_seconds: Sequence[float] = SQLITE_WRITE_RETRY_DELAYS_SECONDS,
     reset_session_before_attempt: bool = False,
+    reserve_writer: bool = False,
 ) -> _T:
     """Coordinate and retry one complete SQLite-owned write operation.
 
@@ -61,6 +66,11 @@ def run_with_sqlite_write_retry(
             with _SQLITE_WRITE_LOCK:
                 if reset_session_before_attempt:
                     db.rollback()
+                if reserve_writer:
+                    # The owner enters with no pending changes. Acquire before
+                    # the first read so another process cannot invalidate the
+                    # read snapshot between its existence check and upsert.
+                    db.connection().exec_driver_sql("BEGIN IMMEDIATE")
                 return action()
         except OperationalError as exc:
             db.rollback()
@@ -68,7 +78,11 @@ def run_with_sqlite_write_retry(
                 raise
             if attempt >= len(delays):
                 raise SqliteWriteBusyError(
-                    "SQLite write remained busy after bounded retries."
+                    f"SQLite write remained busy after bounded retries "
+                    f"({getattr(exc.orig, 'sqlite_errorname', 'UNKNOWN')}, "
+                    f"code={getattr(exc.orig, 'sqlite_errorcode', None)}, "
+                    f"owner={getattr(action, '__qualname__', type(action).__name__)}, "
+                    f"statement={((exc.statement or '').split() or ['unknown'])[0]})."
                 ) from exc
             time.sleep(delays[attempt])
 

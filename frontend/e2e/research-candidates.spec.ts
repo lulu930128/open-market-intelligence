@@ -41,6 +41,8 @@ async function mockResearch(page: Page, items = [proposal(), proposal("3481", "ç
     }
     const path = new URL(request.url()).pathname.replace(/^\/omi-data(?=\/)/, "/api");
     const params = new URL(request.url()).searchParams;
+    if (path.endsWith("/fixed-postclose")) return route.fulfill({ json: { basis: null, session_recorded: false, items: [], has_more: false } });
+    if (path.endsWith("/fixed-stocks")) return route.fulfill({ json: { revision: "a".repeat(64), stocks: [] } });
     if (path === `${api}/us-watchlist-scan`) return route.fulfill({ json: { schedule: { enabled: true, state: "idle" }, job: null } });
     if (path === "/api/settings/observation-screening") return route.fulfill({ json: { settings: params.get("market") === "US" ? {
       automatic_analysis: true, minimum_score: 50, daily_weight: 1, weekly_weight: 1,

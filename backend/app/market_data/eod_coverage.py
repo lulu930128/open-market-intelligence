@@ -112,18 +112,23 @@ class CoverageComputation:
     provider_diagnostics: tuple[dict[str, Any], ...] = ()
     published_breadth: dict[str, bool] = field(default_factory=dict)
     etf_coverage: CoverageComputation | None = None
+    collection_dispositions: dict[str, dict] = field(default_factory=dict)
+    odd_lot_lanes_due: dict[str, list[str]] = field(default_factory=dict)
+    etf_unit_venues_due: tuple[str, ...] = ()
+    etf_turnover_pending: dict[str, list[str]] = field(default_factory=dict)
+    tpex_status_due: bool = False
 
     @property
     def missing_published_venues(self) -> frozenset[str]:
-        return frozenset(member.venue for member in self.members
+        return frozenset(member.venue for member in self.collection_members
                          if self.market == "TW" and self.published_breadth.get(member.venue) is not True)
 
     @property
     def postcondition_met(self) -> bool:
-        ordinary_complete = self.status == "healthy" or (
+        ordinary_complete = (self.universe_count > 0 and not self.unresolved_symbols) or (
             not self.members and self.etf_coverage is not None and self.etf_coverage.universe_count > 0)
-        etf_complete = self.etf_coverage is None or self.etf_coverage.current_count == self.etf_coverage.universe_count
-        return ordinary_complete and etf_complete and not self.missing_published_venues
+        etf_complete = self.etf_coverage is None or not self.etf_coverage.unresolved_symbols
+        return ordinary_complete and etf_complete and not self.missing_published_venues and not self.etf_turnover_pending
 
     @property
     def collection_members(self) -> tuple[UniverseMember, ...]:
@@ -139,8 +144,10 @@ class CoverageComputation:
             "latest_data_date": etf.latest_data_date.isoformat() if etf.latest_data_date else None,
             "universe_count": etf.universe_count, "current_count": etf.current_count,
             "partial_count": etf.partial_count, "stale_count": etf.stale_count, "missing_count": etf.missing_count,
-            "status": etf.status if etf.members else "not_applicable",
-            "postcondition_met": etf.current_count == etf.universe_count}
+            "status": "partial" if self.etf_turnover_pending else etf.status if etf.members else "not_applicable",
+            "price_status": etf.status if etf.members else "not_applicable",
+            "turnover_pending": self.etf_turnover_pending,
+            "postcondition_met": not etf.unresolved_symbols and not self.etf_turnover_pending}
 
     @property
     def universe_count(self) -> int:
@@ -177,7 +184,8 @@ class CoverageComputation:
     @property
     def unresolved_symbols(self) -> tuple[str, ...]:
         unresolved = self.partial_symbols | self.stale_symbols | self.missing_symbols
-        return tuple(member.symbol for member in self.members if member.symbol in unresolved)
+        return tuple(member.symbol for member in self.members if member.symbol in unresolved
+                     and member.symbol not in self.collection_dispositions)
 
     def detail(self) -> dict[str, Any]:
         denominator = max(self.universe_count, 1)
@@ -255,12 +263,31 @@ class CoverageComputation:
             "not_eligible": len(self.ineligible_members),
             "halted_or_suspended": 0,
         }
+        disposition_counts: dict[str, int] = {}
+        if self.market == "TW":
+            for item in symbol_classifications:
+                freshness = item["classification"]
+                item["bar_freshness"] = freshness
+                disposition = self.collection_dispositions.get(item["symbol"], {}).get("reason")
+                if disposition:
+                    item["collection_disposition"] = disposition
+                    disposition_counts[disposition] = disposition_counts.get(disposition, 0) + 1
+                if disposition == "OFFICIAL_SUSPENSION":
+                    item["classification"] = "halted_or_suspended"
+                    classification_counts[freshness] -= 1
+                    classification_counts["halted_or_suspended"] += 1
         classification_total = sum(classification_counts.values())
         instrument_inventory_count = self.universe_count + len(
             self.ineligible_members
         )
         return {
             "coverage_ratio": self.current_count / denominator,
+            **({"collection_dispositions": self.collection_dispositions,
+                "collection_disposition_counts": disposition_counts,
+                "odd_lot_lanes_due": self.odd_lot_lanes_due,
+                "etf_unit_venues_due": list(self.etf_unit_venues_due),
+                "etf_turnover_pending": self.etf_turnover_pending,
+                "tpex_status_due": self.tpex_status_due} if self.market == "TW" else {}),
             **({"etf_coverage": self.etf_detail(), "collection_postcondition_met": self.postcondition_met}
                if self.etf_coverage is not None else {}),
             "provider_diagnostics": list(self.provider_diagnostics),
@@ -289,7 +316,9 @@ class CoverageComputation:
                 "missing": "no row exists on or before expected_trade_date",
             },
             "limitations": [
-                "Halt/suspension is never inferred from a missing row; the halted_or_suspended class remains zero until authoritative instrument-status evidence is connected.",
+                ("A dated official suspension is counted once in the inventory. Bar freshness and collection disposition are reported separately."
+                 if self.market == "TW" else
+                 "Halt/suspension is never inferred from a missing row; the halted_or_suspended class remains zero until authoritative instrument-status evidence is connected."),
                 "A no-close same-day observation remains partial instead of being coerced to zero.",
             ],
         }
@@ -390,10 +419,10 @@ def taiwan_bulk_eod_refresh_window(
     )
 
 
-def _tw_universe(db: Session) -> tuple[UniverseMember, ...]:
+def _tw_universe(db: Session, trade_date: date | None = None) -> tuple[UniverseMember, ...]:
     return tuple(
         UniverseMember(symbol=row.stock_id, venue=str(row.market or "").upper())
-        for row in list_taiwan_stock_universe(db)
+        for row in list_taiwan_stock_universe(db, trade_date=trade_date)
     )
 
 
@@ -419,10 +448,10 @@ def _tw_ineligible_universe(
     )
 
 
-def build_eod_universe(db: Session, market: str) -> tuple[UniverseMember, ...]:
+def build_eod_universe(db: Session, market: str, *, trade_date: date | None = None) -> tuple[UniverseMember, ...]:
     if normalize_coverage_market(market) != "TW":
         raise ValueError("US universe ownership is outside Shared EOD lifecycle")
-    return _tw_universe(db)
+    return _tw_universe(db, trade_date)
 
 
 def _universe_hash(members: tuple[UniverseMember, ...]) -> str:
@@ -477,7 +506,7 @@ def compute_eod_coverage(
         if us_port is None:
             raise ValueError("US EOD coverage requires an injected market-owned port")
         return us_port.compute_coverage(db, expected_trade_date=expected)
-    members = build_eod_universe(db, normalized)
+    members = build_eod_universe(db, normalized, trade_date=expected)
     symbols = [member.symbol for member in members]
 
     latest_by_symbol: dict[str, date] = {}
@@ -486,11 +515,13 @@ def compute_eod_coverage(
     provider_diagnostics = ()
     published_breadth = {}
     etf_coverage = None
+    dispositions = {}
     if normalized == "TW":
         if taiwan_daily_qualifier is None:
             raise ValueError("TW EOD coverage requires an injected canonical Daily qualification port")
         qualification = taiwan_daily_qualifier(db, trade_date=expected,
             **({"include_published": True} if include_published else {}))
+        dispositions = qualification.get("collection_dispositions", {})
         etf_scope = qualification.get("etf_scope")
         if etf_scope is not None:
             etf_members = tuple(UniverseMember(**item) for item in etf_scope["members"])
@@ -503,6 +534,7 @@ def compute_eod_coverage(
                 expected_trade_date=expected, latest_data_date=max(etf_latest.values(), default=None),
                 universe_hash=_universe_hash(etf_members), members=etf_members,
                 current_symbols=etf_current, partial_symbols=etf_partial, stale_symbols=etf_stale, missing_symbols=etf_missing,
+                collection_dispositions={m.symbol: dispositions[m.symbol] for m in etf_members if m.symbol in dispositions},
                 qualification_reasons={s: tuple(r) for s,r in etf_scope["rejection_reasons"].items()})
         published_breadth = qualification.get("published_breadth", {})
         provider_diagnostics = tuple(qualification.get("provider_diagnostics", ()))
@@ -542,6 +574,11 @@ def compute_eod_coverage(
         universe_hash=_universe_hash(members),
         members=members,
         current_symbols=current,
+        collection_dispositions={m.symbol: dispositions[m.symbol] for m in members if m.symbol in dispositions},
+        odd_lot_lanes_due=qualification.get("odd_lot_lanes_due", {}) if normalized == "TW" else {},
+        etf_unit_venues_due=tuple(qualification.get("etf_unit_venues_due", ())) if normalized == "TW" else (),
+        etf_turnover_pending=qualification.get("etf_turnover_pending", {}) if normalized == "TW" else {},
+        tpex_status_due=bool(qualification.get("tpex_status_due")) if normalized == "TW" else False,
         qualification_reasons=qualification_reasons,
         provider_diagnostics=provider_diagnostics,
         monthly_repair_symbols=tuple(qualification.get("monthly_repair_symbols", ())) if normalized == "TW" else (),
@@ -812,6 +849,7 @@ def should_enqueue_eod_reconcile(
     us_port: USFullMarketEodPort | None = None,
     taiwan_daily_qualifier: TaiwanDailyQualifier | None = None,
     retry_at_callback: Callable[[datetime], None] | None = None,
+    publication_due: Callable[[Session, datetime], bool] | None = None,
 ) -> bool:
     normalized = normalize_coverage_market(market)
     decision_now = now or utc_now()
@@ -859,11 +897,20 @@ def should_enqueue_eod_reconcile(
         if retry_at_callback is not None:
             retry_at_callback(next_retry_at)
         return False
-    if normalized == "TW" and computation.exhausted_official_reports and not (
+    if normalized == "TW" and computation.postcondition_met:
+        previous = _decode_detail(row.detail_json)
+        if (previous.get("collection_postcondition_met") is False
+                or _encode_detail(previous.get("collection_dispositions", {}))
+                != _encode_detail(computation.collection_dispositions)
+                or (previous.get("etf_coverage") or {}).get("universe_hash")
+                != (computation.etf_detail() or {}).get("universe_hash")):
+            return True
+    if normalized == "TW" and not computation.postcondition_met and computation.exhausted_official_reports and not (
             _tw_unresolved_venues(computation) or computation.missing_published_venues):
         return row.repair_status != "source_exhausted" or _decode_detail(row.detail_json).get(
             "exhausted_official_reports") != computation.exhausted_official_reports
-    return row.status != computation.status or not computation.postcondition_met
+    return (row.status != computation.status or not computation.postcondition_met
+            or (publication_due is not None and publication_due(db, decision_now)))
 
 
 def _update_repair_state(
@@ -909,7 +956,7 @@ def _tw_unresolved_venues(computation: CoverageComputation) -> set[str]:
     unresolved = set(computation.unresolved_symbols)
     if computation.etf_coverage is not None:
         unresolved.update(computation.etf_coverage.unresolved_symbols)
-    return {
+    return ({"TPEX"} if computation.tpex_status_due else set()) | set(computation.etf_turnover_pending) | set(computation.odd_lot_lanes_due) | {
         member.venue
         for member in computation.collection_members
         if member.symbol in unresolved and member.symbol not in computation.exhausted_official_reports
@@ -981,6 +1028,7 @@ def _repair_tw_eod(
     deadline: float,
     venue_refresher: TaiwanVenueRefresher | None,
     taiwan_daily_qualifier: TaiwanDailyQualifier,
+    persist_checkpoint: Callable = persist_eod_coverage,
     priority_symbols: Callable[[], tuple[str, ...]] | None = None,
 ) -> dict[str, Any]:
     source_by_venue = (
@@ -1010,6 +1058,7 @@ def _repair_tw_eod(
     # Opaque market-owner continuation, bound by this checkpoint's date/universe.
     # Shared scheduling owns call admission/venue fairness, never route priority.
     route_states = dict(_decode_detail(row.detail_json).get("venue_route_states") or {})
+    original_routes = route_states.copy()
     _update_repair_state(
         db,
         row,
@@ -1056,6 +1105,10 @@ def _repair_tw_eod(
                     timeout_seconds=min(30, remaining_seconds),
                     max_external_calls=reserved_calls,
                     route_state=route_states.get(venue, {}),
+                    **({"odd_lot_lanes_due": tuple(computation.odd_lot_lanes_due[venue])}
+                       if venue in computation.odd_lot_lanes_due else {}),
+                    **({"etf_trading_units_due": True} if venue in computation.etf_unit_venues_due else {}),
+                    **({"tpex_status_due": True} if venue == "TPEX" and computation.tpex_status_due else {}),
                     **({"monthly_repair_symbols": computation.monthly_repair_symbols}
                        if venue == "TWSE" and computation.monthly_repair_symbols else {}),
                 )
@@ -1082,14 +1135,16 @@ def _repair_tw_eod(
             research_ready = qualified and int(result.get("research_ready_count") or 0) > 0
             publication_pending = (venue_refresher is not None
                 and result.get("publication_pending") is True and result.get("external_call_count") == 0)
-            venue_advanced = int(after_coverage["current_count"]) > int(
-                before_coverage["current_count"]
-            )
-            venue_postcondition_met = (
-                int(after_coverage["universe_count"]) > 0
-                and int(after_coverage["current_count"])
-                == int(after_coverage["universe_count"])
-            )
+            venue_advanced = (int(after_coverage["current_count"]) > int(before_coverage["current_count"])
+                or (venue == "TPEX" and computation.tpex_status_due and not refreshed_attempt.tpex_status_due)
+                or (venue in computation.etf_unit_venues_due and venue not in refreshed_attempt.etf_unit_venues_due)
+                or bool(result.get("activity_reports") and set(computation.odd_lot_lanes_due.get(venue, ()))
+                        - set(refreshed_attempt.odd_lot_lanes_due.get(venue, ()))))
+            venue_members = {m.symbol for m in refreshed_attempt.collection_members if m.venue == venue}
+            unresolved = set(refreshed_attempt.unresolved_symbols)
+            if refreshed_attempt.etf_coverage:
+                unresolved.update(refreshed_attempt.etf_coverage.unresolved_symbols)
+            venue_postcondition_met = bool(venue_members) and venue_members.isdisjoint(unresolved)
             published_postcondition_met = venue not in refreshed_attempt.missing_published_venues
             dataset_success = qualified and (
                 venue_advanced or venue_postcondition_met
@@ -1205,7 +1260,7 @@ def _repair_tw_eod(
         taiwan_daily_qualifier=taiwan_daily_qualifier,
         include_published=True,
     )
-    refreshed_row = persist_eod_coverage(
+    refreshed_row = persist_checkpoint(
         db,
         refreshed,
         detail_extra={"repair": {"provider_results": results, "errors": errors[:10],
@@ -1217,6 +1272,15 @@ def _repair_tw_eod(
     pending_months = (not errors and not refreshed_row.next_retry_at and bool(refreshed.monthly_repair_symbols)
                       and (refreshed.current_count > computation.current_count
                            or refreshed.monthly_repair_symbols != computation.monthly_repair_symbols))
+    pending_routes = not errors and not refreshed_row.next_retry_at and any(
+        state.get("pending_resources") and state != original_routes.get(venue)
+        for venue, state in route_states.items()
+        if venue in (_tw_unresolved_venues(refreshed) | refreshed.missing_published_venues)
+    )
+    activity_progress = (refreshed.odd_lot_lanes_due != computation.odd_lot_lanes_due
+                         or (computation.tpex_status_due and not refreshed.tpex_status_due)
+                         or bool(set(computation.etf_unit_venues_due) - set(refreshed.etf_unit_venues_due)))
+    continue_repair = bool((pending_months or pending_routes or activity_progress) and not (complete or exhausted))
     final_status = "complete" if complete else "source_exhausted" if exhausted else ("error" if errors and not results else "partial")
     _update_repair_state(
         db,
@@ -1225,14 +1289,14 @@ def _repair_tw_eod(
         repair_provider="twse+tpex",
         job_id=job_id,
         consecutive_error_count=0 if complete else refreshed_row.consecutive_error_count,
-        next_retry_at=None if complete or exhausted or pending_months else (
+        next_retry_at=None if complete or exhausted or continue_repair else (
             refreshed_row.next_retry_at or utc_now() + timedelta(seconds=max(60, error_backoff_seconds))),
         mark_success=complete,
     )
     return {
         "status": "completed" if complete else "source_exhausted" if exhausted else "partial",
         "postcondition_met": complete,
-        "continuation_required": bool(pending_months and not (complete or exhausted)),
+        "continuation_required": continue_repair,
         "market": "TW",
         **_lifecycle_result(refreshed),
         **_result_coverage_counts(refreshed_row),
@@ -1466,6 +1530,7 @@ def reconcile_eod_coverage(
     taiwan_venue_refresher: TaiwanVenueRefresher | None = None,
     taiwan_daily_qualifier: TaiwanDailyQualifier | None = None,
     us_port: USFullMarketEodPort | None = None,
+    persist_checkpoint: Callable = persist_eod_coverage,
     priority_symbols: Callable[[], tuple[str, ...]] | None = None,
     continuation=None,
     resume_state=None,
@@ -1504,7 +1569,7 @@ def reconcile_eod_coverage(
         identity["universe"] = [member.symbol for member in computation.members]
         if resume_state is not None:
             OwnerWork("us_eod_symbols", identity, [], resume_state=resume_state)
-    row = persist_eod_coverage(db, computation)
+    row = persist_checkpoint(db, computation)
     if computation.postcondition_met and resume_state is None:
         _update_repair_state(
             db,
@@ -1607,6 +1672,7 @@ def reconcile_eod_coverage(
             max_calls=bounded_max_symbols,
             deadline=started_at + bounded_runtime_seconds,
             venue_refresher=taiwan_venue_refresher,
+            persist_checkpoint=persist_checkpoint,
             taiwan_daily_qualifier=taiwan_daily_qualifier,
             priority_symbols=priority_symbols,
         )

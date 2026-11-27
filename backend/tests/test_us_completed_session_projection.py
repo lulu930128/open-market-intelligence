@@ -82,9 +82,7 @@ def test_default_completed_session_carries_canonical_coverage(monkeypatch, count
     state = _historical_intraday_fill_state(scope_type="us_stock", capability_id="intraday.bars", value=result, now=fill_at)
     assert state["satisfied"] is complete
     assert state["refresh_required"] is not complete
-    assert state["refresh_possible_now"] is (not complete and not expired)
-    if expired:
-        assert state["reason_code"] == "US_INTRADAY_HISTORY_OUTSIDE_BOUNDED_HORIZON"
+    assert state["refresh_possible_now"] is (not complete)
     assert state["market_data_params"]["trade_date"] == "2026-08-31"
 
 
@@ -112,7 +110,7 @@ def test_unknown_finalization_does_not_become_complete(monkeypatch, interval):
         state = _historical_intraday_fill_state(scope_type="us_stock", capability_id="intraday.bars", value=result, now=now)
         assert state["satisfied"] is False
         assert state["refresh_required"] is True
-        assert state["refresh_possible_now"] is (now.month == 9)
+        assert state["refresh_possible_now"] is True
 
 
 @pytest.fixture(params=["1m", "5m"])
@@ -178,7 +176,7 @@ def test_complete_label_requires_canonical_validity(complete_payload, damage, ex
         value=payload, now=datetime(2026, 10, 11, tzinfo=timezone.utc) if expired else datetime(2026, 9, 1, 1, tzinfo=timezone.utc))
     assert state["satisfied"] is False
     assert state["refresh_required"] is True
-    assert state["refresh_possible_now"] is not expired
+    assert state["refresh_possible_now"] is True
 
 
 @pytest.mark.parametrize("expired", [False, True])
@@ -221,8 +219,8 @@ def test_early_close_regular_coverage_is_not_extended_coverage(monkeypatch, scop
     bundle = read_us_market_truth_bundle(object(), symbol="AAPL", evaluated_at=evaluated, requested_scope=scope)
     payload = _market_truth_compat_intraday_payload(bundle=bundle, session_scope=scope, interval=interval)
     coverage = payload["session_coverage"]
-    assert coverage["expected_point_count"] == 210
-    assert coverage["missing_slot_count"] == 0
+    assert coverage["expected_point_count"] == {"regular": 210, "extended": 570, "all": 780}[scope]
+    assert coverage["missing_slot_count"] == (0 if scope == "regular" else 570)
     assert coverage["unfinalized_count"] == 0
     if scope != "regular":
         assert coverage["regular_coverage_status"] == "complete"
@@ -232,6 +230,4 @@ def test_early_close_regular_coverage_is_not_extended_coverage(monkeypatch, scop
         value=payload, now=datetime(2027, 1, 4, tzinfo=timezone.utc) if expired else evaluated)
     assert state["satisfied"] is (scope == "regular")
     assert state["refresh_required"] is (scope != "regular")
-    assert state["refresh_possible_now"] is False
-    if expired:
-        assert state["reason_code"] == "US_INTRADAY_HISTORY_OUTSIDE_BOUNDED_HORIZON"
+    assert state["refresh_possible_now"] is (scope != "regular")

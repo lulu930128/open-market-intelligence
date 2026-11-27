@@ -33,14 +33,15 @@ def write(path, providers):
     owner.invalidate_taiwan_corporate_event_cache()
 
 
-def action_history(path):
+def action_history(path, *, date_from=None):
     return owner.get_taiwan_stock_event_history('1102',market='TWSE',years=10,max_results=200,
-        event_types={'ex_dividend'}, now=NOW,cache_path=path)
+        event_types={'ex_dividend'}, date_from=date_from, now=NOW,cache_path=path)
 
 
 @pytest.mark.parametrize('degraded', [True, False])
 def test_required_exdiv_scope_is_not_blocked_or_extended_by_mops(cache, degraded):
-    write(cache, {'twse_ex_dividend_history':provider(end=DAY if degraded else DAY-timedelta(days=1)),
+    write(cache, {'twse_ex_dividend_history':provider(end=DAY if degraded else DAY-timedelta(days=1),
+                                                       coverage_years=list(range(2017, 2027))),
         'mops_conference_history':provider(last_error='fixture failed' if degraded else None)})
     history=action_history(cache)
     contract=build_corporate_action_contract(history,analysis_start=date(2026,1,1),analysis_end=DAY)
@@ -181,7 +182,7 @@ def test_retained_checked_archive_survives_new_attempt_failure_only_with_proof(c
     elif invalid == 'short_range':
         entry['coverage_end'] = str(DAY - timedelta(days=1))
     write(cache, {'twse_ex_dividend_history': entry})
-    history = action_history(cache)
+    history = action_history(cache, date_from=date(2026, 8, 1))
     assert history['cache_status'] == 'degraded'
     assert history['sources']['twse_ex_dividend_history']['last_error'] == 'ProviderHttpError'
     contract = build_corporate_action_contract(history, analysis_start=date(2026, 8, 1), analysis_end=DAY)
@@ -207,7 +208,8 @@ def test_retained_coverage_does_not_remove_known_unadjusted_action(cache):
         entries=[{'event_id':'exdiv', 'stock_id':'1102', 'market':'TWSE', 'event_type':'ex_dividend',
                   'start_date':'2026-09-16', 'end_date':'2026-09-16'}])
     write(cache, {'twse_ex_dividend_history': entry})
-    contract = build_corporate_action_contract(action_history(cache), analysis_start=date(2026, 8, 1), analysis_end=DAY)
+    contract = build_corporate_action_contract(action_history(cache, date_from=date(2026, 8, 1)),
+                                               analysis_start=date(2026, 8, 1), analysis_end=DAY)
     assert contract['coverage_status'] == 'complete'
     assert contract['affected_dates'] == ['2026-09-16']
     assert not contract['adjustment_applied']

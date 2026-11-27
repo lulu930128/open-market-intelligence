@@ -339,15 +339,22 @@ def test_f7_daily_day_state_query_projects_metadata_without_lazy_reads(db, monke
     from datetime import date
     from sqlalchemy import event
     from app.config import settings
+    from hashlib import sha256
+    from app.db.models import RawFetchResult
     from app.market.daily_price_repository import TaiwanOfficialDailyBarRepository
     from app.sources.defaults import TWSE_DAILY_TRADING_SOURCE_NAME
-    from test_tw_daily_candidate_repository import _source_and_raw, _daily_row, _query
+    from test_tw_daily_candidate_repository import _source_and_raw, _materialized_daily_row, _query
     monkeypatch.setattr(settings, "tw_corporate_event_cache_path", tmp_path / "missing-corporate.json")
     source, raw = _source_and_raw(db, source_name=TWSE_DAILY_TRADING_SOURCE_NAME, parser_type="twse_daily", priority=10)
-    raw.status_code, raw.error_message, raw.raw_text = receipt_status, receipt_error, "x" * 100000
     day = date(2026, 8, 21)
-    row = _daily_row(source=source, raw=raw, trade_date=day, open_price=None, high_price=None,
+    row = _materialized_daily_row(source=source, raw=raw, trade_date=day, open_price=None, high_price=None,
         low_price=None, close_price=None, trade_volume=activity)
+    receipt = db.get(RawFetchResult, row.raw_result_id)
+    receipt.raw_text += " " * 100000
+    content_hash = sha256(receipt.raw_text.encode()).hexdigest()
+    receipt.content_hash = content_hash
+    receipt.status_code, receipt.error_message = receipt_status, receipt_error
+    raw_id = receipt.id
     row.trade_value = row.transaction_count = activity
     db.add(row)
     db.commit()
@@ -360,11 +367,11 @@ def test_f7_daily_day_state_query_projects_metadata_without_lazy_reads(db, monke
         states = TaiwanOfficialDailyBarRepository(db).resolve_daily_days(instrument=_query().instrument,
             start_date=day, end_date=day, resolved_bars=())
         assert len(states) == 1 and states[0].state.value == expected
-        assert len(statements) == 2  # one candidate read + one metadata join, no lazy N+1
-        assert all("raw_text" not in sql and "raw_file_path" not in sql and "raw_fetch_result.url" not in sql for sql in statements)
-        assert "status_code" in statements[1] and "error_message" in statements[1]
+        assert len(statements) == 1  # one joined candidate and receipt read, no lazy N+1
+        assert all("raw_text" not in sql and "raw_file_path" not in sql for sql in statements)
+        assert "status_code" in statements[0] and "error_message" in statements[0]
         if receipt_status == 200 and receipt_error is None:
-            assert states[0].lineage[0].content_hash.startswith("hash-")
-            assert states[0].lineage[0].raw_receipt_id.startswith("raw_fetch_result:")
+            assert states[0].lineage[0].content_hash == content_hash
+            assert states[0].lineage[0].raw_receipt_id == f"raw_fetch_result:{raw_id}"
     finally:
         event.remove(db.get_bind(), "before_cursor_execute", observe)

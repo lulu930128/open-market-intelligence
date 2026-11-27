@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Callable
 
 from sqlalchemy.orm import Session
@@ -29,6 +29,7 @@ from app.market.calendar_status import build_us_calendar_status
 from app.observability.source_health_contract import summarize_source_health
 from app.us_market.daily_ohlcv_platform import USDailyOhlcvPlatform
 from app.us_market.historical_intraday import USIntradayRequestedScope
+from app.us_market.sec_fundamentals import resolve_unit
 from app.us_market.sources import normalize_us_symbol
 from app.us_market.symbols import us_instrument_type
 from app.us_market.trading_calendar import (
@@ -841,6 +842,34 @@ def _annotate_daily_provider_roles(
     return annotated
 
 
+def _single_reporting_currency(units: set[str]) -> str | None:
+    currencies = {currency for unit in units if (currency := resolve_unit(unit).currency)}
+    return currencies.pop() if len(currencies) == 1 else None
+
+
+def _financial_payload(financial_contract: dict | None, sec_summary: dict | None) -> dict:
+    reported_units = {
+        str(row["unit"]) for row in (sec_summary or {}).get("metrics", []) if row.get("unit")
+    }
+    normalized_units = {
+        str(row["unit"]) for row in ((financial_contract or {}).get("normalized") or {}).get("facts", [])
+        if row.get("unit")
+    }
+    financial_currency = _single_reporting_currency(normalized_units | reported_units)
+    return {
+        "financial_contract": financial_contract,
+        "sec_fundamentals": sec_summary,
+        "currency": financial_currency,
+        "source_amount_unit": _single_reporting_currency(reported_units),
+        "normalized_amount_unit": _single_reporting_currency(normalized_units),
+        "amount_scale": 1,
+        "ratio_unit": "percent",
+        "per_share_unit": f"{financial_currency}/share" if financial_currency and any(
+            resolve_unit(unit).kind == "per_share" for unit in normalized_units | reported_units
+        ) else None,
+    }
+
+
 def read_us_stock_context(
     db: Session,
     *,
@@ -1040,6 +1069,22 @@ def read_us_stock_context(
             limit=10,
         )
     )
+    action_interval = None
+    if needs_corporate_actions and not is_index:
+        from app.us_market.corporate_action_history import read_action_interval
+        from app.us_market.daily_market_state import expected_us_completed_daily_state
+        from app.us_market.history_platform import required_dates
+        basis = daily_trade_date_value or expected_us_completed_daily_state(now=context_now).expected_trade_date
+        parameters = ((market_data_params or {}).get("capability_parameters") or {}).get("corporate.actions") or {}
+        years = parameters.get("years")
+        if type(years) is int and 1 <= years <= 10:
+            import calendar
+            year = basis.year - years
+            start = basis.replace(year=year, day=min(basis.day, calendar.monthrange(year, basis.month)[1]))
+        else:
+            start = min(required_dates(basis, min(bars, 2000)))
+        action_interval = read_action_interval(db, symbol=normalized_symbol, start=start, end=basis, cutoff=context_now,
+                                              limit=parameters.get("limit", 20))
     short_volume_rows = (
         []
         if is_index or not needs_short_volume
@@ -1272,6 +1317,9 @@ def read_us_stock_context(
                 _append_source_ref_once(source_refs, source_ref)
     if corporate_actions:
         _append_source_ref_once(source_refs, {"type": "table", "name": "us_corporate_action"})
+    if action_interval and action_interval["checkpoint_id"]:
+        _append_source_ref_once(source_refs, {"type": "table", "name": "market_dataset_coverage_checkpoint",
+                                              "id": action_interval["checkpoint_id"]})
     if short_volume_rows:
         _append_source_ref_once(source_refs, {"type": "table", "name": "us_short_volume_daily"})
     _append_source_ref_once(source_refs, {"type": "derived", "name": "app.us_market.source_health"})
@@ -1348,6 +1396,30 @@ def read_us_stock_context(
     intraday_bars = _us_intraday_compact(intraday_summary, market_data_params=market_data_params)
     intraday_as_of = _us_intraday_latest_time(intraday_summary)
     quote_as_of = quote.get("quote_time") if isinstance(quote, dict) else None
+    company_profile = _row_dict(profile, (
+        "provider", "symbol", "company_name", "exchange", "sector", "industry", "country",
+        "market_cap", "pe_ratio", "eps", "revenue_ttm", "profit_margin", "latest_quarter",
+        "source_url", "fetched_at",
+    ))
+    profile_status = "missing"
+    if company_profile is not None:
+        profile_status = ("unknown" if not company_profile["fetched_at"] else
+                          "stale" if "us_company_profile" in missing else "current")
+        observed_at = profile.fetched_at
+        if isinstance(observed_at, datetime) and observed_at.tzinfo is None:
+            observed_at = observed_at.replace(tzinfo=timezone.utc)
+        company_profile.update(
+            as_of=observed_at.isoformat() if isinstance(observed_at, datetime) else None,
+            source=profile.source_url, status=profile_status,
+            is_current=profile_status == "current",
+            cik=getattr(stock, "cik", None),
+        )
+    elif needs_profile and not is_index and stock is not None:
+        company_profile = _row_dict(stock, ("symbol", "security_name", "exchange", "asset_type", "is_active",
+                                            "cik", "sec_company_name", "last_seen_at"))
+        company_profile.update(status="missing", missing_fields=["us_company_profile"],
+                               source="us_stock_master", is_current=False)
+    financials = _financial_payload(financial_contract, sec_summary)
     envelope = {
         "kind": "us_stock_context",
         "generated_at": context_now.isoformat(),
@@ -1379,24 +1451,7 @@ def read_us_stock_context(
                 else "missing"
             ),
             "intraday": intraday_summary,
-            "profile": _row_dict(
-                profile,
-                (
-                    "provider",
-                    "symbol",
-                    "company_name",
-                    "exchange",
-                    "sector",
-                    "industry",
-                    "market_cap",
-                    "pe_ratio",
-                    "eps",
-                    "revenue_ttm",
-                    "profit_margin",
-                    "latest_quarter",
-                    "fetched_at",
-                ),
-            ),
+            "profile": company_profile,
             "sec_metric_count": (sec_summary or {}).get("metric_count") if sec_summary else 0,
             "chart": {
                 "timeframe": chart.get("timeframe"),
@@ -1443,18 +1498,11 @@ def read_us_stock_context(
             ),
             "chart": _json_ready(chart),
             "sec_fundamentals": sec_summary,
-            "financials": {
-                "financial_contract": financial_contract,
-                "sec_fundamentals": sec_summary,
-                "currency": "USD",
-                "source_amount_unit": "USD",
-                "normalized_amount_unit": "USD",
-                "amount_scale": 1,
-                "ratio_unit": "percent",
-                "per_share_unit": "USD/share",
-            },
+            "financials": financials,
             "insider_transactions": insider_transactions,
             "institutional_holdings": institutional_holdings,
+            **({"corporate_action_interval": action_interval} if action_interval and
+               (action_interval["checkpoint_id"] or not corporate_actions or years is not None) else {}),
             "corporate_actions": _list_rows(
                 corporate_actions,
                 (
@@ -1542,7 +1590,7 @@ def read_us_stock_context(
                 or intraday_quote
                 else "missing"
             ),
-            "profile": "current" if profile else "missing",
+            "profile": profile_status,
             "fundamentals": financial_quality.get("freshness") or (
                 "current" if financial_contract else "missing"
             ),
@@ -1575,16 +1623,17 @@ def read_us_stock_context(
         "fallback_providers": source_health.get("fallback_provider_summary"),
         "provider_health": source_health.get("summary"),
     }
-    envelope["data"]["compact"]["fundamentals"] = {
-        "financial_contract": financial_contract,
-        "sec_fundamentals": sec_summary,
-        "currency": "USD",
-        "source_amount_unit": "USD",
-        "normalized_amount_unit": "USD",
-        "amount_scale": 1,
-        "ratio_unit": "percent",
-        "per_share_unit": "USD/share",
-    }
+    if not is_index and "events.upcoming" in requested_capability_set:
+        from app.us_market.corporate_events import read_upcoming_event_evidence
+        parameters = ((market_data_params or {}).get("capability_parameters") or {}).get("events.upcoming") or {}
+        upcoming = read_upcoming_event_evidence(
+            db, symbol=normalized_symbol, now=context_now,
+            days=parameters.get("days", 30), limit=parameters.get("limit", 10),
+        )
+        envelope["data"]["compact"]["events"] = {"upcoming": _json_ready(upcoming)}
+    if company_profile is not None:
+        envelope["data"]["compact"]["company_profile"] = company_profile
+    envelope["data"]["compact"]["fundamentals"] = financials
     envelope["data"]["compact"]["ownership"] = {
         "insider_transactions": insider_transactions,
         "institutional_holdings": institutional_holdings,

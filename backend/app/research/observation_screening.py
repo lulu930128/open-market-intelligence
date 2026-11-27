@@ -64,6 +64,11 @@ def update_settings(db, payload, *, market="TW"):
         raise ValueError("UNSUPPORTED_RESEARCH_MARKET")
     model = TaiwanObservationSettings if market == "TW" else USObservationSettings
     parsed = model.model_validate(payload.model_dump(mode="json"))
+    if market == "TW":
+        from app.research.fixed_roster import retain_previous_policy
+        previous = read_settings(db)
+        if previous.revision != parsed.revision:
+            retain_previous_policy(db, previous, utc_now().astimezone(TAIWAN_TZ).date())
     save_setting_payload(db, SETTING_KEY if market == "TW" else "us_observation_screening", parsed.model_dump(mode="json"),
         description=f"{market} current research selection settings.")
     return {"policy": DIRECTION_POLICY if market == "TW" else "us.observation.screening.v1",
@@ -167,7 +172,7 @@ def save_observation(db, *, stock_id, basis, cutoff, assessment, directions=("lo
     return result
 
 
-def _evaluate_screening(db, *, stock_id, basis, cutoff, parameters, policy, inputs_only=False):
+def _evaluate_screening(db, *, stock_id, basis, cutoff, parameters, policy, inputs_only=False, swing_inputs=None):
     from app.market.price_map_snapshot_repository import read_input_revisions, read_price_map_external_revision
     from app.research.multi_strategy import evaluate_screens
     from app.research import trade_journal
@@ -249,7 +254,7 @@ def _evaluate_screening(db, *, stock_id, basis, cutoff, parameters, policy, inpu
             )
             from app.research.screening_setup import build_price_research, align_right_price_map
             selection = SwingScreenRequest(stock_ids=(stock_id,), as_of_trade_date=basis, requested_at=cutoff, horizon_sessions=10)
-            items = read_tw_swing_evidence(db, request=selection)
+            items = swing_inputs if swing_inputs is not None else read_tw_swing_evidence(db, request=selection)
             item = items[0] if items else None
             problems = [r.value for r in (*_daily_reasons(selection, item), *_structure_reasons(selection, item))] if item else ["LEFT_PRICE_MAP_UNKNOWN"]
             signals = [align_right_price_map(item, s, blocked=problems).model_copy(
@@ -287,6 +292,13 @@ def _evaluate_screening(db, *, stock_id, basis, cutoff, parameters, policy, inpu
     if not missing and families and all(v["status"] in {"data_blocked", "disabled"} for v in families.values()) and any(v["status"] == "data_blocked" for v in families.values()):
         result.update(decision_usable=False, missing=sorted({r for v in families.values() for r in v["reasons"]}))
     return jsonable_encoder(result)
+
+
+def incomplete_families(assessment):
+    """A usable family still publishes its observations while blocked families need repair."""
+    return {family: value.get("reasons") or ["SCREENING_FAMILY_DATA_BLOCKED"]
+            for family, value in assessment.get("families", {}).items()
+            if value.get("status") in {"data_blocked", "data_unknown"}}
 
 
 def _event_points(bars, technical):

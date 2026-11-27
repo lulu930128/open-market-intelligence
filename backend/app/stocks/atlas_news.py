@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.integrations import atlas_endpoint
-from app.db.models import StockMaster
+from app.db.models import StockMaster, USStockMaster
 from app.stocks.service import StockNotFoundError
 
 CAPABILITY_ID = "news.company_documents"
@@ -78,8 +78,17 @@ def read_stock_news(db: Session, stock_id: str, *, limit: int = 20, cursor: str 
         stock = db.query(StockMaster).filter(StockMaster.stock_id == stock_id).first()
     if stock is None:
         raise StockNotFoundError(f"Stock {stock_id} not found")
-    market = str(stock.market).upper()
-    base = StockNewsRead(status="unavailable", stock_id=stock.stock_id, market=market,
+    return _read_listing(stock.stock_id, str(stock.market).upper(), limit, cursor)
+
+
+def read_us_stock_news(db: Session, symbol: str, *, limit: int = 20, cursor: str | None = None) -> dict[str, Any]:
+    with db.no_autoflush:
+        stock = db.query(USStockMaster).filter(USStockMaster.symbol == symbol, USStockMaster.is_active.is_(True)).first()
+    return _read_listing(symbol, str(stock.exchange or "").upper() if stock else "", limit, cursor)
+
+
+def _read_listing(symbol: str, market: str, limit: int, cursor: str | None) -> dict[str, Any]:
+    base = StockNewsRead(status="unavailable", stock_id=symbol, market=market,
                         generated_at=datetime.now(timezone.utc).isoformat()).model_dump()
 
     def failure(status: str, reason: str) -> dict[str, Any]:
@@ -87,16 +96,16 @@ def read_stock_news(db: Session, stock_id: str, *, limit: int = 20, cursor: str 
             **base, "status": status, "reason_code": reason, "missing": [reason],
             "coverage": {
                 "status": "missing" if reason == "atlas_stock_or_endpoint_not_found" else "unknown",
-                "scope": "stock", "exchange": market, "symbol": stock.stock_id,
+                "scope": "stock", "exchange": market, "symbol": symbol,
                 "guarantee": "unknown", "reason_code": reason,
                 "authority": "omi_bridge_availability",
                 "decision_usable": False,
             },
         }
 
-    if market not in {"TWSE", "TPEX"}:
+    if market not in {"TWSE", "TPEX", "NASDAQ", "NYSE"}:
         return failure("not_supported", "atlas_market_not_supported")
-    if not re.fullmatch(r"[A-Z0-9]{4,12}", stock.stock_id):
+    if not re.fullmatch(r"[A-Z][A-Z0-9.-]{0,11}" if market in {"NASDAQ", "NYSE"} else r"[A-Z0-9]{4,12}", symbol):
         return failure("not_supported", "atlas_stock_identifier_not_supported")
     if not settings.omi_atlas_news_enabled:
         return failure("disabled", "atlas_news_disabled")
@@ -105,7 +114,7 @@ def read_stock_news(db: Session, stock_id: str, *, limit: int = 20, cursor: str 
         return failure("unavailable", "atlas_base_url_not_loopback")
     limit = max(1, min(int(limit), 50))
     try:
-        code, payload = atlas_endpoint.request_json(f"/api/v1/stocks/{market}/{stock.stock_id}/news", {"limit": limit, "cursor": cursor}, fetch=_fetch)
+        code, payload = atlas_endpoint.request_json(f"/api/v1/stocks/{market}/{symbol}/news", {"limit": limit, "cursor": cursor}, fetch=_fetch)
     except atlas_endpoint.AtlasEndpointError as exc:
         return failure("unavailable", exc.reason)
     except requests.Timeout:
@@ -128,7 +137,7 @@ def read_stock_news(db: Session, stock_id: str, *, limit: int = 20, cursor: str 
         if not isinstance(payload, dict) or payload.get("contract_version") != CONTRACT_VERSION or payload.get("profile") != PROFILE:
             return failure("incompatible", "atlas_contract_version_mismatch")
         identity = payload["stock"]
-        if (identity["exchange"] != market or identity["symbol"] != stock.stock_id
+        if (identity["exchange"] != market or identity["symbol"] != symbol
                 or not identity["company_id"] or not identity["security_id"]):
             return failure("incompatible", "atlas_stock_identity_mismatch")
         rows = payload["data"]
@@ -142,7 +151,7 @@ def read_stock_news(db: Session, stock_id: str, *, limit: int = 20, cursor: str 
                 return failure("incompatible", "atlas_document_identity_mismatch")
             if not any(company.get("id") == identity["company_id"] and any(
                 security.get("id") == identity["security_id"] and security.get("exchange") == market
-                and security.get("ticker") == stock.stock_id for security in company.get("securities", [])
+                and security.get("ticker") == symbol for security in company.get("securities", [])
             ) for company in item["companies"]):
                 return failure("incompatible", "atlas_document_identity_mismatch")
             if not item["rights"] or (item["rights"].get("attribution_required") and not item["source_attribution"]):
@@ -159,7 +168,7 @@ def read_stock_news(db: Session, stock_id: str, *, limit: int = 20, cursor: str 
                 or payload["coverage"].get("status") not in {"current", "partial", "stale", "missing", "disabled", "failed", "unknown"}
                 or payload["coverage"].get("scope") != "stock"
                 or payload["coverage"].get("exchange") != market
-                or payload["coverage"].get("symbol") != stock.stock_id
+                or payload["coverage"].get("symbol") != symbol
                 or payload["pagination"].get("count") != len(items)
                 or not isinstance(payload["pagination"].get("next_cursor"), (str, type(None)))):
             raise ValueError("invalid stock metadata")

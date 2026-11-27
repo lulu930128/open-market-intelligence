@@ -83,3 +83,48 @@ class SqliteWriteCoordinationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_tracked_job_acquires_wal_writer_before_start_and_completion(tmp_path, monkeypatch):
+    import sqlite3
+    from sqlalchemy import create_engine, event
+    from sqlalchemy.orm import sessionmaker
+    from app.db.models import JobRun
+    from app.jobs import service
+
+    path = tmp_path / "journal.sqlite"
+    engine = create_engine(f"sqlite:///{path}", connect_args={"timeout": 0.01})
+    sessions = sessionmaker(bind=engine)
+    with sqlite3.connect(path) as setup:
+        assert setup.execute("pragma journal_mode=WAL").fetchone()[0] == "wal"
+    JobRun.__table__.create(engine)
+    with sessions.begin() as session:
+        session.add(JobRun(id=1, job_type="test.research", status="queued"))
+    holder = sqlite3.connect(path)
+    busy_codes = []
+    observed = []
+    @event.listens_for(engine, "handle_error")
+    def release_after_real_contention(ctx):
+        code = ctx.original_exception.sqlite_errorcode
+        busy_codes.append(code)
+        assert ctx.statement == "BEGIN IMMEDIATE"
+        holder.rollback()
+
+    def worker(session, progress):
+        with sessions() as reader:
+            observed.append(reader.get(JobRun, 1).status)
+        holder.execute("BEGIN IMMEDIATE")
+        return {"status": "success", "results": [44, 45, 50, 64]}
+    monkeypatch.setattr(service, "SessionLocal", sessions)
+    try:
+        holder.execute("BEGIN IMMEDIATE")
+        service.run_tracked_job(1, worker)
+        with sessions() as session:
+            import json
+            job = session.get(JobRun, 1)
+            assert job.status == "success" and json.loads(job.result_json)["results"] == [44,45,50,64]
+        assert observed == ["running"]
+        assert busy_codes == [sqlite3.SQLITE_BUSY, sqlite3.SQLITE_BUSY]
+    finally:
+        holder.close()
+        engine.dispose()

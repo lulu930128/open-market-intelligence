@@ -921,22 +921,31 @@ def finalize_ask_response(
     intraday_summary = _intraday_summary_from_compact(
         compact_for_passport.get("intraday_bars") or {},
     )
-    cached_intraday_answer = bool(
+    allow_cached_tw = (
         facts_ready
         and response_target.get("type") == "tw_stock"
         and (payload.realtime_policy or query_plan.get("realtime_policy")) == "prefer_live"
         and payload.refresh_policy.get("fallback_to_cached", True)
-        and intraday_summary.get("status") == "ok"
-        and intraday_summary.get("freshness_status") not in {"missing", "unavailable", "failed"}
     )
+    cached_repairs = set()
+    if allow_cached_tw:
+        if (intraday_summary.get("status") == "ok"
+                and intraday_summary.get("freshness_status") not in {"missing", "unavailable", "failed"}):
+            cached_repairs.add("tw.refresh_intraday_bars")
+        indicators = result_data_for_passport.get("technical_indicators") or compact_for_passport.get("technical_indicators") or {}
+        frames = indicators.get("timeframes") or {}
+        if freshness_result.get("daily_quantity_gap") and any(
+            frame.get("completed") or frame.get("current_partial")
+            for frame in frames.values() if isinstance(frame, dict)
+        ):
+            cached_repairs.add("tw.refresh_daily_price")
     timeout_run = next(
         (
             run
             for run in tool_runs
             if str(run.get("status") or "") in {"timeout", "background_running"}
             and not (
-                cached_intraday_answer
-                and run.get("tool") == "tw.refresh_intraday_bars"
+                run.get("tool") in cached_repairs
                 and run.get("status") == "background_running"
             )
         ),
@@ -1002,8 +1011,7 @@ def finalize_ask_response(
         "request_status": request_status,
         "fallback_used": bool(
             (isinstance(timeout_run, dict) and timeout_run.get("fallback_used"))
-            or (cached_intraday_answer and any(run.get("tool") == "tw.refresh_intraday_bars"
-                and run.get("status") == "background_running" for run in tool_runs))
+            or any(run.get("tool") in cached_repairs and run.get("status") == "background_running" for run in tool_runs)
         ),
         "cached_data_returned": cached_data_returned,
         "job": job,

@@ -8,7 +8,9 @@ opens a database transaction or chooses cross-provider fallback.
 from __future__ import annotations
 
 import json
+import hashlib
 import re
+from urllib.parse import urlencode
 from collections import Counter
 from datetime import date, datetime, time, timezone
 from decimal import Decimal, InvalidOperation
@@ -133,6 +135,7 @@ class OfficialDailyRejectedRow(CanonicalModel):
     symbol: str
     trade_date: date | None = None
     reason_code: str
+    activity: tuple[int, int, int] | None = None  # shares, turnover, number of trades
 
 
 class OfficialDailyParseResult(CanonicalModel):
@@ -225,6 +228,9 @@ TPEX_DAILY_CLOSE_DESCRIPTOR = TPEX_OFFICIAL_DAILY_DESCRIPTOR.model_copy(update={
 # Keep a distinct receipt identity and the existing per-invocation call budget.
 TPEX_DATED_DAILY_DESCRIPTOR = TPEX_OFFICIAL_DAILY_DESCRIPTOR.model_copy(update={
     "resource_id": TPEX_DATED_DAILY_RESOURCE_ID,
+    # Historical reports have taken 80 seconds. Interactive requests still
+    # bind this ceiling to their own (usually much shorter) route budget.
+    "max_timeout_seconds": 120,
     "priority": 30,
 })
 
@@ -235,6 +241,10 @@ TW_OFFICIAL_DAILY_DESCRIPTORS = (
     TPEX_DAILY_CLOSE_DESCRIPTOR,
     TPEX_DATED_DAILY_DESCRIPTOR,
 )
+
+# These venue reports publish full-share activity even for a row with no OHLC.
+FULL_SHARE_ACTIVITY_DESCRIPTORS = {item.resource_id: item for item in (
+    TWSE_RWD_OFFICIAL_DAILY_DESCRIPTOR, TPEX_DAILY_CLOSE_DESCRIPTOR, TPEX_DATED_DAILY_DESCRIPTOR)}
 
 TWSE_OFFICIAL_BREADTH_DESCRIPTOR = ProviderCapabilityDescriptorV2(
     provider_key=twse.OPENAPI_PROVIDER,
@@ -287,7 +297,7 @@ TW_OFFICIAL_BREADTH_DESCRIPTORS = (
 def _repair_text(value: str | None) -> str:
     if value is None:
         return ""
-    if re.search(r"[\u4e00-\u9fff]", value):
+    if value.isascii() or re.search(r"[\u4e00-\u9fff]", value):
         return value
     try:
         return value.encode("latin1").decode("utf-8-sig")
@@ -570,8 +580,13 @@ def parse_twse_rwd_official_daily_payload(
         )
         if issue is not None:
             if symbol:
+                prices = [value(row, key) for key in ("開盤價", "最高價", "最低價", "收盤價")]
+                counts = tuple(_integer(value(row, key)) for key in ("成交股數", "成交金額", "成交筆數"))
+                activity = counts if (issue == "REQUIRED_OHLC_MISSING"
+                    and all(str(price).strip() in {"-", "--", "---", "----"} for price in prices)
+                    and all(count is not None and count >= 0 for count in counts)) else None
                 rejected_rows.append(OfficialDailyRejectedRow(
-                    symbol=symbol, trade_date=payload_date, reason_code=issue,
+                    symbol=symbol, trade_date=payload_date, reason_code=issue, activity=activity,
                 ))
             issues[issue] += 1
             continue
@@ -625,7 +640,7 @@ def parse_tpex_dated_daily_payload(
         raise ValueError("TPEx dated daily schema/date mismatch")
     if expected_date is not None and payload_date != expected_date:
         raise ValueError("TPEx dated daily report did not match requested session")
-    return parse_tpex_official_daily_payload(raw_text, target_symbols=target_symbols)
+    return _parse_tpex_daily_rows(table["data"], payload_date, target_symbols)
 
 
 def parse_tpex_official_daily_payload(
@@ -638,6 +653,10 @@ def parse_tpex_official_daily_payload(
         raise ValueError("TPEx official daily payload must be a JSON object or list")
     rows = payload if isinstance(payload, list) else _first_tpex_table(payload)
     payload_date = None if isinstance(payload, list) else _date(payload.get("date"))
+    return _parse_tpex_daily_rows(rows, payload_date, target_symbols)
+
+
+def _parse_tpex_daily_rows(rows, payload_date, target_symbols) -> OfficialDailyParseResult:
     issues: Counter[str] = Counter()
     rejected_rows: list[OfficialDailyRejectedRow] = []
     records: list[OfficialDailyRecord] = []
@@ -649,6 +668,8 @@ def parse_tpex_official_daily_payload(
                 issues["ROW_INVALID_SHAPE"] += 1
                 continue
             symbol = _text(row.get("SecuritiesCompanyCode"))
+            if target_symbols is not None and symbol not in target_symbols:
+                continue
             values = {
                 "trade_date": _date(row.get("Date")) or payload_date,
                 "instrument_name": _text(row.get("CompanyName")),
@@ -669,6 +690,8 @@ def parse_tpex_official_daily_payload(
                 return row[index] if index < len(row) else None
 
             symbol = _text(value(0))
+            if target_symbols is not None and symbol not in target_symbols:
+                continue
             values = {
                 "trade_date": payload_date,
                 "instrument_name": _text(value(1)),
@@ -684,14 +707,18 @@ def parse_tpex_official_daily_payload(
         else:
             issues["ROW_INVALID_SHAPE"] += 1
             continue
-        if target_symbols is not None and symbol not in target_symbols:
-            continue
         matched += 1
         record, issue = _record(venue="TPEX", symbol=symbol, **values)
         if issue is not None:
             if symbol:
+                raw_prices = ([row.get(k) for k in ("Open", "High", "Low", "Close")]
+                              if isinstance(row, dict) else [row[i] for i in (4, 5, 6, 2)])
+                counts = tuple(values[k] for k in ("trade_volume", "trade_value", "transaction_count"))
+                activity = counts if (issue == "REQUIRED_OHLC_MISSING"
+                    and all(str(value).strip() in {"-", "--", "---", "----"} for value in raw_prices)
+                    and all(value is not None and value >= 0 for value in counts)) else None
                 rejected_rows.append(OfficialDailyRejectedRow(
-                    symbol=symbol, trade_date=values["trade_date"], reason_code=issue,
+                    symbol=symbol, trade_date=values["trade_date"], reason_code=issue, activity=activity,
                 ))
             issues[issue] += 1
             continue
@@ -716,6 +743,83 @@ def parse_tpex_official_daily_payload(
     )
 
 
+ODD_LOT_REPORTS = {
+    ("TWSE", "intraday"): "https://www.twse.com.tw/rwd/zh/afterTrading/TWTC7U",
+    ("TWSE", "after"): "https://www.twse.com.tw/rwd/zh/afterTrading/TWT53U",
+    ("TPEX", "intraday"): "https://www.tpex.org.tw/www/zh-tw/afterTrading/oddQuote",
+    ("TPEX", "after"): "https://www.tpex.org.tw/www/zh-tw/afterTrading/odd",
+}
+
+
+def odd_lot_source(venue, lane):
+    return f"{venue} official {lane} odd-lot activity"
+
+
+def odd_lot_url(venue, lane, day):
+    params = {"date": day.strftime("%Y%m%d" if venue == "TWSE" else "%Y/%m/%d"), "response": "json"}
+    if venue == "TWSE":
+        params["selectType"] = "ALL"
+    elif lane == "after":
+        params["type"] = "Daily"
+    return ODD_LOT_REPORTS[venue, lane] + "?" + urlencode(params)
+
+
+def parse_odd_lot_activity(raw, venue, lane, day):
+    body = json.loads(raw)
+    if str(body.get("stat")).lower() != "ok" or body.get("date") != day.strftime("%Y%m%d"):
+        raise ValueError("ODD_LOT_DATE_UNCONFIRMED")
+    if venue == "TWSE":
+        table, total = body, body.get("total")
+        if table.get("type") != "ALL":
+            raise ValueError("ODD_LOT_SCOPE_MISMATCH")
+    else:
+        tables = body.get("tables") or []
+        if len(tables) != 1:
+            raise ValueError("ODD_LOT_TABLE_UNCONFIRMED")
+        table, total = tables[0], tables[0].get("totalCount")
+    rows = table.get("data")
+    title = "盤中零股" if lane == "intraday" else "盤後零股"
+    if title not in table.get("title", "") or not rows or len(rows) != total:
+        raise ValueError("ODD_LOT_SCOPE_MISMATCH")
+    fields = [name.strip() for name in table["fields"]]
+    code, volume, amount, count = [fields.index(key) for key in (
+        "證券代號" if venue == "TWSE" else "代號", "成交股數",
+        "成交金額(元)" if (venue, lane) == ("TPEX", "intraday") else "成交金額", "成交筆數")]
+    activity = {}
+    for offset, row in enumerate(rows):
+        symbol = str(row[code]).strip()
+        if not symbol and venue == "TWSE" and offset == len(rows) - 1 and row[fields.index("證券名稱")].strip() == "合計":
+            continue
+        if not symbol or symbol in activity:
+            raise ValueError("ODD_LOT_DUPLICATE_OR_MISSING_SYMBOL")
+        counts = tuple(_integer(row[i]) for i in (volume, amount, count))
+        if all(x is not None and x >= 0 for x in counts):
+            activity[symbol] = counts
+        else:
+            activity[symbol] = None
+    return activity
+
+
+def fetch_odd_lot_receipt(venue, lane, day, timeout_seconds):
+    from app.market.providers._http import get
+    from app.market_data.integration_contracts import RawFetchReceiptV1
+    url = odd_lot_url(venue, lane, day)
+    response = get(url, provider=venue.lower(), resource="odd_lot_" + lane, target=day.isoformat(),
+                   timeout_seconds=timeout_seconds, allow_redirects=False)
+    response.raise_for_status()
+    raw = response.content.decode("utf-8-sig")
+    try:
+        parse_odd_lot_activity(raw, venue, lane, day)
+    except (ValueError, KeyError, IndexError, TypeError) as exc:
+        error = f"ODD_LOT_REPORT_UNQUALIFIED:{type(exc).__name__}"
+    else:
+        error = None
+    return RawFetchReceiptV1(provider=venue.lower(), source=odd_lot_source(venue, lane),
+        resource_id="odd_lot_" + lane, fetched_at=datetime.now(timezone.utc), method="GET", url=url,
+        status_code=response.status_code, raw_text=raw, content_hash=hashlib.sha256(raw.encode()).hexdigest(),
+        parser_version="tw_odd_lot_activity.v1", content_type="application/json", error_message=error)
+
+
 def official_daily_record_to_bar(
     record: OfficialDailyRecord,
     *,
@@ -725,7 +829,11 @@ def official_daily_record_to_bar(
     parser_version: str,
     fetched_at: datetime,
     content_hash: str,
+    trading_units=None,
 ) -> BarObservation:
+    from app.market.providers.tw_etf import daily_turnover_currency
+    currency = daily_turnover_currency(instrument.instrument_type, instrument.symbol, trading_units,
+                                       instrument_name=record.instrument_name)
     if instrument.market is not Market.TW:
         raise ValueError("official Taiwan daily bars require market=TW")
     if instrument.symbol != record.symbol or instrument.venue != record.venue:
@@ -767,18 +875,19 @@ def official_daily_record_to_bar(
         close_price=record.close_price,
         volume=Quantity(value=Decimal(record.trade_volume), unit=QuantityUnit.SHARE),
         instrument_name=record.instrument_name,
-        turnover_value=(Decimal(record.trade_value) if record.trade_value is not None else None),
-        turnover_currency=("TWD" if record.trade_value is not None else None),
+        turnover_value=(Decimal(record.trade_value) if record.trade_value is not None and currency else None),
+        turnover_currency=(currency if record.trade_value is not None else None),
         trade_count=record.transaction_count,
         price_change=record.price_change,
         # FINAL describes the completed regular bucket; release qualification
         # below remains research-only until a new post-release acquisition.
-        finalization=BarFinalization.FINAL if not early or regular_research else BarFinalization.PROVISIONAL,
+        finalization=(BarFinalization.FINAL if regular_research or
+                      (not early and record.trading_scope != "regular_session") else BarFinalization.PROVISIONAL),
         derivation_kind=(TPEX_MAINBOARD_SCOPE if source == TPEX_DAILY_QUOTES_SOURCE_NAME
                          else TAIWAN_DAILY_REGULAR_SCOPE if record.trading_scope == "regular_session" else None),
-        limitations=TAIWAN_DAILY_REGULAR_LIMITATIONS if regular_research else (
-            TAIWAN_DAILY_REGULAR_LIMITATIONS[-1:] if record.trading_scope == "regular_session" else ()
-        ),
+        limitations=(TAIWAN_DAILY_REGULAR_LIMITATIONS if regular_research else (
+            TAIWAN_DAILY_REGULAR_LIMITATIONS[1:] if record.trading_scope == "regular_session" else ()
+        )) + (("ETF_TRADING_CURRENCY_UNCONFIRMED",) if record.trade_value is not None and not currency else ()),
     )
 
 

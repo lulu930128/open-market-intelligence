@@ -777,10 +777,11 @@ class TaiwanMarketDashboardTests(unittest.TestCase):
         stamp = datetime(2026, 11, 16, 13, 24, tzinfo=TAIWAN_TZ)
         history = {"points": [{"time": stamp, "close": 2225, "volume": 253000}],
                    "cache_latest_time": stamp, "cache_trade_date": stamp.date(),
-                   "series_coverage": {"observed_bucket_count": 265}}
+                   "series_coverage": {"trade_date": stamp.date().isoformat(), "observed_bucket_count": 265}}
         event = SimpleNamespace(event_at=stamp.replace(minute=30), price=Decimal("2215"),
             event_type="session_close_marker", price_semantics="session_close",
-            provider="twse_mis", source="twse_mis_session_close", official=False, evidence=None)
+            provider="twse_mis", source="twse_mis_session_close", official=False,
+            evidence=SimpleNamespace(model_dump=lambda: {"volume_status": None}))
         with patch("app.market.tw_market_dashboard.get_market_intraday_history", return_value=history), \
              patch("app.market.tw_market_dashboard.taiwan_presentation_session", return_value={
                  "trade_date": stamp.date(), "is_current_trading_day": True, "state": "completed"}), \
@@ -791,6 +792,7 @@ class TaiwanMarketDashboardTests(unittest.TestCase):
         assert parsed.points[-1].time == event.event_at
         assert parsed.points[-1].close == 2215
         assert parsed.points[-1].volume is None
+        assert parsed.points[-1].volume_status == "not_provided"
         assert parsed.points[-1].bar_type == "session_close_marker"
         assert parsed.points[-1].display_eligible is True
         assert parsed.points[-1].indicator_eligible is False

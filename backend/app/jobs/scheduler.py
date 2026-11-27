@@ -14,7 +14,7 @@ from app.config import PROJECT_ROOT, settings
 from app.db.session import SessionLocal
 from app.db.models import JobRun
 from app.jobs import backfill_tasks, service as job_service
-from app.jobs.eod_coverage import enqueue_eod_coverage_reconcile
+from app.jobs.eod_coverage import enqueue_eod_coverage_reconcile, us_eod_publication_due
 from app.jobs.job_types import (
     JP_SCHEDULED_WATCHLIST_RESOURCE_REFRESH_JOB_TYPE,
     KR_SCHEDULED_WATCHLIST_RESOURCE_REFRESH_JOB_TYPE,
@@ -1508,7 +1508,7 @@ def collect_taiwan_market_index_summary() -> None:
             _log_taiwan_summary_timing(db, timing)
 
 
-def collect_taiwan_market_breadth_summary() -> None:
+def collect_taiwan_market_breadth_summary(venue: str | None = None) -> None:
     now = datetime.now(_timezone())
     if not is_taiwan_index_live_refresh_window(now):
         return
@@ -1517,7 +1517,11 @@ def collect_taiwan_market_breadth_summary() -> None:
     timing = _begin_taiwan_summary_timing(db, "breadth", now, started)
     try:
         with current_market_summary_phase(db, "current_refresh"):
-            payload = refresh_current_market_breadth_snapshots(db=db)
+            payload = refresh_current_market_breadth_snapshots(db=db, **({"venue": venue} if venue else {}))
+        if venue is not None:
+            # Only this venue's receipt belongs to this publication.
+            payload = {**payload, "indices": [row for row in payload.get("indices", ())
+                                              if row.get("market") == venue]}
         # Sequential venue IO can take most of a cadence. Derived freshness
         # must use completion time, never the pre-acquisition scheduler tick.
         observed_at = datetime.now(_timezone())
@@ -1858,19 +1862,15 @@ def _add_taiwan_market_index_collector_job(scheduler: Any) -> bool:
             next_run_time=datetime.now(_timezone()) + timedelta(seconds=15),
         )
     if settings.enable_taiwan_market_breadth_scheduler:
-        scheduler.add_job(
-            collect_taiwan_market_breadth_summary,
-            trigger="interval",
-            seconds=max(
-                int(settings.scheduler_taiwan_market_breadth_interval_seconds),
-                30,
-            ),
-            id="taiwan_market_breadth_summary_collector",
-            replace_existing=True,
-            coalesce=True,
-            max_instances=1,
-            next_run_time=datetime.now(_timezone()) + timedelta(seconds=3),
-        )
+        for venue, job_id in (("TWSE", "taiwan_market_breadth_summary_collector"),
+                              ("TPEX", "taiwan_market_breadth_summary_collector_tpex")):
+            scheduler.add_job(
+                collect_taiwan_market_breadth_summary, kwargs={"venue": venue},
+                trigger="interval",
+                seconds=max(int(settings.scheduler_taiwan_market_breadth_interval_seconds), 30),
+                id=job_id, replace_existing=True, coalesce=True, max_instances=1,
+                next_run_time=datetime.now(_timezone()) + timedelta(seconds=3),
+            )
     reconciliation_minutes = max(
         TAIWAN_INDEX_RECONCILIATION_RETRY_SECONDS // 60,
         5,
@@ -2223,9 +2223,10 @@ def enqueue_watchlist_radar_auto_snapshot() -> None:
             enabled_only=settings.scheduler_watchlist_radar_enabled_only,
             evaluate_lookback_days=settings.scheduler_watchlist_radar_evaluate_lookback_days,
         )
-        if coverage["reconciliation_complete"]:
+        # Mature paths of previously saved snapshots have a separate outcome reconciliation job.
+        if coverage["complete"]:
             logger.info(
-                "Skipped scheduled watchlist radar snapshot because daily reconciliation is complete date=%s covered=%s expected=%s pending_evaluations=%s.",
+                "Skipped scheduled watchlist radar snapshot because all daily scopes are saved date=%s covered=%s expected=%s pending_evaluations=%s.",
                 coverage["snapshot_date"],
                 coverage["covered_count"],
                 coverage["expected_count"],
@@ -2623,7 +2624,8 @@ def enqueue_market_eod_coverage_reconcile(
         # wakeup when backoff expires between two scheduled opportunities.
         local_retry = retry_at.astimezone(ZoneInfo("Asia/Taipei"))
         if local_retry.weekday() >= 5 or not (
-            (local_retry.hour == 14 and local_retry.minute >= 35)
+            (8 <= local_retry.hour < 14 and expected_trade_date < local_retry.date())
+            or (local_retry.hour == 14 and local_retry.minute >= 35)
             or (local_retry.hour == 15 and local_retry.minute >= 20)
             or 16 <= local_retry.hour <= 23
         ):
@@ -2666,6 +2668,7 @@ def enqueue_market_eod_coverage_reconcile(
                 expected_trade_date=expected_trade_date,
                 us_port=us_port,
                 taiwan_daily_qualifier=qualify_taiwan_eod_universe,
+                **({"publication_due": us_eod_publication_due} if us_port is not None else {}),
                 **({"retry_at_callback": schedule_tw_retry}
                    if market == "TW" and retry_scheduler is not None else {}),
             ):
@@ -2683,7 +2686,7 @@ def enqueue_market_eod_coverage_reconcile(
                 max_runtime_seconds=(
                     settings.scheduler_eod_coverage_us_max_runtime_seconds
                     if market == "US"
-                    else 120
+                    else eod_reconcile_bounds("TW").timeout_seconds
                 ),
                 sleep_seconds=(
                     settings.scheduler_eod_coverage_us_sleep_seconds
@@ -2701,6 +2704,7 @@ def enqueue_market_eod_coverage_reconcile(
                     else settings.scheduler_eod_coverage_tw_error_backoff_seconds
                 ),
                 message="Queued by full-market EOD coverage scheduler.",
+                **({"grouped_daily": True} if market == "US" else {}),
             )
             logger.info(
                 "Full-market EOD coverage reconcile market=%s %s job_id=%s.",
@@ -2717,6 +2721,121 @@ def enqueue_market_eod_coverage_reconcile(
             db.close()
 
 
+    if retry_scheduler is not None and "TW" in configured_markets and (selected_markets is None or "TW" in selected_markets):
+        from app.jobs.eod_coverage import enqueue_pending_tw_eod_continuation
+        try:
+            with SessionLocal() as db:
+                enqueue_pending_tw_eod_continuation(db, current_date=expected_eod_trade_date("TW", include_early_regular=True))
+        except Exception:
+            logger.exception("Failed to resume a committed historical TW EOD checkpoint.")
+
+
+def enqueue_us_watchlist_filing_refresh() -> None:
+    from app.us_market.daily_market_state import expected_us_completed_daily_state
+
+    now = datetime.now(ZoneInfo("UTC"))
+    release = expected_us_completed_daily_state(now=now)
+    job_type = "us_market.watchlist_resource_refresh"
+    with SessionLocal() as db:
+        jobs = db.query(JobRun).filter(JobRun.job_type == job_type, JobRun.target == "all")
+        # A manual SEC resource JobRun and the scheduled visit use the same
+        # producer. Its final per-issuer outcome remains on the original receipt.
+        if jobs.with_entities(JobRun.id).filter(JobRun.status.in_(("queued", "running", "paused"))).first():
+            return
+        recent = (jobs.with_entities(JobRun.status, JobRun.request_json, JobRun.ended_at, JobRun.result_json)
+                  .filter(JobRun.ended_at >= release.release_at.astimezone(ZoneInfo("UTC")).replace(tzinfo=None))
+                  .order_by(JobRun.id.desc()))
+        retry_symbols = None
+        for status, encoded, ended_at, outcome in recent:
+            options = json.loads(encoded or "{}")
+            if not options.get("include_sec_facts", True) or options.get("group_id") is not None:
+                continue
+            if status == "success":
+                rows = json.loads(outcome or "{}").get("results") or []
+                retry_symbols = []
+                for row in rows:
+                    facts = row.get("resources", {}).get("sec_facts", {})
+                    if facts.get("status") not in {"partial", "error"}:
+                        continue
+                    # A checked filing with missing SEC evidence is revisited at
+                    # the next filing cycle. A legacy partial has not yet had
+                    # the primary filing archive checked.
+                    if facts.get("status") == "partial" and "missing_accessions" in facts:
+                        continue
+                    retry_symbols.append(row["symbol"])
+                if not retry_symbols:
+                    return
+                ended = ended_at if ended_at.tzinfo else ended_at.replace(tzinfo=ZoneInfo("UTC"))
+                if now < ended + timedelta(seconds=settings.scheduler_eod_coverage_error_backoff_seconds):
+                    return
+                break
+            if status == "error":
+                ended = ended_at if ended_at.tzinfo else ended_at.replace(tzinfo=ZoneInfo("UTC"))
+                if now < ended + timedelta(seconds=settings.scheduler_eod_coverage_error_backoff_seconds):
+                    return
+                retry_symbols = options.get("symbols_filter")
+                break
+        options = dict(group_id=None, include_children=True, enabled_only=True, include_daily=False,
+                       include_sec_facts=True, include_profile=False, include_actions=False,
+                       outputsize="compact", adjusted=False, sleep_seconds=0.0)
+        job_service.enqueue_job(db=db, job_type=job_type, target="all",
+                                request={**options, **({"symbols_filter": retry_symbols} if retry_symbols else {}),
+                                         "expected_trade_date": release.expected_trade_date.isoformat()},
+                                progress_total=1, message="Queued SEC filing and company facts refresh.",
+                                task=backfill_tasks.run_us_watchlist_resource_refresh_job,
+                                task_args=(None, True, True, False, True, False, False, "compact", False, 0.0)
+                                          + ((retry_symbols,) if retry_symbols else ()))
+
+
+def enqueue_us_sec_coverage_continuations() -> None:
+    from app.us_market.daily_rollout import us_daily_full_market_acquisition_enabled
+
+    if not us_daily_full_market_acquisition_enabled() or not settings.us_sec_user_agent:
+        return
+    for visit in (enqueue_us_watchlist_filing_refresh, enqueue_us_sic_coverage_continuation):
+        try:
+            visit()
+        except Exception:
+            logger.exception("Failed to schedule US SEC coverage with %s.", visit.__name__)
+
+
+def enqueue_us_sic_coverage_continuation() -> None:
+    from app.jobs.job_types import US_SEC_SIC_SYNC_JOB_TYPE
+    from app.us_market.classification_sync import USSicCoverageSyncRequest
+    from app.us_market.daily_rollout import us_daily_full_market_acquisition_enabled
+
+    if not us_daily_full_market_acquisition_enabled() or not settings.us_sec_user_agent:
+        return
+    target = "US:classification_coverage"
+    with SessionLocal() as db:
+        last = (db.query(JobRun).filter(JobRun.job_type == US_SEC_SIC_SYNC_JOB_TYPE,
+                                        JobRun.target == target).order_by(JobRun.id.desc()).first())
+        options = {}
+        if last:
+            if last.status not in {"success", "error"}:
+                return
+            now = datetime.now(ZoneInfo("UTC"))
+            ended = last.ended_at
+            if ended and ended.tzinfo is None:
+                ended = ended.replace(tzinfo=ZoneInfo("UTC"))
+            result = json.loads(last.result_json or "{}")
+            if last.status == "error" or result.get("stop_reason") == "source_failure":
+                if ended and now < ended + timedelta(seconds=settings.scheduler_eod_coverage_error_backoff_seconds):
+                    return
+                # The prior page commits profiles incrementally. A fresh
+                # universe read skips these and safely handles catalog changes.
+            elif result.get("continuation_required"):
+                options = {"after_symbol": result.get("next_cursor"), "universe_hash": result.get("universe_hash")}
+            elif ended and ended.astimezone(ZoneInfo("America/New_York")).date() == now.astimezone(ZoneInfo("America/New_York")).date():
+                return
+        request = USSicCoverageSyncRequest(**options)
+        payload = request.model_dump(mode="json")
+        job_service.enqueue_job(db=db, job_type=US_SEC_SIC_SYNC_JOB_TYPE, target=target,
+                                request={"coverage_request": payload}, progress_total=request.max_symbols,
+                                message="Queued SEC SIC classification coverage page.",
+                                task=backfill_tasks.run_us_sec_sic_sync_job, task_args=(None, payload))
+
+
 def _add_market_eod_coverage_reconcile_job(scheduler: Any) -> bool:
     if not settings.enable_eod_coverage_scheduler:
         return False
@@ -2726,6 +2845,12 @@ def _add_market_eod_coverage_reconcile_job(scheduler: Any) -> bool:
         from apscheduler.triggers.cron import CronTrigger
 
         trigger = OrTrigger([
+            # Reconcile the preceding released session at workspace rollover.
+            # This also recovers when the previous evening ended mid-repair.
+            CronTrigger(day_of_week="mon-fri", hour=8, minute=0, timezone="Asia/Taipei"),
+            # Continue unfinished prior-session work at the existing 15-minute
+            # reconciliation cadence. Eligibility is still owned by the dataset.
+            CronTrigger(day_of_week="mon-fri", hour="8-13", minute="5,20,35,50", timezone="Asia/Taipei"),
             CronTrigger(day_of_week="mon-fri", hour=14, minute="35,50", timezone="Asia/Taipei"),
             CronTrigger(day_of_week="mon-fri", hour=15, minute="20,35,50", timezone="Asia/Taipei"),
             CronTrigger(day_of_week="mon-fri", hour="16-23", minute="5,20,35,50", timezone="Asia/Taipei"),
@@ -2735,11 +2860,15 @@ def _add_market_eod_coverage_reconcile_job(scheduler: Any) -> bool:
             trigger=trigger,
             kwargs={"markets": ("TW",), "retry_scheduler": scheduler},
             id="taiwan_eod_coverage_reconcile",
+            next_run_time=datetime.now(_timezone()),
             replace_existing=True,
             coalesce=True,
             max_instances=1,
         )
     if "US" in markets:
+        scheduler.add_job(enqueue_us_sec_coverage_continuations, trigger="interval", minutes=1,
+                          id="us_sec_sic_coverage", replace_existing=True, coalesce=True, max_instances=1,
+                          misfire_grace_time=None)
         scheduler.add_job(
             enqueue_market_eod_coverage_reconcile,
             trigger="interval",
@@ -2749,6 +2878,9 @@ def _add_market_eod_coverage_reconcile_job(scheduler: Any) -> bool:
             replace_existing=True,
             coalesce=True,
             max_instances=1,
+            # The callback resolves the latest released session at execution.
+            # A busy startup must still inspect that obligation once.
+            misfire_grace_time=None,
             next_run_time=datetime.now(_timezone()),
         )
     return bool(markets & {"TW", "US"})
@@ -2761,6 +2893,13 @@ def enqueue_us_priority_ohlc_reconcile(*, now: datetime | None = None) -> None:
     expected_date = expected_us_completed_daily_state(now=decision_time).expected_trade_date.isoformat()
     db = SessionLocal()
     try:
+        from sqlalchemy import func
+        active = db.query(JobRun.id).filter(
+            JobRun.job_type == US_PRIORITY_OHLC_RECONCILE_JOB_TYPE,
+            JobRun.target == "priority-research", JobRun.status.in_(job_service.ACTIVE_STATUSES),
+            func.json_extract(JobRun.request_json, "$.expected_trade_date") == expected_date).first()
+        if active is not None:
+            return  # The registered owner still owes this date, even after a pause.
         latest_completed = (
             db.query(JobRun)
             .filter(JobRun.job_type == US_PRIORITY_OHLC_RECONCILE_JOB_TYPE)
@@ -2787,6 +2926,12 @@ def enqueue_us_priority_ohlc_reconcile(*, now: datetime | None = None) -> None:
             else:
                 previous_result = {}
         same_session = previous_result.get("expected_trade_date") == expected_date
+        # A forced exit can leave several overlapping dated shards with an
+        # unknown in-flight reservation. Keep those ledgers intact. Replan the
+        # whole dated requirement against committed data after the normal
+        # continuation interval so no sibling's uncovered prefix is skipped.
+        interrupted = (same_session and latest_completed is not None and latest_completed.status == "error"
+                       and latest_completed.error_message == "Job interrupted by application restart.")
         continuation = bool(
             same_session and latest_completed is not None and latest_completed.status == "success"
             and previous_result.get("continuation_required") is True
@@ -2801,13 +2946,13 @@ def enqueue_us_priority_ohlc_reconcile(*, now: datetime | None = None) -> None:
                 ended = ended.replace(tzinfo=ZoneInfo("UTC"))
             delay = (
                 settings.scheduler_us_priority_ohlc_continuation_interval_seconds
-                if continuation else max(settings.scheduler_us_priority_ohlc_interval_minutes, 5) * 60
+                if continuation or interrupted else max(settings.scheduler_us_priority_ohlc_interval_minutes, 5) * 60
             )
             if (same_session or latest_completed.status == "error") and decision_time < ended + timedelta(seconds=delay):
                 return
-        if not same_session:
+        if not same_session or interrupted:
             cursor_symbol = None
-        if continuation or (same_session and latest_completed is not None
+        if continuation or (same_session and not interrupted and latest_completed is not None
                 and latest_completed.status == "error"
                 and isinstance(previous_result.get("continuation_remaining_count"), int)
                 and previous_result["continuation_remaining_count"] > 0):
@@ -2815,12 +2960,17 @@ def enqueue_us_priority_ohlc_reconcile(*, now: datetime | None = None) -> None:
         required_symbols = list(
             list_active_cross_market_us_requirement_symbols(db)
         )
+        from app.us_market.ohlc_priority import list_us_priority_ohlc_symbols
+        symbol_budget = settings.scheduler_us_priority_ohlc_max_symbols
+        if symbol_budget is None:
+            symbol_budget = max(1, len(set(list_us_priority_ohlc_symbols(db)).union(required_symbols)))
+        call_budget = settings.scheduler_us_priority_ohlc_max_external_calls
+        if call_budget is None:
+            call_budget = symbol_budget * settings.scheduler_us_priority_ohlc_max_provider_attempts
         request = {
             "max_runtime_seconds": settings.scheduler_us_priority_ohlc_max_runtime_seconds,
-            "max_symbols": settings.scheduler_us_priority_ohlc_max_symbols,
-            "max_external_calls": (
-                settings.scheduler_us_priority_ohlc_max_external_calls
-            ),
+            "max_symbols": symbol_budget,
+            "max_external_calls": call_budget,
             "max_provider_attempts": (
                 settings.scheduler_us_priority_ohlc_max_provider_attempts
             ),
@@ -2828,7 +2978,15 @@ def enqueue_us_priority_ohlc_reconcile(*, now: datetime | None = None) -> None:
             "required_symbols": required_symbols,
             "continuation_remaining_count": remaining,
             "expected_trade_date": expected_date,
+            "prior_pass_job_id": latest_completed.id if continuation else None,
         }
+        if interrupted:
+            request["interrupted_job_ids"] = [job_id for job_id, in db.query(JobRun.id).filter(
+                JobRun.job_type == US_PRIORITY_OHLC_RECONCILE_JOB_TYPE,
+                JobRun.target == "priority-research", JobRun.status == "error",
+                JobRun.error_message == latest_completed.error_message, JobRun.ended_at == latest_completed.ended_at,
+                func.json_extract(JobRun.request_json, "$.expected_trade_date") == expected_date,
+            ).order_by(JobRun.id)]
         job, created = job_service.enqueue_job(
             db=db,
             job_type=US_PRIORITY_OHLC_RECONCILE_JOB_TYPE,
@@ -3171,18 +3329,18 @@ _taiwan_swing_research_lock = Lock()
 
 
 
-def run_taiwan_mid_swing_research(*, now: datetime | None = None) -> dict:
+def run_taiwan_mid_swing_research(*, now: datetime | None = None, scheduled: bool = False) -> dict:
     """Automatic research only; sizing is hypothetical, never an order."""
-    return _run_locked_taiwan_swing_research(now=now)
+    return _run_locked_taiwan_swing_research(now=now, scheduled=scheduled)
 
 
-def _run_locked_taiwan_swing_research(*, now):
+def _run_locked_taiwan_swing_research(*, now, scheduled=False):
     # APScheduler max_instances protects its job; this also protects explicit
     # callers sharing the same process/checkpoint owner. No takeover or wait.
     if not _taiwan_swing_research_lock.acquire(blocking=False):
         return {"status": "DEFER", "reason": "RESEARCH_IN_FLIGHT", "execution_ready": False}
     try:
-        return _run_taiwan_swing_research(now=now)
+        return _run_taiwan_swing_research(now=now, scheduled=scheduled)
     finally:
         _taiwan_swing_research_lock.release()
 
@@ -3267,6 +3425,20 @@ def _detach_archived_screening_assessments(directory, basis, state, revision):
     return detached
 
 
+def _reopen_incomplete_screening(state):
+    from app.research.observation_screening import incomplete_families
+    if state.get("family_completion_checked"):
+        return
+    for item in state.get("deferred", {}).values():
+        if (item.get("detail_outcome") in {"valid_no_setup", "valid_completed"} and
+                incomplete_families(item.get("observation_assessment") or {})):
+            item.update(detail_outcome="data_blocked", detail_data_unknown=True, quality_status="partial",
+                research_evaluated=False, detail_pending=True, source_change_pending=True,
+                reason="DETAIL_PENDING", next_check_at=None)
+            state["status"] = "partial"
+    state["family_completion_checked"] = True
+
+
 def _select_taiwan_research_checkpoint(directory, current_basis, now):
     """Alternate current work and one durable historical checkpoint, under the owner lock.
 
@@ -3294,6 +3466,7 @@ def _select_taiwan_research_checkpoint(directory, current_basis, now):
             if not isinstance(state, dict):
                 raise ValueError("CHECKPOINT_FORMAT_INVALID")
             basis = date.fromisoformat(state["basis_trade_date"])
+            _reopen_incomplete_screening(state)
             if (basis <= current_basis and state.get("version") == "tw.observation.rotation.v1"
                     and state.get("status") != "completed"):
                 policy = _checkpoint_screening_policy(state)
@@ -3312,7 +3485,7 @@ def _select_taiwan_research_checkpoint(directory, current_basis, now):
     return selected
 
 
-def _run_taiwan_swing_research(*, now):
+def _run_taiwan_swing_research(*, now, scheduled=False):
     """One released-day batch for current strategy observations, using the existing checkpoint owner."""
     from bisect import bisect_right
     from time import monotonic
@@ -3348,6 +3521,15 @@ def _run_taiwan_swing_research(*, now):
         return {"status": "DEFER", "reason": "JOB_ADMISSION_CLOSED", "basis_trade_date": str(basis)}
     current_basis = basis
     directory = PROJECT_ROOT / "data" / "tw_swing_discovery_checkpoint" / "mid_swing"
+    from app.jobs.tw_fixed_research import dispatch_day
+    fixed_error = None
+    try:
+        fixed = dispatch_day(factory=SessionLocal, basis=basis, now=now, directory=directory,
+            write_checkpoint=_write_taiwan_swing_checkpoint, scheduled=scheduled)
+        logger.info("Fixed post-close dispatch scheduled=%s result=%s", scheduled, fixed)
+    except Exception as exc:
+        fixed_error = type(exc).__name__ + ":" + str(exc)[:240]
+        logger.exception("Fixed post-close slot unavailable; continuing scheduled market rotation")
     historical = _select_taiwan_research_checkpoint(directory, current_basis, now)
     request_inputs = _taiwan_mid_swing_request_inputs()
     with SessionLocal() as db:
@@ -3430,6 +3612,7 @@ def _run_taiwan_swing_research(*, now):
         state.update(readiness_policy=MID_SWING_READINESS_POLICY, version_probe_cursor=0)
     size = settings.taiwan_swing_research_batch_size
     ids, deferred = state["universe_stock_ids"], state["deferred"]
+    _reopen_incomplete_screening(state)
     observation_revision = observation_policy.revision
     if state.get("observation_settings_revision") != observation_revision:
         if state.get("observation_settings_revision") and state.get("deferred"):
@@ -3563,6 +3746,8 @@ def _run_taiwan_swing_research(*, now):
     tick = {"status": "WAIT_DATA", "basis_trade_date": str(basis), "selected": selected,
             "created": 0, "deduplicated": 0, "data_blocked": 0, "sample_only": True, "execution_ready": False}
     tick.update(strategy_profile="mid_swing", research_only=True, research_contract=contract, performance=performance)
+    if fixed_error:
+        tick["fixed_research_error"] = fixed_error
     tick["research_evaluation_context"] = state["research_evaluation_context"]
     try:
         if monotonic() < budget['deadline']:
@@ -3693,7 +3878,8 @@ def _run_taiwan_swing_research(*, now):
                                 stock_id=symbol, basis=basis, cutoff=datetime.now(TAIWAN_TZ),
                                 **({"frozen_policy": observation_policy} if historical else {}))
                 with SessionLocal() as db:
-                    if screening_assessment is not None and screening_assessment["decision_usable"]:
+                    if (screening_assessment is not None and screening_assessment["decision_usable"]
+                            and not observation_screening.incomplete_families(screening_assessment)):
                         # Daily screens do not wait for unrelated weekly preparation.
                         repair = {"status": "ready", "canonical_read_observed": True, "repair_scope": "screening_daily"}
                     else:
@@ -3702,6 +3888,8 @@ def _run_taiwan_swing_research(*, now):
                             budget={"remaining_calls": 0, "deadline": budget["deadline"]} if symbol in handoff_priority else budget,
                             persist=save, repair_scope="screening_daily")
                 deferred[symbol]["repair"] = repair
+                if screening_assessment and observation_screening.incomplete_families(screening_assessment):
+                    deferred[symbol]["observation_assessment"] = _checkpoint_observation_assessment(screening_assessment)
                 deferred[symbol].pop("lifecycle_pending", None)
                 if repair.get('pending'):
                     stage_counts["history_pending"] += 1
@@ -3736,18 +3924,19 @@ def _run_taiwan_swing_research(*, now):
                 stage_counts["technical_scored"] = stage_counts.get("technical_scored", 0) + 1
                 observation_screening.observation_directions(assessment, cheap_rows[symbol].allowed_directions)
                 if not assessment["qualified_directions"]:
-                    usable = assessment["decision_usable"]
+                    blocked_families = observation_screening.incomplete_families(assessment)
+                    usable = assessment["decision_usable"] and not blocked_families
                     deferred[symbol].update(reason="NO_SETUP" if usable else "DATA_BLOCKED",
                         research_attempts=deferred[symbol]["research_attempts"] + 1,
                         research_evaluated=True, detail_outcome="valid_no_setup" if usable else "data_blocked",
                         detail_data_unknown=not usable, quality_status="complete" if usable else "partial",
                         detail_pending=False, operation_pending=False, source_change_pending=False,
                         retryable=False, next_check_at=None, evaluated_at=datetime.now(TAIWAN_TZ).isoformat(),
-                        reason_codes=assessment["missing"] or ["SCREENING_NO_MATCH"])
+                        reason_codes=assessment["missing"] or sorted({r for rs in blocked_families.values() for r in rs}) or ["SCREENING_NO_MATCH"])
                     if deferred[symbol].get("repair_handoff", {}).get("status") == "pending":
-                        deferred[symbol]["repair_handoff"]["status"] = "completed"
+                        deferred[symbol]["repair_handoff"]["status"] = "completed" if usable else "evaluated_blocked"
                     stage_counts["research_started"] += 1
-                    stage_counts["research_completed"] += 1
+                    stage_counts["research_completed"] += int(usable)
                     tick["data_blocked"] += int(not usable)
                     deferred[symbol]["observation_assessment"] = _checkpoint_observation_assessment(assessment)
                     save()
@@ -3781,7 +3970,7 @@ def _run_taiwan_swing_research(*, now):
                         directions=observation_screening.observation_directions(assessment, row.allowed_directions))
                     result.setdefault("mid_swing_coverage", {"complete": True, "considered": 1, "data_unknown": 0,
                         "stock_outcomes": {symbol: "valid_completed"}, "qualified": len(result["candidates"])})
-                stage_counts["research_completed"] += 1
+                stage_counts["research_completed"] += int(not observation_screening.incomplete_families(assessment))
                 state["last_batch"].update(cutoff=cutoff.isoformat(), producer=producer)
                 for key in ("created", "deduplicated", "data_blocked"):
                     tick[key] += result[key]
@@ -3802,10 +3991,16 @@ def _run_taiwan_swing_research(*, now):
                 no_setup = not refs and (not result["candidates"] or bool(codes) and set(codes) <= {"NO_SETUP", "NO_QUALIFIED_DIRECTION_SETUP"})
                 quality = result.get("coverage", {}).get("quality_status")
                 coverage = result.get("mid_swing_coverage", {})
-                deferred[symbol]["mid_swing_coverage"] = coverage
                 quality = ("complete" if coverage.get("complete") is True and coverage.get("considered", 0) > 0
                            else "unknown" if coverage.get("data_unknown", 0) else "partial")
                 outcome = coverage.get("stock_outcomes", {}).get(symbol, "data_blocked")
+                incomplete = observation_screening.incomplete_families(assessment)
+                if incomplete:
+                    outcome, quality = "data_blocked", "partial"
+                    coverage = {**coverage, "complete": False, "data_unknown": 1, "stock_data_unknown": True,
+                        "stock_outcomes": {**coverage.get("stock_outcomes", {}), symbol: outcome}}
+                    codes = sorted(set(codes).union(*(set(rs) for rs in incomplete.values())))
+                deferred[symbol]["mid_swing_coverage"] = coverage
                 deferred[symbol].update(detail_outcome=outcome,
                     detail_data_unknown=bool(coverage.get("stock_data_unknown", coverage.get("data_unknown"))) or not coverage.get("considered"),
                     detail_pending=False, proposal_refs=refs,
@@ -3822,7 +4017,7 @@ def _run_taiwan_swing_research(*, now):
                     source_change_pending=False)
                 deferred[symbol]["observation_assessment"] = _checkpoint_observation_assessment(assessment)
                 if deferred[symbol].get('repair_handoff', {}).get('status') == 'pending':
-                    deferred[symbol]["repair_handoff"].update(status="completed", evaluated_at=cutoff.isoformat(),
+                    deferred[symbol]["repair_handoff"].update(status="evaluated_blocked" if outcome == "data_blocked" else "completed", evaluated_at=cutoff.isoformat(),
                         input_revision=versions[symbol])
                 if deferred[symbol]['detail_outcome'] == 'data_blocked':
                     deferred[symbol]["reason"] = "DATA_BLOCKED"
@@ -3955,6 +4150,7 @@ def _add_taiwan_mid_swing_research_job(scheduler: Any) -> bool:
         triggers.append(CronTrigger(minute=f"{45 % interval}-59/{interval}", timezone="Asia/Taipei"))
     trigger = OrTrigger(triggers)
     scheduler.add_job(run_taiwan_mid_swing_research, trigger=trigger,
+        kwargs={"scheduled": True},
         id="taiwan_mid_swing_research", replace_existing=True, coalesce=True, max_instances=1)
     return True
 
@@ -4185,6 +4381,7 @@ def start_scheduler() -> Any | None:
     add_research_retention_job(scheduler)
     add_exit_plan_job(scheduler)
     scheduler.start()
+    job_service.attach_tpex_retry_scheduler(scheduler)
     logger.info(
         "Market chip daily scheduler enabled=%s primary=%s retry_delay=%sm.",
         market_chip_daily_refresh_enabled,
@@ -4406,6 +4603,7 @@ def stop_scheduler(scheduler: Any | None) -> SchedulerDrain:
     """
     if scheduler is not None:
         previous = getattr(scheduler, "_omi_drain", None)
+        job_service.detach_tpex_retry_scheduler(scheduler)
         if isinstance(previous, SchedulerDrain):
             return previous
     receipt = SchedulerDrain(Future(), Event())

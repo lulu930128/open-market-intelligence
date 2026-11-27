@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from collections import defaultdict
+import json
+from urllib.parse import parse_qs, unquote, urlsplit
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
@@ -41,6 +43,7 @@ from app.market_data.gateway import BarCandidateBatch, QuoteCandidateBatch
 from app.market_data.integration_contracts import (
     BarCapabilityRequest,
     DataRequirementV2,
+    FreshnessBasis,
     InstrumentTarget,
     SnapshotCapabilityRequest,
     freshness_timestamp,
@@ -129,12 +132,12 @@ def _descriptor_applies(
     return True
 
 
-def _provider_timeframe_limitations(value: str | None) -> tuple[str, ...]:
+def _provider_timeframe_limitations(value: str | None, provider: str | None = None) -> tuple[str, ...]:
     normalized = str(value or "").strip().lower()
     if not normalized or normalized == "real_time":
         return ()
     if normalized == "delayed":
-        return ("MASSIVE_PROVIDER_TIMEFRAME_DELAYED",)
+        return ("ALPACA_SIP_DELAYED_EVIDENCE",) if provider == "alpaca" else ("MASSIVE_PROVIDER_TIMEFRAME_DELAYED",)
     if normalized == "end_of_day":
         return ("MASSIVE_PROVIDER_TIMEFRAME_END_OF_DAY",)
     return ("MASSIVE_PROVIDER_TIMEFRAME_UNKNOWN",)
@@ -330,6 +333,59 @@ class USQuoteRepository:
 
 
 class USIntradayBarRepository:
+    def completed_minute_receipt(self, *, symbol, bars, start, end, cutoff):
+        """A complete SIP response can account for minutes without a qualifying aggregate."""
+        source = "alpaca.sip.stock_bars.1m"
+        if any(bar.lineage.source != source for bar in bars):
+            return None
+        candidates = (self._db.query(RawFetchResult).join(SourceRegistry)
+                      .filter(SourceRegistry.source_name == source, RawFetchResult.status_code == 200,
+                              RawFetchResult.method == "GET", RawFetchResult.parser_version == "alpaca.stock_bars.v2",
+                              RawFetchResult.url.startswith(f"https://data.alpaca.markets/v2/stocks/{symbol}/bars?"),
+                              RawFetchResult.fetched_at >= end.astimezone(timezone.utc),
+                              RawFetchResult.fetched_at <= cutoff.astimezone(timezone.utc))
+                      .order_by(RawFetchResult.fetched_at.desc(), RawFetchResult.id.desc()).yield_per(8))
+        canonical = {b.start_at: (b.open_price, b.high_price, b.low_price, b.close_price,
+                                   b.volume.value if b.volume else None) for b in bars}
+        for receipt in candidates:
+            matched = self._minute_receipt_matches(receipt, symbol, canonical, start, end)
+            if matched is not None:
+                return receipt.id if matched else None
+        return None
+
+    @staticmethod
+    def _minute_receipt_matches(receipt, symbol, canonical, start, end):
+        url = urlsplit(receipt.url)
+        query = parse_qs(url.query)
+        if (url.hostname != "data.alpaca.markets" or unquote(url.path) != f"/v2/stocks/{symbol}/bars"
+                or query.get("timeframe") != ["1Min"] or query.get("feed") != ["sip"]
+                or query.get("adjustment") != ["raw"] or "page_token" in query):
+            return None
+        try:
+            if (datetime.fromisoformat(query["start"][0]) > start
+                    or datetime.fromisoformat(query["end"][0]) < end - timedelta(minutes=1)):
+                return None
+            payload = json.loads(receipt.raw_text, parse_float=Decimal)
+            if (not isinstance(payload, dict) or payload.get("symbol") != symbol or "next_page_token" not in payload
+                    or payload["next_page_token"] is not None or "bars" not in payload):
+                return None
+            if payload["bars"] is None:
+                return not canonical
+            if not isinstance(payload["bars"], list):
+                return False
+            rows = {}
+            for item in payload["bars"]:
+                timestamp = datetime.fromisoformat(item["t"])
+                if timestamp.tzinfo is None:
+                    return False
+                if start <= timestamp < end:
+                    if timestamp in rows or timestamp.second or timestamp.microsecond:
+                        return False
+                    rows[timestamp] = tuple(item[key] for key in ("o", "h", "l", "c", "v"))
+            return rows == canonical
+        except (KeyError, TypeError, ValueError, IndexError):
+            return False
+
     def __init__(
         self,
         db: Session,
@@ -689,13 +745,26 @@ class USIntradayBarRepository:
             event_at = bars[-1].lineage.event_at or bars[-1].end_at
             events.append(event_at)
             descriptor = self._descriptors[identity[0]]
+            absent_slots = 0
+            if (request.coverage and request.coverage.allow_verified_absent_slots
+                    and identity[0] == "alpaca" and request.completed_only):
+                end = (request.end_at + timedelta(microseconds=1)).replace(second=0, microsecond=0)
+                expected = int((end - request.start_at).total_seconds() // 60)
+                if expected > len(bars) and self.completed_minute_receipt(
+                        symbol=instrument.symbol, bars=bars, start=request.start_at, end=end,
+                        cutoff=requirement.requested_at):
+                    absent_slots = expected - len(bars)
             candidates.append(
                 BarSeriesCandidate(
                     bars=bars,
-                    freshness=_freshness(
-                        requirement,
-                        bars[-1].lineage,
-                        provider_timeframe=provider_timeframes.get(identity),
+                    verified_absent_slots=absent_slots,
+                    freshness=(
+                        EvidenceFreshness.FRESH
+                        if request.completed_only and request.acquisition_window == "dated"
+                        and requirement.freshness.basis is FreshnessBasis.COMPLETED_SESSION_DATE
+                        and request.end_at <= requirement.requested_at
+                        and all(bar.finalization in {BarFinalization.FINAL, BarFinalization.CORRECTED} for bar in bars)
+                        else _freshness(requirement, bars[-1].lineage, provider_timeframe=provider_timeframes.get(identity))
                     ),
                     provider_priority=priorities[identity],
                     session=us_session_for_timestamp(event_at),
@@ -704,7 +773,7 @@ class USIntradayBarRepository:
                             (
                                 *descriptor.limitations,
                                 *_provider_timeframe_limitations(
-                                    provider_timeframes.get(identity)
+                                    provider_timeframes.get(identity), identity[0]
                                 ),
                             )
                         )

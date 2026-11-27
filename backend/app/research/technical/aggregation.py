@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime, time, timedelta
 from typing import Any, Mapping, Sequence
 
-from app.us_market.trading_calendar import US_MARKET_TIMEZONE, us_session_close_time
+from app.us_market.trading_calendar import US_MARKET_TIMEZONE, us_post_market_close_time, us_session_close_time
 from app.us_market.volume_semantics import summarize_intraday_volume
 from app.research.technical.intraday import (
     INTRADAY_TECHNICAL_ALGORITHM_VERSION,
@@ -122,9 +122,15 @@ def aggregate_intraday_points(
                 "_volume_available_count": 1 if volume is not None else 0,
                 "_volume_unavailable_count": 0 if volume is not None else 1,
                 "_source_partial": point.get("is_partial") is True or point.get("finalized") is False,
+                "_sources": {point["source"]} if point.get("source") else set(),
+                "_providers": {point["provider"]} if point.get("provider") else set(),
             }
             continue
         bucket["price"] = price
+        if point.get("source"):
+            bucket["_sources"].add(point["source"])
+        if point.get("provider"):
+            bucket["_providers"].add(point["provider"])
         bucket["_source_partial"] = (
             bucket["_source_partial"] or point.get("is_partial") is True
             or point.get("finalized") is False
@@ -139,6 +145,12 @@ def aggregate_intraday_points(
 
     output: list[dict[str, Any]] = []
     for bucket in sorted(buckets.values(), key=lambda item: item["time"]):
+        sources, providers = sorted(bucket.pop("_sources")), sorted(bucket.pop("_providers"))
+        if sources:
+            bucket["contributing_sources"] = sources
+            bucket["source"] = sources[0] if len(sources) == 1 else "multiple_sources"
+        if providers:
+            bucket["provider"] = providers[0] if len(providers) == 1 else "multiple_providers"
         available_count = int(bucket.pop("_volume_available_count"))
         unavailable_count = int(bucket.pop("_volume_unavailable_count"))
         if bucket.pop("_source_partial"):
@@ -155,7 +167,7 @@ def aggregate_intraday_points(
 
 
 def aggregate_intraday_payload(
-    payload: Mapping[str, Any], *, interval: str, session_scope: str
+    payload: Mapping[str, Any], *, interval: str, session_scope: str, evaluated_at: datetime | None = None
 ) -> dict[str, Any]:
     source_points = payload.get("points") if isinstance(payload.get("points"), list) else []
     aggregated = aggregate_intraday_points(
@@ -169,10 +181,23 @@ def aggregate_intraday_payload(
         else {}
     )
     live_window = source_status.get("is_live_window") is True
+    latest_forming = live_window and bool(aggregated)
+    if latest_forming and evaluated_at is not None:
+        last = aggregated[-1]
+        start = _parse_time(last["time"])
+        phase = last.get("session") or "regular"
+        end_time = (time(9, 30) if phase == "pre_market" else us_session_close_time(start.date())
+                    if phase == "regular" else us_post_market_close_time(start.date()))
+        end = min(start + timedelta(minutes=SUPPORTED_INTRADAY_INTERVALS[interval]),
+                  datetime.combine(start.date(), end_time, US_MARKET_TIMEZONE))
+        witnessed = [_parse_time(point.get("time")) for point in source_points
+                     if isinstance(point, Mapping) and point.get("finalized") is True and point.get("session") == phase]
+        latest_closed = max((stamp + timedelta(minutes=1) for stamp in witnessed if stamp), default=None)
+        latest_forming = latest_closed is None or min(evaluated_at, latest_closed) < end
     for index, point in enumerate(aggregated):
         is_partial = (
             point.get("is_partial") is True or point.get("finalized") is False
-            or (live_window and index == len(aggregated) - 1)
+            or (latest_forming and index == len(aggregated) - 1)
         )
         point["is_partial"] = is_partial
         point["finalized"] = not is_partial
@@ -196,7 +221,7 @@ def aggregate_intraday_payload(
     result["aggregation_method"] = "session_anchored_ohlcv.v1"
     result["partial_bar_count"] = sum(point["is_partial"] for point in aggregated)
     result["bar_finalization_status"] = (
-        "contains_current_partial" if live_window and aggregated
+        "contains_current_partial" if live_window and aggregated and aggregated[-1]["is_partial"]
         else "contains_partial" if result["partial_bar_count"] else "completed"
     )
     result["technical_algorithm_version"] = INTRADAY_TECHNICAL_ALGORITHM_VERSION

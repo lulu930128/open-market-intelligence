@@ -274,6 +274,41 @@ def test_ineligible_bar_state_returns_unavailable_without_local_fallback() -> No
     assert "TW_TECHNICAL_BAR_STATE_NOT_ELIGIBLE" in result.limitations
 
 
+def test_daily_overlay_uses_qualified_seed_and_only_the_target_session():
+    combined = _series_with_current_partial()
+    seed = _series()
+    current = combined.model_copy(update={"bars": combined.bars[-1:], "bar_states": combined.bar_states[-1:]})
+    target = current.bars[0].start_at.date()
+    from app.market.technical_parameters import get_technical_analysis_parameters
+    parameters = get_technical_analysis_parameters(persisted_settings={})
+    service = TaiwanTechnicalService()
+    options = {"parameters": parameters, "method_ids": frozenset({"rsi", "ma", "obv"})}
+    expected = service.calculate(combined, **options).current_partial
+    result = service.daily_overlay_observation(seed, current, session_date=target, **options)
+    assert result.point == expected.point
+    assert result.point["ma"]["ma5"] == pytest.approx(sum(float(b.close_price) for b in combined.bars[-5:]) / 5)
+    assert result.point["obv"] is None and not result.decision_usable
+    assert service.daily_overlay_observation(seed, current, session_date=target + timedelta(days=1), **options) is None
+    assert service.daily_overlay_observation(_series(technical_eligible=False), current, session_date=target, **options) is None
+    final_bar = current.bars[0].model_copy(update={"finalization": BarFinalization.FINAL})
+    final_state = current.bar_states[0].model_copy(update={"finalization": BarFinalization.FINAL, "missing_evidence_count": 0})
+    at_close = current.model_copy(update={"bars": (final_bar,), "bar_states": (final_state,)})
+    assert service.daily_overlay_observation(seed, at_close, session_date=target, **options).point == result.point
+    incomplete = at_close.model_copy(update={"bar_states": (final_state.model_copy(update={"missing_evidence_count": 1}),)})
+    assert service.daily_overlay_observation(seed, incomplete, session_date=target, **options) is None
+    regular = final_bar.model_copy(update={
+        "derivation_kind": "official_regular_session", "limitations": ("OFFICIAL_FINAL_PENDING",),
+        "lineage": final_bar.lineage.model_copy(update={"authority": AuthorityClass.EXCHANGE, "raw_receipt_id": "raw_fetch_result:45"})})
+    research = final_state.model_copy(update={"official": True, "persisted": True, "research_eligible": True,
+        "source_interval": "1d", "authority": AuthorityClass.EXCHANGE})
+    released_regular = current.model_copy(update={"bars": (regular,), "bar_states": (research,)})
+    projection = service.daily_overlay_observation(seed, released_regular, session_date=target, **options)
+    assert projection.point == result.point and not projection.decision_usable
+    for change in ({"research_eligible": False}, {"official": False}, {"persisted": False}):
+        unqualified = released_regular.model_copy(update={"bar_states": (research.model_copy(update=change),)})
+        assert service.daily_overlay_observation(seed, unqualified, session_date=target, **options) is None
+
+
 def test_terminal_current_partial_preserves_finalized_decision_points() -> None:
     result = TaiwanTechnicalService().calculate(_series_with_current_partial())
 
@@ -376,6 +411,31 @@ def test_canonical_daily_series_does_not_publish_session_vwap() -> None:
     assert all(point["vwap"] is None for point in result.points)
     assert result.warmup["vwap"]["status"] == "unavailable"
     assert "TW_VWAP_NOT_APPLICABLE_FOR_INTERVAL" in result.limitations
+    assert result.availability.methods["vwap"].reason_codes == ("TW_VWAP_NOT_APPLICABLE_FOR_INTERVAL",)
+
+
+def test_recovered_volume_window_does_not_requalify_a_broken_volume_seed():
+    series = _series()
+    bars = list(series.bars)
+    bars[2] = bars[2].model_copy(update={"volume": None, "volume_status": "missing"})
+    result = TaiwanTechnicalService().calculate(series.model_copy(update={"bars": tuple(bars)}),
+        method_ids=frozenset({"volume_ma", "pvo", "obv"}))
+    methods = result.availability.methods
+    assert methods["volume_ma"].numeric_status == "available"
+    assert "TW_TECHNICAL_WINDOW_VOLUME_MISSING" not in methods["volume_ma"].reason_codes
+    for name in ("pvo", "obv"):
+        assert methods[name].numeric_status == "available"
+        assert not methods[name].research_usable
+        assert "TW_TECHNICAL_SEED_VOLUME_MISSING" in methods[name].reason_codes
+
+
+def test_williams_percent_r_zero_range_has_a_specific_reason():
+    series = _series()
+    bars = tuple(bar.model_copy(update={k: Decimal("100") for k in
+        ("open_price", "high_price", "low_price", "close_price")}) for bar in series.bars)
+    result = TaiwanTechnicalService().calculate(series.model_copy(update={"bars": bars}),
+                                                method_ids=frozenset({"williams_r"}))
+    assert "TW_WILLIAMS_R_ZERO_PRICE_RANGE" in result.availability.methods["williams_r"].reason_codes
 
 
 def test_intraday_vwap_resets_on_new_taiwan_session() -> None:
@@ -402,6 +462,68 @@ def test_intraday_vwap_resets_on_new_taiwan_session() -> None:
 
     assert calculated[0]["vwap"] == 10.0
     assert calculated[1]["vwap"] == 20.0
+
+
+@pytest.mark.parametrize("gap_index,research_usable", [(2, True), (77, False)])
+def test_intraday_gap_preserves_observed_prices_and_qualifies_only_its_window(gap_index, research_usable):
+    from app.market.tw_bar_contracts import BarBucketCoverageStatus
+    original = _series(count=80)
+    start = datetime(2026, 6, 1, 9, tzinfo=TAIPEI)
+    bars = tuple(bar.model_copy(update={"interval": "1m", "start_at": start + timedelta(minutes=i),
+                                        "end_at": start + timedelta(minutes=i + 1)})
+                 for i, bar in enumerate(original.bars))
+    states = tuple(state.model_copy(update={"start_at": bar.start_at, "source_interval": "1m",
+                                            "technical_eligible": i != gap_index})
+                   for i, (bar, state) in enumerate(zip(bars, original.bar_states)))
+    coverage = list(observed_trade_coverage(bars, trading_policy_version="fixture"))
+    coverage[gap_index] = coverage[gap_index].model_copy(update={"status": BarBucketCoverageStatus.MISSING_EVIDENCE})
+    series = original.model_copy(update={"base_interval": "1m", "requested_interval": "1m",
+        "bars": bars, "bar_states": states, "bucket_coverage": tuple(coverage),
+        "history": original.history.model_copy(update={"requested_from": start,
+            "requested_to": bars[-1].end_at, "requested_coverage_satisfied": False})})
+    result = TaiwanTechnicalService().calculate(series, method_ids=frozenset({"ma","rsi"}))
+    prices = [float(bar.close_price) for i, bar in enumerate(bars) if i != gap_index]
+    assert result.decision_bar_count == 79
+    assert result.points[-1]["ma"]["ma5"] == pytest.approx(sum(prices[-5:]) / 5)
+    assert result.availability.methods["ma"].research_usable is research_usable
+    assert "TW_TECHNICAL_SEED_GAP" in result.availability.methods["rsi"].reason_codes
+
+
+@pytest.mark.parametrize("missing", [True, False])
+def test_session_vwap_needs_evidence_before_first_trade(missing):
+    from app.market.tw_bar_contracts import BarBucketCoverageStatus
+
+    original = _series(count=80)
+    opening = datetime(2026, 6, 1, 9, tzinfo=TAIPEI)
+    minutes = tuple(bar.model_copy(update={
+        "interval": "1m", "start_at": opening + timedelta(minutes=i),
+        "end_at": opening + timedelta(minutes=i + 1),
+    }) for i, bar in enumerate(original.bars))
+    states = tuple(state.model_copy(update={"start_at": bar.start_at, "source_interval": "1m"})
+                   for state, bar in zip(original.bar_states, minutes, strict=True))
+    coverage = list(observed_trade_coverage(minutes, trading_policy_version="fixture"))
+    coverage[0] = type(coverage[0]).model_validate({
+        **coverage[0].model_dump(), "source_observation_count": 0 if missing else 2,
+        "status": BarBucketCoverageStatus.MISSING_EVIDENCE if missing else BarBucketCoverageStatus.VERIFIED_NO_TRADE,
+        "evidence_refs": () if missing else ("quote:opening", "quote:before-first-print"),
+        "reason_code": "MISSING_EVIDENCE" if missing else "VERIFIED_NO_TRADE",
+        "qualification_method": None if missing else "same_scope_cumulative_unchanged",
+        "verified_by": None if missing else "fixture",
+    })
+    series = original.model_copy(update={
+        "base_interval": "1m", "requested_interval": "1m", "bars": minutes[1:],
+        "bar_states": states[1:], "bucket_coverage": tuple(coverage),
+        "history": original.history.model_copy(update={
+            "requested_from": opening, "requested_to": minutes[-1].end_at,
+            "requested_coverage_satisfied": not missing,
+        }),
+    })
+    result = TaiwanTechnicalService().calculate(series, method_ids=frozenset({"vwap", "ma"}))
+    vwap = result.availability.methods["vwap"]
+    assert result.points[-1]["vwap"] is not None
+    assert vwap.research_usable == (not missing)
+    assert ("TW_TECHNICAL_SEED_GAP" in vwap.reason_codes) == missing
+    assert result.availability.methods["ma"].research_usable
 
 
 def test_short_history_is_observable_but_not_decision_usable() -> None:
@@ -552,3 +674,17 @@ def test_partial_period_changes_observation_not_completed_structures_or_revision
     assert first.structures == second.structures
     assert first.signals == second.signals
     assert first.points[-1]["close"] != second.points[-1]["close"]
+
+
+def test_request_memo_detaches_indicator_points_and_quality_without_changing_types():
+    from app.market.tw_bar_service import taiwan_bar_read_scope
+
+    series = _series()
+    service = TaiwanTechnicalService()
+    original = service.calculate(series)
+    with taiwan_bar_read_scope():
+        first = service.calculate(series)
+        assert first == original
+        first.points[-1].clear()
+        first.input_quality.clear()
+        assert service.calculate(series) == original

@@ -132,6 +132,15 @@ def test_nested_breadth_directions(message, price, direction):
     assert breadth._classify_message(message, "TWSE", observed_at=NOW)["direction"] == direction
 
 
+@pytest.mark.parametrize("price,expected", [(2386, (True, False)), (2384, (False, True)),
+                                             (2387, (None, None)), (2383, (None, None))])
+def test_published_limit_requires_exact_price(message, price, expected):
+    message.update(u="2386", w="2384")
+    message["trade"]["z"] = price
+    result = breadth._classify_message(message, "TWSE", observed_at=NOW)
+    assert (result["is_limit_up"], result["is_limit_down"]) == expected
+
+
 def test_nested_wrong_expected_date_and_receipt_date(message):
     assert not normalize(message, expected=NOW.date() - timedelta(days=1))["actual_trade_price_available"]
     assert not normalize(message, now=NOW + timedelta(days=1))["actual_trade_price_available"]

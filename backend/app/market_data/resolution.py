@@ -54,6 +54,7 @@ from app.market_data.quality_policy import (
     QualityReasonCode,
     combine_quality_evaluations,
     evaluate_candidate_quality,
+    required_observation_state,
 )
 
 
@@ -79,6 +80,7 @@ class ResolutionCandidate(Generic[ObservationT]):
     session: MarketSession = MarketSession.UNKNOWN
     quality: QualityEvaluation | None = None
     limitations: tuple[str, ...] = ()
+    prefer_latest_event: bool = False
 
     def __post_init__(self) -> None:
         if self.provider_priority < 0:
@@ -92,10 +94,13 @@ class BarSeriesCandidate:
     provider_priority: int = 100
     session: MarketSession = MarketSession.UNKNOWN
     limitations: tuple[str, ...] = ()
+    verified_absent_slots: int = 0
 
     def __post_init__(self) -> None:
         if not self.bars:
             raise MarketDataContractError("bar series candidates require at least one bar")
+        if self.verified_absent_slots < 0:
+            raise MarketDataContractError("verified_absent_slots must be nonnegative")
         if self.provider_priority < 0:
             raise MarketDataContractError("provider_priority must be non-negative")
         instrument = self.bars[0].instrument
@@ -220,7 +225,7 @@ def _evaluate(
         return _EvaluatedCandidate(
             candidate, freshness, False, temporal_rejection, quality
         )
-    state = getattr(observation, "state", ObservationState.AVAILABLE)
+    state = required_observation_state(observation, requirement)
     if state is ObservationState.MISSING:
         return _EvaluatedCandidate(
             candidate, freshness, False, "OBSERVATION_MISSING", quality
@@ -334,11 +339,25 @@ def _resolve(
                 else 1
             )
             official_rank = 0 if getattr(item.candidate.observation, "official", False) else 1
+        stale_age = 0
+        observation = item.candidate.observation
+        if (
+            item.freshness is EvidenceFreshness.STALE
+            and isinstance(observation, BarObservation)
+            and requirement is not None
+            and isinstance(requirement.request, BarCapabilityRequest)
+            and requirement.request.series_resolution is BarSeriesResolutionMode.LATEST_STALE_CANDIDATE
+        ):
+            stale_age = (now - observation.start_at) // timedelta(microseconds=1)
         return (
             (coverage_rank or {}).get(id(item.candidate.observation), 0),
             currentness_rank,
             official_rank,
             _freshness_rank(item.freshness),
+            0 if item.candidate.prefer_latest_event else 1,
+            ((now - observation.lineage.event_at) // timedelta(microseconds=1)
+             if item.candidate.prefer_latest_event and observation.lineage.event_at is not None else 0),
+            stale_age,
             item.candidate.provider_priority,
         )
 
@@ -396,7 +415,7 @@ def _resolve(
         item.candidate.provider_priority < selected_item.candidate.provider_priority
         for item in evaluated
     )
-    state = getattr(selected, "state", ObservationState.AVAILABLE)
+    state = required_observation_state(selected, requirement)
     selected_quality = selected_item.quality
     if selected_item.freshness is EvidenceFreshness.STALE:
         status = ResolvedEvidenceStatus.STALE
@@ -770,6 +789,9 @@ def _resolve_composed_bar_series(
         and isinstance(requirement.request, BarCapabilityRequest)
         and not requirement.request.completed_only
     )
+    observed_minutes = requirement.request.series_resolution is BarSeriesResolutionMode.COMPOSE_OBSERVED_BY_TIMESTAMP
+    if observed_minutes and not current_session_cache:
+        raise MarketDataContractError("observed minute composition requires current cache_only policy")
     if not completed_session and not current_session_cache:
         raise MarketDataContractError(
             "timestamp bar-series composition requires completed_session or current cache_only policy"
@@ -809,7 +831,8 @@ def _resolve_composed_bar_series(
                 raise MarketDataContractError(
                     "candidate bar interval does not match the requested interval"
                 )
-            if bar.finalization not in {
+            provisional = bar.finalization is BarFinalization.PROVISIONAL
+            if not (observed_minutes and provisional) and bar.finalization not in {
                 BarFinalization.FINAL,
                 BarFinalization.CORRECTED,
             }:
@@ -819,7 +842,7 @@ def _resolve_composed_bar_series(
                 or bar.end_at > requirement.request.end_at
             ):
                 continue
-            if current_session_cache and bar.end_at > now:
+            if current_session_cache and (bar.start_at if observed_minutes and provisional else bar.end_at) > now:
                 # The current active minute is provider state, not a finalized
                 # current-session Bar candidate.
                 continue
@@ -904,8 +927,13 @@ def _resolve_composed_bar_series(
     ] = []
     filled_bucket_count = 0
     conflict_bucket_count = 0
+    def bucket_rank(entry):
+        priority, _, bar = entry
+        return (bar.finalization is BarFinalization.PROVISIONAL,
+                observed_minutes and bar.volume is None, priority)
+
     for key in retained_keys:
-        entries = sorted(eligible_by_bucket[key], key=lambda item: item[0])
+        entries = sorted(eligible_by_bucket[key], key=bucket_rank)
         winner = entries[0]
         selected_entries.append(winner)
         if id(winner[1]) != primary_id and not any(
@@ -926,6 +954,11 @@ def _resolve_composed_bar_series(
         if latest.end_at >= requirement.request.end_at
         else EvidenceFreshness.STALE
     )
+    if observed_minutes:
+        composite_freshness, _ = _effective_freshness(
+            selected_entries[-1][1].freshness, observed_at=_observation_time(latest),
+            now=now, max_age=max_age, completed_session=False,
+        )
     selected_quality = combine_quality_evaluations(
         tuple(
             evaluate_candidate_quality(
@@ -981,7 +1014,7 @@ def _resolve_composed_bar_series(
     state = getattr(latest, "state", ObservationState.AVAILABLE)
     if composite_freshness is EvidenceFreshness.STALE:
         status = ResolvedEvidenceStatus.STALE
-    elif state is ObservationState.PARTIAL:
+    elif state is ObservationState.PARTIAL or (observed_minutes and latest.finalization is BarFinalization.PROVISIONAL):
         status = ResolvedEvidenceStatus.PARTIAL
     else:
         status = ResolvedEvidenceStatus.SELECTED
@@ -1058,8 +1091,9 @@ def resolve_bar_series(
     if (
         requirement is not None
         and isinstance(requirement.request, BarCapabilityRequest)
-        and requirement.request.series_resolution
-        is BarSeriesResolutionMode.COMPOSE_BY_TIMESTAMP
+        and requirement.request.series_resolution in {
+            BarSeriesResolutionMode.COMPOSE_BY_TIMESTAMP, BarSeriesResolutionMode.COMPOSE_OBSERVED_BY_TIMESTAMP,
+        }
     ):
         return _resolve_composed_bar_series(
             candidates,
@@ -1091,10 +1125,14 @@ def resolve_bar_series(
                     for bar in candidate.bars
                 )
             )
+            covered = len(candidate.bars)
+            if (isinstance(requirement.request, BarCapabilityRequest) and requirement.request.coverage is not None
+                    and requirement.request.coverage.allow_verified_absent_slots):
+                covered += candidate.verified_absent_slots
             if (
                 isinstance(requirement.request, BarCapabilityRequest)
                 and requirement.request.coverage is not None
-                and len(candidate.bars)
+                and covered
                 < requirement.request.coverage.minimum_bar_count
             ):
                 coverage_quality = QualityEvaluation(
@@ -1116,7 +1154,7 @@ def resolve_bar_series(
                 # Explicit coverage only: rank whole eligible series by depth.
                 # Equal/full depth retains normal freshness and priority.
                 coverage_rank[id(latest)] = -min(
-                    len(candidate.bars), requirement.request.coverage.minimum_bar_count,
+                    covered, requirement.request.coverage.minimum_bar_count,
                 )
         projected_candidate = ResolutionCandidate(
             observation=latest,

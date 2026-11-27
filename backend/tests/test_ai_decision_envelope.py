@@ -9,6 +9,19 @@ from app.ai import capability_contract, decision_envelope, scope_resolution
 from app.ai.schemas import AiAskRequest
 
 
+def test_price_map_keeps_display_limitations_out_of_status_codes():
+    from app.ai.data_quality_contract import _payload_semantic_quality
+
+    explanation = "Price zones describe research confluence areas."
+    payload = {"status": "partial", "decision_usable": False,
+               "limitations": [explanation, "OFFICIAL_FINAL_PENDING"],
+               "reason_codes": ["PRICE_BASIS_UNRESOLVED"]}
+    quality = _payload_semantic_quality("technical.price_map", payload)
+    assert quality["issues"] == ["PRICE_BASIS_UNRESOLVED", "OFFICIAL_FINAL_PENDING"]
+    assert quality["decision_usable"] is False
+    assert payload["limitations"] == [explanation, "OFFICIAL_FINAL_PENDING"]
+
+
 def _v2_response(
     *,
     freshness_by_domain: dict[str, str] | None = None,
@@ -147,6 +160,7 @@ class AiDecisionEnvelopeTests(unittest.TestCase):
                         {"node": "technical_evidence", "status": status,
                          "reason_code": "READ_NODE_UNAVAILABLE", "error_type": "TimeoutError",
                          "duration_ms": 15001, "timeout_seconds": 15,
+                         "sqlite_errorcode": 9, "sqlite_errorname": "SQLITE_INTERRUPT",
                          "error": "private SQL and driver arguments", "phases": [{"sql": "private"}]},
                     ]}
                     response["query_plan"]["read_execution"] = diagnostics
@@ -160,6 +174,7 @@ class AiDecisionEnvelopeTests(unittest.TestCase):
                             "node": "technical_evidence", "status": status,
                             "reason_code": "READ_NODE_UNAVAILABLE", "error_type": "TimeoutError",
                             "duration_ms": 15001, "timeout_seconds": 15,
+                         "sqlite_errorcode": 9, "sqlite_errorname": "SQLITE_INTERRUPT",
                         })
                         self.assertEqual(result["limitations"]["background_source_health"], [])
 

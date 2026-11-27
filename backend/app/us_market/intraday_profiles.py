@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 from app.market_data.integration_contracts import EvidenceTarget
 from app.market_data.policies import DataPurpose
+from app.us_market.market_data.descriptors import US_INTRADAY_PROVIDER_DESCRIPTORS, US_QUOTE_PROVIDER_DESCRIPTORS
 
 
 US_CURRENT_MARKET_BOOTSTRAP_NORMAL_PATH_CALLS = 16
@@ -14,6 +15,10 @@ US_CURRENT_MARKET_BOOTSTRAP_DEFAULT_MAX_EXTERNAL_CALLS = (
     US_CURRENT_MARKET_BOOTSTRAP_NORMAL_PATH_CALLS
     + US_CURRENT_MARKET_BOOTSTRAP_FALLBACK_HEADROOM
 )
+
+
+def us_current_market_bootstrap_call_budget(symbol_count: int) -> int:
+    return symbol_count * (len(US_QUOTE_PROVIDER_DESCRIPTORS) + len(US_INTRADAY_PROVIDER_DESCRIPTORS))
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,8 +39,8 @@ class USIntradayOperationProfile:
             raise ValueError("profile_id is required")
         if self.intraday_bars < 1 or self.intraday_bars > 1000:
             raise ValueError("intraday_bars must be between 1 and 1000")
-        if self.acquisition_history_days < 1 or self.acquisition_history_days > 5:
-            raise ValueError("acquisition_history_days must be between 1 and 5")
+        if self.acquisition_history_days < 1:
+            raise ValueError("acquisition_history_days must be positive")
         if self.consumer_stale_after_seconds < 1:
             raise ValueError("consumer_stale_after_seconds must be positive")
         if self.producer_refresh_due_seconds < 1:
@@ -48,7 +53,7 @@ class USIntradayOperationProfile:
 
 US_RECURRING_INTRADAY_PROFILE = USIntradayOperationProfile(
     profile_id="recurring_current",
-    intraday_bars=600,
+    intraday_bars=960,
     acquisition_history_days=1,
     consumer_stale_after_seconds=180,
     producer_refresh_due_seconds=45,

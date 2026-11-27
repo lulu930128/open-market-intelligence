@@ -60,10 +60,6 @@ def _canonical(value: Any) -> Any:
     return value
 
 
-def _digest(payload: Any) -> str:
-    return _normalized_digest(_canonical(payload))
-
-
 def _normalized_digest(payload: Any) -> str:
     """Hash private payloads whose leaves are already canonical JSON values."""
     encoded = json.dumps(
@@ -148,7 +144,10 @@ def build_taiwan_bar_series_identity(
     coverage: tuple[BarBucketCoverage | TaiwanDerivedBucketCoverage, ...],
     aggregation_version: str | None,
     state: Mapping[str, Any] | None = None,
+    json_state: Mapping[str, Any] | None = None,
 ) -> TaiwanBarSeriesIdentity:
+    if state is not None and json_state is not None:
+        raise ValueError("provide one state representation")
     ordered = tuple(sorted(bars, key=lambda item: item.start_at))
     if bars != ordered:
         raise ValueError("bar identity input must be deterministically ordered")
@@ -171,14 +170,14 @@ def build_taiwan_bar_series_identity(
         "contract_version": TAIWAN_BAR_STATE_DIGEST_VERSION,
         "instrument": _instrument(instrument),
         "finalization": [item.finalization.value for item in ordered],
-        "coverage": [_coverage_state(item) for item in coverage],
-        "state": dict(state or {}),
+        "coverage": [_canonical(_coverage_state(item)) for item in coverage],
+        "state": json_state if json_state is not None else _canonical(dict(state or {})),
     }
     # The private bar/instrument builders normalize these leaves once. Only
     # state/coverage accept generic Decimal, datetime, Enum or nested mappings.
     series_fingerprint = _normalized_digest(semantic_payload)
     lineage_digest = _normalized_digest(lineage_payload)
-    state_digest = _digest(state_payload)
+    state_digest = _normalized_digest(state_payload)
     series_revision = _normalized_digest(
         {
             "contract_version": TAIWAN_BAR_SERIES_REVISION_VERSION,

@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, replace
 from typing import Any, Iterable, Mapping, Protocol
 
-from app.ai import public_contract
+from app.ai import atlas_read_contract, public_contract
 
 
 RESOLUTION_MODES = frozenset(
@@ -268,10 +268,9 @@ TW_STOCK_READ_NODES = {
         CapabilityReadNode("events", ("identity",)),
         CapabilityReadNode("intraday", ("identity", "calendar"), 15.0),
         CapabilityReadNode("corporate_history", ("identity",)),
-        # Full TW history, forming-day qualification and the 61-session sector
-        # comparison exceeded 15s in measured intraday reads after duplicate
-        # work was removed. Retain the request's total deadline in ReadExecution.
-        CapabilityReadNode("technical_evidence", ("corporate_history", "calendar"), 25.0),
+        # Three-period reads on the release database exceeded 25s under scheduler
+        # load. Share the existing stock graph deadline; a caller can shorten it.
+        CapabilityReadNode("technical_evidence", ("corporate_history", "calendar"), 45.0),
         CapabilityReadNode("price_map", ("identity",), 15.0),
     )
 }
@@ -392,6 +391,7 @@ PROVIDER_CONTRACTS_BY_SCOPE_CAPABILITY: dict[
     ("us_macro", "macro.observations"): ("fred_macro",),
     ("stock", "news.events"): ("news_events",),
     ("stock", "news.company_documents"): ("company_news_documents",),
+    ("us_stock", "news.company_documents"): ("company_news_documents",),
     ("us_stock", "news.events"): ("news_events",),
     ("market", "news.events"): ("news_events",),
 }
@@ -429,7 +429,7 @@ def _implementation_status(
         return "deprecated"
     if scope_type in PRIVATE_SCOPES:
         return "connected_private"
-    if scope_type == "us_macro":
+    if scope_type == "us_macro" and spec.capability_id not in atlas_read_contract.READS:
         return "connected_key_required_for_refresh"
     return "connected"
 

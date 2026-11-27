@@ -178,9 +178,17 @@ def _raw_text(payload: CurrentMarketProviderPayload) -> str:
     if payload.raw_text is not None:
         return payload.raw_text
     if payload.payload is None:
-        return json.dumps({"acquisition_diagnostics": payload.diagnostics}, sort_keys=True) if payload.diagnostics else ""
+        diagnostics = payload.diagnostics or {}
+        return json.dumps({"acquisition_diagnostics": diagnostics.get("acquisition_diagnostics", diagnostics)},
+                          sort_keys=True) if diagnostics else ""
+    if payload.payload.get("acquisition_fallback"):
+        receipt = {**(payload.diagnostics or {}), "acquisition_fallback": True,
+                   "last_success": payload.payload.get("last_success"),
+                   "latest_attempt_status": payload.payload.get("latest_attempt_status"),
+                   "detail_code": payload.detail_code, "external_calls": payload.external_calls}
+        return json.dumps(receipt, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
     return json.dumps(
-        {**payload.payload, **({"acquisition_diagnostics": payload.diagnostics} if payload.diagnostics else {})},
+        {**payload.payload, **({"attempt_diagnostics": payload.diagnostics} if payload.diagnostics else {})},
         ensure_ascii=False,
         sort_keys=True,
         separators=(",", ":"),
@@ -188,6 +196,13 @@ def _raw_text(payload: CurrentMarketProviderPayload) -> str:
         if isinstance(value, (date, datetime))
         else str(value),
     )
+
+
+def breadth_receipt_reference(payload: dict, venue: str) -> dict:
+    original = _raw_text(CurrentMarketProviderPayload(payload=payload, status="available"))
+    return {"venue": venue, "acquisition_id": (payload.get("acquisition_diagnostics") or {}).get("acquisition_id"),
+            "event_at": payload.get("snapshot_as_of"), "received_at": payload.get("observation_received_at"),
+            "content_hash": sha256(original.encode("utf-8")).hexdigest()}
 
 
 def _lineage(
@@ -302,7 +317,7 @@ def _summary(
             ),
         ),
         external_calls=payload.external_calls,
-        limitations=(
+        limitations=(("PROVIDER_CACHE_REUSED",) if payload.status == "cached" and payload.external_calls == 0 else ()) + (
             ("ACQUISITION_FALLBACK",) if raw.get("acquisition_fallback")
             else ("BREADTH_BATCH_INCOMPLETE",) if partial
             else () if completed else ("PROVIDER_REQUEST_OR_PARSE_FAILED",)
@@ -431,6 +446,163 @@ class CurrentIndexAdapter:
         )
 
 
+def parse_current_breadth_observation(*, binding: TaiwanCurrentSourceBinding, venue: str,
+        payload: CurrentMarketProviderPayload, fetched_at: datetime, content_hash: str) -> MarketBreadthObservation:
+    """Validate a live observation or its retained receipt with the same contract."""
+    raw = payload.payload or {}
+    observation_received_at = _datetime(raw.get("observation_received_at")) or fetched_at
+    attempt_diagnostics = (
+        payload.diagnostics or raw.get("attempt_diagnostics") or {}
+    ) if raw.get("acquisition_fallback") else raw
+    event_at = (
+        _datetime(raw.get("snapshot_as_of"))
+        or _datetime(raw.get("as_of"))
+        or _datetime(raw.get("event_at"))
+    )
+    advance = _integer(raw.get("advance_count"))
+    decline = _integer(raw.get("decline_count"))
+    unchanged = _integer(raw.get("unchanged_count"))
+    received_unclassified, not_received = _breadth_partitions(raw)
+    if event_at is None or any(
+        value is None for value in (advance, decline, unchanged)
+    ):
+        raise ValueError("current breadth payload lacks event/classified counts")
+    classified = int(advance) + int(decline) + int(unchanged)
+    universe = _integer(raw.get("universe_count"))
+    universe = universe or _integer(raw.get("total_count"))
+    universe = universe or classified + received_unclassified + not_received
+    if universe < classified + received_unclassified + not_received:
+        raise ValueError("current breadth universe is smaller than its partition")
+    if universe > classified + received_unclassified + not_received:
+        not_received += universe - (
+            classified + received_unclassified + not_received
+        )
+    trade_value = _decimal(raw.get("trade_value"), non_negative=True)
+    coverage_reasons = _breadth_coverage_reason_counts(
+        raw, advance=int(advance), decline=int(decline), unchanged=int(unchanged),
+        received_unclassified=received_unclassified, not_received=not_received,
+    )
+    valid_no_trade = coverage_reasons.get("valid_no_trade", 0)
+    incomplete = (
+        received_unclassified > valid_no_trade
+        or not_received > 0
+        or (trade_value is None and not (universe > 0 and valid_no_trade == universe))
+        or bool(raw.get("failed_batch_count") or raw.get("skipped_batch_count")
+                or raw.get("acquisition_fallback"))
+    )
+    trade_date = _date(raw.get("trade_date"))
+    trade_date = trade_date or event_at.astimezone(TAIPEI_TZ).date()
+    auction = None
+    auction_error_code = None
+    try:
+        raw_auction = raw.get("auction_breadth")
+        if isinstance(raw_auction, dict) and raw_auction.get("status") in {"provisional", "unavailable"}:
+            auction_at = _datetime(raw_auction.get("as_of"))
+            if auction_at is None:
+                raise ValueError("auction breadth requires its own event time")
+            if _date(raw_auction.get("trade_date")) not in {None, trade_date}:
+                raise ValueError("auction breadth crosses acquisition date")
+            if auction_at is not None and taiwan_market_session(auction_at) in {
+                MarketSession.PRE_OPEN, MarketSession.OPENING_AUCTION, MarketSession.CLOSING_AUCTION,
+            }:
+                auction = AuctionBreadthObservation(
+                    market=Market.TW, venue=venue,
+                    lineage=_lineage(
+                        binding=binding, event_at=auction_at,
+                        fetched_at=fetched_at, content_hash=content_hash, received_at=observation_received_at,
+                    ),
+                    session=taiwan_market_session(auction_at),
+                    trade_date=_date(raw_auction.get("trade_date")) or trade_date,
+                    universe_count=raw_auction["universe_count"],
+                    advance_count=raw_auction["advance_count"],
+                    decline_count=raw_auction["decline_count"],
+                    unchanged_count=raw_auction["unchanged_count"],
+                    unknown_count=raw_auction["unknown_count"],
+                )
+    except (KeyError, TypeError, ValueError):
+        auction_error_code = "INVALID_AUCTION_BREADTH"
+    return MarketBreadthObservation(
+        market=Market.TW,
+        venue=venue,
+        lineage=_lineage(
+            binding=binding,
+            event_at=event_at,
+            fetched_at=fetched_at,
+            content_hash=content_hash, received_at=observation_received_at,
+        ),
+        session=taiwan_market_session(event_at),
+        trade_date=trade_date,
+        scope=str(raw.get("scope") or "full_market"),
+        universe_source=str(
+            raw.get("universe_source")
+            or raw.get("universe_definition")
+            or f"{venue}_listed_universe"
+        )[:192],
+        universe_count=universe,
+        advance_count=int(advance),
+        decline_count=int(decline),
+        unchanged_count=int(unchanged),
+        unknown_count=received_unclassified,
+        missing_count=not_received,
+        coverage_reason_counts=coverage_reasons,
+        price_states={
+            code: {
+                **state,
+                "lineage": state.get("lineage") or _lineage(
+                    binding=binding, event_at=_datetime(state.get("price_as_of")),
+                    fetched_at=fetched_at, content_hash=content_hash, received_at=observation_received_at,
+                ),
+            }
+            for code, state in (raw.get("price_states") or {}).items()
+        },
+        limits=raw.get("limits"),
+        classification_diagnostics=raw.get("classification_diagnostics") or {},
+        auction=auction,
+        acquisition_diagnostics=BreadthAcquisitionDiagnostics(
+            receipt_evidence_id=(attempt_diagnostics.get("acquisition_diagnostics") or {}).get("acquisition_id"),
+            receipt_evidence_version=(attempt_diagnostics.get("acquisition_diagnostics") or {}).get("version"),
+            missing_z_rescue=raw.get("missing_z_rescue"),
+            auction_error_code=auction_error_code,
+            attempted_batch_count=attempt_diagnostics.get("attempted_batch_count"),
+            skipped_batch_count=attempt_diagnostics.get("skipped_batch_count", 0),
+            batch_failures=attempt_diagnostics.get("batch_failures", ()),
+            failed_batch_count=raw.get("failed_batch_count", 0),
+            received_count=universe - not_received,
+            acquisition_complete=raw.get("failed_batch_count", 0) == 0 and not raw.get("skipped_batch_count") and not raw.get("acquisition_fallback"),
+            fallback_used=bool(raw.get("acquisition_fallback")),
+            latest_attempt_status=(
+                raw.get("latest_attempt_status", "failed") if raw.get("acquisition_fallback")
+                else "partial" if raw.get("failed_batch_count", 0) or raw.get("skipped_batch_count") else "complete"
+            ),
+            latest_attempt_failed_batch_count=(
+                attempt_diagnostics.get("failed_batch_count") if raw.get("acquisition_fallback") else raw.get("failed_batch_count", 0)
+            ),
+        ),
+        trade_value=trade_value,
+        currency=("TWD" if trade_value is not None else None),
+        state=(
+            ObservationState.STALE if raw.get("acquisition_fallback") or payload.status == "stale"
+            else ObservationState.PARTIAL if incomplete else ObservationState.AVAILABLE
+        ),
+        price_semantics="current_last_trade_vs_reference",
+        trade_value_semantics=raw.get("trade_value_semantics"),
+        trade_value_is_estimate=raw.get("trade_value_is_estimate"),
+        official=binding.descriptor.authority.value == "exchange",
+        provisional=not (
+            classified > 0
+            and binding.descriptor.authority.value == "exchange"
+            and raw.get("closing_match_coverage_count") == classified
+            and event_at.astimezone(TAIPEI_TZ).date() == trade_date
+            and TAIWAN_SESSION_CLOSE_TIME <= event_at.astimezone(TAIPEI_TZ).time()
+            <= TAIWAN_CLOSE_RESOLUTION_TIME
+            and fetched_at >= datetime.combine(
+                trade_date, TAIWAN_CLOSE_RESOLUTION_TIME, TAIPEI_TZ
+            )
+            and event_at <= fetched_at
+        ),
+    )
+
+
 class CurrentBreadthAdapter:
     def __init__(
         self,
@@ -460,159 +632,16 @@ class CurrentBreadthAdapter:
         content_hash = sha256(raw_text.encode("utf-8")).hexdigest()
         observation: MarketBreadthObservation | None = None
         error = payload.error
-        try:
-            raw = payload.payload or {}
-            observation_received_at = _datetime(raw.get("observation_received_at")) or fetched_at
-            attempt_diagnostics = (payload.diagnostics or {}) if raw.get("acquisition_fallback") else raw
-            event_at = (
-                _datetime(raw.get("snapshot_as_of"))
-                or _datetime(raw.get("as_of"))
-                or _datetime(raw.get("event_at"))
-            )
-            advance = _integer(raw.get("advance_count"))
-            decline = _integer(raw.get("decline_count"))
-            unchanged = _integer(raw.get("unchanged_count"))
-            received_unclassified, not_received = _breadth_partitions(raw)
-            if event_at is None or any(
-                value is None for value in (advance, decline, unchanged)
-            ):
-                raise ValueError("current breadth payload lacks event/classified counts")
-            classified = int(advance) + int(decline) + int(unchanged)
-            universe = _integer(raw.get("universe_count"))
-            universe = universe or _integer(raw.get("total_count"))
-            universe = universe or classified + received_unclassified + not_received
-            if universe < classified + received_unclassified + not_received:
-                raise ValueError("current breadth universe is smaller than its partition")
-            if universe > classified + received_unclassified + not_received:
-                not_received += universe - (
-                    classified + received_unclassified + not_received
-                )
-            trade_value = _decimal(raw.get("trade_value"), non_negative=True)
-            coverage_reasons = _breadth_coverage_reason_counts(
-                raw, advance=int(advance), decline=int(decline), unchanged=int(unchanged),
-                received_unclassified=received_unclassified, not_received=not_received,
-            )
-            valid_no_trade = coverage_reasons.get("valid_no_trade", 0)
-            incomplete = (
-                received_unclassified > valid_no_trade
-                or not_received > 0
-                or (trade_value is None and not (universe > 0 and valid_no_trade == universe))
-                or bool(raw.get("failed_batch_count") or raw.get("skipped_batch_count")
-                        or raw.get("acquisition_fallback"))
-            )
-            trade_date = _date(raw.get("trade_date"))
-            trade_date = trade_date or event_at.astimezone(TAIPEI_TZ).date()
-            auction = None
-            auction_error_code = None
+        if (payload.payload or {}).get("acquisition_fallback"):
+            # The previous scan already owns its observation. An unsuccessful
+            # attempt contributes a receipt and provider health only.
+            error = error or payload.detail_code or "BREADTH_ACQUISITION_FAILED_LAST_GOOD_RETAINED"
+        elif payload.payload is not None or not error:
             try:
-                raw_auction = raw.get("auction_breadth")
-                if isinstance(raw_auction, dict) and raw_auction.get("status") in {"provisional", "unavailable"}:
-                    auction_at = _datetime(raw_auction.get("as_of"))
-                    if auction_at is None:
-                        raise ValueError("auction breadth requires its own event time")
-                    if _date(raw_auction.get("trade_date")) not in {None, trade_date}:
-                        raise ValueError("auction breadth crosses acquisition date")
-                    if auction_at is not None and taiwan_market_session(auction_at) in {
-                        MarketSession.PRE_OPEN, MarketSession.OPENING_AUCTION, MarketSession.CLOSING_AUCTION,
-                    }:
-                        auction = AuctionBreadthObservation(
-                            market=Market.TW, venue=requirement.target.scope_key,
-                            lineage=_lineage(
-                                binding=self.binding, event_at=auction_at,
-                                fetched_at=fetched_at, content_hash=content_hash, received_at=observation_received_at,
-                            ),
-                            session=taiwan_market_session(auction_at),
-                            trade_date=_date(raw_auction.get("trade_date")) or trade_date,
-                            universe_count=raw_auction["universe_count"],
-                            advance_count=raw_auction["advance_count"],
-                            decline_count=raw_auction["decline_count"],
-                            unchanged_count=raw_auction["unchanged_count"],
-                            unknown_count=raw_auction["unknown_count"],
-                        )
-            except (KeyError, TypeError, ValueError):
-                auction_error_code = "INVALID_AUCTION_BREADTH"
-            observation = MarketBreadthObservation(
-                market=Market.TW,
-                venue=requirement.target.scope_key,
-                lineage=_lineage(
-                    binding=self.binding,
-                    event_at=event_at,
-                    fetched_at=fetched_at,
-                    content_hash=content_hash, received_at=observation_received_at,
-                ),
-                session=taiwan_market_session(event_at),
-                trade_date=trade_date,
-                scope=str(raw.get("scope") or "full_market"),
-                universe_source=str(
-                    raw.get("universe_source")
-                    or raw.get("universe_definition")
-                    or f"{requirement.target.scope_key}_listed_universe"
-                )[:192],
-                universe_count=universe,
-                advance_count=int(advance),
-                decline_count=int(decline),
-                unchanged_count=int(unchanged),
-                unknown_count=received_unclassified,
-                missing_count=not_received,
-                coverage_reason_counts=coverage_reasons,
-                price_states={
-                    code: {
-                        **state,
-                        "lineage": state.get("lineage") or _lineage(
-                            binding=self.binding, event_at=_datetime(state.get("price_as_of")),
-                            fetched_at=fetched_at, content_hash=content_hash, received_at=observation_received_at,
-                        ),
-                    }
-                    for code, state in (raw.get("price_states") or {}).items()
-                },
-                limits=raw.get("limits"),
-                classification_diagnostics=raw.get("classification_diagnostics") or {},
-                auction=auction,
-                acquisition_diagnostics=BreadthAcquisitionDiagnostics(
-                    receipt_evidence_id=(attempt_diagnostics.get("acquisition_diagnostics") or {}).get("acquisition_id"),
-                    receipt_evidence_version=(attempt_diagnostics.get("acquisition_diagnostics") or {}).get("version"),
-                    missing_z_rescue=raw.get("missing_z_rescue"),
-                    auction_error_code=auction_error_code,
-                    attempted_batch_count=attempt_diagnostics.get("attempted_batch_count"),
-                    skipped_batch_count=attempt_diagnostics.get("skipped_batch_count", 0),
-                    batch_failures=attempt_diagnostics.get("batch_failures", ()),
-                    failed_batch_count=raw.get("failed_batch_count", 0),
-                    received_count=universe - not_received,
-                    acquisition_complete=raw.get("failed_batch_count", 0) == 0 and not raw.get("skipped_batch_count") and not raw.get("acquisition_fallback"),
-                    fallback_used=bool(raw.get("acquisition_fallback")),
-                    latest_attempt_status=(
-                        raw.get("latest_attempt_status", "failed") if raw.get("acquisition_fallback")
-                        else "partial" if raw.get("failed_batch_count", 0) or raw.get("skipped_batch_count") else "complete"
-                    ),
-                    latest_attempt_failed_batch_count=(
-                        attempt_diagnostics.get("failed_batch_count") if raw.get("acquisition_fallback") else raw.get("failed_batch_count", 0)
-                    ),
-                ),
-                trade_value=trade_value,
-                currency=("TWD" if trade_value is not None else None),
-                state=(
-                    ObservationState.STALE if raw.get("acquisition_fallback") or payload.status == "stale"
-                    else ObservationState.PARTIAL if incomplete else ObservationState.AVAILABLE
-                ),
-                price_semantics="current_last_trade_vs_reference",
-                trade_value_semantics=raw.get("trade_value_semantics"),
-                trade_value_is_estimate=raw.get("trade_value_is_estimate"),
-                official=self.binding.descriptor.authority.value == "exchange",
-                provisional=not (
-                    classified > 0
-                    and self.binding.descriptor.authority.value == "exchange"
-                    and raw.get("closing_match_coverage_count") == classified
-                    and event_at.astimezone(TAIPEI_TZ).date() == trade_date
-                    and TAIWAN_SESSION_CLOSE_TIME <= event_at.astimezone(TAIPEI_TZ).time()
-                    <= TAIWAN_CLOSE_RESOLUTION_TIME
-                    and fetched_at >= datetime.combine(
-                        trade_date, TAIWAN_CLOSE_RESOLUTION_TIME, TAIPEI_TZ
-                    )
-                    and event_at <= fetched_at
-                ),
-            )
-        except (TypeError, ValueError) as exc:
-            error = str(exc)
+                observation = parse_current_breadth_observation(binding=self.binding, venue=requirement.target.scope_key,
+                    payload=payload, fetched_at=fetched_at, content_hash=content_hash)
+            except (TypeError, ValueError) as exc:
+                error = error or str(exc)
         receipt = _receipt(
             binding=self.binding,
             route=route,

@@ -352,7 +352,7 @@ def _structure_reasons(request: SwingScreenRequest, item: SwingStockEvidence) ->
     reference = _mapping(payload.get("reference"))
     if (payload.get("stock_id") != item.stock_id or payload.get("structure_timeframe") != "daily"
             or _day(reference.get("trade_date")) != request.as_of_trade_date
-            or not bars or _number(reference.get("price")) != float(bars.bars[-1].close_price)
+            or not bars or not bars.bars or _number(reference.get("price")) != float(bars.bars[-1].close_price)
             or not payload.get("basis_revision")
             or (tech and _mapping(payload.get("parameter_contract")).get("parameter_revision") != tech.parameter_contract.get("parameter_revision"))):
         reasons.append(SwingReason.SNAPSHOT_BASIS_MISMATCH)

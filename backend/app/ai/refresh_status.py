@@ -155,7 +155,19 @@ def read_refresh_status(
             f"AI refresh job id={job_id} not found."
         ) from exc
     demand = consumer_request(job)
-    if str(job.job_type) != AI_REFRESH_JOB_TYPE and demand is None:
+    quantity_range = None
+    if job.job_type in {"market.twse_daily_price_backfill", "market.tpex_daily_price_backfill"}:
+        from app.market.tw_instrument import resolve_taiwan_instrument
+        from app.market.backfill import native_quantity_window
+        try:
+            instrument = resolve_taiwan_instrument(db, job.target)
+            window = native_quantity_window(db, instrument=instrument, job_type=job.job_type,
+                                            target=job.target, request_json=job.request_json)
+            if window:
+                quantity_range = {"from": window[0].isoformat(), "to": window[1].isoformat()}
+        except ValueError:
+            pass
+    if str(job.job_type) != AI_REFRESH_JOB_TYPE and demand is None and quantity_range is None:
         # Deliberately hide whether a non-AI job id exists.
         raise AiRefreshJobNotFoundError(
             f"AI refresh job id={job_id} not found."
@@ -185,6 +197,12 @@ def read_refresh_status(
         capabilities = ["intraday.bars"]
         target_id = demand["stock_id"]
         target_type = "tw_stock"
+    if quantity_range is not None:
+        operation = "tw.refresh_daily_price"
+        capabilities = ["technical.indicators"]
+        target_type = "tw_stock"
+        if job.status == "paused":
+            public_status = "queued"
     target = {
         **({"type": target_type} if target_type else {}),
         **({"id": target_id} if target_id else {}),
@@ -222,6 +240,13 @@ def read_refresh_status(
                     "The materialization interval cannot restore the caller interval."
                 ),
             }
+        elif quantity_range is not None:
+            resume = None
+            resume_requirements = {
+                "reason_code": "ORIGINAL_REQUEST_CONTEXT_REQUIRED", "target": target,
+                "required_fields": ["selection.parameters.technical.indicators"],
+                "instruction": "Repeat the original intervals, methods and price basis with cache_only.",
+            }
         elif operation == "tw.refresh_index_intraday_bars":
             params = request.get("market_data_params") if isinstance(request.get("market_data_params"), dict) else {}
             if params.get("trade_date") and params.get("intraday_interval"):
@@ -258,6 +283,22 @@ def read_refresh_status(
             "diagnostic": demand_failure,
         }
 
+    if quantity_range is not None:
+        summary = {key: result[key] for key in ("requested_month_count", "fetched_month_count", "inserted_count")
+                   if type(result.get(key)) is int}
+        months = result.get("months")
+        if isinstance(months, list) and months and all(
+                isinstance(row, dict) and type(row.get("external_call_count")) is int for row in months):
+            summary["external_call_count"] = sum(row["external_call_count"] for row in months)
+        if isinstance(result.get("remaining_dates"), list):
+            summary["remaining_date_count"] = len(result["remaining_dates"])
+            summary["remaining_date_count_basis"] = "original_job_receipt"
+            summary["remaining_date_count_as_of"] = serialized.get("ended_at") or serialized.get("updated_at")
+    elif demand is not None:
+        summary = {key: result[key] for key in ("attempt_count", "external_call_count", "external_call_budget_used",
+                   "bars_written_count", "reread_count", "current_session_bar_count") if type(result.get(key)) is int}
+    else:
+        summary = _numeric_summary(result)
     return {
         "kind": "ai_refresh_status",
         "version": PUBLIC_STATUS_VERSION,
@@ -275,12 +316,12 @@ def read_refresh_status(
                 (),
             )
         ),
-        "provider_set": [] if demand is not None else [
+        "provider_set": [] if demand is not None or quantity_range is not None else [
             str(value)
             for value in request.get("provider_set") or []
             if str(value).strip()
         ],
-        "date_range": ({"from": demand["trade_date"], "to": demand["trade_date"]} if demand is not None else (
+        "date_range": quantity_range or ({"from": demand["trade_date"], "to": demand["trade_date"]} if demand is not None else (
             request.get("date_range")
             if isinstance(request.get("date_range"), dict)
             else {}
@@ -290,11 +331,7 @@ def read_refresh_status(
             "current": int(serialized.get("progress_current") or 0),
             "total": int(serialized.get("progress_total") or 0),
         },
-        "result_summary": (
-            {key: result[key] for key in ("attempt_count", "external_call_count", "external_call_budget_used", "bars_written_count", "reread_count", "current_session_bar_count")
-             if isinstance(result.get(key), int) and not isinstance(result[key], bool)}
-            if demand is not None else _numeric_summary(result)
-        ),
+        "result_summary": summary,
         "requested_trade_date": demand["trade_date"] if demand else None,
         "reason_code": (
             demand_reason if demand else None

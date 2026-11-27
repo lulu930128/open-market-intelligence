@@ -292,9 +292,15 @@ def _install_fake_components(monkeypatch, components) -> None:
             return date(2026, 8, 31)
 
         def read_intraday_bars_for_trade_date(self, **kwargs):
+            from app.us_market.historical_intraday import session_intraday_coverage
+            coverage = session_intraday_coverage(
+                [bar.start_at for bar in intraday.bars], trade_date=kwargs["trade_date"],
+                session_scope=kwargs.get("completed_scope") or "regular",
+            )
             return SimpleNamespace(
                 identity=IDENTITY,
                 result=SimpleNamespace(resolved=intraday, limitations=()),
+                projection={"coverage": coverage},
             )
 
     class FakeDailyPlatform:

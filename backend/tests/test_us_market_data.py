@@ -2480,6 +2480,32 @@ class USMarketStorageIsolationTests(unittest.TestCase):
         self.assertEqual(progress_updates[0][0], 0)
         self.assertEqual(progress_updates[-1][0], 2)
 
+    def test_sec_watchlist_resume_preserves_partial_issuer_and_uses_frozen_membership(self):
+        from app.jobs.cooperative import JobPaused
+        from app.us_market import watchlist_workflows as workflows
+
+        def fetch(**kwargs):
+            symbol = kwargs["symbol"]
+            return {"symbol": symbol, "status": "partial_success" if symbol == "TSM" else "success",
+                    "errors": [], "fetched_count": 2, "inserted_count": 1, "updated_count": 0}
+
+        def pause(evidence):
+            self.assertFalse(self.db.in_transaction())
+            raise JobPaused(evidence)
+
+        with (patch.object(workflows, "list_us_watchlist_symbols", return_value=["TSM", "KO"]) as membership,
+              patch.object(workflows, "_refresh_us_symbol_resources", side_effect=fetch) as calls):
+            options = dict(dependencies=None, include_daily=False, sleep_seconds=0)
+            with self.assertRaises(JobPaused) as paused:
+                workflows.refresh_us_watchlist_resources(self.db, checkpoint=pause, **options)
+            result = workflows.refresh_us_watchlist_resources(
+                self.db, resume_state=paused.exception.checkpoint["state"], **options)
+        membership.assert_called_once()
+        self.assertEqual([call.kwargs["symbol"] for call in calls.call_args_list], ["TSM", "KO"])
+        self.assertEqual(result["status"], "partial_success")
+        self.assertEqual(result["fetched_count"], 4)
+        self.assertEqual(result["partial_success_count"], 1)
+
     def test_us_stock_search_prioritizes_exact_symbol(self) -> None:
         self.db.add_all(
             [

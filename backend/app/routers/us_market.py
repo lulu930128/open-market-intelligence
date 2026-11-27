@@ -1290,14 +1290,15 @@ def get_us_intraday_trend_api(
     interval: str = Query(default="1m", pattern="^(1m|5m|15m|30m|1h|4h)$"),
     since_revision: str | None = Query(default=None, pattern="^[0-9a-f]{64}$"),
     db: Session = Depends(get_db),
+    trade_date: date | None = None,
 ):
-    return get_us_intraday_trend(
-        symbol=symbol,
-        session_scope=session_scope,
-        interval=interval,
-        db=db,
-        since_revision=since_revision,
-    )
+    try:
+        return get_us_intraday_trend(
+            symbol=symbol, session_scope=session_scope, interval=interval, db=db,
+            since_revision=since_revision, trade_date=trade_date,
+        )
+    except (LookupError, ValueError) as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
 
 @router.post("/active-equity-viewer/{symbol}", response_model=dict)
@@ -1358,7 +1359,7 @@ def get_us_quote_snapshot_api(
 def refresh_us_quote_snapshot_api(
     symbol: str,
     require_live: bool = False,
-    max_provider_calls: int = Query(default=2, ge=1, le=2),
+    max_provider_calls: int | None = Query(default=None, ge=1),
     db: Session = Depends(get_db),
 ):
     """Explicit bounded provider acquisition; persists then rereads canonical quote evidence."""
@@ -1378,9 +1379,9 @@ def refresh_us_quote_snapshot_api(
 def refresh_us_intraday_bars_api(
     symbol: str,
     require_live: bool = False,
-    max_provider_calls: int = Query(default=2, ge=1, le=2),
+    max_provider_calls: int | None = Query(default=None, ge=1),
     trade_date: date | None = None,
-    session_scope: str = Query(default="regular", pattern="^regular$"),
+    session_scope: str = Query(default="regular", pattern="^(regular|extended|all)$"),
     db: Session = Depends(get_db),
 ):
     """Explicit bounded provider acquisition; persists then rereads canonical bars."""
@@ -1710,6 +1711,18 @@ def refresh_us_corporate_actions(symbol: str, db: Session = Depends(get_db)):
         ) from exc
     except USMarketDataFetchError as exc:
         raise _fetch_error(exc) from exc
+
+
+@router.get("/corporate-actions/{symbol}/coverage")
+def get_us_corporate_action_interval(symbol: str, from_date: date, to_date: date,
+                                     limit: int = Query(default=20, ge=1, le=200), db: Session = Depends(get_db)):
+    from app.us_market.corporate_action_history import read_action_interval
+    from app.us_market.symbols import normalize_us_symbol
+    try:
+        return read_action_interval(db, symbol=normalize_us_symbol(symbol), start=from_date, end=to_date,
+                                    cutoff=datetime.now(timezone.utc), limit=limit)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.get("/corporate-actions/{symbol}", response_model=list[USCorporateActionRead])

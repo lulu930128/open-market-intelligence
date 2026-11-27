@@ -1753,6 +1753,11 @@ export type USIntradaySourceStatus = {
 };
 
 export type USIntradaySessionCoverage = {
+  sessions?: Record<string, { observed_slot_count: number; expected_point_count: number;
+    coverage_status?: string | null; source_absent_slot_count?: number | null; unverified_slot_count?: number | null }>;
+  source_absent_slot_count?: number | null;
+  absent_slot_evidence?: string | null;
+  raw_result_id?: number | null;
   coverage_status?: "complete" | "partial" | "missing" | string | null;
   regular_coverage_status?: string | null;
   expected_point_count?: number | null;
@@ -1949,6 +1954,8 @@ export type TaiwanIntradaySeriesCoverage = {
 };
 
 export type IntradayTrendResponse = {
+  requested_trade_date?: string | null;
+  is_historical?: boolean;
   session_summary?: import("./chartSessionSummary").ChartSessionSummary | null;
   stock_id: string;
   symbol: string | null;
@@ -2141,6 +2148,7 @@ export type TaiwanAuctionHistoryRead = {
 };
 
 export type TaiwanStockQuoteDepthRead = {
+  session_price_limits?: { trade_date: string; lower: number; upper: number; source: string; raw_receipt_id: string } | null;
   change_reference?: TaiwanChangeReferenceRead;
   stock_id: string;
   stock_name: string | null;
@@ -4355,9 +4363,9 @@ export type USMarketResearchRead = {
   corporate_action_coverage: {
     status: string;
     observed_event_count: number;
-    completeness_checkpoint: string | null;
+    completeness_checkpoint: number | null;
     applicability?: "required" | "not_applicable";
-    observed_event_scope?: "all_cached_symbol_events";
+    observed_event_scope?: "all_cached_symbol_events" | "provider_query_interval";
     reason_codes?: string[];
   };
   market_coverage: Record<string, unknown>;

@@ -28,6 +28,7 @@ from app.market.providers.fugle_realtime import (
     FugleSubscriptionAllocator,
     fugle_bar_acquisition,
     fugle_index_acquisition,
+    is_fugle_stock_symbol,
     fugle_quote_acquisition,
 )
 from app.market.public_quote_platform import (
@@ -141,6 +142,7 @@ class FugleCanonicalMaterializer:
                     index_record,
                     requirement,
                     previous_close=Decimal(seed.previous_close),
+                    previous_close_reference=seed.reference,
                 )
                 persistence = TaiwanCurrentMarketTransaction(
                     db
@@ -378,8 +380,8 @@ class FugleRealtimeRuntime:
 
     def quote_readiness(self, symbol: str) -> dict[str, object]:
         normalized = str(symbol or "").strip().upper()
-        if not normalized or not normalized.isdigit():
-            raise ValueError("Fugle quote readiness requires a numeric Taiwan symbol")
+        if not is_fugle_stock_symbol(normalized):
+            raise ValueError("Fugle quote readiness requires a Taiwan stock or ETF code")
         now = self._clock()
         if now.tzinfo is None or now.utcoffset() is None:
             raise ValueError("Fugle runtime clock must be timezone-aware")

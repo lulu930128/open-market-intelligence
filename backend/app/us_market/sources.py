@@ -410,6 +410,22 @@ def parse_sec_company_tickers_exchange(payload: dict[str, Any]) -> dict[str, dic
     return mapping
 
 
+def sec_ticker_for_listing(stock, sec_mapping) -> str | None:
+    if stock.symbol in sec_mapping:
+        return stock.symbol
+    # Nasdaq class shares use a dot where the SEC ticker file uses a hyphen.
+    # The exchange and issuer must also agree before assigning a CIK.
+    if not re.fullmatch(r"[A-Z0-9]+\.[A-Z]", stock.symbol) or stock.listing_source != "nasdaq_trader":
+        return None
+    ticker = stock.symbol.replace(".", "-")
+    item = sec_mapping.get(ticker) or {}
+    if not item.get("cik") or not item.get("sec_exchange") or item["sec_exchange"].upper() != (stock.exchange or "").upper():
+        return None
+    name = re.findall(r"[A-Z0-9]+", (stock.security_name or "").upper())
+    issuer = re.findall(r"[A-Z0-9]+", (item.get("sec_company_name") or "").upper())
+    return ticker if issuer and name[:len(issuer)] == issuer else None
+
+
 def merge_sec_company_data(
     records: list[USSymbolRecord],
     sec_mapping: dict[str, dict[str, str | None]],
@@ -417,7 +433,7 @@ def merge_sec_company_data(
     merged: list[USSymbolRecord] = []
 
     for record in records:
-        sec_item = sec_mapping.get(record.symbol)
+        sec_item = sec_mapping.get(sec_ticker_for_listing(record, sec_mapping))
         if sec_item is None:
             merged.append(record)
             continue
@@ -482,10 +498,31 @@ def fetch_symbol_directories(
     include_sec_company_data: bool,
     sec_user_agent: str,
     timeout_seconds: int,
+    minimum_directory_date: date | None = None,
+    directory_evidence: dict | None = None,
 ) -> list[USSymbolRecord]:
     nasdaq_text, other_text = nasdaq.fetch_symbol_directory_payloads(
         timeout_seconds=timeout_seconds,
     )
+    if minimum_directory_date is not None:
+        creation_times = []
+        for payload, first_column in ((nasdaq_text, "Symbol"), (other_text, "ACT Symbol")):
+            lines = payload.strip().splitlines()
+            stamp = re.match(r"File Creation Time:\s*(\d{8}\d{2}:\d{2})", lines[-1]) if lines else None
+            if len(lines) < 3 or lines[0].split("|", 1)[0] != first_column or not stamp:
+                raise ValueError("NASDAQ_LISTING_DIRECTORY_INCOMPLETE")
+            created_at = datetime.strptime(stamp[1], "%m%d%Y%H:%M")
+            creation_times.append(created_at)
+            if created_at.date() < minimum_directory_date:
+                raise ValueError("NASDAQ_LISTING_DIRECTORY_STALE")
+        if creation_times[0].date() != creation_times[1].date():
+            raise ValueError("NASDAQ_LISTING_DIRECTORY_DATES_DISAGREE")
+        if directory_evidence is not None:
+            directory_evidence.update(
+                source_date=creation_times[0].date(), fetched_at=datetime.now(timezone.utc),
+                files=((nasdaq.NASDAQ_LISTED_URL, nasdaq_text, creation_times[0]),
+                       (nasdaq.NASDAQ_OTHER_LISTED_URL, other_text, creation_times[1])),
+            )
     sec_payload = None
 
     if include_sec_company_data:

@@ -573,6 +573,41 @@ def _is_expected_market_session_boundary(
     )
 
 
+def _complete_tw_minute_window(value: Any, points: list[dict[str, Any]]) -> tuple[datetime, datetime] | None:
+    """A complete canonical window already accounts for minutes without trades."""
+    if not isinstance(value, dict):
+        return None
+    series = _dict(value.get("series")).get("1m", value)
+    if not isinstance(series, dict) or series.get("interval") != "1m":
+        return None
+    series_points = series.get("points")
+    if not points or not isinstance(series_points, list) or not series_points or series_points[0] is not points[0]:
+        return None
+    coverage = _dict(series.get("series_coverage"))
+    day = coverage.get("trade_date")
+    expected = coverage.get("expected_bucket_count")
+    actual_bars = coverage.get("snapshot_bar_count")
+    if (
+        coverage.get("contract_version") != "tw.bar.current_session_coverage.v2"
+        or not day or str(day) != str(series.get("expected_trade_date"))
+        or series.get("source_interval", "1m") != "1m"
+        or series.get("effective_interval", "1m") != "1m"
+        or series.get("interval_status", "ready") != "ready"
+        or type(expected) is not int or expected <= 0
+        or type(actual_bars) is not int or not 0 < actual_bars < expected
+        or coverage.get("observed_bucket_count") != expected
+        or coverage.get("missing_bucket_count") != 0
+        or coverage.get("missing_ranges")
+    ):
+        return None
+    start, end = (_parse_datetime(coverage.get(key)) for key in ("expected_from", "expected_to"))
+    if not start or not end or not start.tzinfo or not end.tzinfo:
+        return None
+    if start.date().isoformat() != str(day) or end.date() != start.date() or end <= start:
+        return None
+    return start, end
+
+
 def _continuity_summary(value: Any, *, market: str) -> dict[str, Any]:
     points = _series_points(value)
     timestamps = [parsed for point in points if (parsed := _point_time(point))]
@@ -588,6 +623,11 @@ def _continuity_summary(value: Any, *, market: str) -> dict[str, Any]:
     observed_seconds: list[float] = []
     has_auction_close_evidence = _has_taiwan_auction_close_evidence(value)
     market_events = _market_session_events(value)
+    verified_window = (
+        _complete_tw_minute_window(value, points)
+        if expected_seconds == 60 and market.strip().upper() in {"TW", "TAIWAN"} else None
+    )
+    covered_sparse_gap_count = 0
     for previous, current in zip(timestamps, timestamps[1:]):
         delta = (current - previous).total_seconds()
         if delta == 0:
@@ -595,6 +635,14 @@ def _continuity_summary(value: Any, *, market: str) -> dict[str, Any]:
             continue
         if delta < 0:
             non_monotonic_count += 1
+            continue
+        if (
+            verified_window and delta > 60 and delta % 60 == 0
+            and previous.tzinfo and current.tzinfo
+            and previous.second == current.second == previous.microsecond == current.microsecond == 0
+            and verified_window[0] <= previous < current < verified_window[1]
+        ):
+            covered_sparse_gap_count += 1
             continue
         if expected_seconds and delta > expected_seconds * 3:
             if _is_expected_market_session_boundary(
@@ -687,6 +735,7 @@ def _continuity_summary(value: Any, *, market: str) -> dict[str, Any]:
         "non_monotonic_count": non_monotonic_count,
         "gap_count": gap_count,
         "recognized_session_gap_count": recognized_session_gap_count,
+        "canonical_covered_gap_count": covered_sparse_gap_count,
         "overnight_session_gap_count": overnight_session_gap_count,
         "market_halt_gap_count": market_halt_gap_count,
         "gap_reason": (
@@ -934,6 +983,9 @@ def _technical_indicator_clock_payload(payload: Any) -> dict[str, Any]:
     payload = _dict(payload)
     lineage = _dict(payload.get("lineage"))
     freshness = _dict(payload.get("freshness"))
+    if "observed_session_date" in freshness:
+        return {"trade_date": freshness.get("observed_session_date"),
+                "as_of": freshness.get("latest_data_date"), "event_time": freshness.get("latest_data_date")}
     analysis_date = next((value for value in (
         payload.get("as_of"), payload.get("trade_date"),
         freshness.get("finalized_daily_date"), freshness.get("latest_data_date"),
@@ -1051,6 +1103,24 @@ def _canonical_coverage_status(
     payload_included: bool,
     continuity: dict[str, Any],
 ) -> str:
+    if (capability_id == "events.upcoming" and isinstance(payload, dict)
+            and payload.get("source") == "us_corporate_events"):
+        status = payload.get("status")
+        return status if status in {"complete", "partial", "missing"} else "unknown"
+    if (capability_id == "news.events" and isinstance(payload, dict)
+            and payload.get("kind") == "external_news_event_context"
+            and _dict(payload.get("target")).get("market") == "US"):
+        status = _dict(payload.get("coverage")).get("status")
+        return status if status in {"complete", "partial", "missing"} else "unknown"
+    if (capability_id in {"market.sectors", "market.hot_groups", "market.breadth"}
+            and isinstance(payload, dict) and payload.get("kind") == "us_eod_market_distribution"):
+        status = payload.get("coverage_status")
+        return status if status in {"complete", "partial", "missing"} else "unknown"
+    if (capability_id == "technical.indicators" and isinstance(payload, dict)
+            and payload.get("schema_version") == "tw.technical.indicators.v5"
+            and "coverage_status" in payload):
+        coverage = _normalized_status(payload["coverage_status"])
+        return coverage if coverage in {"complete", "partial", "missing"} else "unknown"
     if (
         capability_id == "technical.indicators"
         and isinstance(payload, dict)
@@ -1348,13 +1418,19 @@ def _payload_semantic_quality(
         quality.get("decision_usable"),
         payload.get("decision_usable"),
     )
+    limitations = payload.get("limitations")
+    if capability_id == "technical.price_map" and isinstance(limitations, (list, tuple)):
+        # The map publishes both machine codes and user-facing explanations.
+        # Keep the explanations in its payload without promoting them to status codes.
+        limitations = [value for value in limitations
+                       if isinstance(value, str) and len(value.split()) == 1]
     issues = [
         str(value)
         for values in (
             quality.get("issues"),
             quality.get("reason_codes"),
             payload.get("reason_codes"),
-            payload.get("limitations"),
+            limitations,
         )
         if isinstance(values, (list, tuple))
         for value in values
@@ -1433,6 +1509,11 @@ def _quality_for_capability(
         _technical_indicator_clock_payload(payload)
         if capability_id == "technical.indicators" else metadata_payload
     )
+    if capability_id == "market.indices" and isinstance(payload, dict) and "mixed_trade_dates" in payload:
+        clock_payload = {key: payload.get(key) for key in ("as_of", "trade_date", "event_time", "fetched_at")}
+    if capability_id in {"market.hot_groups", "market.sectors"} and isinstance(payload, dict) and "observed_trade_date" in payload:
+        clock_payload = {key: payload.get(key) for key in ("as_of", "event_time", "computed_at")}
+        clock_payload["trade_date"] = payload["observed_trade_date"]
     payload_freshness = (
         _dict(payload.get("freshness"))
         if isinstance(payload, dict)
@@ -1623,6 +1704,9 @@ def _quality_for_capability(
         realtime=realtime,
         payload_included=payload_included,
     )
+    if (capability_id == "technical.indicators" and "observed_session_date" in payload_freshness
+            and payload_freshness.get("status") in {"current", "partial", "stale", "historical", "missing"}):
+        freshness_status = payload_freshness["status"]
     release_status = _canonical_release_status(
         capability_id=capability_id,
         payload=payload,

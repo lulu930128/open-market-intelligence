@@ -825,16 +825,16 @@ def test_materializer_persists_each_stream_hash_once_and_rereads() -> None:
             descriptors=TW_CURRENT_INDEX_DESCRIPTORS,
             acquisition=ForbiddenAcquisition(),  # type: ignore[arg-type]
         )
-        assert fresh.resolved.health.status is ResolvedEvidenceStatus.PARTIAL
+        assert fresh.resolved.market_index.state.value == "partial"
+        assert fresh.resolved.health.status is ResolvedEvidenceStatus.SELECTED
         assert fresh.resolved.health.selected_provider == "fugle_marketdata"
-        assert (
-            FUGLE_INDEX_PREVIOUS_CLOSE_LINEAGE_LIMITATION
-            in fresh.resolved.health.limitations
-        )
-        assert (
-            FUGLE_INDEX_PREVIOUS_CLOSE_LINEAGE_LIMITATION
-            in project_taiwan_current_index(fresh)["limitations"]
-        )
+        assert FUGLE_INDEX_PREVIOUS_CLOSE_LINEAGE_LIMITATION not in fresh.resolved.health.limitations
+        projected = project_taiwan_current_index(fresh)
+        reference = projected["previous_close_reference"]
+        assert reference["basis"] == "same_session_non_fugle"
+        assert reference["observation_trade_date"] == NOW.date().isoformat()
+        assert projected["previous_close_trade_date"] < NOW.date()
+        assert reference["lineage"]["raw_receipt_id"] != projected["raw_result_id"]
         assert fresh.acquisition.status is AcquisitionStatus.NOT_ATTEMPTED
         assert "PRE_RESOLUTION_SATISFIED" in fresh.acquisition.limitations
 

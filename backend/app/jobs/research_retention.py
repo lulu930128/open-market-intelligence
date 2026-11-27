@@ -45,20 +45,34 @@ def run_cycle(session_factory=None, *, now=None, limit=None, time_budget_seconds
             while (limit is None or summary["examined"] < limit) and monotonic() - started < time_budget_seconds:
                 at = now or utc_now()
                 delta = {key: 0 for key in ("examined", "deleted", "retired", "blocked", "errors")}
+                cursor_query = select(checkpoint.c.after_id).where(checkpoint.c.id == 1)
+                origins = ("OMI_SCREEN", "PROGRAM_NOMINATION")
+                # Discovery can scan historical revisions. Release that snapshot
+                # before reserving the writer for the exact candidate identities.
+                with session_factory() as reader:
+                    cursor = reader.scalar(cursor_query)
+                    query, _ = trade_journal._proposal_heads_query(
+                        as_of=at, origins=origins, after_creation_id=cursor or "",
+                    )
+                    candidates = tuple(reader.scalars(
+                        query.with_only_columns(projection.c.creation_id, maintain_column_froms=True)
+                        .order_by(projection.c.creation_id)
+                        .limit(50 if limit is None else min(50, limit - summary["examined"]))
+                    ))
+                if not candidates and not cursor:
+                    summary["status"] = "completed_scan"
+                    break
                 with session_factory() as db, db.begin():
                     trade_journal.reserve_write(db)
-                    cursor = db.scalar(select(checkpoint.c.after_id).where(checkpoint.c.id == 1))
+                    if db.scalar(cursor_query) != cursor:
+                        summary["conflicts"] += 1
+                        continue
                     if cursor is None:
                         db.execute(checkpoint.insert().values(id=1, after_id=""))
-                        cursor = ""
                     query, _ = trade_journal._proposal_heads_query(
-                        as_of=at, origins=("OMI_SCREEN", "PROGRAM_NOMINATION"), after_creation_id=cursor
+                        as_of=now or utc_now(), origins=origins, creation_ids=candidates,
                     )
-                    heads = db.execute(
-                        query.order_by(projection.c.creation_id).limit(
-                            50 if limit is None else min(50, limit - summary["examined"])
-                        )
-                    ).all()
+                    heads = db.execute(query.order_by(projection.c.creation_id)).all()
                     for head in heads:
                         try:
                             with db.begin_nested():
@@ -73,11 +87,11 @@ def run_cycle(session_factory=None, *, now=None, limit=None, time_budget_seconds
                         if monotonic() - started >= time_budget_seconds:
                             break
                     db.execute(
-                        checkpoint.update().where(checkpoint.c.id == 1).values(after_id=cursor if heads else "")
+                        checkpoint.update().where(checkpoint.c.id == 1).values(after_id=(cursor if heads else candidates[-1] if candidates else ""))
                     )
                 for key, value in delta.items():
                     summary[key] += value
-                if not heads:
+                if not candidates:
                     summary["status"] = "completed_scan"
                     break
     except OperationalError:

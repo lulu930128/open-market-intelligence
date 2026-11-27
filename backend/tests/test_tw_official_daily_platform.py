@@ -161,6 +161,55 @@ def db() -> Session:
         engine.dispose()
 
 
+@pytest.mark.parametrize("bulk,missing_only", [(True, False), (False, False), (True, True)])
+def test_retained_tpex_revision_replays_only_changed_qualified_rows(db, bulk, missing_only):
+    from app.market.daily_price_repository import _daily_report_url
+    from app.market.providers.tw_official_daily import TPEX_DATED_DAILY_RESOURCE_ID as resource
+    from app.db.models import MarketDailyPriceRevision
+
+    day = date(2026, 8, 24)
+    fields = ["代號", "名稱", "收盤", "漲跌", "開盤", "最高", "最低", "均價", "成交股數", "成交金額(元)", "成交筆數"]
+    a, b = "3105", "3081"
+    for symbol in (a, b):
+        db.add(StockMaster(stock_id=symbol, stock_name=symbol, market="TPEX", instrument_type="stock", is_active=True))
+    db.commit()
+    descriptor = next(item for item in TW_OFFICIAL_DAILY_DESCRIPTORS if item.resource_id == resource)
+    for symbol, hour, volume in ((a, 9, 1000), (b, 10, 1105)):
+        if missing_only and symbol == a:
+            continue
+        rows = [[s, s, "10", "0", "10", "10", "10", "10", v, v * 10, 1] for s, v in ((a, volume), (b, 500))]
+        body = json.dumps({"stat":"ok", "date":"20260824", "tables":[{"date":"20260824", "fields":fields, "data":rows}]})
+        response = FakeResponse(body, url=_daily_report_url(resource, day))
+        at = datetime(2026, 8, 25, hour, tzinfo=timezone.utc)
+        platform = TaiwanOfficialDailyPlatform(reader=TaiwanCompletedDailyCandidateReader(TaiwanOfficialDailyBarRepository(db)),
+            transaction=TaiwanOfficialDailyTransaction(db), descriptors=(descriptor,),
+            acquisition=TaiwanOfficialDailyAcquisitionExecutor(fetchers={resource: lambda route: response}, clock=lambda: at))
+        result = platform.refresh_instrument(_refresh(symbol=symbol, venue="TPEX", trade_date=day))
+        assert result.postcondition_satisfied
+    raw_count = db.query(RawFetchResult).count()
+    as_of = datetime(2026, 8, 26, 10, tzinfo=timezone.utc)
+    with patch.object(TaiwanOfficialDailyAcquisitionExecutor, "_fetch", side_effect=AssertionError("unexpected network")):
+        if bulk:
+            outcome = refresh_taiwan_official_daily_venue(db, venue="TPEX", trade_date=day, requested_at=as_of,
+                refresh_published=False, route_state={})
+            assert outcome["external_call_count"] == 0
+        else:
+            outcome = refresh_taiwan_official_daily(db, stock_id=a, trade_date=day, requested_at=as_of)
+            assert outcome.postcondition_satisfied and outcome.acquisition.external_calls == 0
+    assert db.query(RawFetchResult).count() == raw_count
+    row = db.query(MarketDailyPrice).filter_by(stock_id=a).one()
+    assert row.trade_volume == 1105
+    assert {r.trade_volume for r in db.query(MarketDailyPriceRevision).filter_by(stock_id=a)} == (
+        {1105} if missing_only else {1000, 1105})
+    assert db.query(MarketDailyPrice).filter_by(stock_id=b).one().trade_volume == 500
+    before = db.query(MarketDailyPriceRevision).count()
+    again = refresh_taiwan_official_daily_venue(db, venue="TPEX", trade_date=day, requested_at=as_of,
+                                                refresh_published=False, route_state={})
+    assert again["external_call_count"] == 0
+    assert db.query(RawFetchResult).count() == raw_count
+    assert db.query(MarketDailyPriceRevision).count() == before
+
+
 def test_recorded_twse_excerpt_parses_without_losing_market_fields() -> None:
     fixture = _fixture("twse_stock_day_all_excerpt_20260825.json")
     parsed = parse_twse_official_daily_payload(
@@ -544,6 +593,13 @@ def test_cache_read_without_dates_uses_exact_latest_candidate_window(
     assert reader.latest_candidate_start_date(**latest_args, max_rows=3) == date(2026, 8, 21)
     assert reader.latest_candidate_start_date(**latest_args, max_rows=3, include_observed_history=True) == oldest.trade_date
     assert reader.latest_candidate_start_date(**latest_args, max_rows=1, include_observed_history=True) == date(2026, 8, 24)
+    second = db.query(MarketDailyPrice).filter_by(stock_id="2330", trade_date=date(2026, 8, 21)).one()
+    second.finalization = None
+    db.flush()
+    assert reader.latest_candidate_start_date(**latest_args, max_rows=2, include_observed_history=True) == second.trade_date
+    second.finalization = "final"
+    db.flush()
+
     valuation = read_taiwan_valuation_price(
         db,
         symbol="2330",
@@ -902,6 +958,37 @@ def test_http_failure_receipt_is_durable_and_does_not_become_observation(
     assert "HTTP_520" in result.limitations
     assert db.query(RawFetchResult).one().status_code == 520
     assert db.query(MarketDailyPrice).count() == 0
+
+
+@pytest.mark.parametrize("with_response", [True, False])
+def test_dated_transport_keeps_retry_evidence_and_caller_budget(db, with_response):
+    from app.market.providers.tw_official_daily import TPEX_DATED_DAILY_RESOURCE_ID as resource
+    from app.observability.provider_http import ProviderHttpError, ProviderHttpFailure, ProviderRequestContext
+
+    response = FakeResponse(text="busy", status_code=429, headers={"Retry-After": "1200"})
+    platform = _platform(db, resource_id=resource, response=response)
+    timeouts = []
+    def fail(route):
+        timeouts.append(route.timeout_seconds)
+        failure = ProviderHttpFailure(context=ProviderRequestContext(provider="tpex", resource=resource,
+            target="6488", market="TW"), source_url=response.url, status="rate_limited" if with_response else "timeout",
+            exception_type="HTTPError" if with_response else "ReadTimeout",
+            timeout_stage=None if with_response else "read")
+        raise ProviderHttpError("fixture", failure=failure, response=response if with_response else None)
+    platform._acquisition._fetchers[resource] = fail
+    request = _refresh(symbol="6488", venue="TPEX", trade_date=date(2026, 8, 25))
+    for budget in (8, 120):
+        result = platform.refresh_instrument(request.model_copy(update={"timeout_seconds": budget}))
+        assert not result.postcondition_satisfied
+    assert timeouts == [8, 120]
+    if with_response:
+        assert "HTTP_429" in result.limitations and db.query(RawFetchResult).first().status_code == 429
+        assert any(item.retry_after_seconds == 1200 for item in result.result.provider_health)
+    else:
+        assert "PROVIDER_TIMEOUT_READ" in result.limitations
+        assert "PROVIDER_TRANSPORT_READTIMEOUT" in result.limitations
+        assert not db.query(RawFetchResult).count()
+    assert not db.query(MarketDailyPrice).count()
 
 
 def test_empty_success_payload_is_missing_not_a_fake_zero_bar(db: Session) -> None:
@@ -1315,3 +1402,20 @@ def test_daily_pit_revisions_single_bulk_and_research_cutoff(db: Session) -> Non
     row.raw_result_id = clone.id
     db.commit(); db.expire_all()
     assert read(cutoff)[0].lineage.raw_receipt_id == f"raw_fetch_result:{first}"
+
+
+@pytest.mark.parametrize("close,quantity,expected", [
+    ("----", ("0", "0", "0"), (0, 0, 0)),
+    (" ---", ("1478", "71467", "25"), (1478, 71467, 25)),
+    ("malformed", ("0", "0", "0"), None),
+    ("----", ("0", "-", "0"), None),
+])
+def test_rejected_tpex_row_preserves_only_observed_activity(close, quantity, expected):
+    from app.market.providers.tw_official_daily import parse_tpex_official_daily_payload
+
+    row = dict(SecuritiesCompanyCode="2947", Date="1151123", Open="----", High="----",
+               Low="----", Close=close, TradingShares=quantity[0],
+               TransactionAmount=quantity[1], TransactionNumber=quantity[2])
+    parsed = parse_tpex_official_daily_payload(json.dumps([row]))
+    assert not parsed.records
+    assert parsed.rejected_rows[0].activity == expected

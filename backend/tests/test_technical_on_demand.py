@@ -264,13 +264,22 @@ def test_current_partial_read_keeps_the_completed_price_view_and_anchor(price_vi
     scope = {"intervals": ["1d"], "indicators": ["obv"], "include_partial": True,
              "price_view": price_view, **({"analysis_anchor": anchor} if anchor else {})}
     _, reader = build(scope)
+    from app.market.trading_calendar import taiwan_presentation_session
+    completed = reader.call_args_list[0].kwargs
+    presentation = taiwan_presentation_session(completed["requested_at"])["trade_date"]
+    expected_anchor = date.fromisoformat(anchor) if anchor else presentation if price_view == "analysis" else None
+    assert completed["analysis_anchor"] == expected_anchor
+    if price_view == "analysis" and expected_anchor < presentation:
+        assert reader.call_count == 1 and not completed["include_partial"]
+        return
     assert reader.call_count == 2
     completed, forming = (call.kwargs for call in reader.call_args_list)
     assert completed["include_partial"] is False and forming["include_partial"] is True
     assert completed["price_view"] == forming["price_view"] == price_view
-    assert completed["analysis_anchor"] == forming["analysis_anchor"] == (date.fromisoformat(anchor) if anchor else None)
-    for key in ("requested_at", "from_time", "limit"):
-        assert completed[key] == forming[key]
+    assert forming["analysis_anchor"] == expected_anchor
+    assert completed["requested_at"] == forming["requested_at"]
+    assert forming["from_time"].date() == presentation
+    assert forming["limit"] == 1 < completed["limit"]
 
 
 def test_intraday_scope_defaults_to_raw_and_rejects_explicit_analysis_before_io():
@@ -306,7 +315,8 @@ def test_intraday_partial_snapshot_uses_canonical_finalization_and_timestamp():
     manifest = TaiwanSessionResolutionManifest(trade_date=start.date(), resolution_mode="compose_by_timestamp",
         current_session=True, market_semantics_usable=True, coverage_status="partial")
     bars = original.model_copy(update={"requested_interval": "5m", "base_interval": "1m", "derived": True,
-        "bars": points, "bar_states": states, "bucket_coverage": coverage, "session_resolution": (manifest,)})
+        "bars": points, "bar_states": states, "bucket_coverage": coverage, "session_resolution": (manifest,),
+        "history": original.history.model_copy(update={"requested_to": points[-1].start_at + timedelta(minutes=3)})})
     result, reader = build({"intervals": ["5m"], "indicators": ["atr_dmi_adx", "obv"],
                             "include_partial": True}, series=bars)
     canonical = TaiwanTechnicalService().calculate(bars, parameters=get_technical_analysis_parameters(persisted_settings={}),
@@ -323,6 +333,19 @@ def test_intraday_partial_snapshot_uses_canonical_finalization_and_timestamp():
     assert snapshot["current_partial"]["source_capability"] == "intraday.bars"
     assert snapshot["completed_bars"] == canonical.decision_bar_count
     assert result["source_capability"] == "intraday.bars"
+
+    # A fresh base minute can follow an unqualified aggregate. A missing
+    # elapsed bucket must limit that aggregate even if the 1m tail is complete.
+    base_coverage = SimpleNamespace(trade_date=start.date(), repair_recommended=True,
+                                    missing_ranges=(), snapshot_revision=original.identity.series_revision)
+    complete = bars.model_copy(update={"bars": points[:-1], "bar_states": states[:-1],
+        "bucket_coverage": coverage[:-1], "current_session_coverage": base_coverage})
+    missing = coverage[-1].model_copy(update={"missing_evidence_count": 1, "status": type(coverage[-1].status).PARTIAL})
+    with patch.object(evidence, "taiwan_presentation_session", return_value={"trade_date": start.date()}):
+        for series, expected in [(complete, True), (complete.model_copy(
+                update={"bucket_coverage": (*coverage[:-1], missing)}), False)]:
+            info, _ = build({"intervals": ["5m"], "indicators": ["ma"], "include_partial": False}, series=series)
+            assert info["timeframes"]["5m"]["freshness"]["is_current"] is expected
     assert result["lineage"]["dataset_id"] == "tw.intraday.1m"
     assert result["freshness"]["finalized_daily_date"] is None
 

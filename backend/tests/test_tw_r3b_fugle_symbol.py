@@ -113,3 +113,82 @@ def test_etf_demand_rebuilds_cached_141_bars_to_ready_265(env, transport):
         public = read_refresh_status(db=db, job_id=job_id)
         assert public['status'] == 'completed' and public['error'] is None
         assert public['materialization']['reread_ready'] is True
+
+
+def test_future_last_trade_preserves_only_corroborated_opening(env):
+    from app.db.models import StockMaster
+    from app.market.public_quote_repository import TaiwanPublicQuoteRepository
+    from app.market.public_quote_transaction import TaiwanPublicQuoteTransaction
+    from app.market.tw_bar_aggregation import _opening_no_trade_proof
+    from test_tw_bar_aggregation import _bar
+
+    symbol = "00631L"
+    instrument = InstrumentKey(market="TW", symbol=symbol, venue="TWSE", instrument_type="etf")
+    request = build_taiwan_public_quote_requirement(instrument=instrument, policy=RealtimePolicy.REQUIRE_LIVE, requested_at=NOW)
+    route = plan_data_acquisition_v2(request, (FUGLE_HTTP_QUOTE_DESCRIPTOR,)).routes[0]
+    opened = NOW.replace(hour=9, minute=2, second=0, microsecond=126673)
+    future = int(NOW.timestamp() * 1e6) + 309214
+    data = dict(symbol=symbol, type="EQUITY", exchange="TWSE", market="TSE", date=NOW.date().isoformat(),
+                openTime=int(opened.timestamp()*1e6), openPrice=102, lastTrade=dict(time=future, price=104, size=1),
+                total=dict(time=future, tradeVolume=524716, tradeValue=13106842200))
+    def acquire():
+        adapter = http.FugleHttpAdapter(clock=lambda: NOW, reader=lambda *_:
+            http.FugleHttpPayload(json.dumps(data), status_code=200, external_calls=1))
+        return adapter.acquire_route(request, route)
+
+    result = acquire()
+    assert "FUGLE_LAST_TRADE_CLOCK_AFTER_RECEIPT" in result.summary.limitations
+    bar = _bar(2, trade_date=NOW.date()).model_copy(update={"instrument": instrument})
+    bar = bar.model_copy(update={"lineage": bar.lineage.model_copy(update={"raw_receipt_id": "raw_fetch_result:999"})})
+    with env.factory() as db:
+        db.add(StockMaster(stock_id=symbol, market="TWSE", instrument_type="etf"))
+        db.commit()
+        persisted = TaiwanPublicQuoteTransaction(db).persist_quote_acquisition(request, result)
+        assert persisted.observations_written == 1
+        quotes = TaiwanPublicQuoteRepository(db).load_opening_quote_evidence(
+            instrument, trade_date=NOW.date(), requested_at=NOW)
+        assert len(quotes) == 1
+        quote = quotes[0]
+        assert quote.first_trade_at == opened and quote.trade_state.value == "unknown"
+        assert quote.last_trade_price is quote.cumulative_quantity is quote.cumulative_turnover_value is None
+        def proof(bars):
+            return _opening_no_trade_proof(bars, quotes, instrument=instrument, trade_date=NOW.date(), as_of=NOW)
+        assert proof([bar])[0] == opened.replace(microsecond=0)
+        assert proof([bar])[1] == (quote.lineage.raw_receipt_id, "raw_fetch_result:999")
+        assert proof([]) is None
+        assert proof([bar.model_copy(update={"open_price": 103})]) is None
+        assert proof([_bar(0, trade_date=NOW.date()), bar]) is None
+        for changes in ({"instrument": instrument.model_copy(update={"symbol": "0050"})}, {"volume": None},
+                        {"interval": "5m"}, {"finalization": "provisional"},
+                        {"lineage": bar.lineage.model_copy(update={"received_at": NOW + timedelta(days=1)})}):
+            assert proof([bar.model_copy(update=changes)]) is None
+    for invalid in ({"isTrial": True}, {"openTime": future}, {"openPrice": None}, {"market": "OTC"}):
+        original = data.copy()
+        data.update(invalid)
+        assert not acquire().observations
+        data.clear()
+        data.update(original)
+
+
+def test_occupied_fugle_transport_waits_within_caller_deadline(transport, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    entered, finish = Event(), Event()
+    calls = []
+    def get(url, **options):
+        calls.append(url)
+        if len(calls) == 1:
+            entered.set()
+            assert finish.wait(3)
+        return SimpleNamespace(status_code=200, text="{}")
+    monkeypatch.setattr(http, "get", get)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(http.read_fugle_http, "quote", "2330", 2)
+        assert entered.wait(1)
+        expired = http.read_fugle_http("candles", "3105", 0.1)
+        assert expired.external_calls == 0 and expired.error == "FUGLE_PREVIOUS_TRANSPORT_IN_FLIGHT"
+        second = pool.submit(http.read_fugle_http, "candles", "3105", 2)
+        finish.set()
+        assert first.result().status_code == second.result().status_code == 200
+    assert len(calls) == 2

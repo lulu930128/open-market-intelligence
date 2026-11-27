@@ -309,11 +309,10 @@ def test_eod_two_calls_resume_secondary_then_breadth_without_refetching_current_
     assert state["attempted_resources"] == [TPEX_DAILY_RESOURCE_ID]
     assert set(state["pending_resources"]) == {TPEX_DAILY_CLOSE_RESOURCE_ID, TPEX_DATED_DAILY_RESOURCE_ID, TPEX_HIGHLIGHT_RESOURCE_ID}
     original_ids = {row.id: row.raw_result_id for row in db.query(MarketDailyPrice)}
-    # Existing retry backoff admits zero calls and retains the same state.
-    assert reconcile(advance=False)["attempted_count"] == 0
-    assert len(calls) == 2
+    # A successful slice can immediately continue an unvisited route.
+    assert first["continuation_required"]
     db.expire_all()  # New job/session reads the committed route continuation.
-    second = reconcile()
+    second = reconcile(advance=False)
     assert calls == [TWSE_RWD_DAILY_RESOURCE_ID, TPEX_DAILY_RESOURCE_ID,
                      TPEX_DAILY_CLOSE_RESOURCE_ID, TPEX_HIGHLIGHT_RESOURCE_ID]
     assert second["external_call_budget_used"] == 2 and second["current_count"] == 3
@@ -322,6 +321,8 @@ def test_eod_two_calls_resume_secondary_then_breadth_without_refetching_current_
     assert db.query(MarketDatasetCoverageCheckpoint).count() == 1
     for row_id, raw_id in original_ids.items():
         assert db.get(MarketDailyPrice, row_id).raw_result_id == raw_id
+    # The missing breadth response, unlike the first successful slice, backs off.
+    assert reconcile(advance=False)["attempted_count"] == 0 and len(calls) == 4
     third = reconcile()
     assert calls[-1] == TPEX_HIGHLIGHT_RESOURCE_ID and len(calls) == 5
     assert third["external_call_budget_used"] == 1 and not third["postcondition_met"]
@@ -496,3 +497,91 @@ def test_exact_share_repair_reuses_receipt_without_promoting_legacy_month(db, mo
     assert reread.postcondition_satisfied and reread.acquisition.external_calls == 0
     assert reread.persistence.observations_unchanged == 1
     assert db.query(RawFetchResult).count() == 2
+
+
+def test_regular_report_replays_verified_prices_without_full_share_activity(db):
+    from app.market.daily_price_repository import TaiwanOfficialDailyBarRepository
+    from app.market.providers.tw_official_daily import TPEX_DAILY_PARSER_VERSION
+    from app.market.tw_instrument import resolve_taiwan_instrument
+    from app.market_data.candidate_repository import DailyBarCandidateQuery
+
+    seed(db)
+    source = SourceRegistry(source_name=TPEX_DAILY_QUOTES_SOURCE_NAME, category="market",
+                            source_type="api", reliability_level="official")
+    db.add(source)
+    db.flush()
+    payload = json.dumps([{"Date": "1151102", "SecuritiesCompanyCode": "3105", "CompanyName": "test",
+        "Open": "100", "High": "103", "Low": "99", "Close": "102", "Change": "2",
+        "TradingShares": "12000", "TransactionAmount": "1220000", "TransactionNumber": "7"}])
+    raw = RawFetchResult(source_id=source.id, fetched_at=NOW, status_code=200, url=tpex.DAILY_QUOTES_URL,
+        parser_version=TPEX_DAILY_PARSER_VERSION, raw_text=payload, content_hash=hashlib.sha256(payload.encode()).hexdigest())
+    db.add(raw)
+    db.flush()
+    row = MarketDailyPrice(source_id=source.id, raw_result_id=raw.id, stock_id="3105", trade_date=DAY,
+        open_price=100, high_price=103, low_price=99, close_price=102, price_change=2,
+        trade_volume=12000, trade_value=1220000, transaction_count=7)
+    db.add(row)
+    db.commit()
+    query = DailyBarCandidateQuery(instrument=resolve_taiwan_instrument(db, "3105"), start_date=DAY, end_date=DAY, max_rows=1)
+    assert not TaiwanOfficialDailyBarRepository(db).load_daily_bars(query).series
+    reader = TaiwanOfficialDailyBarRepository(db, price_only_research=True)
+    bar = reader.load_daily_bars(query).series[0].bars[0]
+    assert bar.close_price == 102 and bar.volume is None and bar.turnover_value is None and bar.trade_count is None
+    assert bar.lineage.raw_receipt_id == f"raw_fetch_result:{raw.id}"
+    raw.content_hash = "tampered"
+    db.commit()
+    assert not reader.load_daily_bars(query).series
+
+
+def test_empty_regular_session_needs_both_dated_reports(db):
+    from app.db.models import TaiwanIntradayStockState
+    from app.market.intraday_repository import TaiwanIntradayBarRepository
+    from app.market.providers import twse_mis
+    from app.market.providers.tw_official_daily import TPEX_DAILY_PARSER_VERSION
+    from app.market.trading_calendar import TAIWAN_TZ
+    from app.market.tw_bar_service import resolve_taiwan_instrument
+
+    seed(db)
+    symbol = "3105"
+    close = datetime.combine(DAY, datetime.min.time(), TAIWAN_TZ).replace(hour=13, minute=30)
+    received = close + timedelta(seconds=45)
+    row = {"code": symbol, "market": "TPEX", "trade_date": DAY.isoformat(),
+           "as_of": close.isoformat(), "observation_received_at": received.isoformat(),
+           "open_price": None, "high_price": None, "low_price": None, "current_price": None,
+           "market_session": "closing_auction", "has_actual_trade": False, "cumulative_volume_lots": 0}
+    mis_source = SourceRegistry(source_name="twse_mis_live_breadth", source_type="api", category="market_data")
+    daily_source = SourceRegistry(source_name=TPEX_DAILY_QUOTES_SOURCE_NAME, source_type="api", category="market_data")
+    db.add_all([mis_source, daily_source])
+    db.flush()
+    def receipt(source, url, parser, fetched_at, body):
+        body = json.dumps(body)
+        raw = RawFetchResult(source_id=source.id, method="GET", url=url, status_code=200,
+            parser_version=parser, fetched_at=fetched_at.astimezone(timezone.utc), raw_text=body,
+            content_hash=hashlib.sha256(body.encode()).hexdigest())
+        db.add(raw)
+        db.flush()
+        return raw
+    mis = receipt(mis_source, twse_mis.STOCK_INFO_URL, "twse_mis.breadth.current.v1", received,
+        {"market": "TPEX", "trade_date": DAY.isoformat(), "component_stock_rows": [row]})
+    state = TaiwanIntradayStockState(provider="twse_mis", source="twse_mis_tpex_registered_universe",
+        stock_id=symbol, market="TPEX", event_time=close.replace(tzinfo=None), trade_date=DAY,
+        quality_status="valid_no_trade", lineage_complete=True, cumulative_volume_lots=0,
+        component_raw_result_ids_json=json.dumps([f"raw_fetch_result:{mis.id}"]))
+    db.add(state)
+    db.commit()
+    repository = TaiwanIntradayBarRepository(db)
+    instrument = resolve_taiwan_instrument(db, symbol)
+    def reread():
+        return repository.reconciled_empty_minutes(instrument, DAY, NOW, ())
+    assert not reread()
+    daily = receipt(daily_source, tpex.DAILY_QUOTES_URL, TPEX_DAILY_PARSER_VERSION, NOW,
+        [{"Date":"1151102", "SecuritiesCompanyCode":symbol, "Open":"----", "High":"----", "Low":"----",
+          "Close":"----", "TradingShares":"0", "TransactionAmount":"0", "TransactionNumber":"0"}])
+    db.commit()
+    proof = reread()
+    assert len(proof) == 265
+    assert set(proof.values()) == {(f"raw_fetch_result:{mis.id}", f"raw_fetch_result:{daily.id}")}
+    daily.raw_text = daily.raw_text.replace('"TradingShares": "0"', '"TradingShares": "1"')
+    daily.content_hash = hashlib.sha256(daily.raw_text.encode()).hexdigest()
+    db.commit()
+    assert not reread()

@@ -2449,6 +2449,19 @@ def project_taiwan_quote_evidence_bundle(
         requested_at=requested_at,
     )
     _apply_change_reference(response, bundle)
+    quote = quote_result.resolved.quote
+    limits = quote.price_limits if quote else None
+    if limits is None and quote and quote.trade_date == requested_at.date():
+        from app.market.public_quote_platform import read_taiwan_quote_snapshot
+        bounds_quote = read_taiwan_quote_snapshot(db, stock_id=normalized_stock_id,
+            requested_at=requested_at, require_price_limits=True).resolved.quote
+        limits = bounds_quote.price_limits if bounds_quote else None
+    if (limits and limits.lineage.raw_receipt_id and limits.lineage.content_hash
+            and str(limits.trade_date) == str(response.get("presentation_trade_date"))):
+        response["session_price_limits"] = {
+            "trade_date": limits.trade_date, "lower": float(limits.lower), "upper": float(limits.upper),
+            "source": limits.lineage.source, "raw_receipt_id": limits.lineage.raw_receipt_id,
+        }
     if response.get("headline_basis") in {"actual_trade", "last_trade", "current_session_last_trade"}:
         response["headline_decision_usable"] = bool(
             response.get("headline_decision_usable")

@@ -11,7 +11,7 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from app.db.models import CrossMarketRelation, CrossMarketSignalSnapshot
-from app.db.write_coordination import is_sqlite_locked_error
+from app.db.write_coordination import SqliteWriteBusyError, is_sqlite_locked_error, run_with_sqlite_write_retry
 from app.market.cross_market.context import build_cross_market_target_context
 from app.market.cross_market.schemas import CrossMarketTargetContextRead
 from app.market.cross_market.types import taiwan_stock_ref
@@ -227,6 +227,13 @@ def materialize_cross_market_context_snapshot(
         expected_adr_trade_date=expected_adr_trade_date,
         data_available_at=normalized_decision_at,
     )
+    row, _ = _store_materialized_context(db, latest_context, normalized_decision_at,
+                                         normalized_materializer, materialized_at)
+    return row
+
+
+def _store_materialized_context(db, latest_context, normalized_decision_at,
+                                normalized_materializer, materialized_at):
     existing = (
         db.query(CrossMarketSignalSnapshot)
         .filter(
@@ -258,7 +265,7 @@ def materialize_cross_market_context_snapshot(
                 "cross-market snapshot is non-deterministic for the same target, "
                 "decision_at, and methodology_version"
             )
-        return existing
+        return existing, False
 
     normalized_materialized_at = _utc(materialized_at or _now())
     context = _materialized_context(
@@ -291,7 +298,7 @@ def materialize_cross_market_context_snapshot(
     )
     db.add(snapshot)
     db.flush()
-    return snapshot
+    return snapshot, True
 
 
 def _eligible_stock_ids(
@@ -330,6 +337,7 @@ def materialize_cross_market_context_batch(
     expected_adr_trade_date: date | None = None,
     materialized_by: str = SNAPSHOT_MATERIALIZER,
     materialized_at: datetime | None = None,
+    own_transactions: bool = False,
 ) -> dict[str, Any]:
     normalized = list(
         dict.fromkeys(str(stock_id or "").strip().upper() for stock_id in stock_ids)
@@ -359,6 +367,25 @@ def materialize_cross_market_context_batch(
     errors: list[dict[str, str]] = []
     for stock_id in eligible:
         try:
+            if own_transactions:
+                # Radar's projection is a read. Compute the dated input before
+                # acquiring the writer, then validate uniqueness inside it.
+                context = build_cross_market_target_context(
+                    db, stock_id, decision_at=normalized_decision_at,
+                    expected_adr_trade_date=expected_adr_trade_date,
+                    data_available_at=normalized_decision_at)
+                def store_context():
+                    row, created = _store_materialized_context(db, context, normalized_decision_at,
+                                                               materialized_by, normalized_materialized_at)
+                    identity = row.snapshot_id
+                    db.commit()
+                    return identity, created
+                identity, created = run_with_sqlite_write_retry(
+                    db, store_context, reset_session_before_attempt=True, reserve_writer=True)
+                snapshot_ids.append(identity)
+                materialized_count += int(created)
+                reused_count += int(not created)
+                continue
             existing_count = (
                 db.query(CrossMarketSignalSnapshot.id)
                 .filter(
@@ -383,7 +410,7 @@ def materialize_cross_market_context_batch(
             else:
                 materialized_count += 1
         except Exception as exc:
-            if isinstance(exc, OperationalError) and is_sqlite_locked_error(exc):
+            if isinstance(exc, SqliteWriteBusyError) or isinstance(exc, OperationalError) and is_sqlite_locked_error(exc):
                 raise
             errors.append({"stock_id": stock_id, "error": str(exc)})
 

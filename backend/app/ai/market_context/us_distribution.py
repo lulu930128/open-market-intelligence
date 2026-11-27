@@ -44,6 +44,23 @@ def merge_us_distribution_context(result: dict, snapshot: USSectorDistributionRe
     # without repeating internal revalidation inputs in every capability slot.
     for field in ("daily_validation_policy", "yahoo_daily_receipt_at"):
         payload["provenance"].pop(field, None)
+    # Keep individual halt records on the full HTTP
+    # snapshot. All three compact capability slots share its coverage totals.
+    halts = payload["coverage"].pop("regular_session_halts", {})
+    interval = payload["coverage"].get("corporate_action_interval")
+    if interval is not None:
+        receipts = interval.pop("raw_result_ids", [])
+        interval["receipt_count"] = len(receipts)
+        if receipts:
+            interval["first_raw_result_id"], interval["last_raw_result_id"] = receipts[0], receipts[-1]
+        elif not interval.get("covered_symbols"):
+            payload["coverage"].pop("corporate_action_interval")
+    if halts.get("raw_result_id"):
+        payload["coverage"]["halt_raw_result_id"] = halts["raw_result_id"]
+    else:
+        payload["coverage"].pop("halt_without_price_count", None)
+    if "price_status_accounted_count" in payload["coverage"]:
+        payload["coverage"].pop("price_status_accounted_count")
     data = output.setdefault("data", {})
     compact = data.setdefault("compact", {})
     output.setdefault("kind", "market_overview")
@@ -62,14 +79,20 @@ def merge_us_distribution_context(result: dict, snapshot: USSectorDistributionRe
         value["schema_version"] = f"us.{capability}.v2"
         value["kind"] = "us_eod_market_distribution"
         value["facts_usable"] = snapshot.counts is not None and snapshot.counts.comparable > 0
-        value["coverage_status"] = "partial" if value["facts_usable"] else "missing"
+        total = snapshot.coverage.get("universe_count")
+        comparable = snapshot.coverage.get("comparable_count")
+        qualified = comparable if capability == "market.breadth" else snapshot.coverage.get("classified_comparable_count")
+        complete = snapshot.status == "complete" or bool(total and snapshot.coverage.get("universe_complete") and qualified == total)
+        value["coverage_status"] = "complete" if complete else "partial" if value["facts_usable"] else "missing"
         value["ranking_scope"] = "canonical_completed_session_universe"
-        value["warnings"] = payload["limitations"]
+        # Owner limitations are already in the payload and the outer warnings.
+        # This field carries warnings specific to the requested projection.
+        value["warnings"] = []
         value["session_semantics"] = "latest_completed_session"
         # TW's indicative lane has no US equivalent. Never silently substitute EOD.
         unsupported_lane = ((parameters or {}).get(capability) or {}).get("lane") == "indicative"
         if unsupported_lane:
-            value.update(status="unavailable", facts_usable=False)
+            value.update(status="unavailable", facts_usable=False, coverage_status="missing")
             value["warnings"] = [*value["warnings"], "US_INDICATIVE_LANE_NOT_SUPPORTED"]
         if capability == "market.sectors":
             for key, groups in (("items", snapshot.sectors), ("industries", snapshot.industries)):
@@ -86,7 +109,7 @@ def merge_us_distribution_context(result: dict, snapshot: USSectorDistributionRe
         value["projection_policy"] = {"group_limit": US_GROUP_LIMIT, "member_limit": 1,
                                       "group_list_max_bytes": US_GROUP_BYTES,
                                       "aggregate_scope": "full_materialized_universe"}
-        freshness = {"status": value["status"], "as_of": value["as_of"],
+        freshness = {"status": value["status"], "as_of": value["as_of"], "coverage_status": value["coverage_status"],
                      "freshness_status": value["freshness_status"], "decision_usable": False,
                      "facts_usable": value["facts_usable"], "refresh_recommended": False,
                      "reason": "US_EOD_MARKET_SNAPSHOT_LIMITED_EVIDENCE", "source_refs": [source]}

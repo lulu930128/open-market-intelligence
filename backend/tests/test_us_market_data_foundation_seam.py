@@ -54,6 +54,7 @@ def test_integration_manifest_exposes_capability_keyed_us_production_bindings() 
         ("twelve_data", "quote.snapshot"),
         ("yahoo_chart", "intraday.bars"),
         ("twelve_data", "intraday.bars"),
+        ("alpaca", "intraday.bars"),
     }
     assert [item.provider_key for item in manifest.canonical_adapters] == [
         "massive",
@@ -67,7 +68,8 @@ def test_integration_manifest_exposes_capability_keyed_us_production_bindings() 
     assert manifest.shared_core_contract_version == "omi.market.data_requirement.v2"
     assert manifest.handoff_gate == "US_MARKET_CORE_SOURCE_CHECKPOINT_READY"
     assert not hasattr(manifest, "candidate_reader")
-    assert "US_INTRADAY_MATERIALIZER_FEATURE_OFF_BOUNDED_CANARY_ONLY" in manifest.limitations
+    alpaca = next(adapter for adapter in manifest.canonical_adapters if adapter.provider_key == "alpaca")
+    assert "intraday.bars" in alpaca.capability_ids
     assert (
         "US_MATERIALIZER_KEYED_CONCURRENCY_RUNTIME_ACCEPTANCE_PENDING"
         in manifest.limitations

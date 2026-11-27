@@ -14,7 +14,7 @@ def test_scan_matrix_bounds_quota_and_rotates_to_unvisited_tail(clock, monkeypat
     codes = CODES[:600]
     seen, calls = set(), []
     def fetch(batch, *, timeout_seconds, **kwargs):
-        assert 0 < timeout_seconds <= provider._BATCH_MAX_WAIT_SECONDS
+        assert 0 < timeout_seconds <= provider._BATCH_SOCKET_TIMEOUT_SECONDS
         assert len(batch) <= batch_size
         calls.append(list(batch))
         cost = 1.0 if model == "per_call" else len(batch) * .025
@@ -68,7 +68,10 @@ def test_caller_timeout_keeps_venue_slot_and_does_not_publish_late_result(clock,
     try:
         assert provider._fetch_messages(CODES[:batch_size * 3], "TWSE", 20, diagnostics=diagnostics) == ([], 1, 1)
         assert diagnostics["scan_next_code"] == CODES[batch_size]
-        assert clock.seconds == provider._BATCH_MAX_WAIT_SECONDS
+        assert clock.seconds == 20
+        first = diagnostics["batches"][0]
+        assert first["transport_budget_seconds"] == provider._BATCH_MAX_WAIT_SECONDS
+        assert first["resumed_wait_seconds"] == 20 - provider._BATCH_MAX_WAIT_SECONDS
         assert provider._fetch_messages(CODES[batch_size:batch_size * 3], "TWSE", 20, diagnostics=blocked) == ([], 0, 0)
         assert blocked["scan_next_code"] == CODES[batch_size]
         assert all(not batch["attempted"] for batch in blocked["batches"])

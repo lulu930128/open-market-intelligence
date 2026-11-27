@@ -119,14 +119,14 @@ def test_intraday_bar_scheduler_registers_coalesced_command_owners():
     assert all(item["coalesce"] and item["max_instances"] == 1 for item in scheduler.jobs)
 
 
-def test_production_tier_a_revisits_all_32_targets_every_300_seconds(monkeypatch):
+def test_production_cadence_revisits_every_eligible_target_beyond_legacy_cap(monkeypatch):
     from app.jobs import taiwan_intraday_bar_scheduler as subject
     from app.jobs import taiwan_intraday_demand as demand
     monkeypatch.setattr(subject.settings, "job_worker_max_concurrency", 1)
     monkeypatch.setattr(subject.settings, "scheduler_taiwan_intraday_bar_interval_seconds", 300)
     monkeypatch.setattr(subject.settings, "scheduler_taiwan_intraday_bar_max_symbols", 32)
     engine, factory = _scheduler_db()
-    symbols = ["2330", *[str(2000 + i) for i in range(31)]]
+    symbols = ["2330", *[str(2000 + i) for i in range(31)], "2344"]
     start = datetime(2026, 9, 29, 10, 0, tzinfo=TAIWAN_TZ)
     clock = [start]
     admissions = {symbol: [] for symbol in symbols}
@@ -152,7 +152,7 @@ def test_production_tier_a_revisits_all_32_targets_every_300_seconds(monkeypatch
     try:
         with factory() as db:
             db.add_all([StockMaster(stock_id=symbol, market="TWSE", instrument_type="stock",
-                is_active=True) for symbol in [*symbols, "2344"]])
+                is_active=True) for symbol in symbols])
             # Upgrade with an old cursor must not postpone stale configured 2330.
             row, state = subject._checkpoint(db, f"tw-cadence:scheduler:{start.date()}")
             state["cursor"] = 1
@@ -168,8 +168,8 @@ def test_production_tier_a_revisits_all_32_targets_every_300_seconds(monkeypatch
                         pending.remove((job_id, finish))
                 db.commit()
             result = subject.collect_taiwan_intraday_bars(now=clock[0], session_factory=factory,
-                universe_resolver=lambda db: {"symbols": [*symbols, "2344"]})
-            assert result["requested_count"] == 32
+                universe_resolver=lambda db: {"symbols": symbols})
+            assert result["requested_count"] == len(symbols)
             assert result["submitted_count"] <= subject.MARKET_BACKGROUND_MAX_IN_FLIGHT
         assert admissions["2330"][:2] == [start, start + timedelta(seconds=300)]
         for visits in admissions.values():
@@ -177,7 +177,57 @@ def test_production_tier_a_revisits_all_32_targets_every_300_seconds(monkeypatch
             assert all((later - earlier).total_seconds() == 300
                 for earlier, later in zip(visits, visits[1:]))
         with factory() as db:
-            assert not db.query(JobRun).filter(JobRun.target.like("%:2344:%")).count()
+            assert db.query(JobRun).filter(JobRun.target.like("%:2344:%")).count()
+    finally:
+        engine.dispose()
+
+
+def test_released_slot_advances_original_cadence_for_due_target_only(monkeypatch):
+    from threading import Event
+    from app.jobs import taiwan_intraday_bar_scheduler as subject
+    from app.jobs import taiwan_intraday_demand as demand
+    engine, factory = _scheduler_db()
+    start = datetime(2026, 9, 29, 10, tzinfo=TAIWAN_TZ)
+    clock = [start]
+    symbols = ["2330", "2327", "3105"]
+    monkeypatch.setattr(subject, "_due_targets_waiting", Event())
+    monkeypatch.setattr(demand, "_now", lambda: clock[0])
+    monkeypatch.setattr(demand, "_reread", lambda *a: {"reread_ready": False, "current_session_bar_count": 0})
+    monkeypatch.setattr(demand.jobs, "submit_job_task", lambda *a, **kw: None)
+    original_job = SimpleNamespace(next_run_time=start + timedelta(seconds=15))
+    nudges = []
+    paused = [False]
+    def move(job_id, *, next_run_time):
+        assert job_id == "taiwan_intraday_bar_materialization"
+        original_job.next_run_time = next_run_time
+        nudges.append(next_run_time)
+    scheduler = SimpleNamespace(get_job=lambda job_id: original_job, modify_job=move,
+                                restart_pause_requested=lambda: paused[0])
+    def poll():
+        return subject.collect_taiwan_intraday_bars(now=clock[0], session_factory=factory,
+            universe_resolver=lambda db: {"symbols": symbols})
+    try:
+        with factory() as db:
+            db.add_all([StockMaster(stock_id=s, market="TWSE", instrument_type="stock", is_active=True) for s in symbols])
+            db.commit()
+        first = poll()["results"]
+        assert [r["stock_id"] for r in first] == symbols[:2]
+        with factory() as db:
+            job = db.get(JobRun, first[0]["job_id"])
+            job.status = "success"
+            db.commit()
+        clock[0] += timedelta(seconds=2)
+        paused[0] = True
+        subject.wake_due_targets_on_capacity(scheduler, now=clock[0])
+        assert nudges == []
+        paused[0] = False
+        subject.wake_due_targets_on_capacity(scheduler, now=clock[0])
+        subject.wake_due_targets_on_capacity(scheduler, now=clock[0])
+        assert nudges == [clock[0]] and original_job.next_run_time == clock[0]
+        assert [r["stock_id"] for r in poll()["results"]] == ["3105"]
+        original_job.next_run_time += timedelta(seconds=15)
+        subject.wake_due_targets_on_capacity(scheduler, now=clock[0])
+        assert nudges == [clock[0]]
     finally:
         engine.dispose()
 

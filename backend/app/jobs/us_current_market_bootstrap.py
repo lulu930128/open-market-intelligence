@@ -14,7 +14,7 @@ from app.us_market.intraday_materializer import (
     resolve_us_materializer_universe,
 )
 from app.us_market.intraday_profiles import (
-    US_CURRENT_MARKET_BOOTSTRAP_DEFAULT_MAX_EXTERNAL_CALLS,
+    us_current_market_bootstrap_call_budget,
 )
 
 
@@ -31,13 +31,11 @@ def normalize_us_current_market_bootstrap_targets(
 ) -> tuple[list[str], list[str]]:
     equity = resolve_us_materializer_universe(
         _configured_symbols(equity_symbols),
-        max_symbols=2,
         lane_id="equity_research",
         instrument_type="stock",
     )["symbols"]
     indexes = resolve_us_materializer_universe(
         _configured_symbols(index_symbols),
-        max_symbols=6,
         lane_id="index_current",
         instrument_type="index",
     )["symbols"]
@@ -55,13 +53,13 @@ def run_us_current_market_bootstrap_job(
     max_external_calls: int,
 ) -> None:
     def worker(_db: Session, progress: job_service.ProgressCallback):
-        progress(0, 3, "Running bounded US current-market cache bootstrap.")
+        progress(0, 4, "Running bounded US current-market cache bootstrap.")
         result = bootstrap_us_current_market(
             equity_symbols=equity_symbols,
             index_symbols=index_symbols,
             max_external_calls=max_external_calls,
         )
-        progress(len(result.get("runs") or ()), 3, "US current-market bootstrap finished.")
+        progress(len(result.get("runs") or ()), 4, "US current-market bootstrap finished.")
         if result.get("status") != "success":
             raise job_service.JobExecutionError(
                 "US current-market bootstrap postcondition was not fully satisfied.",
@@ -77,17 +75,19 @@ def enqueue_us_current_market_bootstrap(
     *,
     equity_symbols: str,
     index_symbols: str,
-    max_external_calls: int = US_CURRENT_MARKET_BOOTSTRAP_DEFAULT_MAX_EXTERNAL_CALLS,
+    max_external_calls: int | None = None,
     message: str = "Queued bounded US current-market cache bootstrap.",
 ) -> tuple[JobRun, bool]:
-    if max_external_calls < 1 or max_external_calls > 20:
-        raise ValueError("bootstrap max_external_calls must be between 1 and 20")
     equity, indexes = normalize_us_current_market_bootstrap_targets(
         equity_symbols=equity_symbols,
         index_symbols=index_symbols,
     )
     normalized_equity = ",".join(equity)
     normalized_indexes = ",".join(indexes)
+    if max_external_calls is None:
+        max_external_calls = us_current_market_bootstrap_call_budget(len(equity) + len(indexes))
+    if max_external_calls < 1:
+        raise ValueError("bootstrap max_external_calls must be positive")
     target_material = f"equity={normalized_equity}|index={normalized_indexes}"
     target = "us_current:" + hashlib.sha256(
         target_material.encode("utf-8")
@@ -109,7 +109,7 @@ def enqueue_us_current_market_bootstrap(
         job_type=US_CURRENT_MARKET_BOOTSTRAP_JOB_TYPE,
         target=target,
         request=request,
-        progress_total=3,
+        progress_total=4,
         message=message,
         task=run_us_current_market_bootstrap_job,
         task_args=(

@@ -13,7 +13,7 @@ import {
 import { fetchJson } from "@/lib/api";
 import { useTechnicalSettingsRevision } from "@/lib/technicalSettingsRevision";
 import type { DataStatusLevel } from "@/lib/dataStatusEvents";
-import { getMarketCalendarStatusSnapshot } from "@/lib/marketCalendarStatus";
+import { subscribeTaiwanPresentationDate, taiwanPresentationDate } from "@/lib/marketCalendarStatus";
 import {
   TAIWAN_INTRADAY_REFRESH_MS,
   getTaiwanMarketRefreshState,
@@ -31,7 +31,7 @@ import type {
   TaiwanTechnicalCapabilityContract,
   TaiwanTechnicalSeriesRead,
 } from "@/types/market";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 
 const chartBarsByTimeframe: Record<ChartTimeframe, number> = {
   daily: 260,
@@ -148,10 +148,13 @@ export function snapshotPhaseForCoverage(
 }
 
 export function isTodayPresentationCacheEligible(
-  state: Pick<TodayChartState, "snapshotPhase" | "tradeDate" | "trend">
+  state: Pick<TodayChartState, "snapshotPhase" | "tradeDate" | "trend"> &
+    Partial<Pick<TodayChartState, "snapshotReasonCodes">>
 ) {
   return Boolean(
-    state.tradeDate && state.snapshotPhase !== "warming" && state.trend.length >= 2
+    state.tradeDate && state.snapshotPhase !== "warming" &&
+      (state.trend.length >= 2 || (state.snapshotPhase === "ready" &&
+        state.trend.length === 0 && state.snapshotReasonCodes?.includes("TW_CHART_VERIFIED_NO_TRADE")))
   );
 }
 
@@ -389,18 +392,20 @@ function chartRequestKey({
   professionalTimeframe,
   stockId,
   todayInterval,
+  presentationDate,
 }: {
   chartFocusMode: boolean;
   effectiveTimeframe: Timeframe;
   professionalTimeframe: ProfessionalTimeframe;
   stockId: string;
   todayInterval: IntradayInterval;
+  presentationDate: string | null;
 }) {
   const view =
     chartFocusMode && isProfessionalIntradayTimeframe(professionalTimeframe)
       ? `professional:${professionalTimeframe}`
       : effectiveTimeframe === "today"
-        ? `today:${todayInterval}m`
+        ? `today:${todayInterval}m:${presentationDate ?? "pending"}`
         : effectiveTimeframe;
   return `${stockId}:${view}`;
 }
@@ -506,6 +511,8 @@ export function useTaiwanStockChartData({
   t,
   todayInterval,
 }: UseTaiwanStockChartDataOptions) {
+  const calendarDate = useSyncExternalStore(subscribeTaiwanPresentationDate, taiwanPresentationDate, () => null);
+  const presentationDate = effectiveTimeframe === "today" ? calendarDate : null;
   const [dailyState, setDailyState] = useState<DailyChartState | null>(null);
   const [benchmarkChartData, setBenchmarkChartData] = useState<ChartPoint[]>([]);
   const [benchmarkChartKey, setBenchmarkChartKey] = useState<string | null>(null);
@@ -599,6 +606,7 @@ export function useTaiwanStockChartData({
       professionalTimeframe,
       stockId: effectStockId,
       todayInterval,
+      presentationDate,
     });
     const professionalIntraday =
       chartFocusMode && isProfessionalIntradayTimeframe(professionalTimeframe);
@@ -608,8 +616,7 @@ export function useTaiwanStockChartData({
             todayPresentationCacheRef.current,
             effectStockId,
             interval,
-            getMarketCalendarStatusSnapshot("tw")?.presentation_session
-              ?.trade_date ?? null
+            presentationDate
           )
         : null;
     if (cachedTodayState) {
@@ -718,6 +725,8 @@ export function useTaiwanStockChartData({
           setTodayState((previous) => {
             if (
               previous?.stockId !== effectStockId ||
+              previous.tradeDate !== presentationDate ||
+              previous.tradeDate !== taiwanPresentationDate() ||
               previous.interval !== interval
             ) {
               return previous;
@@ -822,6 +831,10 @@ export function useTaiwanStockChartData({
           series.current_session_coverage?.trade_date ?? null;
         if (effectiveTimeframe === "today" && !presentationTradeDate) {
           throw new Error("Taiwan Today chart response is missing current-session identity");
+        }
+        if (effectiveTimeframe === "today" && (presentationTradeDate !== presentationDate ||
+            presentationTradeDate !== taiwanPresentationDate())) {
+          throw new Error("Taiwan Today chart does not match the active presentation session");
         }
         if (
           requestedExactRevision &&
@@ -1023,6 +1036,7 @@ export function useTaiwanStockChartData({
     isIndexProduct,
     professionalTimeframe,
     publishDataStatus,
+    presentationDate,
     reloadNonce,
     settingsRevision,
     stockId,
@@ -1068,7 +1082,7 @@ export function useTaiwanStockChartData({
   const currentDailyState =
     stockId !== null && dailyState?.stockId === stockId ? dailyState : null;
   const currentTodayState =
-    stockId !== null && todayState?.stockId === stockId && todayState.interval === `${todayInterval}m`
+    stockId !== null && todayState?.stockId === stockId && presentationDate !== null && todayState.tradeDate === presentationDate && todayState.interval === `${todayInterval}m`
       ? todayState
       : null;
   const currentRequestKey = stockId
@@ -1078,6 +1092,7 @@ export function useTaiwanStockChartData({
         professionalTimeframe,
         stockId,
         todayInterval,
+        presentationDate,
       })
     : null;
   const loadState: LoadState =
@@ -1122,6 +1137,7 @@ export function useTaiwanStockChartData({
       todaySnapshotReasonCodes: currentTodayState?.snapshotReasonCodes ?? [],
       todaySource: currentTodayState?.source ?? "unavailable",
       todayStockId: currentTodayState?.stockId ?? null,
+      todayPresentationDate: presentationDate,
       todayTradeDate: currentTodayState?.tradeDate ?? null,
       todayTrend: currentTodayState ? technicalParameterContract ? currentTodayState.trend : intradayPoints(currentTodayState.trend, []) : emptyIntradayTrendPoints,
       todayUpdatedAt: currentTodayState?.updatedAt ?? null,

@@ -167,20 +167,40 @@ def fetch_sec_ownership_xml(
         accession_compact=accession_compact,
         document_name=document_name,
     )
+    return _archive_xml(url, "sec_insider_transactions", f"{cik_value}:{accession_number}",
+                        sec_user_agent, timeout_seconds), url
+
+
+def _archive_xml(url, resource, target, sec_user_agent, timeout_seconds) -> bytes:
     response = DEFAULT_SEC_REQUEST_POLICY.execute(
         lambda: provider_get(
             url,
             provider=PROVIDER_NAME,
-            resource="sec_insider_transactions",
-            target=f"{cik_value}:{accession_number}",
+            resource=resource,
+            target=target,
             headers={"User-Agent": sec_user_agent},
             timeout_seconds=timeout_seconds,
         )
     )
     payload = bytes(response.content)
     if not payload.strip():
-        raise USMarketDataFetchError(f"SEC ownership document was empty: {url}")
-    return payload, url
+        raise USMarketDataFetchError(f"SEC XML document was empty: {url}")
+    return payload
+
+
+def fetch_sec_filing_instance(cik, filing, *, sec_user_agent, timeout_seconds):
+    """Select the SEC-generated instance for this filing's primary document."""
+    primary = filing.primary_document or ""
+    if (not re.fullmatch(r"\d{1,10}", str(cik))
+            or not re.fullmatch(r"\d{10}-\d{2}-\d{6}", filing.accession_number)
+            or not re.fullmatch(r"[\w.-]+\.html?", primary, re.I)):
+        raise USMarketDataFetchError("SEC_FILING_PRIMARY_DOCUMENT_UNVERIFIED")
+    base = SEC_ARCHIVES_DOCUMENT_URL_TEMPLATE.format(issuer_cik=int(cik),
+        accession_compact=filing.accession_number.replace("-", ""), document_name="")
+    target = f"{cik}:{filing.accession_number}"
+    stem, ext = primary.rsplit(".", 1)
+    url = base + f"{stem}_{ext}.xml"
+    return _archive_xml(url, "sec_filing_instance", target, sec_user_agent, timeout_seconds), url
 
 
 def open_sec_dataset_stream(

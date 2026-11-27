@@ -266,7 +266,13 @@ function Assert-OmiSchemaCompatibility {
     $script:RestartCompatibilityObservation.SchemaRevision=[Omi.RuntimeControl.OperationDiagnostics]::Revision($proof.schema_generation.current)
     $script:RestartCompatibilityObservation.SchemaHead=[Omi.RuntimeControl.OperationDiagnostics]::Revision($proof.schema_generation.head)
     if ($proof.contract -ceq 'omi.start-compatibility.v1' -and $proof.compatible -ceq $false) {
-        $script:RestartCompatibilityObservation.State = 'INCOMPATIBLE'
+        if ($proof.reason -ceq 'LIVE_BINDING_OBSERVATION_INCOMPLETE') {
+            $script:RestartCompatibilityObservation.Reason = 'LIVE_BINDING_OBSERVATION_INCOMPLETE'
+        } else {
+            $script:RestartCompatibilityObservation.State = 'INCOMPATIBLE'
+            $script:RestartCompatibilityObservation.Reason = 'SCHEMA_OR_BINDING_INCOMPATIBLE'
+        }
+        Write-LauncherLog "CheckStart refused. reason=$($script:RestartCompatibilityObservation.Reason) revision=$($script:RestartCompatibilityObservation.SchemaRevision) head=$($script:RestartCompatibilityObservation.SchemaHead)" 'WARN'
     }
     if ($proof.contract -cne 'omi.start-compatibility.v1' -or $proof.compatible -cne $true -or
         ($script:OwnedBackendSession.Alive -and ($proof.backend_pid -ne $script:OwnedBackendSession.ChildPid -or

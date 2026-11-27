@@ -12,6 +12,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from hashlib import sha256
 import json
+import re
 from threading import Lock
 from typing import Any, Iterable
 
@@ -32,6 +33,7 @@ from app.market.tw_realtime_capabilities import (
     FUGLE_QUOTE_SOURCE,
 )
 from app.market_data.contracts import (
+    InstrumentType,
     AuthorityClass,
     BarFinalization,
     BarObservation,
@@ -42,6 +44,7 @@ from app.market_data.contracts import (
     InstrumentKey,
     Market,
     MarketIndexObservation,
+    IndexPreviousCloseReference,
     MarketSession,
     ObservationState,
     OperationalStatus,
@@ -106,6 +109,10 @@ class FugleSubscriptionCommands:
     subscribe: tuple[FugleSubscription, ...]
 
 
+def is_fugle_stock_symbol(symbol: str) -> bool:
+    return re.fullmatch(r"[0-9]{4,6}[A-Z]?", symbol) is not None
+
+
 class FugleSubscriptionAllocator:
     """Own one provider-wide subscription budget and one active stock."""
 
@@ -138,8 +145,8 @@ class FugleSubscriptionAllocator:
 
     def set_active_stock(self, symbol: str | None) -> bool:
         normalized = str(symbol or "").strip().upper() or None
-        if normalized is not None and not normalized.isdigit():
-            raise ValueError("Fugle active stock must be a numeric Taiwan symbol")
+        if normalized is not None and not is_fugle_stock_symbol(normalized):
+            raise ValueError("Fugle active stock requires a Taiwan stock or ETF code")
         with self._lock:
             changed = self._active_stock != normalized
             self._active_stock = normalized
@@ -520,6 +527,7 @@ def fugle_index_acquisition(
     requirement: DataRequirementV2,
     *,
     previous_close: Decimal,
+    previous_close_reference: IndexPreviousCloseReference | None = None,
 ) -> MarketIndexAcquisitionResult:
     if not isinstance(requirement.target, DatasetTarget):
         raise ValueError("Fugle index materialization requires dataset target")
@@ -551,6 +559,7 @@ def fugle_index_acquisition(
         trade_date=record.event_at.astimezone(TAIPEI_TZ).date(),
         close_value=value,
         price_change=value - previous_close,
+        previous_close_reference=previous_close_reference,
         trade_volume=None,
         trade_value=None,
         currency=None,
@@ -584,18 +593,31 @@ def fugle_index_acquisition(
     )
 
 
+def fugle_opening_trade_at(data: dict[str, Any], *, trade_date: date, received_at: datetime):
+    """The regular-lot opening execution has its own clock, independent of total and lastTrade."""
+    opened = _microsecond_time(data.get("openTime"))
+    if (opened is None or opened.date() != trade_date or opened > received_at
+            or not (9, 0) <= (opened.hour, opened.minute) <= (13, 30)
+            or data.get("isTrial") is True or data.get("market") not in {"TSE", "OTC"}
+            or data.get("type") not in {"EQUITY", "ETF"}
+            or _decimal(data.get("openPrice"), positive=True) is None):
+        return None
+    return opened
+
+
 def fugle_cumulative_fields(data: dict[str, Any], *, trade_date: date, received_at: datetime) -> dict:
     """Same-date regular board-lot totals, independently timed from lastTrade."""
     total = data.get("total") if isinstance(data.get("total"), dict) else {}
     at = _microsecond_time(total.get("time"))
     if (at is None or at.date() != trade_date or at > received_at
             or data.get("isTrial") is True or data.get("type") not in {"EQUITY", "ETF"}):
-        return {}
+        opened = fugle_opening_trade_at(data, trade_date=trade_date, received_at=received_at)
+        return {"first_trade_at": opened} if opened is not None else {}
     value = _decimal(total.get("tradeValue"))
     if value is not None and value < 0:
         value = None
     quantity = _lots(total.get("tradeVolume"))
-    opened = _microsecond_time(data.get("openTime"))
+    opened = fugle_opening_trade_at(data, trade_date=trade_date, received_at=received_at)
     first_trade_at = opened if (
         opened is not None and opened.date() == trade_date
         and (9, 0) <= (opened.hour, opened.minute) <= (13, 30) and opened <= at <= received_at
@@ -727,6 +749,9 @@ def fugle_bar_acquisition(
             ),
         )
     volume = _lots(data.get("volume"))
+    if instrument.instrument_type in {InstrumentType.STOCK, InstrumentType.ETF} and (volume is None or volume.value <= 0):
+        return BarAcquisitionResult(summary=_summary(FUGLE_INTRADAY_RESOURCE_ID,
+            limitations=("FUGLE_CANDLE_POSITIVE_VOLUME_MISSING",)))
     observation = BarObservation(
         instrument=instrument,
         lineage=_lineage(

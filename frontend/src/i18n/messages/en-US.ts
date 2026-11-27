@@ -1,4 +1,23 @@
 export const enUS = {
+  atlasMarket: {
+    eventTimeBasis: "Events use the time Atlas last updated them. A price move’s cause requires separate evidence.",
+    releases: "Official releases · 10-minute window",
+    warnings: "Source limitations",
+    title: "Market intelligence",
+    upcoming: "Upcoming official releases",
+    events: "Financial events · 10-minute window",
+    end: "Through local time (blank for now)",
+    read: "Search",
+    loading: "Reading market intelligence…",
+    freshness: "Freshness",
+    coverage: "Coverage",
+    source: "Original source",
+    detail: "Release details",
+    more: "Load more",
+    empty: "No matching evidence for this period.",
+    unavailable: "Market intelligence is unavailable. Try again.",
+    invalidTime: "Enter a valid local time.",
+  },
   workspaceTools: { label: "Workspace tools", research: "Stock research" },
   usDistribution: {
     "title": "US sectors & industries · EOD",
@@ -2024,6 +2043,7 @@ export const enUS = {
       historyStatus: "History status: {status}",
       insufficient: "Not enough intraday trend data",
       historyWarming: "Preparing the complete intraday trend…",
+      verifiedNoTrade: "No trades in the verified period",
       historyWarmingDescription:
         "Live quotes remain available. The complete trend is still loading and will appear automatically; no reload is needed.",
       snapshotDegraded: "Partial trend",
@@ -3047,6 +3067,8 @@ export const enUS = {
       dayChangePct: "Daily change",
     },
     extendedHours: {
+      tradeDate: "Trading date",
+      sourceAbsent: "No qualifying source bar in {count} minutes",
       coverageSummary: "Session {date} · Regular session: {status} · {observed}/{expected} minutes · {missing} missing minutes",
       coverage: { complete: "complete", partial: "partial", missing: "missing" },
       title: "US pre-market / after-hours",

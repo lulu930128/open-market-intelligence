@@ -9,12 +9,39 @@ from app.market import tw_corporate_events as events
 from app.market.providers import tw_trading_status as adapter
 from app.market_data.contracts import InstrumentKey
 from app.market.tw_bar_service import TaiwanBarService
-from test_tw_daily_candidate_repository import db, _source_and_raw, _daily_row
+from test_tw_daily_candidate_repository import db, _source_and_raw, _materialized_daily_row
 
 INSTRUMENT = InstrumentKey(market="TW", venue="TWSE", symbol="2330", instrument_type="stock")
 FETCHED = datetime(2026, 8, 25, tzinfo=timezone.utc)
 NOTICE = "Example (code: 2330). Capital reduction. Trading of the old stocks will be suspended during the period of August 20, 2026 to August 20, 2026. The new shares will be listed and available for exchange on August 21, 2026."
 URL = adapter.TWSE_ANNOUNCEMENTS_URL
+
+
+def test_official_json_report_preserves_positive_receipt_and_empty_scope(monkeypatch):
+    import json
+    from types import SimpleNamespace
+    from app.market.providers import _http
+
+    report = {"stat": "ok", "fields": ["Serial No.", "Subject"],
+              "data": [[1, NOTICE], [2, NOTICE.replace("2330", "2317")]], "total": 2}
+    raw = json.dumps(report)
+    response = SimpleNamespace(url=adapter.TWSE_ANNOUNCEMENTS_REPORT, text=raw,
+                               raise_for_status=lambda: None)
+    fetch = Mock(return_value=response)
+    monkeypatch.setattr(_http, "get", fetch)
+    args = dict(instrument=INSTRUMENT, start_date=date(2026,8,20), end_date=date(2026,8,21))
+    actual = adapter.fetch_taiwan_instrument_events(**args)
+    assert fetch.call_args.args == (adapter.TWSE_ANNOUNCEMENTS_REPORT,)
+    assert [x["event_type"] for x in actual["entries"]] == ["suspension", "resume", "capital_reduction"]
+    assert all(x["lineage"]["content_hash"] == sha256(raw.encode()).hexdigest() for x in actual["entries"])
+    assert actual["evidence_windows"] == []
+    missing = adapter.parse_taiwan_instrument_event_receipt(**{**args,
+        "instrument": INSTRUMENT.model_copy(update={"symbol": "1111"})}, receipt=actual["raw_receipts"][0])
+    assert missing["entries"] == missing["evidence_windows"] == []
+    import pytest
+    with pytest.raises(ValueError, match="HTML_SHELL"):
+        adapter.parse_twse_instrument_announcements(text='<form data-api="/announcement/announcement"></form>',
+            url=URL, instrument=INSTRUMENT, fetched_at=FETCHED, receipt_id="html-shell")
 
 
 def batch(text=NOTICE):
@@ -38,8 +65,8 @@ def test_official_acquisition_cache_and_query_only_bar_adoption(db, tmp_path, mo
     raw.fetched_at = datetime(2026, 8, 24, tzinfo=timezone.utc)
     raw.status_code = 200
     db.add(StockMaster(stock_id="2330", market="TWSE", stock_name="fixture", instrument_type="stock"))
-    db.add_all([_daily_row(source=source, raw=raw, trade_date=date(2026, 8, 19)),
-                _daily_row(source=source, raw=raw, trade_date=date(2026, 8, 21))])
+    db.add_all([_materialized_daily_row(source=source, raw=raw, trade_date=date(2026, 8, 19)),
+                _materialized_daily_row(source=source, raw=raw, trade_date=date(2026, 8, 21))])
     db.commit()
     kwargs = dict(instrument=INSTRUMENT, start_date=date(2026, 8, 19), end_date=date(2026, 8, 21))
     events.refresh_taiwan_instrument_event_history(**kwargs)

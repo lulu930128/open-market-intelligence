@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 from app.db.read_diagnostics import technical_read_phase
 
 from app.market import indicator_service
+from app.market.exchange_calendar_cache import exchange_calendar_read_scope
 from app.market.ohlc_overlay import point_date
 from app.market.technical_parameters import (
     TechnicalAnalysisParameters,
@@ -73,6 +74,7 @@ def classify_latest_period(
     *,
     timeframe: str,
     latest_observation_date: date | None = None,
+    forming_component: bool = False,
 ) -> dict[str, Any]:
     latest_date = latest_observation_date or (
         point_date(points[-1].get("time")) if points else None
@@ -97,7 +99,7 @@ def classify_latest_period(
     next_date = next_taiwan_trading_day(latest_date, include_value=False)
     status = (
         "completed"
-        if _period_key(next_date, timeframe) != _period_key(latest_date, timeframe)
+        if not forming_component and _period_key(next_date, timeframe) != _period_key(latest_date, timeframe)
         else "current_partial"
     )
     period_start = (
@@ -626,6 +628,7 @@ def _snapshot_for_timeframe(
     method_catalog: dict[str, dict[str, Any]],
     latest_observation_date: date | None = None,
     current_partial_point: Mapping[str, Any] | None = None,
+    forming_component: bool = False,
     volume_unit: str = "shares",
     calculated_points: list[dict[str, Any]] | None = None,
     current_partial_calculated: dict[str, Any] | None = None,
@@ -635,6 +638,7 @@ def _snapshot_for_timeframe(
         points,
         timeframe=timeframe,
         latest_observation_date=latest_observation_date,
+        forming_component=forming_component,
     )
     calculated = (
         calculate_canonical_indicator_points(points, parameters=parameters)
@@ -670,6 +674,8 @@ def _snapshot_for_timeframe(
                 ),
                 "event_time": current_partial_point.get("event_time"),
                 "source": current_partial_point.get("source"),
+                **{key: current_partial_point[key] for key in ("release_status", "raw_receipt_id", "trading_scope")
+                   if key in current_partial_point},
                 "volume_semantics": current_partial_point.get("volume_semantics"),
                 "volume_unit": volume_unit,
                 "price_unit": "TWD",
@@ -2340,6 +2346,7 @@ def _attach_technical_read(indicators, *, scope, instrument_id, cutoff, cursor_s
                                           revision=revision, state=cursor_state, max_bytes=page_budget)
 
 
+@exchange_calendar_read_scope()
 @taiwan_bar_read_scope()
 def build_tw_stock_technical_evidence(
     *,
@@ -2354,6 +2361,7 @@ def build_tw_stock_technical_evidence(
     technical_scope: dict[str, Any] | None = None,
     max_response_bytes: int = 65536,
     legacy_full: bool = False,
+    knowledge_cutoff: datetime | None = None,
 ) -> dict[str, Any]:
     from app.market.technical_read_contract import resolve_scope
     from app.market.tw_technical_service import TaiwanTechnicalService
@@ -2362,7 +2370,7 @@ def build_tw_stock_technical_evidence(
     if not raw_scope and requested_capabilities is not None and not requested_capabilities & {"technical.indicators", "technical.structure"}:
         raw_scope["intervals"] = ["1d"]
     scope, requested_at, cursor_state = resolve_scope(
-        raw_scope, instrument_id=stock_id, now=datetime.now(TAIWAN_TZ),
+        raw_scope, instrument_id=stock_id, now=knowledge_cutoff or datetime.now(TAIWAN_TZ),
     )
     if to_date is not None:
         from app.market.technical_read_contract import TechnicalReadError
@@ -2408,15 +2416,43 @@ def build_tw_stock_technical_evidence(
     technical_by_interval = {}
     points_by_interval = {}
     selected_daily_lineage = None
-    for interval in intervals:
+    presentation_date = taiwan_presentation_session(requested_at)["trade_date"]
+    # Use one adjustment anchor for the completed seed and today's overlay.
+    # A caller-pinned historical anchor continues to exclude later observations.
+    daily_anchor = scope.analysis_anchor
+    if (daily_anchor is None and scope.include_partial and set(intervals) & {"1d", "1w", "1mo"}
+            and scope.price_view == "analysis" and to_date is None and to_time is None):
+        daily_anchor = presentation_date
+    from time import monotonic
+    import sqlite3
+    from sqlalchemy.exc import DBAPIError
+
+    read_deadline = getattr(db, "info", {}).get("read_node_deadline")
+    can_return_subset = (isinstance(read_deadline, (int, float)) and not advanced_requested
+                         and scope.view == "snapshot" and not scope.expected_read_revision)
+    interrupted = {}
+
+    def deadline_failure(exc):
+        if not can_return_subset or monotonic() < read_deadline:
+            return None
+        if isinstance(exc, TimeoutError):
+            return {}
+        driver = exc.orig
+        code = getattr(driver, "sqlite_errorcode", None)
+        if code in (sqlite3.SQLITE_INTERRUPT, sqlite3.SQLITE_BUSY, sqlite3.SQLITE_BUSY_TIMEOUT):
+            return {"sqlite_errorcode": code, "sqlite_errorname": driver.sqlite_errorname}
+        return None
+
+    def calculate_interval(interval):
+        nonlocal selected_daily_lineage
         phase = {"1d": "daily_bars", "1w": "weekly_bars", "1mo": "monthly_bars"}.get(interval, "intraday_bars")
-        with technical_read_phase(db, phase):
+        with technical_read_phase(db, phase, interval=interval):
             if interval == "1d":
                 _, selected_daily_lineage, series = _daily_points(
                     db, stock_id, to_date=to_date, limit=scope.calculation_limit,
                     from_time=scope.calculation_from, to_time_override=to_time,
                     requested_at=requested_at, price_view=scope.price_view,
-                    analysis_anchor=scope.analysis_anchor,
+                    analysis_anchor=daily_anchor,
                 )
             else:
                 anchor = (series_by_interval["1d"].bars[-1].end_at.astimezone(TAIWAN_TZ).date()
@@ -2425,8 +2461,8 @@ def build_tw_stock_technical_evidence(
                     instrument_id=stock_id, interval=interval,
                     from_time=scope.calculation_from, to_time=to_time,
                     limit=scope.calculation_limit,
-                    include_partial=scope.include_partial if interval not in {"1d", "1w", "1mo"} else False,
-                    requested_at=requested_at, price_view=scope.price_view, analysis_anchor=scope.analysis_anchor or anchor,
+                    include_partial=scope.include_partial,
+                    requested_at=requested_at, price_view=scope.price_view, analysis_anchor=daily_anchor or anchor,
                 )
         series_by_interval[interval] = series
         points_by_interval[interval] = _series_points(series)
@@ -2435,6 +2471,21 @@ def build_tw_stock_technical_evidence(
                                                       strict_method_selection=scope.indicators is not None)
         calculated_by_interval[interval] = calculated
         technical_by_interval[interval] = technical
+
+    for interval in intervals:
+        try:
+            if can_return_subset and monotonic() >= read_deadline:
+                raise TimeoutError("Technical interval deadline reached")
+            calculate_interval(interval)
+        except (DBAPIError, TimeoutError) as exc:
+            failure = deadline_failure(exc)
+            if failure is None or not technical_by_interval:
+                raise
+            interrupted = {"completed_intervals": list(technical_by_interval),
+                           "pending_intervals": [name for name in intervals if name not in technical_by_interval],
+                           **failure}
+            intervals = tuple(technical_by_interval)
+            break
     primary_interval = "1d" if "1d" in intervals else intervals[0]
     primary_is_daily_based = primary_interval in {"1d", "1w", "1mo"}
     source_capability = "daily.ohlcv" if primary_is_daily_based else "intraday.bars"
@@ -2458,22 +2509,42 @@ def build_tw_stock_technical_evidence(
     if selected_daily_lineage is not None:
         daily_lineage = selected_daily_lineage
     current_partial_daily = current_partial_calculated = None
-    presentation_date = taiwan_presentation_session(requested_at)["trade_date"]
-    with technical_read_phase(db, "current_bars", active=scope.include_partial and "1d" in intervals):
-        if (scope.include_partial and "1d" in intervals and to_date is None
-                and scope.calculation_to is None and end_date != presentation_date
-                and daily_series.market_phase not in {"preopen_pending", "preopen"}):
-            current_series = bar_service.read_bars(
-                instrument_id=stock_id, interval="1d", limit=scope.calculation_limit,
-                from_time=scope.calculation_from, include_partial=True, requested_at=requested_at,
-                price_view=scope.price_view, analysis_anchor=scope.analysis_anchor,
-            )
-            if current_series.bars and (not daily_series.bars or current_series.bars[-1].start_at > daily_series.bars[-1].start_at):
-                current_partial_daily = _series_points(current_series)[-1]
-                _, current_technical = _technical_points(current_series, parameters, method_ids=method_ids,
-                                                          strict_method_selection=scope.indicators is not None)
-                observation = current_technical.current_partial
+    from app.market.taiwan_rules import TAIWAN_DAILY_REGULAR_RESEARCH_RELEASE, TAIWAN_DAILY_REGULAR_SCOPE, expected_daily_research_date
+    analysis_anchor = daily_anchor or expected_daily_research_date(now=requested_at)
+    read_current = (not interrupted and scope.include_partial and "1d" in intervals and to_date is None
+        and scope.calculation_to is None and end_date != presentation_date
+        and (scope.price_view != "analysis" or presentation_date <= analysis_anchor)
+        and daily_series.market_phase not in {"preopen_pending", "preopen"})
+    try:
+        if read_current and can_return_subset and monotonic() >= read_deadline:
+            raise TimeoutError("Daily partial observation deadline reached")
+        with technical_read_phase(db, "current_bars", active=read_current):
+            if read_current:
+                session_start = datetime.combine(presentation_date, datetime.min.time(), TAIWAN_TZ)
+                current_series = bar_service.read_bars(
+                    instrument_id=stock_id, interval="1d", limit=1,
+                    from_time=max(session_start, scope.calculation_from) if scope.calculation_from else session_start,
+                    include_partial=True, requested_at=requested_at,
+                    price_view=scope.price_view, analysis_anchor=daily_anchor,
+                )
+                observation = TaiwanTechnicalService().daily_overlay_observation(
+                    daily_series, current_series, session_date=presentation_date, parameters=parameters, method_ids=method_ids,
+                )
                 if observation is not None:
+                    current_partial_daily = _series_points(current_series)[-1]
+                    overlay = current_series.bars[-1]
+                    current_partial_daily.update(event_time=overlay.lineage.event_at, source=overlay.lineage.source,
+                                                 volume_semantics="observed_components_only")
+                    if overlay.finalization.value == "final":
+                        current_partial_daily.update(bar_status="provisional_close", session_close_finalization="final",
+                                                     official_daily_confirmed=False)
+                    if overlay.derivation_kind == TAIWAN_DAILY_REGULAR_SCOPE and current_series.bar_states[-1].research_eligible:
+                        current_partial_daily.update(release_status=TAIWAN_DAILY_REGULAR_RESEARCH_RELEASE,
+                            trading_scope=TAIWAN_DAILY_REGULAR_SCOPE, raw_receipt_id=overlay.lineage.raw_receipt_id,
+                            volume_semantics="REGULAR_VOLUME_EXCLUDES_ODD_LOT_AND_AFTER_HOURS")
+                    if current_series.bar_states[-1].gap_reason:
+                        for key in ("open", "high", "low"):
+                            current_partial_daily[key] = None
                     current_partial_calculated = {
                         **observation.point, "time": observation.bar_time.date(),
                         "volume_based_observation_usable": observation.volume_based_observation_usable,
@@ -2481,6 +2552,13 @@ def build_tw_stock_technical_evidence(
                         "observation_revision": observation.observation_revision,
                         "limitations": list(observation.limitations),
                     }
+    except (DBAPIError, TimeoutError) as exc:
+        failure = deadline_failure(exc)
+        if failure is None:
+            raise
+        current_partial_daily = current_partial_calculated = None
+        interrupted = {"completed_intervals": list(technical_by_interval), "pending_intervals": [],
+                       "pending_observations": ["daily.current_partial"], **failure}
     corporate_event_history = {**(corporate_event_history or {}), "analysis_basis": daily_series.analysis_basis}
     timeframes = {}
     timeframe_corporate_actions = {}
@@ -2496,10 +2574,21 @@ def build_tw_stock_technical_evidence(
                 parameters=parameters, method_catalog=methods,
                 latest_observation_date=series.bars[-1].end_at.astimezone(TAIWAN_TZ).date() if series.bars else None,
                 current_partial_point=current_partial_daily if interval == "1d" else None,
+                forming_component=bool(interval in {"1w", "1mo"} and series.bars
+                                       and series.bars[-1].finalization.value == "provisional"),
                 calculated_points=calculated_by_interval[interval],
                 current_partial_calculated=current_partial_calculated if interval == "1d" else None,
                 allow_internal_calculation=False,
             )
+            if interval in {"1w", "1mo"} and snapshot["current_partial"] and series.bars:
+                observation = series.bars[-1]
+                snapshot["current_partial"].update(
+                    event_time=_json_date(observation.lineage.event_at),
+                    received_at=_json_date(observation.lineage.received_at),
+                    source=observation.lineage.source,
+                    component_digest=observation.lineage.content_hash,
+                    decision_usable=False,
+                )
             if interval not in {"1d", "1w", "1mo"}:
                 # Intraday finalization comes from the existing Technical owner,
                 # never from the daily/weekly presentation classifier.
@@ -2532,10 +2621,41 @@ def build_tw_stock_technical_evidence(
                 method.requires_price_basis for method in technical.availability.methods.values())
             snapshot.update(interval=interval, timeframe=name, input_quality=technical.input_quality,
                             warmup=technical.warmup, corporate_action=_corporate_summary(contract),
+                            research_usable=bool(snapshot.get("completed") and technical.input_quality.get("research_usable")),
                             decision_usable=bool((not price_basis_required or contract.get("coverage_status") == "complete")
                                                  and snapshot.get("completed") and technical.decision_usable))
             if not scope.include_partial:
                 snapshot["current_partial"] = None
+            if interval not in {"1d", "1w", "1mo"}:
+                point = snapshot.get("current_partial") or snapshot.get("completed") or {}
+                stamp = point.get("time")
+                observed = point_date(stamp)
+                coverage = series.current_session_coverage
+                historical = scope.calculation_to is not None and scope.calculation_to <= datetime.combine(
+                    presentation_date, datetime.min.time(), TAIWAN_TZ)
+                expected = (taiwan_presentation_session(scope.calculation_to - timedelta(microseconds=1))["trade_date"]
+                            if historical else presentation_date)
+                same_session = observed is not None and observed == expected
+                coverage_known = coverage is not None and coverage.trade_date == expected
+                repair = not historical and (not same_session or not coverage_known or coverage.repair_recommended)
+                tail_missing = bool(coverage and coverage.missing_ranges
+                                    and coverage.missing_ranges[-1].end_at >= coverage.expected_to)
+                point_at = datetime.fromisoformat(stamp) if isinstance(stamp, str) else stamp
+                later_incomplete = bool(same_session and isinstance(point_at, datetime)
+                    and any(item.bucket_start > point_at and item.bucket_end <= requested_at
+                            and item.bucket_start.astimezone(TAIWAN_TZ).date() == expected
+                            and (getattr(item, "missing_evidence_count", 0) or item.status.value == "missing_evidence")
+                            for item in series.bucket_coverage))
+                current = same_session and not historical and coverage_known and not tail_missing and not later_incomplete
+                snapshot["freshness"] = {
+                    "status": "missing" if observed is None else "historical" if historical else
+                              "stale" if not same_session else "current" if current else "partial",
+                    "is_current": current, "latest_data_date": _json_date(stamp) if not isinstance(stamp, datetime) else stamp.isoformat(),
+                    "expected_session_date": expected.isoformat(), "observed_session_date": _json_date(observed),
+                    "refresh_recommended": repair or (not historical and later_incomplete),
+                }
+                if not current:
+                    snapshot["decision_usable"] = False
             timeframes[name] = snapshot
         if current_partial_daily is not None and timeframes.get("daily", {}).get("current_partial") is not None:
             partial_contract = _corporate_contract_for_points(
@@ -2723,14 +2843,18 @@ def build_tw_stock_technical_evidence(
             parameters=parameters,
         ) if requested_capabilities is None or "technical.structure" in requested_capabilities else None
         requested_names = [{"1d": "daily", "1w": "weekly", "1mo": "monthly"}.get(item, item) for item in scope.intervals]
+        requested_names = [name for name in requested_names if name in timeframes]
         indicators["timeframes"] = {name: timeframes[name] for name in requested_names}
         selected_name = requested_names[0]
         selected_technical = technical_by_interval[scope.intervals[0]]
         indicators.update(
             input_quality=selected_technical.input_quality,
             decision_usable=timeframes[selected_name]["decision_usable"],
-            coverage_status="complete" if timeframes[selected_name]["decision_usable"] else "partial",
-            status=("missing" if not any(technical_by_interval[interval].calculation_bar_count for interval in scope.intervals)
+            coverage_status=("missing" if not any(series_by_interval[i].bars for i in scope.intervals if i in series_by_interval)
+                             else "complete" if not interrupted and all(
+                                 series_by_interval[i].history.requested_coverage_satisfied for i in scope.intervals)
+                             else "partial"),
+            status=("missing" if not any(technical_by_interval[interval].calculation_bar_count for interval in intervals)
                     else "ready" if all(timeframes[name]["decision_usable"] for name in requested_names) else "partial"),
             corporate_action=timeframe_corporate_actions[selected_name],
             corporate_action_coverage_by_timeframe={name: _corporate_summary(timeframe_corporate_actions[name]) for name in requested_names},
@@ -2738,8 +2862,22 @@ def build_tw_stock_technical_evidence(
             technical_revision=selected_technical.technical_revision,
             bar_series_fingerprint=selected_technical.bar_series_fingerprint,
         )
+        intraday_freshness = [timeframes[name]["freshness"] for name in requested_names if "freshness" in timeframes[name]]
+        quantity_gaps = [gap for interval in scope.intervals if interval in technical_by_interval
+                         if (gap := (technical_by_interval[interval].input_quality.get("availability") or {}).get("daily_quantity_gap"))]
+        if quantity_gaps:
+            latest = max(quantity_gaps, key=lambda item: (item["to_date"], item["latest_period_from"]))
+            indicators["freshness"]["daily_quantity_gap"] = {
+                "from_date": min(item["from_date"] for item in quantity_gaps), "to_date": latest["to_date"],
+                "latest_period_from": latest["latest_period_from"],
+            }
+        if intraday_freshness:
+            worst = next((row for row in intraday_freshness if not row["is_current"]), intraday_freshness[0])
+            indicators["freshness"].update(worst, refresh_recommended=any(row["refresh_recommended"] for row in intraday_freshness))
+            if selected_name in timeframes and "freshness" in timeframes[selected_name]:
+                indicators["as_of"] = timeframes[selected_name]["freshness"]["latest_data_date"]
         if indicators["status"] == "missing":
-            indicators["missing"] = ["tw.daily.ohlcv"]
+            indicators["missing"] = [source_capability]
             indicators["freshness"]["status"] = "missing"
         if not legacy_full and (requested_capabilities is None or requested_capabilities & {"technical.indicators", "technical.structure"}):
             _attach_technical_read(indicators, scope=scope, instrument_id=stock_id, cutoff=requested_at,
@@ -2747,6 +2885,18 @@ def build_tw_stock_technical_evidence(
                                    corporate_contracts=timeframe_corporate_actions,
                                    current_partials={key: value.get("current_partial") for key, value in timeframes.items()},
                                    max_response_bytes=max_response_bytes)
+        if interrupted:
+            for pending in interrupted["pending_intervals"]:
+                name = {"1d": "daily", "1w": "weekly", "1mo": "monthly"}.get(pending, pending)
+                indicators["timeframes"][name] = {
+                    "timeframe": name, "interval": pending, "period": {"status": "unavailable"},
+                    "reason_codes": ["TECHNICAL_INTERVAL_DEADLINE"], "completed": None,
+                    "current_partial": None, "decision_usable": False, "research_usable": False,
+                }
+            status = "partial"
+            indicators.update(status="partial", coverage_status="partial", decision_usable=False)
+            indicators["warnings"] = [*indicators.get("warnings", []), "TECHNICAL_INTERVAL_DEADLINE"]
+            db.info["completed_interval_subset"] = interrupted
         return {
             "kind": "tw_stock_technical_evidence",
             "version": "tw.stock.technical.evidence.v1",

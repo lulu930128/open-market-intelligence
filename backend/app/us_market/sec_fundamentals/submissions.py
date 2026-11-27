@@ -10,7 +10,7 @@ import threading
 from typing import Any, Iterable
 
 
-RELEVANT_SEC_FORMS = frozenset({"10-Q", "10-Q/A", "10-K", "10-K/A"})
+RELEVANT_SEC_FORMS = frozenset({"10-Q", "10-Q/A", "10-K", "10-K/A", "20-F", "20-F/A", "40-F", "40-F/A"})
 SUBMISSIONS_CACHE_SCHEMA_VERSION = 1
 logger = logging.getLogger(__name__)
 

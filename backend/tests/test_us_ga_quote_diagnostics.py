@@ -89,6 +89,7 @@ def test_failure_classification_discloses_only_fixed_identifiers(reason, stage, 
 
 
 def test_health_get_uses_memory_without_sql_or_provider(monkeypatch):
+    from fastapi.encoders import jsonable_encoder
     from app.routers import system
     from sqlalchemy.engine import Engine
 
@@ -110,7 +111,7 @@ def test_health_get_uses_memory_without_sql_or_provider(monkeypatch):
     # TestClient dependency, or Windows asyncio socketpair under offline guard.
     route = next(route for route in system.router.routes if route.path == "/health")
     assert route.methods == {"GET"}
-    payload = route.endpoint()
+    payload = jsonable_encoder(route.endpoint())
     assert '"symbol": "AMD"' in json.dumps(payload)
     assert '"reason": "pre_acquisition_exception"' in json.dumps(payload)
 

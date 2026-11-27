@@ -83,6 +83,13 @@ def test_sync_once_idempotent_and_av_preserved(db, monkeypatch):
     assert (first.inserted_count, first.updated_count, first.unique_count, first.requested_count) == (1, 0, 1, 2)
     second = sync.sync_us_sic_classification(db, request=request("A"))
     assert second.updated_count == 1 and db.query(USCompanyProfile).count() == 2
+    # Reuse the actual companyfacts submissions response without making a
+    # second network request or masking the full company profile.
+    from app.us_market.fundamentals_store import get_us_company_profile
+    reused = sync.sync_us_sic_classification(db, request=request("A"), submissions_by_symbol={
+        "A": (payload(), sec.SEC_SUBMISSIONS_URL_TEMPLATE.format(cik="0000000123"))})
+    assert reused.fetch_count == 0 and fetch.call_count == 2
+    assert get_us_company_profile(db, symbol="A").provider == "alphavantage"
     db.refresh(before)
     assert (before.sector, before.industry, before.fetched_at) == original
     sic = db.query(USCompanyProfile).filter_by(provider="sec_edgar_sic").one()

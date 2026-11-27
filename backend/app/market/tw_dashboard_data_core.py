@@ -225,6 +225,7 @@ def attach_taiwan_dashboard_data_core(
     *,
     requested_at: datetime | None = None,
     allow_universe_fallback: bool = True,
+    indices_only: bool = False,
 ) -> dict[str, Any]:
     """Attach completed official components; provider IO is never allowed."""
 
@@ -252,20 +253,22 @@ def attach_taiwan_dashboard_data_core(
                 "tw.market_index.daily",
                 exc,
             )
-        try:
-            breadth_component = _project_breadth_component(
-                read_taiwan_official_breadth(
-                    db,
-                    venue=venue,
-                    requested_at=effective_requested_at,
-                    allow_universe_fallback=allow_universe_fallback,
+        breadth_component = {"status": "not_requested", "observation": None}
+        if not indices_only:
+            try:
+                breadth_component = _project_breadth_component(
+                    read_taiwan_official_breadth(
+                        db,
+                        venue=venue,
+                        requested_at=effective_requested_at,
+                        allow_universe_fallback=allow_universe_fallback,
+                    )
                 )
-            )
-        except Exception as exc:
-            breadth_component = _failed_component(
-                "tw.market_breadth.daily",
-                exc,
-            )
+            except Exception as exc:
+                breadth_component = _failed_component(
+                    "tw.market_breadth.daily",
+                    exc,
+                )
         data_core = {
             "contract_version": TW_DASHBOARD_DATA_CORE_CONTRACT_VERSION,
             "official_index": index_component,

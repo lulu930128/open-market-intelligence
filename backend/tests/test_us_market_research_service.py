@@ -17,13 +17,14 @@ from app.db.models import (
     USCorporateAction,
 )
 from app.us_market.research_service import build_us_market_research
+from app.us_market.trading_calendar import is_us_trading_day
 
 
 def _trading_dates(count: int, *, latest: date) -> list[date]:
     dates: list[date] = []
     current = latest
     while len(dates) < count:
-        if current.weekday() < 5:
+        if is_us_trading_day(current):
             dates.append(current)
         current -= timedelta(days=1)
     return list(reversed(dates))
@@ -54,7 +55,7 @@ def test_research_service_reads_resolved_cache_without_writes(symbol, event_coun
             db.flush()
             raw = RawFetchResult(
                 source_id=source.id,
-                fetched_at=datetime(2026, 8, 22, 2, 0, tzinfo=timezone.utc),
+                fetched_at=datetime(2026, 8, 22, 5, 0, tzinfo=timezone.utc),
                 content_hash="a" * 64,
                 raw_text="fixture",
                 parser_version="yahoo.chart.v8",
@@ -77,7 +78,7 @@ def test_research_service_reads_resolved_cache_without_writes(symbol, event_coun
                         trade_volume=1_000_000 + index,
                         fetched_at=datetime.combine(
                             trade_date + timedelta(days=1),
-                            time(2, 0),
+                            time(5, 0),
                             tzinfo=timezone.utc,
                         ),
                         source_id=source.id,
@@ -222,7 +223,7 @@ def test_index_research_uses_not_applicable_volume_and_corporate_actions() -> No
             db.flush()
             raw = RawFetchResult(
                 source_id=source.id,
-                fetched_at=datetime(2026, 8, 22, 2, 0, tzinfo=timezone.utc),
+                fetched_at=datetime(2026, 8, 22, 5, 0, tzinfo=timezone.utc),
                 content_hash="i" * 64,
                 raw_text="fixture",
                 parser_version="yahoo.chart.v8",
@@ -245,7 +246,7 @@ def test_index_research_uses_not_applicable_volume_and_corporate_actions() -> No
                         trade_volume=None,
                         fetched_at=datetime.combine(
                             trade_date + timedelta(days=1),
-                            time(2, 0),
+                            time(5, 0),
                             tzinfo=timezone.utc,
                         ),
                         source_id=source.id,

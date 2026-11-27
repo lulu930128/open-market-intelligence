@@ -201,6 +201,10 @@ class TaiwanDashboardResolvedIndexRead(BaseModel):
 
 
 class TaiwanDashboardGroupRead(BaseModel):
+    indicative_event_freshness: str | None = None
+    reconfirmed_indicative_count: int | None = Field(default=None, ge=0)
+    oldest_ranked_receipt_at: datetime | None = None
+    latest_ranked_receipt_at: datetime | None = None
     group_id: str
     group_key: str | None = None
     label: str

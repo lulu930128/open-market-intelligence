@@ -12,6 +12,7 @@ from app.jobs import eod_coverage
 from app.jobs import scheduler
 from app.db.models import Base, JobRun, StockMaster
 from app.market.trading_calendar import TAIWAN_TZ
+from app.us_market.ohlc_priority import PRIORITY_US_INDEX_SYMBOLS
 
 
 @pytest.mark.parametrize("interval", [30, 45])
@@ -38,7 +39,7 @@ def test_us_eod_coverage_scheduler_keeps_interval_and_immediate_startup(interval
     assert kwargs["next_run_time"] == now
 
 
-def test_tw_eod_cron_next_fire_times_use_taiwan_timezone_without_startup_catchup():
+def test_tw_eod_cron_checks_released_session_on_startup_and_keeps_local_release_slots():
     from apscheduler.schedulers.background import BackgroundScheduler
 
     jobs = BackgroundScheduler(timezone="UTC")
@@ -50,7 +51,9 @@ def test_tw_eod_cron_next_fire_times_use_taiwan_timezone_without_startup_catchup
     assert not jobs.running and len(jobs.get_jobs()) == 1
     job = jobs.get_job("taiwan_eod_coverage_reconcile")
     assert job.kwargs == {"markets": ("TW",), "retry_scheduler": jobs}
-    assert not hasattr(job, "next_run_time")  # Cron chooses the first slot on startup.
+    assert job.next_run_time <= datetime.now(timezone.utc)
+    morning = datetime(2026, 11, 3, 10, 6, tzinfo=TAIWAN_TZ)
+    assert job.trigger.get_next_fire_time(None, morning) == morning.replace(minute=20)
     trigger = job.trigger
     # UTC caller clock must still select the TW afternoon release window.
     first = trigger.get_next_fire_time(None, datetime(2026, 11, 2, 7, 14, tzinfo=timezone.utc))
@@ -64,9 +67,9 @@ def test_tw_eod_cron_next_fire_times_use_taiwan_timezone_without_startup_catchup
     assert trigger.get_next_fire_time(None, datetime(2026, 11, 2, 22, 0, tzinfo=TAIWAN_TZ)).minute == 5
     last = datetime(2026, 11, 6, 23, 50, tzinfo=TAIWAN_TZ)
     assert trigger.get_next_fire_time(last, last + timedelta(seconds=1)) == datetime(
-        2026, 11, 9, 14, 35, tzinfo=TAIWAN_TZ)
+        2026, 11, 9, 8, 0, tzinfo=TAIWAN_TZ)
     assert trigger.get_next_fire_time(None, datetime(2026, 11, 7, 12, tzinfo=TAIWAN_TZ)) == datetime(
-        2026, 11, 9, 14, 35, tzinfo=TAIWAN_TZ)
+        2026, 11, 9, 8, 0, tzinfo=TAIWAN_TZ)
     early = trigger.get_next_fire_time(None, datetime(2026, 11, 3, 14, 0, tzinfo=TAIWAN_TZ))
     assert (early.hour, early.minute) == (14, 35)
     assert trigger.get_next_fire_time(early, early + timedelta(seconds=1)).minute == 50
@@ -74,8 +77,8 @@ def test_tw_eod_cron_next_fire_times_use_taiwan_timezone_without_startup_catchup
 
 @pytest.mark.parametrize("markets,expected_ids", [
     ("TW", {"taiwan_eod_coverage_reconcile"}),
-    ("US", {"market_eod_coverage_reconcile"}),
-    ("tw,US,TW,us", {"taiwan_eod_coverage_reconcile", "market_eod_coverage_reconcile"}),
+    ("US", {"market_eod_coverage_reconcile", "us_sec_sic_coverage"}),
+    ("tw,US,TW,us", {"taiwan_eod_coverage_reconcile", "market_eod_coverage_reconcile", "us_sec_sic_coverage"}),
     ("", set()),
     ("JP", set()),
 ])
@@ -106,6 +109,36 @@ def test_disabled_eod_scheduler_registers_nothing():
     with patch.object(scheduler.settings, "enable_eod_coverage_scheduler", False):
         assert scheduler._add_market_eod_coverage_reconcile_job(jobs) is False
     jobs.add_job.assert_not_called()
+
+
+def test_us_filing_scheduler_respects_existing_manual_job_and_the_released_session():
+    engine = create_engine("sqlite:///:memory:")
+    JobRun.__table__.create(engine)
+    factory = sessionmaker(engine)
+    now = datetime(2026, 11, 25, 13, tzinfo=timezone.utc)
+    with (
+        patch.object(scheduler, "SessionLocal", factory),
+        patch.object(scheduler, "datetime", wraps=datetime) as clock,
+        patch.object(scheduler.job_service, "enqueue_job") as enqueue,
+    ):
+        clock.now.return_value = now
+        with factory.begin() as db:
+            job = JobRun(job_type="us_market.watchlist_resource_refresh", status="running", target="all",
+                         request_json=json.dumps({"group_id": None, "include_sec_facts": True}))
+            db.add(job)
+        scheduler.enqueue_us_watchlist_filing_refresh()
+        enqueue.assert_not_called()
+        with factory.begin() as db:
+            job = db.query(JobRun).one()
+            job.status, job.ended_at = "success", now
+        scheduler.enqueue_us_watchlist_filing_refresh()
+        enqueue.assert_not_called()
+        clock.now.return_value = now + timedelta(days=1)
+        scheduler.enqueue_us_watchlist_filing_refresh()
+        assert enqueue.call_args.kwargs["request"]["expected_trade_date"] == "2026-11-25"
+        assert enqueue.call_args.kwargs["task"] is scheduler.backfill_tasks.run_us_watchlist_resource_refresh_job
+        assert enqueue.call_args.kwargs["request"]["sleep_seconds"] == 0
+    engine.dispose()
 
 
 @pytest.mark.parametrize("configured,selected,expected", [
@@ -154,7 +187,8 @@ def test_tw_existing_provider_retry_boundary_is_not_shortened_by_scheduler():
     row = Mock(status="partial", repair_status="rate_limited", next_retry_at=now + timedelta(hours=1))
     db = Mock()
     db.query.return_value.filter.return_value.filter.return_value.filter.return_value.filter.return_value.order_by.return_value.first.return_value = row
-    with patch.object(owner, "compute_eod_coverage", return_value=Mock(universe_hash="fixture", exhausted_official_reports={})):
+    with patch.object(owner, "compute_eod_coverage", return_value=Mock(
+            universe_hash="fixture", exhausted_official_reports={}, postcondition_met=False)):
         assert not owner.should_enqueue_eod_reconcile(
             db, market="TW", expected_trade_date=now.date(), now=now + timedelta(minutes=15))
         assert owner.should_enqueue_eod_reconcile(
@@ -317,12 +351,17 @@ def test_scheduler_does_not_enqueue_us_full_market_during_canary() -> None:
     enqueue.assert_not_called()
 
 
-def test_scheduler_enqueues_priority_us_ohlc_with_bounded_request() -> None:
+@pytest.mark.parametrize("runtime_seconds", [None, 137])
+def test_scheduler_enqueues_priority_us_ohlc_with_bounded_request(runtime_seconds) -> None:
     fake_db = Mock()
+    fake_db.query.return_value.filter.return_value.first.return_value = None
     fake_job = Mock(id=21)
 
     with (
         patch("app.jobs.scheduler.SessionLocal", return_value=fake_db),
+        patch.object(scheduler.settings, "scheduler_us_priority_ohlc_max_runtime_seconds", runtime_seconds),
+        patch("app.us_market.ohlc_priority.list_us_priority_ohlc_symbols",
+              return_value=tuple(f"STOCK{i}" for i in range(250))),
         patch(
             "app.jobs.scheduler.list_active_cross_market_us_requirement_symbols",
             return_value=("TSM", "SMH"),
@@ -337,9 +376,9 @@ def test_scheduler_enqueues_priority_us_ohlc_with_bounded_request() -> None:
     kwargs = enqueue.call_args.kwargs
     assert kwargs["job_type"] == "us_market.priority_ohlc_reconcile"
     assert kwargs["target"] == "priority-research"
-    assert kwargs["request"]["max_runtime_seconds"] > 0
-    assert kwargs["request"]["max_symbols"] > 0
-    assert kwargs["request"]["max_external_calls"] > 0
+    assert kwargs["request"]["max_runtime_seconds"] == runtime_seconds
+    assert kwargs["request"]["max_symbols"] == 252
+    assert kwargs["request"]["max_external_calls"] == 504
     assert kwargs["request"]["max_provider_attempts"] == 2
     assert set(kwargs["request"]) == {
         "max_runtime_seconds",
@@ -349,8 +388,10 @@ def test_scheduler_enqueues_priority_us_ohlc_with_bounded_request() -> None:
         "cursor_symbol",
         "required_symbols",
         "continuation_remaining_count",
+        "prior_pass_job_id",
         "expected_trade_date",
     }
+    assert kwargs["request"]["prior_pass_job_id"] is None
     assert kwargs["request"]["required_symbols"] == ["TSM", "SMH"]
     fake_db.close.assert_called_once()
 
@@ -392,8 +433,8 @@ def test_priority_restart_resumes_only_due_successful_shard(
             assert request["cursor_symbol"] == "AAPL"
             assert request["expected_trade_date"] == "2026-09-28"
             assert request["continuation_remaining_count"] == (7 if continuation else None)
-            assert request["max_symbols"] == scheduler.settings.scheduler_us_priority_ohlc_max_symbols
-            assert request["max_external_calls"] == scheduler.settings.scheduler_us_priority_ohlc_max_external_calls
+            assert request["max_symbols"] == len(PRIORITY_US_INDEX_SYMBOLS)
+            assert request["max_external_calls"] == len(PRIORITY_US_INDEX_SYMBOLS) * 2
     finally:
         engine.dispose()
 
@@ -403,9 +444,11 @@ def test_priority_new_completed_session_does_not_reuse_old_cursor_or_remaining()
         result_json=json.dumps({"expected_trade_date": "2026-09-25", "cursor_symbol": "XEL",
             "continuation_required": True, "continuation_remaining_count": 2, "error_count": 0}))
     db = Mock()
+    db.query.return_value.filter.return_value.first.return_value = None
     db.query.return_value.filter.return_value.filter.return_value.order_by.return_value.first.return_value = previous
     with (
         patch.object(scheduler, "SessionLocal", return_value=db),
+        patch("app.us_market.ohlc_priority.list_us_priority_ohlc_symbols", return_value=("AAPL",)),
         patch.object(scheduler, "list_active_cross_market_us_requirement_symbols", return_value=()),
         patch.object(scheduler.job_service, "enqueue_job", return_value=(Mock(id=2), True)) as enqueue,
     ):
@@ -421,9 +464,11 @@ def test_interrupted_priority_worker_retries_saved_shard_after_backoff():
         request_json=json.dumps({"expected_trade_date": "2026-09-28", "cursor_symbol": "AAPL",
                                 "continuation_remaining_count": 7}))
     db = Mock()
+    db.query.return_value.filter.return_value.first.return_value = None
     db.query.return_value.filter.return_value.filter.return_value.order_by.return_value.first.return_value = interrupted
     with (
         patch.object(scheduler, "SessionLocal", return_value=db),
+        patch("app.us_market.ohlc_priority.list_us_priority_ohlc_symbols", return_value=("AAPL",)),
         patch.object(scheduler.settings, "scheduler_us_priority_ohlc_interval_minutes", 30),
         patch.object(scheduler, "list_active_cross_market_us_requirement_symbols", return_value=()),
         patch.object(scheduler.job_service, "enqueue_job", return_value=(Mock(id=2), True)) as enqueue,

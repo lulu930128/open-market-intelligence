@@ -2,6 +2,25 @@ import { zhTW } from "./zh-TW";
 
 export const jaJP = {
   ...zhTW,
+  atlasMarket: {
+    eventTimeBasis: "イベントは Atlas の最終更新時刻で相場と照合します。値動きの要因は別途確認が必要です。",
+    releases: "公式発表・直近10分間",
+    warnings: "情報源の制約",
+    title: "市場情報",
+    upcoming: "公表予定の公式統計",
+    events: "経済ニュース・直近10分間",
+    end: "終了日時（現地時間、空欄で現在）",
+    read: "検索",
+    loading: "市場情報を取得しています…",
+    freshness: "鮮度",
+    coverage: "収集範囲",
+    source: "原典",
+    detail: "公表の詳細",
+    more: "続きを表示",
+    empty: "指定期間に該当する証拠はありません。",
+    unavailable: "市場情報を取得できません。再度検索してください。",
+    invalidTime: "有効な現地時刻を入力してください。",
+  },
   workspaceTools: { label: "ワークスペースツール", research: "株式リサーチ" },
   usDistribution: {
     "title": "米国セクター・業種分布 · EOD",
@@ -1459,6 +1478,7 @@ export const jaJP = {
       historyStatus: "履歴状態：{status}",
       insufficient: "今日の推移データ不足",
       historyWarming: "本日の完全な値動きを準備しています…",
+      verifiedNoTrade: "確認済みの時間帯には約定がありません",
       historyWarmingDescription:
         "リアルタイム気配値は利用できます。値動きは読み込み中で、準備が完了すると自動表示されます。再読み込みは不要です。",
       snapshotDegraded: "一部データ",
@@ -2337,6 +2357,8 @@ export const jaJP = {
       dayChangePct: "日次騰落率",
     },
     extendedHours: {
+      tradeDate: "取引日",
+      sourceAbsent: "{count} 分は配信元に集計対象の約定足がありません",
       coverageSummary: "取引日 {date} · 通常取引：{status} · {observed}/{expected} 分 · 欠損 {missing} 分",
       coverage: { complete: "完全", partial: "一部欠損", missing: "データなし" },
       title: "米国株プレ / アフター",

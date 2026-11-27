@@ -375,12 +375,19 @@ class NStockIntradayAdapter:
             try:
                 parsed = json.loads(payload.raw_text)
                 records = parsed.get("data") or []
+                if not isinstance(records, list) or len(records) > 1:
+                    raise ValueError("NSTOCK_MINUTE_RESPONSE_SCOPE_MISMATCH")
                 data = records[0] if records and isinstance(records[0], dict) else {}
+                if data.get("股票代號") is not None and str(data["股票代號"]).strip() != requirement.target.instrument.symbol:
+                    raise ValueError("NSTOCK_MINUTE_RESPONSE_SYMBOL_MISMATCH")
                 points: list[tuple[datetime, dict[str, Any], int | None]] = []
                 for row in data.get("分K") or []:
                     if not isinstance(row, dict):
                         continue
                     start_at = _nstock_time(row.get("交易日"), row.get("交易時間"))
+                    if (start_at and data.get("交易日") is not None
+                            and str(data["交易日"]).strip().replace("-", "").replace("/", "") != start_at.strftime("%Y%m%d")):
+                        raise ValueError("NSTOCK_MINUTE_RESPONSE_TRADE_DATE_CONFLICT")
                     prices = _bar_prices(
                         open_price=row.get("開盤價"),
                         high_price=row.get("最高價"),

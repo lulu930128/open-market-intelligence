@@ -22,6 +22,7 @@ from app.db.models import (
     Base,
     JobRun,
     PortfolioHolding,
+    USStockMaster,
     USWatchlistGroup,
     USWatchlistItem,
 )
@@ -161,6 +162,41 @@ def test_lowercase_holdings_share_critical_prefix_with_legacy_market_case():
         db.close()
 
 
+def test_resume_keeps_reserved_retired_symbol_without_spending_provider_calls():
+    with _session() as db:
+        now = datetime(2026, 11, 25, 13, tzinfo=timezone.utc)
+        platform = Mock()
+        platform.read.return_value = _platform_result(satisfied=False)
+        frozen = {}
+
+        class Pause(Exception):
+            pass
+
+        def checkpoint(phase, state):
+            if phase == "checkpoint" and len(state["results"]) == 1:
+                frozen.update(state)
+                raise Pause()
+
+        with patch("app.us_market.ohlc_priority.list_us_priority_ohlc_symbols", return_value=("AAPL", "EA")):
+            args = dict(session_factory=lambda: Session(db.get_bind()), requested_at=now,
+                        platform_factory=lambda _: platform, max_provider_attempts=4)
+            platform.ensure_history_coverage.return_value = _platform_result(satisfied=True, attempts=1)
+            with pytest.raises(Pause):
+                reconcile_us_priority_ohlc(**args, continuation=checkpoint)
+            db.add(USStockMaster(symbol="EA", security_name="Electronic Arts", exchange="NASDAQ",
+                                 asset_type="stock", is_active=False, listing_source="nasdaq_trader", updated_at=now))
+            db.commit()
+            platform.reset_mock()
+            resumed = reconcile_us_priority_ohlc(**args, resume_state=frozen)
+            assert resumed["universe_count"] == resumed["checked_count"] == 2
+            assert resumed["unresolved_sample"][0]["reason"] == "inactive_official_listing"
+            assert [call.kwargs["symbol"] for call in platform.read.call_args_list] == ["EA"]
+            platform.ensure_history_coverage.assert_not_called()
+            fresh = reconcile_us_priority_ohlc(**args)
+            assert fresh["universe_count"] == 1
+            assert fresh["inactive_listing_symbols"] == ["EA"]
+
+
 def test_priority_reconcile_can_audit_without_provider_io_or_false_completion() -> None:
     db = _session()
     try:
@@ -279,7 +315,7 @@ def test_successful_shards_continue_one_finite_pass_without_false_full_coverage(
                   return_value=("^GSPC",)),
         ):
             cursor, remaining, checked = None, None, []
-            for _ in range(3):
+            for _ in range(2):
                 platform.reset_mock()
                 result = reconcile_us_priority_ohlc(max_symbols=2, cursor_symbol=cursor,
                     continuation_remaining_count=remaining, to_date=date(2026, 9, 28),
@@ -517,8 +553,11 @@ def test_partial_priority_continues_finite_unscanned_pass_through_scheduler(fail
             return _platform_result(satisfied=False, attempts=1)
 
     def run(request):
+        prior_id = request.get("prior_pass_job_id")
+        previous = json.loads(db.get(JobRun, prior_id).result_json)["pass_audit"] if prior_id else None
         return reconcile_us_priority_ohlc(
-            **{key: value for key, value in request.items() if key != "expected_trade_date"},
+            **{key: value for key, value in request.items() if key not in {"expected_trade_date","prior_pass_job_id"}},
+            previous_pass=previous,
             to_date=date(2026, 9, 28), requested_at=now,
             session_factory=factory, platform_factory=Platform)
 
@@ -539,12 +578,12 @@ def test_partial_priority_continues_finite_unscanned_pass_through_scheduler(fail
             patch.object(scheduler, "list_active_cross_market_us_requirement_symbols", return_value=("SMH",)),
             patch.object(scheduler.job_service, "enqueue_job", return_value=(Mock(id=99), True)) as enqueue,
         ):
-            for index, symbol in enumerate(("BK", "AAPL", "MSFT")):
+            for index, symbol in enumerate(("BK", "MSFT")):
                 result = run(request)
-                assert result["status"] == "partial" and result["checked_count"] == 3
+                assert result["status"] == "partial" and result["checked_count"] == (3 if index == 0 else 2)
                 assert result["cursor_symbol"] == symbol
-                assert result["continuation_remaining_count"] == 2 - index
-                assert result["continuation_required"] is (index < 2)
+                assert result["continuation_remaining_count"] == (2 if index == 0 else 0)
+                assert result["continuation_required"] is (index == 0)
                 if index == 0:
                     assert result["satisfied_count"] == 2 and result["unscanned_count"] == 2
                     assert result["unresolved_count"] == 3
@@ -566,14 +605,16 @@ def test_partial_priority_continues_finite_unscanned_pass_through_scheduler(fail
                 scheduler.enqueue_us_priority_ohlc_reconcile(now=now + timedelta(seconds=59))
                 enqueue.assert_not_called()
                 scheduler.enqueue_us_priority_ohlc_reconcile(now=now + timedelta(seconds=60))
-                assert enqueue.call_count == int(index < 2)
-                if index < 2:
+                assert enqueue.call_count == int(index == 0)
+                if index == 0:
                     request = enqueue.call_args.kwargs["request"]
                     assert request["cursor_symbol"] == symbol
                     assert request["continuation_remaining_count"] == 2 - index
                     assert request["required_symbols"] == ["SMH"]
                 now += timedelta(seconds=60)
-            assert reads == ["^GSPC", "SMH", "BK", "^GSPC", "SMH", "AAPL", "^GSPC", "SMH", "MSFT"]
+            assert reads == ["^GSPC", "SMH", "BK", "AAPL", "MSFT"]
+            assert result["pass_audit"]["checked_count"] == 5 and result["pass_audit"]["satisfied_count"] == 4
+            assert result["unscanned_count"] == 0 and result["unresolved_count"] == 1
             assert acquisitions == ([("BK", 1)] if failure == "incomplete" else [])
             # The ordinary round revisits unresolved symbols after the pass ends.
             scheduler.enqueue_us_priority_ohlc_reconcile(now=now + timedelta(minutes=30))
@@ -581,6 +622,31 @@ def test_partial_priority_continues_finite_unscanned_pass_through_scheduler(fail
             assert request["continuation_remaining_count"] is None
             assert run(request)["cursor_symbol"] == "BK"
             assert reads.count("BK") == 2
+    finally:
+        db.close()
+        db.get_bind().dispose()
+
+
+def test_interrupted_overlapping_priority_shards_replan_all_committed_data():
+    db = _session()
+    factory = sessionmaker(db.get_bind())
+    now = datetime(2026, 9, 29, 0, 30, tzinfo=timezone.utc)
+    try:
+        for cursor in ("AAPL", "MSFT"):
+            db.add(JobRun(job_type=scheduler.US_PRIORITY_OHLC_RECONCILE_JOB_TYPE, status="error",
+                          target="priority-research", ended_at=now, error_message="Job interrupted by application restart.",
+                          request_json=json.dumps({"expected_trade_date": "2026-09-28", "cursor_symbol": cursor,
+                                                   "continuation_remaining_count": 3})))
+        db.commit()
+        ids = [row.id for row in db.query(JobRun).order_by(JobRun.id)]
+        with (patch.object(scheduler, "SessionLocal", factory),
+              patch.object(scheduler.settings, "scheduler_us_priority_ohlc_continuation_interval_seconds", 60),
+              patch.object(scheduler, "list_active_cross_market_us_requirement_symbols", return_value=()),
+              patch.object(scheduler.job_service, "enqueue_job", return_value=(Mock(id=99), True)) as enqueue):
+            scheduler.enqueue_us_priority_ohlc_reconcile(now=now + timedelta(seconds=60))
+            request = enqueue.call_args.kwargs["request"]
+            assert request["interrupted_job_ids"] == ids
+            assert request["cursor_symbol"] is None and request["continuation_remaining_count"] is None
     finally:
         db.close()
         db.get_bind().dispose()

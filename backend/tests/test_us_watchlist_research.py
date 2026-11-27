@@ -209,6 +209,17 @@ def test_scan_empty_and_all_batches_finish_in_same_job(engine, monkeypatch):
         assert result["rejected"] == 26 and len(calls) == 3
         assert result["provider_calls"] == 3
 
+        symbols = tuple(f"L{i}" for i in range(501))
+        payload.update(symbols=list(scans.ScanRequest(symbols=symbols).symbols),
+                       membership_hash="expanded", batch_size=25)
+        calls.clear()
+        monkeypatch.setattr(scans, "MAX_CALLS", 1)
+        monkeypatch.setattr(scans, "MAX_RUNTIME_SECONDS", 0)
+        result = scans.scan_slice(db, payload, lambda **k: None)
+        assert result["status"] == "completed" and result["processed_symbols"] == 501
+        assert result["rejected"] == 501 and not result["remaining_symbols"]
+        assert [s for batch in calls for s in batch] == list(symbols)
+
 
 def test_monitor_is_close_only_readonly_and_observation_id_stable(engine, qualified, monkeypatch):
     with Session(engine) as db:

@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 from datetime import date, datetime, time, timedelta, timezone
 from time import monotonic
+from threading import Event
 from typing import Callable
 
 from sqlalchemy import case, func, text, update
@@ -20,6 +21,7 @@ from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from app.db.models import JobRun, StockMaster, TaiwanIntradaySchedulerState
+from app.db.write_coordination import SqliteWriteBusyError, run_with_sqlite_write_retry
 from app.jobs import service as jobs
 from app.jobs.job_types import TAIWAN_INTRADAY_BAR_BOOTSTRAP_JOB_TYPE as JOB_TYPE
 from app.market.trading_calendar import TAIWAN_TZ, is_taiwan_trading_day, taiwan_market_session_phase, taiwan_presentation_session
@@ -37,7 +39,7 @@ INDEX_NAME = "uq_job_run_tw_intraday_active_demand"
 PREFIX = "tw-demand:"
 VERSION = "tw.intraday.demand.v1"
 RETRY_DELAYS = (15, 30)
-CAPACITY_RETRY_SECONDS = 15
+_background_capacity_wait = Event()
 ORIGINS = {"viewer", "ai", "scheduler", "close_tail", "completed_session_repair", "completed_session", "operator", "front"}
 COMPLETED_BACKOFF_KEY = "tw-completed-materialization:backoff"
 RESTART_HANDOFF_KEY = "restart_unstarted_v1"
@@ -122,7 +124,7 @@ def _requeue_unstarted(db: Session, job: JobRun, *,
         if capacity_failure is not None:
             # Capacity refusal precedes callable submission. Preserve this
             # episode, consumed quota and provider cooldown; only defer dispatch.
-            retry_at = _now() + timedelta(seconds=CAPACITY_RETRY_SECONDS)
+            retry_at = _now()
             for key in ("next_retry_at", "retry_not_before_at"):
                 if result.get(key):
                     retry_at = max(retry_at, _aware(datetime.fromisoformat(result[key])))
@@ -139,6 +141,8 @@ def _requeue_unstarted(db: Session, job: JobRun, *,
         db.commit()
         db.refresh(job)
         if changed == 1:
+            if capacity_failure is not None and request["consumer"] in {"scheduler", "close_tail", "completed_session_repair"}:
+                _background_capacity_wait.set()
             return
         # A concurrent goal merge must not strand an unsubmitted running claim.
         # Revalidate the same episode; never replace its request or budget.
@@ -164,11 +168,10 @@ def _record_completed_backoff(db: Session, until: datetime) -> None:
     payload = json.dumps({"retry_not_before_at": until.isoformat()})
     statement = insert(TaiwanIntradaySchedulerState).values(key=COMPLETED_BACKOFF_KEY,
         state_json=payload, revision=0, updated_at=_now())
-    db.execute(statement.on_conflict_do_update(index_elements=["key"],
+    _commit_episode_update(db, statement.on_conflict_do_update(index_elements=["key"],
         set_={"state_json": payload, "revision": TaiwanIntradaySchedulerState.revision + 1,
               "updated_at": _now()},
         where=func.json_extract(TaiwanIntradaySchedulerState.state_json, "$.retry_not_before_at") < until.isoformat()))
-    db.commit()
 
 
 def _now() -> datetime:
@@ -280,7 +283,7 @@ def _reread(db: Session, request: dict, now: datetime) -> dict:
         )
         manifest = next((item for item in series.session_resolution if item.trade_date == target), None)
         count = sum(bar.start_at.astimezone(TAIWAN_TZ).date() == target for bar in series.bars)
-        ready = bool(manifest and count and manifest.market_semantics_usable
+        ready = bool(manifest and manifest.market_semantics_usable
             and manifest.coverage_status.value == "ready")
         buckets = tuple(item for item in series.bucket_coverage if item.expected_by_trading_policy
             and item.bucket_start.astimezone(TAIWAN_TZ).date() == target)
@@ -304,9 +307,13 @@ def _reread(db: Session, request: dict, now: datetime) -> dict:
         if item.expected_by_trading_policy and (target_end is None or item.bucket_end <= target_end))
     covered = sum(item.status.value in {"observed_trade", "verified_no_trade"} for item in target_buckets)
     manifest = next((item for item in series.session_resolution if item.trade_date == target), None)
+    # A disposition minute outside the instrument's matching schedule still
+    # advances the evaluated horizon, without becoming a required trading bar.
+    evaluated_to = max((item.bucket_end for item in series.bucket_coverage
+                        if item.bucket_start.astimezone(TAIWAN_TZ).date() == target), default=None)
     ready = bool(same_date and target_buckets and covered == len(target_buckets)
         and manifest and manifest.market_semantics_usable
-        and (target_end is None or coverage.expected_to >= target_end))
+        and (target_end is None or evaluated_to is not None and evaluated_to >= target_end))
     if request.get("realtime_policy") == "require_live":
         # Validate policy through the canonical resolver; never equate full bars with live.
         from app.market.intraday_repository import TaiwanIntradayBarRepository
@@ -325,11 +332,44 @@ def _reread(db: Session, request: dict, now: datetime) -> dict:
         "snapshot_revision": coverage.snapshot_revision if same_date else None,
         "target_coverage_end_at": target_end.isoformat() if target_end else None,
         "target_covered_bucket_count": covered,
+        "verified_no_trade_bucket_count": sum(item.status.value == "verified_no_trade" for item in target_buckets),
+        "missing_ranges": [gap.model_dump(mode="json") for gap in missing_taiwan_bar_ranges(target_buckets)],
+        "market_semantics_usable": bool(manifest and manifest.market_semantics_usable),
         "target_expected_bucket_count": len(target_buckets),
         "latest_tail_missing_bucket_count": sum(
             item.status.value == "missing_evidence" for item in series.bucket_coverage
             if target_end is not None and item.bucket_start >= target_end),
     }
+
+
+def _needs_opening_quote(db, request, result, instrument, now):
+    """Ask for first-trade evidence once bars exist after a missing opening."""
+    gaps = result.get("missing_ranges") or []
+    if (not gaps or not result.get("current_session_bar_count")
+            or request["trade_date"] != now.date().isoformat()
+            or taiwan_market_session_phase(now) not in {"regular", "closing_auction"}):
+        return False
+    from app.market.trading_calendar import TAIWAN_SESSION_OPEN_TIME
+    if datetime.fromisoformat(gaps[0]["start_at"]).astimezone(TAIWAN_TZ) != datetime.combine(
+            now.date(), TAIWAN_SESSION_OPEN_TIME, TAIWAN_TZ):
+        return False
+    from app.config import settings
+    from app.market.public_quote_repository import TaiwanPublicQuoteRepository
+    if not settings.fugle_api_key:
+        return False
+    evidence = TaiwanPublicQuoteRepository(db).load_opening_quote_evidence(
+        instrument, trade_date=now.date(), requested_at=now)
+    return not any(q.first_trade_at or (q.lineage.provider == "fugle_marketdata"
+        and q.last_trade_price is not None) for q in evidence)
+
+
+def _commit_episode_update(db: Session, statement) -> int:
+    """Commit one conditional journal write after releasing its evidence-read snapshot."""
+    def write():
+        changed = db.execute(statement, execution_options={"synchronize_session": False}).rowcount
+        db.commit()
+        return changed
+    return run_with_sqlite_write_retry(db, write, reset_session_before_attempt=True, reserve_writer=True)
 
 
 def _finish(db: Session, job: JobRun, result: dict, reason: str, *, queued_only: bool = False) -> None:
@@ -342,14 +382,12 @@ def _finish(db: Session, job: JobRun, result: dict, reason: str, *, queued_only:
         result["next_retry_at"] = None
         ready = bool(result.get("reread_ready"))
         result["status"] = "success" if ready else "partial" if result.get("current_session_bar_count", 0) else "failed"
-        changed = db.execute(update(JobRun).where(
+        changed = _commit_episode_update(db, update(JobRun).where(
             JobRun.id == job.id, JobRun.status.in_(statuses),
             JobRun.request_json == expected_request,
         ).values(status="success" if ready else "error", result_json=json.dumps(result),
                  error_message=None if ready else reason, ended_at=_now(), updated_at=_now(),
-                 result_summary_json=jobs._to_result_summary_json(result)),
-            execution_options={"synchronize_session": False}).rowcount
-        db.commit()
+                 result_summary_json=jobs._to_result_summary_json(result)))
         db.refresh(job)
         if changed or job.status not in statuses:
             return
@@ -360,10 +398,11 @@ def _finish(db: Session, job: JobRun, result: dict, reason: str, *, queued_only:
         result["reread_count"] = result.get("reread_count", 0) + 1
     # Continually changing requests cannot manufacture a success. Preserve the
     # remaining budget and let the command dispatcher resume the same episode.
-    job.status = "queued"
     result.update(reread_ready=False, next_retry_at=_now().isoformat())
-    job.result_json = json.dumps(result)
-    db.commit()
+    _commit_episode_update(db, update(JobRun).where(
+        JobRun.id == job.id, JobRun.status.in_(statuses), JobRun.result_json == job.result_json,
+    ).values(status="queued", result_json=json.dumps(result), updated_at=_now()))
+    db.refresh(job)
 
 
 def _current_work_needs_background_slots(db, now):
@@ -404,11 +443,10 @@ def _dispatch(db: Session, job: JobRun, now: datetime) -> bool:
             and _current_work_needs_background_slots(db, now)):
         return False
     # Only one caller may dispatch this attempt, even across Sessions/processes.
-    changed = db.execute(update(JobRun).where(
+    changed = _commit_episode_update(db, update(JobRun).where(
         JobRun.id == job.id, JobRun.status == "queued",
         JobRun.result_json == job.result_json,
-    ).values(status="running", started_at=job.started_at or now, updated_at=now)).rowcount
-    db.commit()
+    ).values(status="running", started_at=job.started_at or now, updated_at=now))
     db.refresh(job)
     if not changed:
         return False
@@ -490,7 +528,6 @@ def enqueue_intraday_materialization_demand(
         "max_external_calls": min(max_external_calls, 6 if consumer in {"viewer", "scheduler", "close_tail", "completed_session_repair"} else 2),
     }
     target = _target(request)
-    evidence = _reread(db, request, now)
     backoff_until = None
     existing = db.query(JobRun).filter(JobRun.job_type == JOB_TYPE, JobRun.target == target).order_by(JobRun.id.desc()).first()
     if existing is not None:
@@ -498,6 +535,19 @@ def enqueue_intraday_materialization_demand(
         if original is None:
             raise RuntimeError("TW_INTRADAY_DEMAND_INVALID_EPISODE")
         expires = _reuse_until(existing, original)
+        if (existing.status in {"queued", "running"} and now < expires
+                and original.get("desired_coverage_end_at")
+                and datetime.fromisoformat(original["desired_coverage_end_at"]) >= coverage_end
+                and (policy != "require_live" or original.get("realtime_policy") == "require_live")
+                and (not completed or original["mode"].startswith("completed_session"))):
+            # The same live episode already owns this goal. Its worker rereads
+            # canonical coverage on completion. Avoid another market read and
+            # a no-op request UPDATE on every polling admission.
+            if existing.status == "queued" and consumer != "ai":
+                _dispatch(db, existing, now)
+            return existing, False
+    evidence = _reread(db, request, now)
+    if existing is not None:
         previous_backoff = _decode(existing.result_json).get("retry_not_before_at")
         if previous_backoff and now < datetime.fromisoformat(previous_backoff):
             backoff_until = previous_backoff
@@ -512,10 +562,9 @@ def enqueue_intraday_materialization_demand(
                     merged["realtime_policy"] = policy
                 if completed:
                     merged["mode"] = "completed_session_repair"
-                changed = db.execute(update(JobRun).where(JobRun.id == existing.id,
+                changed = _commit_episode_update(db, update(JobRun).where(JobRun.id == existing.id,
                     JobRun.status.in_(("queued", "running")), JobRun.request_json == existing.request_json
-                ).values(request_json=json.dumps(merged)), execution_options={"synchronize_session": False}).rowcount
-                db.commit()
+                ).values(request_json=json.dumps(merged)))
                 db.refresh(existing)
                 if changed or existing.status not in {"queued", "running"}:
                     break
@@ -555,7 +604,7 @@ def enqueue_intraday_materialization_demand(
     result["reread_count"] = 1
     if backoff_until:
         result["retry_not_before_at"] = backoff_until
-    try:
+    def insert_episode():
         job = jobs.create_job_record(db, JOB_TYPE, target=target, request=request, progress_total=request["max_attempts"])
         job.result_json = json.dumps(result)
         db.flush()
@@ -572,9 +621,16 @@ def enqueue_intraday_materialization_demand(
         ):
             previous_id = previous.id
             db.rollback()
-            return jobs.get_job(db, previous_id), False
+            return previous_id, False
+        job_id = job.id
         db.commit()
-        db.refresh(job)
+        return job_id, True
+    try:
+        job_id, created = run_with_sqlite_write_retry(db, insert_episode, reset_session_before_attempt=True,
+                                                      reserve_writer=True)
+        job = jobs.get_job(db, job_id)
+        if not created:
+            return job, False
     except IntegrityError:
         db.rollback()
         winner = jobs.find_active_job_by_target(db, JOB_TYPE, target)
@@ -659,9 +715,10 @@ def run_consumer_demand(job_id: int) -> None:
         # Reserve the maximum before IO; failure/unknown usage cannot mint quota.
         result["external_call_budget_used"] += calls
         result["next_retry_at"] = None
-        job.result_json = json.dumps(result)
-        job.progress_current = result["attempt_count"]
-        db.commit()
+        if not _commit_episode_update(db, update(JobRun).where(JobRun.id == job_id, JobRun.status == "running",
+                JobRun.result_json == job.result_json).values(result_json=json.dumps(result),
+                                                              progress_current=result["attempt_count"])):
+            return
         # The pre-read and queue/DB latency consume the same caller deadline.
         duration = min(40, int((datetime.fromisoformat(request["expires_at"]) - _now()).total_seconds()))
         if duration < 1:
@@ -672,68 +729,98 @@ def run_consumer_demand(job_id: int) -> None:
         reason = "COMPLETED_SESSION_COVERAGE_INCOMPLETE" if completed else "CURRENT_SESSION_BASELINE_NOT_READY"
         qualified_response = False
         stage = "acquisition"
+        remaining_calls = calls
         try:
-            acquired = refresh_taiwan_intraday_bars(
-                db, stock_id=request["stock_id"], interval="1m", range_value="1d",
-                requested_at=now,
-                target_trade_date=date.fromisoformat(request["trade_date"]),
-                desired_coverage_end_at=(datetime.fromisoformat(request["desired_coverage_end_at"])
-                    if request.get("desired_coverage_end_at") else None),
-                policy=RealtimePolicy(request.get("realtime_policy", "prefer_live")),
-                acquisition_bounds=RequestBounds(
-                    max_provider_attempts=calls, max_external_calls=calls,
-                    timeout_seconds=duration, max_candidates=3, max_rows=5000,
-                ),
-                acquisition=TaiwanIntradayAcquisitionExecutor(clock=_now, deadline_monotonic=deadline),
-            )
-            actual_calls = getattr(getattr(acquired, "acquisition", None), "external_calls", None)
-            written = getattr(acquired.persistence, "observations_written", None)
-            result["external_call_count"] = (
-                result["external_call_count"] + actual_calls
-                if result["external_call_count"] is not None and actual_calls is not None else None
-            )
-            result["bars_written_count"] = (
-                result["bars_written_count"] + written
-                if result["bars_written_count"] is not None and written is not None else None
-            )
-            delays = [
-                int(code.split(":", 1)[1])
-                for code in getattr(getattr(acquired, "acquisition", None), "limitations", ())
-                if str(code).startswith("PROVIDER_RETRY_AFTER_SECONDS:")
-                and str(code).split(":", 1)[1].isdigit()
-            ]
-            acquisition = getattr(acquired, "acquisition", None)
-            if acquisition is not None:
-                result["last_route_attempts"] = [
-                    item.model_dump(mode="json") for item in getattr(acquisition, "resource_attempts", ())
+            opening_quote = _needs_opening_quote(db, request, result, instrument, now)
+            result.update(last_route_attempts=[], last_acquisition_limitations=[], last_raw_result_ids=[])
+            # One scoped opening quote may settle the prefix. Use the remainder
+            # of this same admission for bars only if the canonical reread needs them.
+            while remaining_calls:
+                route_calls = 1 if opening_quote else remaining_calls
+                remaining_calls -= route_calls
+                if opening_quote:
+                    from app.market.public_quote_acquisition import TaiwanPublicQuoteAcquisitionExecutor
+                    from app.market.public_quote_platform import acquire_taiwan_public_last_trade_quote
+                    from app.market.tw_realtime_capabilities import FUGLE_HTTP_QUOTE_DESCRIPTOR
+                    acquired = acquire_taiwan_public_last_trade_quote(db, stock_id=request["stock_id"],
+                        requested_at=now, policy=RealtimePolicy.REQUIRE_LIVE, max_external_calls=1,
+                        acquisition=TaiwanPublicQuoteAcquisitionExecutor(clock=_now),
+                        descriptors=(FUGLE_HTTP_QUOTE_DESCRIPTOR,),
+                        timeout_seconds=duration)
+                    result["acquisition_purpose"] = "opening_trade_evidence"
+                else:
+                    acquired = refresh_taiwan_intraday_bars(
+                        db, stock_id=request["stock_id"], interval="1m", range_value="1d",
+                        requested_at=now,
+                        target_trade_date=date.fromisoformat(request["trade_date"]),
+                        desired_coverage_end_at=(datetime.fromisoformat(request["desired_coverage_end_at"])
+                            if request.get("desired_coverage_end_at") else None),
+                        policy=RealtimePolicy(request.get("realtime_policy", "prefer_live")),
+                        acquisition_bounds=RequestBounds(
+                            max_provider_attempts=route_calls, max_external_calls=route_calls,
+                            timeout_seconds=duration, max_candidates=3, max_rows=5000,
+                        ),
+                        acquisition=TaiwanIntradayAcquisitionExecutor(clock=_now, deadline_monotonic=deadline),
+                    )
+                actual_calls = getattr(getattr(acquired, "acquisition", None), "external_calls", None)
+                written = 0 if opening_quote else getattr(acquired.persistence, "observations_written", None)
+                result["external_call_count"] = (
+                    result["external_call_count"] + actual_calls
+                    if result["external_call_count"] is not None and actual_calls is not None else None
+                )
+                result["bars_written_count"] = (
+                    result["bars_written_count"] + written
+                    if result["bars_written_count"] is not None and written is not None else None
+                )
+                delays = [
+                    int(code.split(":", 1)[1])
+                    for code in getattr(getattr(acquired, "acquisition", None), "limitations", ())
+                    if str(code).startswith("PROVIDER_RETRY_AFTER_SECONDS:")
+                    and str(code).split(":", 1)[1].isdigit()
                 ]
-                result["last_acquisition_limitations"] = list(getattr(acquisition, "limitations", ()))
-                result["last_raw_result_ids"] = list(getattr(acquired.persistence, "raw_result_ids", ()))
-            # A dated route can return valid bars and leave the Gateway
-            # postcondition partial. That is still a successful sample for
-            # detecting an unchanged gap after a committed reread.
-            qualified_response = (acquired.persistence.committed is True and (
-                getattr(acquisition, "status", None) == "completed" or (
-                    getattr(acquisition, "status", None) == "partial"
-                    and any(code.startswith("ROUTE_REQUIREMENT_UNSATISFIED:") for code in acquisition.limitations)
-                    and ((written or 0) + (getattr(acquired.persistence, "observations_unchanged", 0) or 0)) > 0
-                )))
-            if (getattr(acquisition, "status", None) == "failed"
-                    or "PROVIDER_REQUEST_OR_PARSE_FAILED" in getattr(acquisition, "limitations", ())):
-                result["provider_failure_count"] = result.get("provider_failure_count", 0) + 1
-                reason = "TW_INTRADAY_DEMAND_ACQUISITION_FAILED"
-                _record_failure(result, reason=reason, stage="acquisition", subphase="provider_or_parse")
-            if delays:
-                result["provider_backoff_count"] = result.get("provider_backoff_count", 0) + 1
-                result["retry_not_before_at"] = (_now() + timedelta(seconds=max(delays))).isoformat()
-                if request["consumer"] in {"completed_session", "completed_session_repair"}:
-                    _record_completed_backoff(db, datetime.fromisoformat(result["retry_not_before_at"]))
-                reason = "TW_INTRADAY_DEMAND_PROVIDER_BACKOFF"
-            if acquired.persistence.attempted and not acquired.persistence.committed:
-                reason = "CANONICAL_PERSISTENCE_REJECTED"
-                _record_failure(result, reason=reason, stage="persistence")
+                acquisition = getattr(acquired, "acquisition", None)
+                if acquisition is not None:
+                    result.setdefault("last_route_attempts", []).extend([
+                        item.model_dump(mode="json") for item in getattr(acquisition, "resource_attempts", ())
+                    ])
+                    result.setdefault("last_acquisition_limitations", []).extend(getattr(acquisition, "limitations", ()))
+                    result.setdefault("last_raw_result_ids", []).extend(getattr(acquired.persistence, "raw_result_ids", ()))
+                # A dated route can return valid bars and leave the Gateway
+                # postcondition partial. That is still a successful sample for
+                # detecting an unchanged gap after a committed reread.
+                qualified_response = (acquired.persistence.committed is True and (
+                    getattr(acquisition, "status", None) == "completed" or (
+                        getattr(acquisition, "status", None) == "partial"
+                        and any(code.startswith("ROUTE_REQUIREMENT_UNSATISFIED:") for code in acquisition.limitations)
+                        and ((written or 0) + (getattr(acquired.persistence, "observations_unchanged", 0) or 0)) > 0
+                    )))
+                if (getattr(acquisition, "status", None) == "failed"
+                        or "PROVIDER_REQUEST_OR_PARSE_FAILED" in getattr(acquisition, "limitations", ())):
+                    result["provider_failure_count"] = result.get("provider_failure_count", 0) + 1
+                    reason = "TW_INTRADAY_DEMAND_ACQUISITION_FAILED"
+                    _record_failure(result, reason=reason, stage="acquisition", subphase="provider_or_parse")
+                if delays:
+                    result["provider_backoff_count"] = result.get("provider_backoff_count", 0) + 1
+                    result["retry_not_before_at"] = (_now() + timedelta(seconds=max(delays))).isoformat()
+                    if request["consumer"] in {"completed_session", "completed_session_repair"}:
+                        _record_completed_backoff(db, datetime.fromisoformat(result["retry_not_before_at"]))
+                    reason = "TW_INTRADAY_DEMAND_PROVIDER_BACKOFF"
+                if acquired.persistence.attempted and not acquired.persistence.committed:
+                    reason = "CANONICAL_PERSISTENCE_REJECTED"
+                    _record_failure(result, reason=reason, stage="persistence")
+                if not opening_quote or not remaining_calls:
+                    break
+                result.update(_reread(db, request, _now()))
+                result["reread_count"] += 1
+                duration = int(deadline - monotonic())
+                if result["reread_ready"] or delays or duration < 1 or not acquired.persistence.committed:
+                    break
+                opening_quote = False
+            result["external_call_budget_used"] -= remaining_calls
         except Exception as exc:
             db.rollback()
+            # Keep the dispatched role reserved if consumption is unknown.
+            result["external_call_budget_used"] -= remaining_calls
             actual_calls = exc.acquisition.external_calls if isinstance(exc, PostAcquisitionError) else None
             result["external_call_count"] = (
                 result["external_call_count"] + actual_calls
@@ -743,7 +830,13 @@ def run_consumer_demand(job_id: int) -> None:
             reason = "TW_INTRADAY_DEMAND_TIMEOUT" if isinstance(exc, TimeoutError) else "TW_INTRADAY_DEMAND_ACQUISITION_FAILED"
             failure_stage = exc.stage if isinstance(exc, PostAcquisitionError) and exc.stage else "acquisition"
             _record_failure(result, reason=reason, stage=failure_stage, exc=exc)
-            jobs.logger.warning("Taiwan demand %s failed: %s", job_id, result["last_failure"])
+            from traceback import extract_tb
+            from pathlib import Path
+            cause = exc.__cause__ or exc
+            frames = [(Path(frame.filename).name, frame.name, frame.lineno)
+                      for frame in extract_tb(cause.__traceback__)
+                      if "app" in Path(frame.filename).parts]
+            jobs.logger.warning("Taiwan demand %s failed: %s app_frames=%s", job_id, result["last_failure"], frames)
         now = _now()
         db.refresh(job)
         request = materialization_request(job) or request
@@ -778,11 +871,9 @@ def run_consumer_demand(job_id: int) -> None:
                 and result["external_call_budget_used"] < request["max_external_calls"]
                 and delay is not None and now + timedelta(seconds=delay + 1) < datetime.fromisoformat(request["expires_at"])):
             result.update(reason_code=reason, next_retry_at=(now + timedelta(seconds=delay)).isoformat())
-            job.status = "queued"
-            job.result_json = json.dumps(result)
-            job.message = "Waiting for command dispatch after bounded backoff."
-            job.updated_at = now
-            db.commit()
+            _commit_episode_update(db, update(JobRun).where(JobRun.id == job_id, JobRun.status == "running")
+                .values(status="queued", result_json=json.dumps(result),
+                        message="Waiting for command dispatch after bounded backoff.", updated_at=now))
         else:
             _finish(db, job, result, reason)
     except Exception as exc:
@@ -792,12 +883,19 @@ def run_consumer_demand(job_id: int) -> None:
         # Keep consumed quota/provider evidence even if the canonical reread
         # itself fails. A generic failure must not erase the episode ledger.
         result.update(reread_ready=False, reason_code="TW_INTRADAY_DEMAND_FAILED")
-        jobs.fail_job(db, job_id, error_message="TW_INTRADAY_DEMAND_FAILED", result=result)
+        try:
+            _commit_episode_update(db, update(JobRun).where(JobRun.id == job_id, JobRun.status == "running")
+                .values(status="error", error_message="TW_INTRADAY_DEMAND_FAILED", message="Job failed.",
+                        result_json=json.dumps(result), result_summary_json=jobs._to_result_summary_json(result),
+                        ended_at=_now(), updated_at=_now()))
+        except SqliteWriteBusyError:
+            jobs.defer_tw_worker_failure(job_id, "TW_INTRADAY_DEMAND_FAILED", result)
+            raise
     finally:
         db.close()
 
 
-def _due_materialization_jobs(db: Session, requested_at: datetime) -> list[JobRun]:
+def _due_materialization_jobs(db: Session, requested_at: datetime, *, background_slot: bool = False) -> list[JobRun]:
     # A long prefix of not-yet-due jobs must not hide runnable work beyond
     # the bounded page. The dispatcher's CAS rechecks each individual job.
     request_json = case((func.json_valid(JobRun.request_json), JobRun.request_json))
@@ -808,6 +906,11 @@ def _due_materialization_jobs(db: Session, requested_at: datetime) -> list[JobRu
     expired = expires <= func.julianday(requested_at.isoformat())
     runnable = (retry.is_(None) | (retry <= func.julianday(requested_at.isoformat())))
     autonomous = origin.in_(("scheduler", "close_tail", "completed_session", "completed_session_repair"))
+    if background_slot:
+        return db.query(JobRun).filter(
+            JobRun.job_type == JOB_TYPE, JobRun.target.like(PREFIX + "%"), JobRun.status == "queued",
+            origin.in_(("scheduler", "close_tail", "completed_session_repair")), runnable, ~expired,
+        ).order_by(JobRun.id).limit(1).all()
     handoff = func.json_extract(result_json, "$." + RESTART_HANDOFF_KEY) == 1
     # Give each independently bounded executor an early slot on the page.
     # Sixty-four refusals on one semaphore cannot hide another lane's head.
@@ -823,6 +926,17 @@ def _due_materialization_jobs(db: Session, requested_at: datetime) -> list[JobRu
         ranked.c.position, JobRun.id).limit(64).all()
 
 
+def wake_background_capacity_waiters():
+    """The durable queue owns the work; the completion signal only wakes it."""
+    if _background_capacity_wait.is_set():
+        _background_capacity_wait.clear()
+        with jobs.SessionLocal() as db:
+            now = _now()
+            for job in _due_materialization_jobs(db, now, background_slot=True):
+                if _dispatch(db, job, now):
+                    _background_capacity_wait.set()
+
+
 def dispatch_due_materializations(db: Session, *, requested_at: datetime, limit: int = 3,
                                   should_yield: Callable[[], bool] | None = None) -> int:
     """Scheduler command only: bounded recovery with optional cooperative yield.
@@ -833,6 +947,14 @@ def dispatch_due_materializations(db: Session, *, requested_at: datetime, limit:
     dispatched = 0
     if should_yield is not None and should_yield():
         return 0
+    for job_id in jobs.deferred_worker_failure_ids():
+        job = db.get(JobRun, job_id)
+        if job is not None and materialization_request(job) is not None:
+            def reconcile():
+                current = db.get(JobRun, job_id, populate_existing=True)
+                if not jobs.reconcile_failed_worker(db, current):
+                    db.rollback()
+            run_with_sqlite_write_retry(db, reconcile, reset_session_before_attempt=True, reserve_writer=True)
     candidates = _due_materialization_jobs(db, requested_at)
     for job in candidates:
         if should_yield is not None and should_yield():

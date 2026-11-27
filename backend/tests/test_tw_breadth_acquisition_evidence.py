@@ -199,6 +199,18 @@ def test_receipt_persistence_inspect_and_outward_reference_are_read_only(clock, 
         outward = result.resolved.breadth.acquisition_diagnostics.model_dump()
         assert outward["receipt_evidence_id"] == stored["acquisition_id"]
         assert "batches" not in outward
+        plans = []
+        def capture_plan(conn, cursor, stmt, params, *_):
+            if stmt.startswith("WITH digest_receipts"):
+                plans.extend(row[3] for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + stmt, params))
+        event.listen(engine, "before_cursor_execute", capture_plan)
+        try:
+            repeated = acquire(db, produced.payload, NOW + timedelta(seconds=21), status="cached")
+        finally:
+            event.remove(engine, "before_cursor_execute", capture_plan)
+        assert repeated.persistence.receipts_written == 0
+        assert tuple(repeated.persistence.raw_result_ids) == (raw.id,)
+        assert any("ix_raw_fetch_result_content_hash" in step for step in plans)
         # Pending invalid WIP must not autoflush from inspection.
         db.add(SourceRegistry(source_name="pending-evidence-inspect"))
         statements = []

@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, time as wall_time, timedelta, timezone
+from itertools import groupby
 import logging
 import math
 import re
@@ -23,7 +24,6 @@ from app.us_market.intraday_materializer import (
     materialize_us_intraday_capability,
     reconcile_us_intraday_session,
     resolve_us_eod_universe,
-    expire_us_intraday_obligations,
     read_us_eod_job_snapshot,
 )
 from app.us_market.active_equity_targets import active_us_equity_viewer_symbols
@@ -183,8 +183,6 @@ async def drain_intraday_publishers(*, deadline: float) -> PublisherDrainResult:
 # This is scheduler state, not another producer, queue, or durable repair ledger.
 _EQUITY_SELECTION_LOCK = Lock()
 _EQUITY_WINDOW_SECONDS = 60
-_EQUITY_MAX_SYMBOLS = 2
-_EQUITY_MAX_RESERVATIONS = 4
 _BACKGROUND_TURNS = ("portfolio", "portfolio", "watchlist", "canary")
 
 
@@ -206,9 +204,212 @@ class _EquityRotation:
     counts: dict[str, int] = field(default_factory=dict)
     service_bounds: dict[str, int] = field(default_factory=dict)
     unique_eligible_count: int = 0
+    seconds_per_symbol: dict[str, float] = field(default_factory=dict)
 
 
 _EQUITY_ROTATION = _EquityRotation()
+
+
+@dataclass
+class _ReleasedMinuteWindows:
+    day: date | None = None
+    tail: datetime | None = None
+    history_end: datetime | None = None
+    symbols: set[str] = field(default_factory=set)
+    committed: dict[str, int] | None = None
+    market_end: datetime | None = None
+    market_cursor: int = 0
+    market_window: tuple[datetime, datetime] | None = None
+    market_history_end: datetime | None = None
+    market_history_due: bool = False
+    market_members: tuple[str, ...] = ()
+    market_directory_ids: tuple[int, ...] = ()
+    market_listing_status: str | None = None
+    market_activity: dict[MarketSession, tuple[int, int]] = field(default_factory=dict)
+
+
+_RELEASED_MINUTES = _ReleasedMinuteWindows()
+_RELEASED_WINDOW_LOCK = Lock()
+_RELEASED_WINDOW_SUMMARY: dict[str, Any] = {}
+
+
+def released_minute_runtime_summary() -> dict[str, Any]:
+    with _RELEASED_WINDOW_LOCK:
+        return deepcopy(_RELEASED_WINDOW_SUMMARY)
+
+
+def _collect_released_equity_minutes(now, symbols, state, *, market_deadline=None, trade_day=None):
+    from app.us_market.intraday_platform import USIntradayMarketPlatform
+    from app.us_market.history_platform import committed_minute_windows
+    from app.us_market.providers.alpaca import ALPACA_BAR_PAGE_SIZE
+    from app.us_market.trading_calendar import us_post_market_close_time
+
+    day = trade_day or now.astimezone(US_MARKET_TIMEZONE).date()
+    opening = datetime.combine(day, wall_time(4), US_MARKET_TIMEZONE)
+    closing = datetime.combine(day, us_post_market_close_time(day), US_MARKET_TIMEZONE)
+    released = min(closing, (now - timedelta(minutes=15)).replace(second=0, microsecond=0))
+    if not symbols or released <= opening:
+        return []
+    if state.day != day:
+        state.day, state.tail, state.history_end = day, None, None
+        state.symbols.clear()
+        state.committed = None
+        state.market_end = state.market_window = state.market_history_end = None
+        state.market_cursor = 0
+        state.market_history_due = False
+        state.market_members = state.market_directory_ids = ()
+        state.market_listing_status = None
+        state.market_activity.clear()
+    results = []
+    with SessionLocal() as db:
+        platform = USIntradayMarketPlatform(db)
+        if state.committed is None:
+            state.committed = committed_minute_windows(db, opening=opening, cutoff=now)
+            with _RELEASED_WINDOW_LOCK:
+                _RELEASED_WINDOW_SUMMARY.clear()
+                _RELEASED_WINDOW_SUMMARY.update(trade_date=day.isoformat(),
+                    restored_symbol_minutes=sum(mask.bit_count() for mask in state.committed.values()))
+
+        def commit_window(kind, members, start, stop):
+            window = platform.refresh_released_minutes(symbols=members, start=start, stop=stop, now=now)
+            results.append(window)
+            if kind == "market_window" and "bars" in window:
+                phase = us_session_for_timestamp(start)
+                observations, slots = state.market_activity.get(phase, (0, 0))
+                state.market_activity[phase] = (
+                    observations + window["bars"],
+                    slots + window["eligible"] * ((stop - start) // timedelta(minutes=1)),
+                )
+            raw_ids = window["raw_result_ids"]
+            with _RELEASED_WINDOW_LOCK:
+                if _RELEASED_WINDOW_SUMMARY.get("trade_date") != day.isoformat():
+                    _RELEASED_WINDOW_SUMMARY.clear()
+                _RELEASED_WINDOW_SUMMARY.update(trade_date=day.isoformat(), observed_at=now.isoformat())
+                _RELEASED_WINDOW_SUMMARY[kind] = {
+                    **{key: value for key, value in window.items() if key not in {"raw_result_ids", "excluded"}},
+                    "excluded_count": len(window["excluded"]), "receipt_count": len(raw_ids),
+                    "first_raw_result_id": raw_ids[0] if raw_ids else None,
+                    "last_raw_result_id": raw_ids[-1] if raw_ids else None,
+                }
+            return set(members).difference(window["excluded"])
+
+        def collect(kind, members, start, stop):
+            one_minute = timedelta(minutes=1)
+            slots = range((start - opening) // one_minute, (stop - opening) // one_minute)
+            wanted = frozenset(members)
+            for missing, group in groupby(slots, lambda slot: frozenset(
+                    s for s in wanted if not state.committed.get(s, 0) & (1 << slot))):
+                minutes = list(group)
+                if missing:
+                    admitted = commit_window(kind, sorted(missing), opening + minutes[0] * one_minute,
+                                             opening + (minutes[-1] + 1) * one_minute)
+                    mask = ((1 << len(minutes)) - 1) << minutes[0]
+                    for symbol in admitted:
+                        state.committed[symbol] = state.committed.get(symbol, 0) | mask
+
+        tail = state.tail or max(opening, released - timedelta(minutes=1))
+        if tail < released:
+            collect("latest_released_window", symbols, tail, released)
+            if state.history_end is None:
+                state.history_end = tail
+            state.tail = released
+        added = set(symbols) - state.symbols
+        if state.symbols and added and tail > opening:
+            collect("added_symbols_window", sorted(added), opening, tail)
+        state.symbols = set(symbols)
+        # Backfill the current session concurrently with demand over successive
+        # visits. One provider page of dense symbols leaves the next live tail due.
+        while state.history_end is not None and state.history_end > opening:
+            span = timedelta(minutes=max(1, ALPACA_BAR_PAGE_SIZE // len(symbols)))
+            start = max(opening, state.history_end - span)
+            completed = len(results)
+            collect("history_window", symbols, start, state.history_end)
+            state.history_end = start
+            if len(results) > completed:
+                break
+        while market_deadline is not None and time.monotonic() < market_deadline:
+            if not _collect_market_windows(db, day, opening, released, state, collect, market_deadline):
+                break
+    return results
+
+
+def _collect_market_windows(db, day, opening, released, state, collect, deadline):
+    from app.us_market.catalog_store import directory_receipts, eod_listing_universe
+    from app.us_market.history_acquisition import daily_symbol_batches
+    from app.us_market.providers.alpaca import ALPACA_BAR_PAGE_SIZE
+    from app.us_market.market_data.descriptors import ALPACA_BATCH_MINUTE_DESCRIPTOR
+    from app.us_market.trading_calendar import us_post_market_close_time, us_session_close_time
+
+    directory_ids = tuple(row.id for row in directory_receipts(db, day))
+    if not state.market_members or state.market_directory_ids != directory_ids:
+        rows, listing = eod_listing_universe(db, day)
+        state.market_members = tuple(row.symbol for row in rows)
+        state.market_directory_ids = directory_ids
+        state.market_listing_status = listing.get("status")
+        state.market_cursor = 0
+    if not state.market_members:
+        return
+    minute = timedelta(minutes=1)
+    regular_open = datetime.combine(day, wall_time(9, 30), US_MARKET_TIMEZONE)
+    regular_close = datetime.combine(day, us_session_close_time(day), US_MARKET_TIMEZONE)
+    extended_close = datetime.combine(day, us_post_market_close_time(day), US_MARKET_TIMEZONE)
+    groups = list(daily_symbol_batches(state.market_members, day=day,
+        max_symbols=ALPACA_BATCH_MINUTE_DESCRIPTOR.max_symbols_per_call,
+        minute_window=(opening, released - timedelta(microseconds=1))))
+    if state.market_window is None:
+        if state.market_end is None:
+            state.market_end = state.market_history_end = released - minute
+        backward = state.market_history_end > opening and (state.market_history_due or state.market_end >= released)
+        if not backward and state.market_end >= released:
+            return
+        reference = state.market_history_end - minute if backward else state.market_end
+        phase = us_session_for_timestamp(reference)
+        observed, slots = state.market_activity.get(phase, (1, 1))
+        page_minutes = max(1, ALPACA_BAR_PAGE_SIZE * max(slots, 1) // (max(observed, 1) * max(map(len, groups))))
+        span = min(page_minutes, (released - opening) // minute) * minute
+        boundaries = sorted({opening, released, regular_open, regular_close})
+        if backward:
+            phase_start = max(t for t in boundaries if t <= reference)
+            state.market_window = max(phase_start, state.market_history_end - span), state.market_history_end
+        else:
+            phase_stop = min(t for t in boundaries if t > reference)
+            state.market_window = state.market_end, min(phase_stop, state.market_end + span)
+    start, stop = state.market_window
+    while state.market_cursor < len(groups) and time.monotonic() < deadline:
+        collect("market_window", groups[state.market_cursor], start, stop)
+        state.market_cursor += 1
+    complete = state.market_cursor == len(groups)
+    sessions = {}
+    for name, first, last in (("pre_market", opening, regular_open), ("regular", regular_open, regular_close),
+                              ("after_hours", regular_close, extended_close)):
+        elapsed = max(0, (min(released, last) - first) // minute)
+        mask = ((1 << elapsed) - 1) << ((first - opening) // minute)
+        counts = [(state.committed.get(s, 0) & mask).bit_count() for s in state.market_members]
+        queried = sum(counts)
+        sessions[name] = {"released_minutes": elapsed, "unreleased_minutes": (last - first) // minute - elapsed,
+                          "queried_symbol_minutes": queried,
+                          "unqueried_released_symbol_minutes": elapsed * len(counts) - queried,
+                          "symbols_with_all_released_minutes_queried": counts.count(elapsed) if elapsed else 0}
+    full_day = (state.market_listing_status == "source_dated" and released >= extended_close
+                and all(s["unqueried_released_symbol_minutes"] == 0 for s in sessions.values()))
+    with _RELEASED_WINDOW_LOCK:
+        _RELEASED_WINDOW_SUMMARY["ordinary_stock_universe"] = {
+            "eligible_symbols": len(state.market_members), "directory_raw_ids": list(directory_ids),
+            "start": start.isoformat(), "end_exclusive": stop.isoformat(), "processed_groups": state.market_cursor,
+            "total_groups": len(groups), "window_processed": complete,
+            "listing_status": state.market_listing_status, "released_through_exclusive": released.isoformat(),
+            "coverage_basis": "complete_sip_response_pages", "sessions": sessions,
+            "claimed_full_session_coverage": full_day,
+        }
+    if complete:
+        if start == state.market_end:
+            state.market_end = stop
+            state.market_history_due = True
+        else:
+            state.market_history_end = start
+            state.market_history_due = False
+        state.market_window, state.market_cursor = None, 0
+    return complete
 
 
 def _equity_source_symbols(*, now: datetime) -> dict[str, tuple[str, ...]]:
@@ -309,6 +510,15 @@ def _select_equity_batch(
     return tuple(selected), tuple(owners)
 
 
+def _rotation_call_budget(capability, count):
+    prefix = "scheduler_us_active_equity_materializer" if capability == "quote.snapshot" else "scheduler_us_intraday_materializer"
+    attempts = getattr(settings, prefix + "_max_provider_calls")
+    budget = count * attempts
+    if prefix + "_max_external_calls" in settings.model_fields_set:
+        budget = min(budget, getattr(settings, prefix + "_max_external_calls"))
+    return attempts, budget
+
+
 def _collect_rotating_equities(capability: str, *, now: datetime | None) -> dict[str, Any]:
     """All opt-in equity job triggers share one reservation and producer owner."""
     requested_at = now or datetime.now(timezone.utc)
@@ -333,16 +543,20 @@ def _collect_rotating_equities(capability: str, *, now: datetime | None) -> dict
         tick = time.monotonic()
         if _SCHEDULED_US_ACTIVE_LANE_LOCK.locked():
             return skipped("materializer_run_in_flight")
-        if tick >= state.not_before:
-            # Never exceed either original equity lane's configured bounds.
-            capacity = min(
-                _EQUITY_MAX_SYMBOLS,
-                settings.scheduler_us_active_equity_materializer_max_symbols,
-                settings.scheduler_us_intraday_materializer_max_symbols,
-                settings.scheduler_us_active_equity_materializer_max_external_calls,
-                settings.scheduler_us_intraday_materializer_max_external_calls,
-            )
+        if tick >= state.not_before and (not state.symbols or capability in state.consumed):
             sources = _equity_source_symbols(now=requested_at)
+            demand = len({s for values in sources.values() for s in values})
+            measured = sum(state.seconds_per_symbol.values())
+            capacity = max(1, int(_EQUITY_WINDOW_SECONDS / measured)) if measured else max(
+                1, len(set(sources.get("explicit", ())) | set(sources["portfolio"]) | set(sources["canary"])
+                       | set(sources["active_viewer"])),
+                *(getattr(settings, key) for key in settings.model_fields_set if key in {
+                    "scheduler_us_active_equity_materializer_max_symbols", "scheduler_us_intraday_materializer_max_symbols"}))
+            capacity = min(capacity, demand)
+            for setting in ("scheduler_us_active_equity_materializer_max_symbols", "scheduler_us_intraday_materializer_max_symbols",
+                            "scheduler_us_active_equity_materializer_max_external_calls", "scheduler_us_intraday_materializer_max_external_calls"):
+                if setting in settings.model_fields_set:
+                    capacity = min(capacity, getattr(settings, setting))
             state.symbols, state.sources = _select_equity_batch(state, sources, capacity)
             state.canary_symbols = tuple(
                 symbol for symbol in state.symbols if symbol in sources["canary"]
@@ -365,15 +579,14 @@ def _collect_rotating_equities(capability: str, *, now: datetime | None) -> dict
             state.consumed.clear()
             # Reserve both capabilities together at the fixed window boundary.
             # The second capability consumes its reservation, never extends it.
-            state.reservations = 2 * len(state.symbols)
+            state.reservations = sum(_rotation_call_budget(name, len(state.symbols))[1]
+                                     for name in ("quote.snapshot", "intraday.bars"))
             state.not_before = tick + _EQUITY_WINDOW_SECONDS
         if not state.symbols:
             return skipped("equity_rotation_cooldown_or_empty")
         if capability in state.consumed:
             return skipped("equity_capability_already_reserved")
-        reservation = len(state.symbols)
-        if state.reservations > _EQUITY_MAX_RESERVATIONS:
-            return skipped("equity_external_call_budget_exhausted")
+        provider_calls, reservation = _rotation_call_budget(capability, len(state.symbols))
         # Reserve before IO. Unknown errors/cache noops never refund quota.
         state.consumed.add(capability)
         selected_counts = {source: state.sources.count(source) for source in state.counts}
@@ -391,8 +604,8 @@ def _collect_rotating_equities(capability: str, *, now: datetime | None) -> dict
             "deferred_reason": "bounded_priority_round_robin_capacity",
             "window_seconds": _EQUITY_WINDOW_SECONDS,
             "capacity": state.capacity, "selected_count": len(state.symbols),
-            "max_symbols": _EQUITY_MAX_SYMBOLS,
-            "max_external_call_reservations": _EQUITY_MAX_RESERVATIONS,
+            "max_symbols": state.capacity,
+            "max_external_call_reservations": state.reservations,
             "window_reserved_external_calls": state.reservations,
             "reserved_external_call_count": reservation,
             "budget_scope": "process_all_recurring_equity_jobs",
@@ -416,7 +629,7 @@ def _collect_rotating_equities(capability: str, *, now: datetime | None) -> dict
         result = materialize_us_intraday_capability(
             capability,
             configured_symbols=",".join(state.symbols),
-            max_symbols=len(state.symbols), max_provider_calls=1,
+            max_symbols=len(state.symbols), max_provider_calls=provider_calls,
             max_external_calls=reservation, lane_id="equity_active",
             instrument_type="stock", universe_owner="scheduler_priority_round_robin",
             profile=replace(US_RECURRING_MATERIALIZER_PROFILE,
@@ -424,6 +637,9 @@ def _collect_rotating_equities(capability: str, *, now: datetime | None) -> dict
             now=requested_at, run_lock=_SCHEDULED_US_ACTIVE_LANE_LOCK,
             selection_metadata=selection,
         )
+        duration = result.get("duration_ms")
+        if result.get("requested_count") and duration and result.get("external_call_count"):
+            state.seconds_per_symbol[capability] = duration / (1000 * result["requested_count"])
         return result
     finally:
         _EQUITY_SELECTION_LOCK.release()
@@ -440,11 +656,12 @@ def us_eod_runtime_summary() -> dict[str, Any]:
     """Effective in-process configuration and bounded background snapshot; no IO."""
     universe = resolve_us_eod_universe(
         settings.scheduler_us_intraday_reconciliation_symbols,
-        max_symbols=min(2, settings.scheduler_us_intraday_reconciliation_max_symbols),
     )
     with _EOD_DIAGNOSTICS_LOCK:
         decision = deepcopy(_EOD_LAST_DECISION)
         durable = deepcopy(_EOD_DURABLE_SNAPSHOT)
+    if durable.get("effective_universe") is not None:
+        universe = durable.pop("effective_universe")
     enabled = bool(settings.enable_us_intraday_reconciliation)
     lookup = getattr(_EOD_SCHEDULER, "get_job", None)
     registered = False if _EOD_SCHEDULER is None else lookup(_EOD_JOB_ID) is not None if callable(lookup) else None
@@ -454,10 +671,11 @@ def us_eod_runtime_summary() -> dict[str, Any]:
         "configuration_status": "disabled" if not enabled else "invalid_configuration" if not universe["scope_valid"] else "configured" if universe["symbols"] else "empty_scope",
         "symbols": universe["symbols"], "universe": universe,
         "scheduler_registered": registered,
-        "max_symbols_per_run": min(2, settings.scheduler_us_intraday_reconciliation_max_symbols),
-        "max_external_calls_per_run": min(2, settings.scheduler_us_intraday_reconciliation_max_external_calls),
-        "max_attempts_per_target": 3, "cooldown_seconds": 900,
-        "history_calendar_days": 5, "budget_scope": "durable_job_run",
+        "max_symbols_per_run": universe["selected_count"],
+        "configured_batch_size": settings.scheduler_us_intraday_reconciliation_max_symbols,
+        "max_external_calls_per_run": settings.scheduler_us_intraday_reconciliation_max_external_calls,
+        "max_attempts_per_target": None, "cooldown_seconds": 900,
+        "history_calendar_days": None, "session_scopes": ["regular", "all"], "budget_scope": "durable_job_run",
         "diagnostic_source": "background_canonical_reread_and_job_run_snapshot",
         "snapshot_available": bool(decision), "last_decision": decision,
         "last_decision_in_process_only": True, "persisted_jobs_snapshot": durable,
@@ -468,16 +686,28 @@ def us_eod_runtime_summary() -> dict[str, Any]:
 def _record_eod_decision(result: dict[str, Any]) -> dict[str, Any]:
     with _EOD_DIAGNOSTICS_LOCK:
         _EOD_LAST_DECISION.clear()
-        _EOD_LAST_DECISION.update(deepcopy(result))
+        view = dict(result)
+        if "results" in view:
+            view["result_count"] = len(view["results"])
+            view["results"] = view["results"][:20]
+            view["results_truncated"] = len(view["results"]) < view["result_count"]
+        _EOD_LAST_DECISION.update(deepcopy(view))
     return result
 
 
+def _eod_configured_symbols(now):
+    configured = settings.scheduler_us_intraday_reconciliation_symbols
+    if settings.enable_us_dynamic_equity_materializer_universe:
+        sources = _equity_source_symbols(now=now)
+        configured = ",".join(dict.fromkeys([*configured.split(","),
+            *(symbol for values in sources.values() for symbol in values)]))
+    return configured
+
+
 def _load_eod_durable_snapshot(*, now: datetime) -> None:
-    snapshot = read_us_eod_job_snapshot(
-        configured_symbols=settings.scheduler_us_intraday_reconciliation_symbols,
-        max_symbols=min(2, settings.scheduler_us_intraday_reconciliation_max_symbols),
-        now=now, session_factory=SessionLocal,
-    )
+    configured = _eod_configured_symbols(now)
+    snapshot = read_us_eod_job_snapshot(configured_symbols=configured, now=now, session_factory=SessionLocal)
+    snapshot["effective_universe"] = resolve_us_eod_universe(configured)
     with _EOD_DIAGNOSTICS_LOCK:
         _EOD_DURABLE_SNAPSHOT.clear()
         _EOD_DURABLE_SNAPSHOT.update(snapshot)
@@ -488,52 +718,46 @@ def reconcile_us_completed_intraday_bars(*, now: datetime | None = None) -> dict
     requested_at = now or datetime.now(timezone.utc)
     if not settings.enable_us_intraday_reconciliation:
         return _record_eod_decision({"status": "skipped", "reason": "disabled", "checked_at": requested_at.isoformat()})
-    universe = resolve_us_eod_universe(
-        settings.scheduler_us_intraday_reconciliation_symbols,
-        max_symbols=min(2, settings.scheduler_us_intraday_reconciliation_max_symbols))
-    if not universe["scope_valid"] or not universe["symbols"]:
-        return _record_eod_decision({
-            "status": "blocked", "reason": "invalid_configuration" if not universe["scope_valid"] else "empty_scope",
-            "universe": universe, "checked_at": requested_at.isoformat(),
-        })
-    try:
-        expired = expire_us_intraday_obligations(
-            configured_symbols=settings.scheduler_us_intraday_reconciliation_symbols,
-            now=requested_at,
-            max_symbols=min(2, settings.scheduler_us_intraday_reconciliation_max_symbols),
-        )
-    except Exception as exc:
-        logger.warning("US EOD ledger unavailable: %s", exc)
-        return _record_eod_decision({
-            "status": "blocked", "reason": "durable_ledger_unavailable",
-            "error_code": str(exc) if str(exc).startswith("US_EOD_") else None,
-            "error_type": type(exc).__name__, "checked_at": requested_at.isoformat(),
-        })
+    configured = _eod_configured_symbols(requested_at)
+    universe = resolve_us_eod_universe(configured)
+    if not universe["scope_valid"]:
+        return _record_eod_decision({"status": "blocked", "reason": "invalid_configuration", "universe": universe})
     local_day = requested_at.astimezone(US_MARKET_TIMEZONE).date()
-    days = []
-    for offset in range(6):
-        day = local_day - timedelta(days=offset)
-        if not is_us_trading_day(day):
-            continue
-        try:
-            _start, end = completed_intraday_window(day, now=requested_at)
-        except ValueError:
-            continue
-        if requested_at >= end + timedelta(minutes=5):
-            days.append(day)
+    # Existing dated obligations remain recoverable after weekends, outages or
+    # a process restart. New demand starts with the most recent completed sessions.
+    from app.us_market.trading_calendar import previous_us_trading_day
+    from app.us_market.intraday_materializer import pending_us_intraday_dates
+    backlog = pending_us_intraday_dates(universe["symbols"], through=local_day, session_factory=SessionLocal)
+    days = sorted({local_day, previous_us_trading_day(local_day, include_value=False), *backlog}, reverse=True)
     results = []
     reserved = 0
-    limit = min(2, settings.scheduler_us_intraday_reconciliation_max_external_calls)
+    limit = settings.scheduler_us_intraday_reconciliation_max_external_calls
+    scopes_checked = []
     for day in days:
-        result = reconcile_us_intraday_session(
-            configured_symbols=settings.scheduler_us_intraday_reconciliation_symbols,
-            trade_date=day,
-            max_symbols=min(2, settings.scheduler_us_intraday_reconciliation_max_symbols),
-            max_external_calls=limit - reserved, now=requested_at,
-            publish=_publish_intraday_consumer_read_models,
-        )
-        reserved += result["reserved_external_call_count"]
-        results.extend(result["results"])
+        if not is_us_trading_day(day):
+            continue
+        for scope in ("all", "regular"):
+            try:
+                completed_intraday_window(day, now=requested_at, session_scope=scope)
+            except ValueError:
+                continue
+            targets = (universe["symbols"] if day >= previous_us_trading_day(local_day, include_value=False)
+                       else backlog.get(day, ()))
+            if not targets or (limit is not None and reserved >= limit):
+                continue
+            batch_size = settings.scheduler_us_intraday_reconciliation_max_symbols or len(targets)
+            for offset in range(0, len(targets), batch_size):
+                if limit is not None and reserved >= limit:
+                    break
+                batch = targets[offset:offset + batch_size]
+                result = reconcile_us_intraday_session(
+                    configured_symbols=",".join(batch), trade_date=day, session_scope=scope,
+                    max_symbols=len(batch), max_external_calls=None if limit is None else limit - reserved,
+                    now=requested_at, publish=_publish_intraday_consumer_read_models,
+                )
+                reserved += result["reserved_external_call_count"]
+                results.extend(result["results"])
+            scopes_checked.append((day.isoformat(), scope))
     counts: dict[str, int] = {}
     for item in results:
         reason = item.get("reason", "unknown")
@@ -541,14 +765,16 @@ def reconcile_us_completed_intraday_bars(*, now: datetime | None = None) -> dict
     summary = {
         "checked_at": requested_at.isoformat(), "status": "success" if results and all(i.get("postcondition_satisfied") for i in results) else "partial" if results else "skipped",
         "reason": "bounded_completed_session_audit" if days else "no_eligible_completed_session",
-        "trade_dates": [day.isoformat() for day in days],
+        "trade_dates": list(dict.fromkeys(day for day, _scope in scopes_checked)),
         "reserved_external_call_count": reserved, "results": results,
+        "effective_symbol_count": len(universe["symbols"]),
+        "universe_source": "configured_and_active_equity_demand" if settings.enable_us_dynamic_equity_materializer_universe else "configured",
         "job_run_count": len({i["job_id"] for i in results if i.get("job_id")}),
         "reason_counts": counts,
-        "expired_obligations": expired,
+        "scopes_checked": scopes_checked,
         "succeeded_count": sum(bool(i.get("postcondition_satisfied")) for i in results),
         "failed_count": sum(not i.get("postcondition_satisfied") for i in results),
-        "retention_policy": "dates_older_than_five_calendar_days_unfillable_no_acquisition",
+        "retention_policy": "resume_persisted_dates_with_provider_reach",
     }
     _load_eod_durable_snapshot(now=requested_at)
     return _record_eod_decision(summary)
@@ -664,11 +890,47 @@ def collect_us_quote_snapshots(*, now: datetime | None = None) -> dict[str, Any]
     return result
 
 
+def _collect_dynamic_intraday_bars(now, *, expand_market=False):
+    requested_at = now or datetime.now(timezone.utc)
+    windows = []
+    status = "not_due"
+    local_now = requested_at.astimezone(US_MARKET_TIMEZONE)
+    day = local_now.date()
+    eligible_day = is_us_trading_day(day)
+    if expand_market and (not eligible_day or local_now.time() < wall_time(4, 16)):
+        # Prior released pages can still need work through the night and on
+        # exchange holidays. Only switch once the next SIP minute can be read.
+        from app.us_market.trading_calendar import previous_us_trading_day
+        day = previous_us_trading_day(day, include_value=False)
+        eligible_day = True
+    if (settings.us_canonical_market_data_mode == "on" and settings.alpaca_api_key_id and settings.alpaca_api_secret_key
+            and eligible_day
+            and _SCHEDULED_US_CANARY_LANE_LOCK.acquire(blocking=False)):
+        try:
+            demand = _equity_source_symbols(now=requested_at)
+            symbols = tuple(dict.fromkeys(s for group in demand.values() for s in group))
+            deadline = (time.monotonic() + settings.scheduler_us_intraday_materializer_interval_seconds
+                        if expand_market else None)
+            windows = _collect_released_equity_minutes(requested_at, symbols, _RELEASED_MINUTES,
+                                                       market_deadline=deadline, trade_day=day)
+            if windows:
+                status = "persisted"
+                logger.info("US released SIP minutes %s", windows)
+        except Exception:
+            status = "partial"
+            logger.exception("US released SIP window incomplete; committed pages remain available")
+        finally:
+            _SCHEDULED_US_CANARY_LANE_LOCK.release()
+    result = _collect_rotating_equities("intraday.bars", now=now)
+    result["released_sip_status"] = status
+    result["released_sip_windows"] = windows
+    result["external_call_count"] += sum(window["external_calls"] for window in windows)
+    return _publish_intraday_consumer_read_models(result)
+
+
 def collect_us_intraday_bars(*, now: datetime | None = None) -> dict[str, Any]:
     if settings.enable_us_dynamic_equity_materializer_universe:
-        return _publish_intraday_consumer_read_models(
-            _collect_rotating_equities("intraday.bars", now=now)
-        )
+        return _collect_dynamic_intraday_bars(now, expand_market=True)
     configured_symbols, universe_owner = _equity_canary_universe()
     result = materialize_us_intraday_capability(
         "intraday.bars",
@@ -834,9 +1096,7 @@ def _publish_intraday_consumer_read_models(result: dict[str, Any]) -> dict[str, 
 
 def collect_us_active_intraday_bars(*, now: datetime | None = None) -> dict[str, Any]:
     if settings.enable_us_dynamic_equity_materializer_universe:
-        return _publish_intraday_consumer_read_models(
-            _collect_rotating_equities("intraday.bars", now=now)
-        )
+        return _collect_dynamic_intraday_bars(now)
     configured_symbols, universe_owner = _active_equity_materializer_universe(now=now)
     result = materialize_us_intraday_capability(
         "intraday.bars",

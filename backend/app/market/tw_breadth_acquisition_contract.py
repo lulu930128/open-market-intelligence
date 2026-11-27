@@ -23,10 +23,13 @@ class AcquisitionBatchEvidence(CanonicalModel):
     # Null for a batch that never entered its IO worker, including in-flight skips.
     caller_wait_seconds: float | None = Field(default=None, ge=0)
     transport_budget_seconds: float | None = Field(default=None, ge=0, le=4)
-    socket_timeout_seconds: float | None = Field(default=None, ge=0, le=8)
+    socket_timeout_seconds: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     initial_wait_deadline_exceeded: bool | None = None
     resumed_wait_seconds: float | None = Field(default=None, ge=0)
     admission_detail_code: str | None = Field(default=None, max_length=64)
+    slot_wait_seconds: float | None = Field(default=None, ge=0)
+    slot_owner: str | None = None
+    slot_prior_wait_expired: bool | None = None
     fetch_decode_seconds: float = Field(default=0, ge=0)
     transport_seconds: float | None = Field(default=None, ge=0)
     decode_seconds: float | None = Field(default=None, ge=0)
@@ -54,6 +57,9 @@ class AcquisitionBatchEvidence(CanonicalModel):
 
     @model_validator(mode="after")
     def bounded_examples(self):
+        if (self.socket_timeout_seconds is not None and self.remaining_budget_at_start_seconds is not None
+                and self.socket_timeout_seconds > max(0.001, self.remaining_budget_at_start_seconds)):
+            raise ValueError("socket timeout exceeds this batch's available scan budget")
         allowed = {"c", "d", "t", "z", "v", "tv", "ts", "pz", "ps", "o", "h", "l", "y"}
         if any(set(example) - allowed or any(len(value) > 96 for value in example.values())
                for example in self.missing_examples):

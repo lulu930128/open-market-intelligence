@@ -1,16 +1,54 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from datetime import date, datetime, timezone
 
-from sqlalchemy import func
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
-from app.db.models import StockMaster
+from app.db.models import StockMaster, StockProfile, SourceRegistry, RawFetchResult, TaiwanEtfProfile
 from app.market.index_parsers import regular_stock_code
+from app.market.trading_calendar import TAIWAN_TZ
 
 
 TAIWAN_STOCK_MARKETS = ("TWSE", "TPEX")
 TAIWAN_STOCK_INSTRUMENT_TYPE = "stock"
+
+
+def effective_venue_departures(db, stocks, *, trade_date=None, available_at=None):
+    from app.market.tw_corporate_events import taiwan_delisting_dates
+    cutoff = available_at or datetime.now(timezone.utc)
+    day = trade_date or cutoff.astimezone(TAIWAN_TZ).date()
+    dates = taiwan_delisting_dates(trade_date=day, available_at=cutoff)
+    departed = {stock.stock_id: dates[(stock.market.upper(), stock.stock_id)] for stock in stocks
+                if (str(stock.market or "").upper(), stock.stock_id) in dates}
+    if not departed:
+        return departed
+    # A later, venue-matched official listing supersedes a previous departure.
+    venues = {s.stock_id: str(s.market).upper() for s in stocks if s.stock_id in departed}
+    profiles = (db.query(StockProfile.stock_id, StockProfile.market, StockProfile.listed_date,
+                         StockProfile.report_date, RawFetchResult.parser_version, StockProfile.short_name)
+        .join(RawFetchResult, RawFetchResult.id == StockProfile.raw_result_id)
+        .join(SourceRegistry, SourceRegistry.id == StockProfile.source_id)
+        .filter(StockProfile.stock_id.in_(departed), RawFetchResult.source_id == SourceRegistry.id,
+                RawFetchResult.fetched_at <= cutoff, RawFetchResult.content_hash.is_not(None)))
+    ambiguous = {}
+    for code, market, listed, report, parser, short_name in profiles:
+        expected_parser = "twse_company_profile." if venues[code] == "TWSE" else "tpex_company_profile."
+        if ((parser or "").startswith(expected_parser) and str(market).upper() == venues[code] and report
+                and ((listed and departed[code] < listed <= day and listed <= report)
+                     or departed[code] < report <= day)):
+            departed.pop(code)
+        elif ((parser or "").startswith(expected_parser) and str(market).upper() == venues[code]
+              and short_name and report and report > day and listed and listed <= day and departed[code] < day):
+            ambiguous.setdefault(venues[code], {})[code] = short_name
+    if ambiguous:
+        from app.market.daily_price_repository import TaiwanOfficialDailyBarRepository
+        reader = TaiwanOfficialDailyBarRepository(db)
+        for venue, names in ambiguous.items():
+            for code in reader.traded_listing_identities(venue, names, day, as_of=cutoff):
+                departed.pop(code)
+    return departed
 
 
 def normalize_taiwan_markets(markets: Iterable[str] | None) -> tuple[str, ...]:
@@ -36,6 +74,8 @@ def list_taiwan_stock_universe(
     markets: Iterable[str] | None = None,
     stock_ids: Iterable[str] | None = None,
     exclude_stock_ids: Iterable[str] | None = None,
+    trade_date: date | None = None,
+    available_at: datetime | None = None,
 ) -> list[StockMaster]:
     """Return active TWSE/TPEx ordinary stocks in stable stock-id order."""
 
@@ -68,10 +108,12 @@ def list_taiwan_stock_universe(
         query = query.filter(StockMaster.stock_id.in_(included))
     if excluded:
         query = query.filter(StockMaster.stock_id.notin_(excluded))
-    return [
+    stocks = [
         row for row in query.order_by(StockMaster.stock_id.asc()).all()
         if regular_stock_code(row.stock_id) is not None
     ]
+    departed = effective_venue_departures(db, stocks, trade_date=trade_date, available_at=available_at)
+    return [stock for stock in stocks if stock.stock_id not in departed]
 
 
 def list_taiwan_stock_ids(
@@ -94,12 +136,18 @@ def list_taiwan_stock_ids(
 
 def list_taiwan_daily_collection_universe(
     db: Session, *, markets: Iterable[str] | None = None,
+    trade_date: date | None = None,
 ) -> list[StockMaster]:
     """Daily collection includes ETFs; ordinary-stock research stays separate."""
     normalized = normalize_taiwan_markets(markets)
-    etfs = (db.query(StockMaster)
+    query = (db.query(StockMaster)
             .filter(StockMaster.is_active.is_(True))
-            .filter(func.upper(StockMaster.market).in_(normalized))
-            .filter(func.lower(StockMaster.instrument_type).in_(("etf", "exchange_traded_fund")))
-            .order_by(StockMaster.stock_id.asc()).all())
-    return sorted((*list_taiwan_stock_universe(db, markets=normalized), *etfs), key=lambda row: row.stock_id)
+            .filter(func.upper(func.trim(StockMaster.market)).in_(normalized))
+            .filter(func.lower(func.trim(StockMaster.instrument_type)).in_(("etf", "exchange_traded_fund", "fund"))))
+    if trade_date is not None:
+        query = query.outerjoin(TaiwanEtfProfile, (TaiwanEtfProfile.stock_id == StockMaster.stock_id)
+                                & (func.upper(func.trim(TaiwanEtfProfile.market)) ==
+                                   func.upper(func.trim(StockMaster.market)))).filter(
+            or_(TaiwanEtfProfile.listed_date.is_(None), TaiwanEtfProfile.listed_date <= trade_date))
+    stocks = list_taiwan_stock_universe(db, markets=normalized, trade_date=trade_date)
+    return sorted((*stocks, *query.all()), key=lambda row: row.stock_id)

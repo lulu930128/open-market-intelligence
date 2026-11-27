@@ -1252,6 +1252,7 @@ def _append_completed_session_close_marker(
         "time": marker_time, "price": price,
         "open": price, "high": price, "low": price, "close": price,
         "volume": evidence.get("closing_match_volume_shares"),
+        "volume_status": evidence.get("volume_status") or "not_provided",
         "cumulative_volume": evidence.get("session_cumulative_volume_shares"),
         "trade_value": None, "transaction_count": None,
         "bar_type": event.event_type, "source_event_type": event.price_semantics,

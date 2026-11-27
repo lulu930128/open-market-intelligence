@@ -13,6 +13,8 @@ from app.us_market.errors import USMarketConfigurationError, USMarketDataFetchEr
 from app.us_market.daily_market_state import resolve_us_instrument_identity
 from app.us_market.daily_rollout import build_us_daily_operation_rollout_state
 from app.us_market.sources import normalize_us_symbol
+from app.us_market.symbols import US_INDEX_SYMBOLS
+from app.utils.backfill_checkpoint import BackfillProgress
 
 
 ProgressCallback = Callable[[int | None, int | None, str | None], None]
@@ -457,6 +459,7 @@ def refresh_us_watchlist_daily_prices(
 
 def _compact_us_resource_result(result: dict) -> dict:
     return {
+        **{key: result[key] for key in ("latest_remote_accession_number", "missing_accessions", "filing_archives") if key in result},
         "status": result.get("status", "success"),
         "fetched_count": int(result.get("fetched_count") or 0),
         "inserted_count": int(result.get("inserted_count") or 0),
@@ -515,7 +518,8 @@ def _refresh_us_symbol_resources(
         )
 
     if include_sec_facts:
-        is_sec_company = not stock.is_etf and (stock.asset_type or "").upper() != "ETF"
+        is_sec_company = (not stock.is_etf and (stock.asset_type or "").upper() != "ETF"
+                          and normalized_symbol not in US_INDEX_SYMBOLS and getattr(stock, "is_active", None) is not False)
         if is_sec_company:
             run_resource(
                 "sec_facts",
@@ -527,7 +531,8 @@ def _refresh_us_symbol_resources(
                 "fetched_count": 0,
                 "inserted_count": 0,
                 "updated_count": 0,
-                "message": "SEC company facts skipped for ETF/non-company asset.",
+                "message": "SEC company facts skipped for inactive listing." if getattr(stock, "is_active", None) is False
+                           else "SEC company facts skipped for ETF/non-company asset.",
             }
 
     if include_profile:
@@ -555,6 +560,8 @@ def _refresh_us_symbol_resources(
         symbol_status = "error" if success_count == 0 else "partial_success"
     elif resources and skipped_count == len(resources):
         symbol_status = "skipped"
+    elif any(item["status"] not in {"success", "skipped"} for item in resources.values()):
+        symbol_status = "partial_success"
     else:
         symbol_status = "success"
 
@@ -590,17 +597,27 @@ def refresh_us_watchlist_resources(
     adjusted: bool = False,
     sleep_seconds: float = 12.0,
     progress_callback: ProgressCallback | None = None,
+    checkpoint=None,
+    resume_state: dict | None = None,
+    symbols_filter: list[str] | None = None,
 ) -> dict:
-    symbols = list_us_watchlist_symbols(
+    symbols = resume_state["items"] if resume_state is not None else list_us_watchlist_symbols(
         db=db,
         group_id=group_id,
         include_children=include_children,
         enabled_only=enabled_only,
     )
+    if symbols_filter is not None and resume_state is None:
+        requested = set(symbols_filter)
+        symbols = [s for s in symbols if s in requested]
     total = len(symbols)
+    ledger = BackfillProgress(owner="us_watchlist_resource_symbol", items=symbols,
+                              identity=[group_id, include_children, enabled_only, include_daily, include_sec_facts,
+                                        include_profile, include_actions, outputsize, adjusted],
+                              counters=(), checkpoint=checkpoint, resume_state=resume_state)
 
     if progress_callback is not None:
-        progress_callback(0, max(total, 1), "Refreshing US watchlist resources.")
+        progress_callback(ledger.completed, max(total, 1), "Refreshing US watchlist resources.")
 
     if not symbols:
         return {
@@ -619,10 +636,7 @@ def refresh_us_watchlist_resources(
             "errors": [],
         }
 
-    results: list[dict] = []
-    errors: list[dict[str, str]] = []
-
-    for index, symbol in enumerate(symbols, start=1):
+    for index, symbol in enumerate(symbols[ledger.completed:], start=ledger.completed + 1):
         result = _refresh_us_symbol_resources(
             db=db,
             dependencies=dependencies,
@@ -634,15 +648,22 @@ def refresh_us_watchlist_resources(
             outputsize=outputsize,
             adjusted=adjusted,
         )
-        results.append(result)
-        errors.extend(result["errors"])
-
         if progress_callback is not None:
             progress_callback(index, total, f"Refreshed {index}/{total} US symbols.")
+        # Resource writers commit their own observations. The tracked progress
+        # readback leaves a read transaction after its JobRun commit.
+        if checkpoint is not None:
+            if db.new or db.dirty or db.deleted:
+                raise RuntimeError("US_RESOURCE_CHECKPOINT_HAS_PENDING_WRITES")
+            db.rollback()
+        ledger.results.append({"period": symbol, "result": result})
+        ledger.advance()
 
         if index < total and sleep_seconds > 0:
             time.sleep(sleep_seconds)
 
+    results = [row["result"] for row in ledger.results]
+    errors = [error for result in results for error in result["errors"]]
     success_count = sum(1 for result in results if result["status"] == "success")
     partial_success_count = sum(1 for result in results if result["status"] == "partial_success")
     skipped_count = sum(1 for result in results if result["status"] == "skipped")
@@ -650,7 +671,7 @@ def refresh_us_watchlist_resources(
 
     if symbol_error_count and success_count == 0 and partial_success_count == 0:
         status_value = "error"
-    elif errors:
+    elif errors or partial_success_count:
         status_value = "partial_success"
     else:
         status_value = "success"

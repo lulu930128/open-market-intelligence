@@ -63,10 +63,9 @@ def _health(provider: str, capability: str) -> ProviderResourceHealth:
 
 
 def test_us_descriptors_are_market_owned_and_capability_specific() -> None:
-    assert [item.provider_key for item in US_PROVIDER_DESCRIPTORS] == [
-        "yahoo_chart",
-        "twelve_data",
-    ]
+    by_provider = {item.provider_key: item for item in US_PROVIDER_DESCRIPTORS}
+    assert "intraday.bars" in by_provider["alpaca"].capabilities
+    assert by_provider["alpaca"].can_produce_live is False
     assert "intraday.bars" in US_PROVIDER_DESCRIPTORS[0].capabilities
     assert "daily.ohlcv" not in US_PROVIDER_DESCRIPTORS[0].capabilities
     assert us_provider_order("daily.ohlcv") == (

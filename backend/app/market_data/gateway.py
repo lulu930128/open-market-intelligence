@@ -26,6 +26,7 @@ from app.market_data.contracts import (
     ProviderResourceHealth,
     QuoteObservation,
     ResolvedEvidenceStatus,
+    ResolvedBarSeries,
     ResolvedMarketIndex,
 )
 from app.market_data.integration_contracts import (
@@ -801,6 +802,7 @@ class MarketDataGateway:
             tuple[CandidateBatchT, ResolvedResultT],
         ],
         label: str,
+        coverage_satisfied: Callable[[ResolvedResultT], bool] | None = None,
     ) -> _RouteGateOutcome[CandidateBatchT, ResolvedResultT]:
         """Run planned routes until persisted, reread evidence satisfies the request."""
 
@@ -865,7 +867,8 @@ class MarketDataGateway:
                         route=route, requirement=acquisition_requirement,
                     ) from exc
 
-                if _resolved_requirement_satisfied(gate_requirement, resolved):
+                if (coverage_satisfied(resolved) if coverage_satisfied else
+                        _resolved_requirement_satisfied(gate_requirement, resolved)):
                     satisfied = True
                     if route_index > 0:
                         resolved = _mark_route_fallback(
@@ -939,6 +942,7 @@ class MarketDataGateway:
         route_resolution_gate: bool = False,
         excluded_providers: tuple[str, ...] = (),
         before_acquire: Callable[[ProviderResourceRouteV2], None] | None = None,
+        coverage_satisfied: Callable[[ResolvedBarSeries], bool] | None = None,
     ) -> MarketDataResultV1:
         if not isinstance(requirement.target, InstrumentTarget):
             raise ValueError("bar resolution requires an instrument target")
@@ -983,11 +987,12 @@ class MarketDataGateway:
         acquisition_health: tuple[ProviderResourceHealth, ...] = ()
         persistence = _not_persisted("PERSISTENCE_NOT_REQUIRED")
 
-        if _bar_requirement_satisfied(
+        initial_satisfied = coverage_satisfied(resolved) if coverage_satisfied else _bar_requirement_satisfied(
             requirement,
             status=resolved.health.status,
             bar_count=len(resolved.bars),
-        ):
+        )
+        if initial_satisfied:
             acquisition = _not_attempted("PRE_RESOLUTION_SATISFIED")
         elif not allows_external_acquisition(requirement.realtime_policy):
             acquisition = _not_attempted("READ_POLICY_FORBIDS_ACQUISITION")
@@ -1051,6 +1056,7 @@ class MarketDataGateway:
                     ),
                     post_acquisition=post_acquisition,
                     label="bar",
+                    coverage_satisfied=coverage_satisfied,
                 )
                 acquisition = gate.acquisition
                 persistence = gate.persistence

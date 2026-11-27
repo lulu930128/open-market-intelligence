@@ -164,6 +164,9 @@ def test_eod_drain_waits_for_provider_and_commit(database, monkeypatch):
 
 def wire_priority(monkeypatch, database, callback=None, *, symbols=("A", "B", "C", "D"), critical=("A",)):
     calls = []
+    # This fixture drives the single-symbol fake below, including in its
+    # restart subprocess. Local Alpaca credentials must not select another IO path.
+    monkeypatch.setattr(service.settings, "alpaca_api_key_id", "")
     monkeypatch.setattr(priority, "SessionLocal", lambda: Session(database))
     monkeypatch.setattr(priority, "list_us_priority_ohlc_symbols", lambda _: symbols)
     monkeypatch.setattr(priority, "list_us_priority_ohlc_critical_symbols", lambda _: critical)

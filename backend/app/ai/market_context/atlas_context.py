@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import logging
+import re
 from typing import Any, Iterable
 from urllib.parse import urlparse
 
@@ -113,7 +114,8 @@ def read_shadow_context(
         params["q"] = query
 
     try:
-        code, payload = atlas_endpoint.request_json("/api/v1/brief", params)
+        options = {"total_timeout": settings.omi_us_atlas_timeout_seconds} if normalized_target.get("type") == "us_stock" else {}
+        code, payload = atlas_endpoint.request_json("/api/v1/brief", params, **options)
     except atlas_endpoint.AtlasEndpointError as exc:
         return _unavailable(base, exc.reason)
     except (ValueError, UnicodeError, RecursionError):
@@ -142,6 +144,18 @@ def read_shadow_context(
     max_events = int(settings.omi_atlas_max_events)
     events = [_project_event(item) for item in raw_events[:max_events] if isinstance(item, dict)]
     events = [event for event in events if event.get("id") or event.get("title")]
+    if normalized_target.get("type") == "us_stock" and query:
+        # Atlas brief is a text search. Do not attribute a matched document
+        # to a US issuer unless its title or a named entity corroborates it.
+        ticker = normalized_target.get("symbol") or normalized_target.get("id") or ""
+        terms = [r"(?i:" + re.escape(query) + r")"] if query.casefold() != ticker.casefold() else []
+        if ticker:
+            terms.append(r"(?:\$|(?:NASDAQ|NYSE|AMEX):\s*)" + re.escape(ticker))
+        pattern = re.compile(r"(?<!\w)(?:" + "|".join(terms) + r")(?!\w)")
+        events = [event for event in events if any(pattern.search(text) for text in (
+            event.get("title") or "",
+            *(entity.get("canonical_name") or entity.get("name") or "" for entity in event.get("entities", [])),
+            *(doc.get("title") or "" for doc in event.get("evidence", []))))]
     source_refs = _source_refs(events)
     status = "available" if events else "ready_empty"
     base.update(
@@ -150,7 +164,7 @@ def read_shadow_context(
             "contract_version": ATLAS_CONTRACT_VERSION,
             "profile": ATLAS_PROFILE,
             "atlas_generated_at": _text(payload.get("generated_at"), 80),
-            "event_count": _non_negative_int(data.get("event_count"), len(events)),
+            "event_count": len(events) if normalized_target.get("type") == "us_stock" else _non_negative_int(data.get("event_count"), len(events)),
             "returned_count": len(events),
             "events": events,
             "freshness": _bounded_mapping(payload.get("freshness"), max_items=32),
@@ -292,6 +306,16 @@ def _bounded_target(value: dict[str, Any] | None) -> dict[str, Any]:
 def _target_query(target: dict[str, Any]) -> str | None:
     if target.get("type") == "market":
         return None
+    if target.get("type") == "us_stock":
+        name = _text(target.get("name") or target.get("label"), 120)
+        if name:
+            # The directory display label includes security class, which is
+            # not part of the issuer name in editorial articles.
+            issuer = re.split(r"\s+-\s+|\s+Class [A-Z](?:\s|$)|\s+Common (?:Stock|Shares)\b",
+                              name, maxsplit=1, flags=re.IGNORECASE)[0]
+            issuer = re.sub(r",?\s+(?:Inc\.?|Corp\.?|Corporation|Limited|Ltd\.?)$", "", issuer, flags=re.IGNORECASE)
+            if issuer.strip():
+                return issuer.strip()
     for key in ("label", "name", "symbol", "id"):
         value = _text(target.get(key), 120)
         if value:

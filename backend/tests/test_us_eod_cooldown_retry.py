@@ -48,13 +48,13 @@ def test_two_incomplete_providers_then_bounded_cooldown_reuse(sessions, third_co
     assert len(calls) == 3 and calls[2] == calls[0], c
     assert c["results"][0]["postcondition_satisfied"] is third_complete
     if not third_complete:
-        assert c["results"][0]["unfillable_reason"] == "retry_budget_exhausted"
+        assert c["results"][0]["unfillable_reason"] is None
     d = run(first + timedelta(minutes=45))
-    assert len(calls) == 3
-    assert d["results"][0]["reason"] == ("canonical_cache_already_satisfied" if third_complete else "retry_budget_exhausted")
+    assert len(calls) == (3 if third_complete else 4)
+    assert d["results"][0]["reason"] == ("canonical_cache_already_satisfied" if third_complete else "canonical_reread_incomplete")
     with sessions() as db:
         attempts = json.loads(db.query(JobRun).filter_by(job_type="us.intraday_eod_obligation").one().request_json)["attempts"]
-        assert len(attempts) == sum(a["external_call_reservation"] for a in attempts) == 3
+        assert len(attempts) == sum(a["external_call_reservation"] for a in attempts) == len(calls)
 
 
 @pytest.mark.parametrize("outcome,unknown,committed,expected", [

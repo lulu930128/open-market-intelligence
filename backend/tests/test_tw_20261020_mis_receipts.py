@@ -53,7 +53,7 @@ def test_early_live_tail_deadline_keeps_one_round_and_original_budget(clock, mon
 
     def fetch(function, remaining, batch, **kwargs):
         calls.append(tuple(batch))
-        assert kwargs["timeout_seconds"] <= remaining
+        assert remaining <= kwargs["timeout_seconds"] <= kwargs["scan_remaining"]
         if len(calls) == timeout_batch:
             clock.seconds += remaining
             raise AcquisitionDeadlineExceeded("TWSE_MIS_ACQUISITION_DEADLINE")

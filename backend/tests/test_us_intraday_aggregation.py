@@ -92,6 +92,23 @@ def test_payload_discloses_source_and_effective_interval() -> None:
     assert result["point_count"] == 1
 
 
+def test_live_bucket_respects_observed_final_minute_and_exchange_close() -> None:
+    from datetime import datetime
+
+    point = {"time": "2026-11-27T12:59:00-05:00", "session": "regular", "price": 101, "finalized": True}
+    payload = {"points": [point], "source_status": {"is_live_window": True}}
+    def is_final(at):
+        result = aggregate_intraday_payload(
+            payload, interval="4h", session_scope="regular", evaluated_at=datetime.fromisoformat(at)
+        )
+        return result["points"][-1]["finalized"]
+
+    assert not is_final("2026-11-27T12:59:30-05:00")
+    assert is_final("2026-11-27T13:17:00-05:00")
+    point["finalized"] = False
+    assert not is_final("2026-11-27T13:17:00-05:00")
+
+
 def test_live_window_marks_only_latest_bucket_partial() -> None:
     payload = {
         "points": [

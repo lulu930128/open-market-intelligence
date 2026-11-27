@@ -78,7 +78,8 @@ def test_failure_retains_safe_stage_and_unknown_counts(env, monkeypatch, caplog,
         assert public['error']['diagnostic'] == diagnostic
         assert public['evidence_rebuild_required'] is bool(cached_count)
         if cached_count:
-            assert public['resume']['arguments']['allow_external_fetch'] is False
+            assert public['resume'] is None
+            assert public['resume_requirements']['reason_code'] == 'ORIGINAL_REQUEST_CONTEXT_REQUIRED'
         assert public['materialization']['external_call_count'] == actual_calls
         assert not any(secret in json.dumps(public) + job.result_json + caplog.text for secret in ('SECRET', 'PRIVATE', 'private.invalid'))
     assert len(reads) == 3

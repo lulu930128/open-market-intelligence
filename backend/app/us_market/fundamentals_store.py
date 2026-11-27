@@ -11,6 +11,7 @@ from app.db.models import (
     USCompanyProfile,
     USCorporateAction,
     USSecCompanyFact,
+    USStockMaster,
     USShortVolumeDaily,
     utc_now,
 )
@@ -22,10 +23,16 @@ from app.us_market.sources import (
     USShortVolumeRecord,
     normalize_us_symbol,
 )
+from app.us_market.sec_fundamentals.submissions import RELEVANT_SEC_FORMS
+
+
+def issuer_fact_filter(db: Session, symbol: str):
+    """Companyfacts keys identify issuers, including issuers with multiple share classes."""
+    cik = db.query(USStockMaster.cik).filter(USStockMaster.symbol == symbol).scalar()
+    return USSecCompanyFact.cik == cik if cik else USSecCompanyFact.symbol == symbol
 
 
 SEC_FUNDAMENTAL_FORMS = ("10-K", "10-Q", "20-F", "40-F")
-SEC_DOMESTIC_FILING_FORMS = ("10-K", "10-K/A", "10-Q", "10-Q/A")
 
 def upsert_us_sec_fact_records(
     db: Session,
@@ -116,7 +123,7 @@ def list_us_sec_company_facts(
     offset: int = 0,
 ) -> list[USSecCompanyFact]:
     normalized_symbol = normalize_us_symbol(symbol)
-    query = db.query(USSecCompanyFact).filter(USSecCompanyFact.symbol == normalized_symbol)
+    query = db.query(USSecCompanyFact).filter(issuer_fact_filter(db, normalized_symbol))
 
     if taxonomy is not None:
         query = query.filter(USSecCompanyFact.taxonomy == taxonomy)
@@ -150,8 +157,8 @@ def latest_us_sec_filing_fact(
     normalized_symbol = normalize_us_symbol(symbol)
     return (
         db.query(USSecCompanyFact)
-        .filter(USSecCompanyFact.symbol == normalized_symbol)
-        .filter(USSecCompanyFact.form.in_(SEC_DOMESTIC_FILING_FORMS))
+        .filter(issuer_fact_filter(db, normalized_symbol))
+        .filter(USSecCompanyFact.form.in_(RELEVANT_SEC_FORMS))
         .filter(USSecCompanyFact.accession_number.isnot(None))
         .order_by(
             USSecCompanyFact.filed_date.desc(),
@@ -170,7 +177,7 @@ def _latest_us_sec_fact_for_tag(
 ) -> USSecCompanyFact | None:
     base_query = (
         db.query(USSecCompanyFact)
-        .filter(USSecCompanyFact.symbol == symbol)
+        .filter(issuer_fact_filter(db, symbol))
         .filter(USSecCompanyFact.tag == tag)
         .filter(USSecCompanyFact.value_numeric.isnot(None))
     )
@@ -326,7 +333,8 @@ def get_us_company_profile(
     if provider is not None:
         query = query.filter(USCompanyProfile.provider == provider)
 
-    return query.order_by(USCompanyProfile.fetched_at.desc(), USCompanyProfile.id.desc()).first()
+    return query.order_by((USCompanyProfile.provider == "sec_edgar_sic").asc(),
+                          USCompanyProfile.fetched_at.desc(), USCompanyProfile.id.desc()).first()
 
 
 def list_us_company_profiles(

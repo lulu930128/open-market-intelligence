@@ -34,7 +34,7 @@ from app.market_data.contracts import (
     Market,
 )
 from app.sources.defaults import (
-    TPEX_DAILY_QUOTES_SOURCE_NAME,
+    TPEX_DATED_DAILY_QUOTES_SOURCE_NAME,
     TWSE_DAILY_TRADING_SOURCE_NAME,
     TWSE_RWD_DAILY_TRADING_SOURCE_NAME,
 )
@@ -126,6 +126,47 @@ def _daily_row(
     )
 
 
+def _materialized_daily_row(*, source, raw, trade_date, **values):
+    """Seed this repository suite at its persisted official-release boundary."""
+    from hashlib import sha256
+    import json
+    from sqlalchemy.orm import object_session
+    from app.market.daily_price_repository import _daily_report_url
+    from app.market.providers.tw_official_daily import (
+        TPEX_DATED_DAILY_RESOURCE_ID, TWSE_DAILY_RESOURCE_ID, TWSE_RWD_DAILY_RESOURCE_ID, parser_version_for_resource,
+    )
+    row = _daily_row(source=source, raw=raw, trade_date=trade_date, **values)
+    symbol = row.stock_id
+    day = trade_date.strftime("%Y%m%d")
+    prices = [row.open_price, row.high_price, row.low_price, row.close_price]
+    volume = row.trade_volume
+    if source.source_name == TPEX_DATED_DAILY_QUOTES_SOURCE_NAME:
+        resource = TPEX_DATED_DAILY_RESOURCE_ID
+        fields = ["代號", "名稱", "收盤", "漲跌", "開盤", "最高", "最低", "均價", "成交股數", "成交金額(元)", "成交筆數"]
+        payload = {"stat": "ok", "date": day, "tables": [{"date": day, "fields": fields,
+                   "data": [[symbol, symbol, prices[3], 0, *prices[:3], prices[3], volume, None, None]]}]}
+    elif source.source_name == TWSE_RWD_DAILY_TRADING_SOURCE_NAME:
+        resource = TWSE_RWD_DAILY_RESOURCE_ID
+        fields = ["證券代號", "證券名稱", "成交股數", "成交筆數", "成交金額", "開盤價", "最高價", "最低價", "收盤價", "漲跌(+/-)", "漲跌價差"]
+        payload = {"stat": "OK", "date": day, "tables": [{"fields": fields,
+                   "data": [[symbol, symbol, volume, None, None, *prices, "+", 0]]}]}
+    else:
+        resource = TWSE_DAILY_RESOURCE_ID
+        payload = [{"Code": symbol, "Name": symbol, "Date": day,
+                    "OpeningPrice": prices[0], "HighestPrice": prices[1], "LowestPrice": prices[2],
+                    "ClosingPrice": prices[3], "TradeVolume": volume}]
+    text = json.dumps(payload, ensure_ascii=False)
+    receipt = RawFetchResult(source_id=source.id, fetched_at=raw.fetched_at, status_code=200,
+        raw_text=text, content_hash=sha256(text.encode()).hexdigest(), url=_daily_report_url(resource, trade_date),
+        parser_version=parser_version_for_resource(resource))
+    session = object_session(source)
+    session.add(receipt)
+    session.flush()
+    row.raw_result_id = receipt.id
+    row.official, row.authority, row.release_status, row.finalization = True, "exchange", "released", "final"
+    return row
+
+
 def test_candidate_range_supports_existing_monthly_research_but_stays_bounded() -> None:
     accepted = _query(
         start_date=date(2016, 6, 20),
@@ -154,20 +195,20 @@ def test_repository_reads_only_requested_venue_and_preserves_lineage(db: Session
     )
     tpex, tpex_raw = _source_and_raw(
         db,
-        source_name=TPEX_DAILY_QUOTES_SOURCE_NAME,
+        source_name=TPEX_DATED_DAILY_QUOTES_SOURCE_NAME,
         parser_type="tpex_daily_quotes",
         priority=40,
     )
     db.add_all(
         [
-            _daily_row(source=twse, raw=twse_raw, trade_date=date(2026, 8, 20)),
-            _daily_row(
+            _materialized_daily_row(source=twse, raw=twse_raw, trade_date=date(2026, 8, 20)),
+            _materialized_daily_row(
                 source=twse,
                 raw=twse_raw,
                 trade_date=date(2026, 8, 21),
                 close_price=106,
             ),
-            _daily_row(
+            _materialized_daily_row(
                 source=tpex,
                 raw=tpex_raw,
                 trade_date=date(2026, 8, 21),
@@ -227,7 +268,7 @@ def test_completed_reader_emits_single_lineage_candidates_for_canonical_composit
     )
     db.add_all(
         [
-            _daily_row(
+            _materialized_daily_row(
                 source=openapi,
                 raw=openapi_raw,
                 trade_date=trade_date,
@@ -236,7 +277,7 @@ def test_completed_reader_emits_single_lineage_candidates_for_canonical_composit
             for index, trade_date in enumerate(trade_dates)
         ]
         + [
-            _daily_row(
+            _materialized_daily_row(
                 source=rwd,
                 raw=rwd_raw,
                 trade_date=trade_date,
@@ -320,13 +361,13 @@ def test_rejected_alternate_source_does_not_poison_covered_canonical_date(
     trade_date = date(2026, 8, 21)
     db.add_all(
         [
-            _daily_row(
+            _materialized_daily_row(
                 source=openapi,
                 raw=openapi_raw,
                 trade_date=trade_date,
                 open_price=None,
             ),
-            _daily_row(
+            _materialized_daily_row(
                 source=rwd,
                 raw=rwd_raw,
                 trade_date=trade_date,
@@ -363,13 +404,13 @@ def test_incomplete_and_inconsistent_rows_are_explicit_rejections(db: Session) -
     )
     db.add_all(
         [
-            _daily_row(
+            _materialized_daily_row(
                 source=source,
                 raw=raw,
                 trade_date=date(2026, 8, 20),
                 open_price=None,
             ),
-            _daily_row(
+            _materialized_daily_row(
                 source=source,
                 raw=raw,
                 trade_date=date(2026, 8, 21),
@@ -401,7 +442,7 @@ def test_repository_fails_closed_instead_of_silently_truncating(db: Session) -> 
     )
     db.add_all(
         [
-            _daily_row(source=source, raw=raw, trade_date=date(2026, 8, day))
+            _materialized_daily_row(source=source, raw=raw, trade_date=date(2026, 8, day))
             for day in (19, 20, 21)
         ]
     )
@@ -424,7 +465,7 @@ def test_repository_read_does_not_commit_or_rollback(db: Session, monkeypatch) -
         parser_type="twse_daily_trading",
         priority=10,
     )
-    db.add(_daily_row(source=source, raw=raw, trade_date=date(2026, 8, 21)))
+    db.add(_materialized_daily_row(source=source, raw=raw, trade_date=date(2026, 8, 21)))
     db.commit()
 
     def forbidden_transaction() -> None:
@@ -449,7 +490,7 @@ def test_market_universe_returns_stock_only_rows_and_matching_coverage(
     )
     tpex, tpex_raw = _source_and_raw(
         db,
-        source_name=TPEX_DAILY_QUOTES_SOURCE_NAME,
+        source_name=TPEX_DATED_DAILY_QUOTES_SOURCE_NAME,
         parser_type="tpex_daily_quotes",
         priority=40,
     )
@@ -481,19 +522,19 @@ def test_market_universe_returns_stock_only_rows_and_matching_coverage(
     )
     db.add_all(
         [
-            _daily_row(
+            _materialized_daily_row(
                 source=twse,
                 raw=twse_raw,
                 trade_date=trade_date,
                 stock_id="2330",
             ),
-            _daily_row(
+            _materialized_daily_row(
                 source=tpex,
                 raw=tpex_raw,
                 trade_date=trade_date,
                 stock_id="6488",
             ),
-            _daily_row(
+            _materialized_daily_row(
                 source=twse,
                 raw=twse_raw,
                 trade_date=trade_date,

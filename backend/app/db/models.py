@@ -47,6 +47,31 @@ class AppSetting(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, onupdate=utc_now)
 
 
+class FixedResearchSession(Base):
+    __tablename__ = "tw_fixed_research_session"
+
+    basis: Mapped[date] = mapped_column(Date, primary_key=True)
+    policy_json: Mapped[str] = mapped_column(Text)
+    policy_revision: Mapped[str] = mapped_column(String(64))
+    roster_revision: Mapped[str] = mapped_column(String(64))
+    enabled_json: Mapped[str] = mapped_column(Text)
+
+
+class FixedResearchResult(Base):
+    __tablename__ = "tw_fixed_research_result"
+    __table_args__ = (Index("ix_tw_fixed_due", "next_check", "basis", "stock_id"),
+                      Index("ix_tw_fixed_symbol_basis", "stock_id", "basis"))
+
+    basis: Mapped[date] = mapped_column(ForeignKey("tw_fixed_research_session.basis"), primary_key=True)
+    stock_id: Mapped[str] = mapped_column(String(8), primary_key=True)
+    position: Mapped[int] = mapped_column(Integer)
+    status: Mapped[str] = mapped_column(String(24))
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    next_check: Mapped[datetime | None] = mapped_column(DateTime)
+    summary_json: Mapped[str | None] = mapped_column(Text)
+    result_json: Mapped[str | None] = mapped_column(Text)
+
+
 class SourceRegistry(Base):
     __tablename__ = "source_registry"
 
@@ -2737,6 +2762,7 @@ class TaiwanCurrentIndexSnapshot(Base):
     session: Mapped[str] = mapped_column(String(40), index=True)
     close_value: Mapped[float] = mapped_column(Float)
     price_change: Mapped[float] = mapped_column(Float)
+    previous_close_reference_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     trade_volume: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     trade_volume_unit: Mapped[str | None] = mapped_column(String(24), nullable=True)
     trade_value: Mapped[int | None] = mapped_column(BigInteger, nullable=True)

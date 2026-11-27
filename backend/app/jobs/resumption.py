@@ -23,6 +23,7 @@ QUEUED_TASKS = frozenset({
     ('app.jobs.us_watchlist_research', 'run_scan'),
     ('app.jobs.us_program_nomination', 'run_analysis'),
     ('app.jobs.tw_program_nomination', 'run_analysis'),
+    ('app.jobs.tw_fixed_research', 'run_research'),
     ('app.jobs.taiwan_historical_input_repair', 'run_taiwan_historical_input_repair_job'),
     ('app.jobs.backfill_tasks', 'run_twse_daily_price_job'),
     ('app.jobs.backfill_tasks', 'run_tpex_daily_price_job'),
@@ -67,6 +68,7 @@ QUEUED_TASKS = frozenset({
     ('app.stocks.bootstrap', 'run_stock_master_bootstrap_job'),
 })
 PERIOD_TASK_OWNERS = {
+    ("app.jobs.backfill_tasks", "run_us_watchlist_resource_refresh_job"): "us_watchlist_resource_symbol",
     ("app.jobs.backfill_tasks", "run_market_daily_metrics_job"): "daily_metric_source_date",
     ("app.jobs.backfill_tasks", "run_watchlist_radar_auto_snapshot_job"): "radar_snapshot_scope",
     ("app.jobs.backfill_tasks", 'run_twse_daily_price_job'): 'twse_price_month',
@@ -152,7 +154,7 @@ def validate(descriptor):
         "module", "name", "args", "lane", "previous_status", "previous_result", "checkpoint",
     }:
         raise ValueError("JOB_RESUME_DESCRIPTOR_INVALID")
-    if descriptor["lane"] not in ("default", "market_interactive", "market_background", "market_completed", "research"):
+    if descriptor["lane"] not in ("default", "market_interactive", "market_background", "market_completed", "research", "fixed_research"):
         raise ValueError("JOB_RESUME_LANE_INVALID")
     if descriptor["previous_status"] not in ("queued", "running"):
         raise ValueError("JOB_RESUME_STATE_INVALID")
@@ -184,6 +186,26 @@ def validate(descriptor):
                            or child_id == checkpoint["job_id"] for child_id in child_ids)
                     or len(set(child_ids)) != len(child_ids)):
                 raise ValueError("JOB_RESUME_CHILD_DEPENDENCIES_INVALID")
+    elif checkpoint["safe_point"] == "tw_eod_coverage_committed":
+        args = decode(descriptor["args"])
+        if (identity != ("app.jobs.eod_coverage", "run_eod_coverage_reconcile_job")
+                or type(args) is not tuple or len(args) < 3 or args[:2] != ("TW", True)
+                or descriptor["previous_status"] != "running"
+                or set(checkpoint) != {"safe_point", "job_id", "binding", "coverage_id", "trade_date"}
+                or any(type(checkpoint[key]) is not int or checkpoint[key] < 1 for key in ("job_id", "coverage_id"))
+                or type(checkpoint["trade_date"]) is not str
+                or args[2] not in {None, date.fromisoformat(checkpoint["trade_date"])}
+                or checkpoint["binding"] != period_binding(identity, args)):
+            raise ValueError("JOB_RESUME_CHECKPOINT_UNSUPPORTED")
+    elif checkpoint["safe_point"] == "tw_quantity_replan_from_store":
+        args = decode(descriptor["args"])
+        if (PERIOD_TASK_OWNERS.get(identity) not in {"twse_price_month", "tpex_price_month"}
+                or descriptor["lane"] != "default" or type(args) is not tuple or len(args) != 7
+                or args[-2:] != (False, True)
+                or set(checkpoint) != {"safe_point", "job_id", "binding"}
+                or type(checkpoint["job_id"]) is not int or checkpoint["job_id"] <= 0
+                or checkpoint["binding"] != period_binding(identity, args)):
+            raise ValueError("JOB_RESUME_CHECKPOINT_UNSUPPORTED")
     elif checkpoint["safe_point"] == "period_transaction_complete":
         if (identity not in PERIOD_TASK_OWNERS
                 or set(checkpoint) != {"safe_point", "owner", "state", "current", "total", "job_id", "binding"}
@@ -255,6 +277,10 @@ def _validate_period_identity(owner, identity):
             valid = valid and repair_dates == sorted(set(repair_dates))
             valid = valid and all(identity[2] <= day <= identity[3] for day in repair_dates)
             dates += repair_dates
+    elif owner == "us_watchlist_resource_symbol":
+        valid = (len(identity) == 9 and (identity[0] is None or type(identity[0]) is int)
+                 and all(type(value) is bool for value in identity[1:7])
+                 and type(identity[7]) is str and type(identity[8]) is bool)
     elif owner == "daily_metric_source_date":
         valid = (len(identity) == 4 and all(type(values) is list and
                  all(type(value) is str for value in values) for values in identity[2:]))

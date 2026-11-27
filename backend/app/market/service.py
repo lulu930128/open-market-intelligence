@@ -27,7 +27,7 @@ from app.market.taiwan_rules import (
     TAIWAN_DAILY_REGULAR_SCOPE, expected_daily_price_date, expected_daily_research_date,
 )
 from app.market.trading_calendar import previous_taiwan_trading_day, taiwan_presentation_session
-from app.market.tw_daily_freshness import read_taiwan_daily_freshness
+from app.market.tw_daily_freshness import latest_taiwan_daily_date
 from app.market_data.contracts import (
     DatasetHealthStatus,
     ResolvedEvidenceStatus,
@@ -124,10 +124,7 @@ def get_latest_trade_date(
 ) -> date | None:
     """Return the latest release-qualified Taiwan completed-session date."""
 
-    return read_taiwan_daily_freshness(
-        db,
-        checked_at=requested_at,
-    ).latest_date
+    return latest_taiwan_daily_date(db, checked_at=requested_at)
 
 
 def list_latest_market_daily_prices(
@@ -246,6 +243,7 @@ def _platform_chart_row(bar) -> dict:
         "close": float(bar.close_price),
         "volume": _whole_number(bar.volume.value) if bar.volume else None,
         "trade_value": _whole_number(bar.turnover_value),
+        "trade_value_unit": bar.turnover_currency,
         "transaction_count": bar.trade_count,
         "finalization": bar.finalization.value,
         "release_status": "regular_research" if "OFFICIAL_FINAL_PENDING" in bar.limitations else "released",
@@ -430,6 +428,10 @@ def list_stock_ohlc_chart_data(
         if latest_data_date > resolved_expected_data_date
         else "current"
     )
+    if freshness_status == "stale":
+        coverage_limitations.append("stale_latest_date")
+    elif freshness_status == "future":
+        coverage_limitations.append("latest_date_after_expected_session")
     data_quality, warnings = _platform_quality(platform_result)
     early_regular = any(point.get("release_status") == "regular_research" for point in base_points)
     for point in base_points:
@@ -440,6 +442,12 @@ def list_stock_ohlc_chart_data(
         data_quality = "partial"
         warnings.append("INTRADAY_PROVISIONAL_NOT_COMPLETED_TECHNICAL")
     final_dates = [point["time"] for point in daily_points if point.get("release_status") == "released"]
+    currencies = {point["trade_value_unit"] for point in points if point.get("trade_value_unit")}
+    chart_currency = next(iter(currencies)) if len(currencies) == 1 else None
+    if not currencies and platform_result and platform_result.requirement.target.instrument:
+        from app.market.providers.tw_etf import daily_turnover_currency
+        instrument = platform_result.requirement.target.instrument
+        chart_currency = daily_turnover_currency(instrument.instrument_type, instrument.symbol)
 
     return {
         "stock_id": stock_id,
@@ -471,8 +479,8 @@ def list_stock_ohlc_chart_data(
         "backfill": backfill_result,
         "intraday_overlay": intraday_overlay,
         "volume_unit": "shares",
-        "trade_value_unit": "TWD",
-        "currency": "TWD",
+        "trade_value_unit": chart_currency,
+        "currency": chart_currency,
         "volume_semantics": (
             "provisional_cumulative_traded_shares_overlay"
             if intraday_overlay is not None
@@ -491,7 +499,7 @@ def list_stock_ohlc_chart_data(
         "display_latest_data_date": points[-1]["time"] if points else None,
         "display_has_provisional": intraday_overlay is not None or early_regular,
         "research_usable": bool(base_points),
-        "decision_usable": bool(base_points) and not early_regular and intraday_overlay is None,
+        "decision_usable": freshness_status == "current" and bool(base_points) and not early_regular and intraday_overlay is None,
         "expected_data_date": resolved_expected_data_date,
         "freshness_status": freshness_status,
         "is_current": freshness_status == "current",
@@ -519,8 +527,11 @@ def list_latest_institutional_trades(db: Session, limit: int = 100, offset: int 
     return list_institutional_trades(db=db, trade_date=latest_trade_date, limit=limit, offset=offset)
 
 
-def get_latest_stock_institutional_trade(db: Session, stock_id: str) -> InstitutionalTradeDaily | None:
-    return db.query(InstitutionalTradeDaily).filter(InstitutionalTradeDaily.stock_id == stock_id).order_by(InstitutionalTradeDaily.trade_date.desc()).first()
+def get_latest_stock_institutional_trade(db: Session, stock_id: str, *, to_date: date | None = None) -> InstitutionalTradeDaily | None:
+    query = db.query(InstitutionalTradeDaily).filter(InstitutionalTradeDaily.stock_id == stock_id)
+    if to_date is not None:
+        query = query.filter(InstitutionalTradeDaily.trade_date <= to_date)
+    return query.order_by(InstitutionalTradeDaily.trade_date.desc()).first()
 
 
 def list_stock_institutional_trade_history(db: Session, stock_id: str, from_date: date | None = None, to_date: date | None = None, limit: int = 250, ascending: bool = True) -> list[InstitutionalTradeDaily]:
@@ -583,16 +594,11 @@ def list_latest_margin_trades(
     )
 
 
-def get_latest_stock_margin_trade(
-    db: Session,
-    stock_id: str,
-) -> MarginTradingDaily | None:
-    return (
-        db.query(MarginTradingDaily)
-        .filter(MarginTradingDaily.stock_id == stock_id)
-        .order_by(MarginTradingDaily.trade_date.desc())
-        .first()
-    )
+def get_latest_stock_margin_trade(db: Session, stock_id: str, *, to_date: date | None = None) -> MarginTradingDaily | None:
+    query = db.query(MarginTradingDaily).filter(MarginTradingDaily.stock_id == stock_id)
+    if to_date is not None:
+        query = query.filter(MarginTradingDaily.trade_date <= to_date)
+    return query.order_by(MarginTradingDaily.trade_date.desc()).first()
 
 
 def list_stock_margin_trade_history(

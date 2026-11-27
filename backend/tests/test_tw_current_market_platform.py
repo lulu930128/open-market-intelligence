@@ -102,6 +102,23 @@ def test_post_close_breadth_keeps_finality_separate_from_coverage(
         engine.dispose()
 
 
+def test_post_confirmation_mixed_breadth_preserves_live_direction_and_pending_finality():
+    at = NOW.replace(hour=13, minute=33)
+    raw = {"snapshot_as_of": at.isoformat(), "trade_date": at.date().isoformat(), "market_session": "mixed",
+           "universe_count": 3, "advance_count": 1, "decline_count": 1, "unchanged_count": 0,
+           "received_unclassified_count": 1, "not_received_count": 0,
+           "trade_value": 1000, "closing_match_coverage_count": 1}
+    from app.market.providers.tw_current_market import CurrentMarketProviderPayload, parse_current_breadth_observation
+    item = parse_current_breadth_observation(
+        binding=_binding("twse_mis", "twse_mis_live_breadth", TW_CURRENT_BREADTH_CAPABILITY_ID), venue="TWSE",
+        payload=CurrentMarketProviderPayload(payload=raw, status="partial"), fetched_at=at, content_hash="1" * 64)
+    assert item.session is MarketSession.POST_CLOSE and item.provisional
+    assert item.state.value == "partial" and item.classified_count == 2 and item.unknown_count == 1
+    from pydantic import ValidationError
+    with pytest.raises(ValidationError, match="completed-session breadth cannot be provisional"):
+        type(item).model_validate({**item.model_dump(), "price_semantics": "official_session_price_change"})
+
+
 def test_current_market_session_uses_authoritative_close_lifecycle() -> None:
     from app.market.tw_current_market_platform import current_taiwan_market_session
 
@@ -732,6 +749,13 @@ def test_auction_breadth_round_trip_keeps_actual_lane_empty_and_expires(malforme
             db, venue="TWSE", requested_at=preopen,
         ))
         projected = project_taiwan_current_breadth(result)
+        if fallback:
+            # No original observation has been committed in this fixture.
+            # A failed attempt must not manufacture it from a cached payload.
+            assert result.resolved.breadth is None
+            assert db.query(TaiwanCurrentBreadthSnapshot).count() == 0
+            assert db.query(RawFetchResult).one().error_message
+            return
         assert projected["coverage_count"] == 0
         assert projected["price_semantics"] == "current_last_trade_vs_reference"
         auction = projected["auction_breadth"]
@@ -740,11 +764,7 @@ def test_auction_breadth_round_trip_keeps_actual_lane_empty_and_expires(malforme
             assert projected["acquisition_diagnostics"]["auction_error_code"] == "INVALID_AUCTION_BREADTH"
             return
         assert auction["coverage_count"] == 2
-        assert auction["status"] == ("stale" if fallback else "provisional")
-        if fallback:
-            assert result.resolved.health.status is ResolvedEvidenceStatus.STALE
-            assert projected["acquisition_diagnostics"]["latest_attempt_status"] == "failed"
-            assert auction["freshness"]["is_current"] is False
+        assert auction["status"] == "provisional"
         assert auction["decision_usable"] is False
         assert auction["lineage"]["raw_receipt_id"].startswith("raw_fetch_result:")
         assert projected["acquisition_diagnostics"]["failed_batch_count"] == 0

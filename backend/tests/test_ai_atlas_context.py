@@ -20,6 +20,33 @@ from app.db.models import Base, StockMaster
 NOW = datetime(2026, 8, 23, 4, 0, tzinfo=timezone.utc)
 
 
+def test_window_forwards_exact_exchange_and_symbol_to_atlas():
+    from app.ai.market_context import atlas_intelligence
+
+    payload = {"contract_version": "1.2", "profile": "latest_events_v1", "data": []}
+    with patch.object(settings, "omi_atlas_shadow_enabled", True), patch.object(
+        atlas_intelligence.atlas_endpoint, "request_json", return_value=(200, payload)
+    ) as request:
+        slot = atlas_intelligence.read("events.window", {"exchange": "TPEX", "symbol": "2729"}, 10)
+    assert slot["status"] == "ready_empty"
+    request.assert_called_once_with("/api/v1/events", {"exchange": "TPEX", "symbol": "2729", "limit": 10, "profile": "latest_events_v1"})
+
+
+def test_us_issuer_events_search_by_name_and_require_corroboration():
+    payload = {"profile": "evidence_pack_v1", "contract_version": "1.2",
+               "data": {"event_count": 2, "events": [{"id": "1", "title": "Apple reports quarterly results"},
+                                                     {"id": "2", "title": "Other vendor reports results"}]}}
+    with patch.object(settings, "omi_atlas_shadow_enabled", True), patch.object(
+        atlas_context.atlas_endpoint, "request_json", return_value=(200, payload)
+    ) as request:
+        result = atlas_context.read_shadow_context(target={
+            "type": "us_stock", "id": "AAPL", "label": "Apple Inc. - Common Stock"}, now=NOW)
+    assert request.call_args.args[1]["q"] == "Apple"
+    assert request.call_args.kwargs["total_timeout"] == settings.omi_us_atlas_timeout_seconds
+    assert result["event_count"] == result["returned_count"] == 1
+    assert result["events"][0]["id"] == "1"
+
+
 def test_events_rejects_previous_and_unknown_atlas_contracts():
     for version in ("1.1", "2.0"):
         with patch.object(settings, "omi_atlas_shadow_enabled", True), patch.object(

@@ -129,7 +129,12 @@ def test_chart_forming_tail_preserves_resolved_completed_prefix(monkeypatch):
         assert forming.technical.current_partial.point['decision_usable'] is False
         db.delete(db.query(MarketIntradayBar).filter_by(bar_time=datetime(2026,8,31,10,2)).one()); db.commit()
         hole = chart.read(**kwargs, include_partial=True)
-        assert hole.technical.status is TaiwanTechnicalStatus.UNAVAILABLE
-        assert not hole.technical.points
+        # One incomplete five-minute bucket removes that observation from the
+        # seed. It does not erase the later verified completed observations.
+        assert hole.technical.status is TaiwanTechnicalStatus.PARTIAL
+        assert len(hole.technical.points) == len(completed.technical.points) - 1
+        assert hole.technical.points[-1]["time"] == completed.technical.points[-1]["time"]
+        assert hole.technical.input_quality["history_coverage"]["missing_intraday_bucket_count"] > 0
+        assert not hole.technical.decision_usable
     finally:
         db.close(); engine.dispose()

@@ -354,7 +354,8 @@ def test_recurring_intraday_profile_replaces_unbounded_five_thousand_bar_fetch()
     )
 
     assert result["status"] == "success"
-    assert requested_bars == [600]
+    # A normal session covers 04:00 through 20:00 Eastern.
+    assert requested_bars == [16 * 60]
 
 
 def test_intraday_materializer_preserves_truthful_read_model_until_publish() -> None:

@@ -556,26 +556,35 @@ def test_production_index_consumers_do_not_call_legacy_truth_resolver() -> None:
     assert "read_taiwan_index_intraday_bars(" in summary_source
     assert "intraday=intraday" in summary_source
     assert "dependencies.read_taiwan_index_intraday_bars(" in ai_source
-    assert 'session_scope="current_session"' in ai_source
+    assert "session_scope=session_scope.value" in ai_source
 
 
 def test_registered_index_refresh_materializes_then_rereads_unified_bars(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     calls: list[object] = []
-    expected = object()
+    from pydantic import BaseModel
+
+    class Series(BaseModel):
+        limitations: tuple[str, ...] = ()
+
+    expected = Series(limitations=("read_evidence",))
 
     monkeypatch.setattr(
         tw_current_market_operations,
         "refresh_taiwan_current_index_operation",
-        lambda _db, **kwargs: calls.append(("acquire", kwargs["index_id"])),
+        lambda _db, **kwargs: (
+            calls.append(("acquire", kwargs["index_id"])),
+            SimpleNamespace(acquisition=SimpleNamespace(status=SimpleNamespace(value="completed")),
+                            persistence=SimpleNamespace(attempted=True, committed=True)),
+        )[1],
     )
     monkeypatch.setattr(
         tw_current_market_operations,
         "materialize_index_minute_candidates",
         lambda _db, **kwargs: (
             calls.append(("materialize", kwargs["index_id"])),
-            SimpleNamespace(candidates=("candidate",)),
+            SimpleNamespace(candidates=("candidate",), limitations=("materialization_evidence",)),
         )[1],
     )
 
@@ -608,7 +617,7 @@ def test_registered_index_refresh_materializes_then_rereads_unified_bars(
         )
     )
 
-    assert result is expected
+    assert result.limitations == ("read_evidence", "materialization_evidence")
     assert calls == [
         ("acquire", "TAIEX"),
         ("materialize", "TAIEX"),

@@ -2378,11 +2378,25 @@ function Invoke-OmiUpdateStartup {
         }
         $script:UpdateOperation.phase='VERIFYING_BACKEND'
         $owned=$script:OwnedBackendSession
+        $verifyClock=[Diagnostics.Stopwatch]::StartNew()
         $pending=$owned.WaitForStartReadinessAsync(30000)
         while (-not $pending.IsCompleted) {Start-Sleep -Milliseconds 25}
         if (-not $pending.GetAwaiter().GetResult()) {throw 'BACKEND_START_READINESS_UNCONFIRMED'}
         Assert-OmiManualBackendStartOwner
-        Assert-OmiSchemaCompatibility -ExpectedRelease $script:UpdateOperation.target_release_id
+        # Start-Backend published before the child completed its readiness
+        # handshake. CheckStart reads this same Launcher observation over HTTP.
+        Publish-OmiRuntimeControlStatus
+        while ($true) {
+            try {
+                Assert-OmiSchemaCompatibility -ExpectedRelease $script:UpdateOperation.target_release_id
+                break
+            } catch {
+                if ($script:RestartCompatibilityObservation.Reason -cne 'LIVE_BINDING_OBSERVATION_INCOMPLETE' -or
+                    $verifyClock.ElapsedMilliseconds -ge 30000 -or -not $owned.Alive -or $owned.Terminal) {throw}
+                Assert-OmiManualBackendStartOwner
+                Publish-OmiRuntimeControlStatus
+            }
+        }
         $identity=Get-OmiOwnedBackendIdentity
         if ($null -eq $identity -or -not $owned.Alive -or $owned.Terminal -or
             $owned.ReleaseId -cne $script:UpdateOperation.target_release_id -or

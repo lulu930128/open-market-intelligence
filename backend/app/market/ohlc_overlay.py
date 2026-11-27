@@ -315,6 +315,11 @@ def aggregate_ohlc_points(
 
         for field in sum_fields:
             result[field] = _sum_nullable([point.get(field) for point in grouped_points])
+        if "trade_value" in sum_fields and any("trade_value_unit" in point for point in grouped_points):
+            units = {point.get("trade_value_unit") for point in grouped_points}
+            result["trade_value_unit"] = next(iter(units)) if len(units) == 1 else None
+            if not result["trade_value_unit"] or any(p.get("trade_value") is None for p in grouped_points):
+                result["trade_value"] = None
 
         results.append(result)
 

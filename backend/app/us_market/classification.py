@@ -17,7 +17,7 @@ def _classification_label(value: str | None) -> str | None:
     return value.strip()  # Raw text is retained separately; no taxonomy mapping.
 
 
-def read_us_classification(db: Session, *, now: datetime) -> dict:
+def read_us_classification(db: Session, *, now: datetime, member_symbols=None) -> dict:
     """Select exactly one current profile per symbol, including missing labels.
 
     Membership effective dates are not stored. This is a current-cache view,
@@ -26,14 +26,14 @@ def read_us_classification(db: Session, *, now: datetime) -> dict:
     if now.tzinfo is None or now.utcoffset() is None:
         raise ValueError("now must be timezone-aware")
     with db.no_autoflush:
-        symbols = [row.symbol for row in db.query(USStockMaster.symbol)
-                   .filter(*us_common_stock_universe_filters()).order_by(USStockMaster.symbol).all()]
+        symbols = list(member_symbols) if member_symbols is not None else [
+            row.symbol for row in db.query(USStockMaster.symbol)
+            .filter(*us_common_stock_universe_filters()).order_by(USStockMaster.symbol).all()]
         rows = (db.query(USCompanyProfile.symbol, USCompanyProfile.provider,
                          USCompanyProfile.sector, USCompanyProfile.industry,
                          USCompanyProfile.fetched_at, USCompanyProfile.id,
                          USCompanyProfile.source_url, USCompanyProfile.raw_payload_hash)
-                .join(USStockMaster, USStockMaster.symbol == USCompanyProfile.symbol)
-                .filter(*us_common_stock_universe_filters())
+                .filter(USCompanyProfile.symbol.in_(symbols))
                 .filter(USCompanyProfile.fetched_at <= now.astimezone(timezone.utc))
                 .order_by(USCompanyProfile.symbol, USCompanyProfile.fetched_at.desc(),
                           USCompanyProfile.provider.asc(), USCompanyProfile.id.desc()).all())

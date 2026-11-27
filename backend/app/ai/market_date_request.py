@@ -103,11 +103,16 @@ def parse_market_trade_date(value: Any) -> date | None:
 
 def requested_tw_close_date(question: str, *, explicit_value: Any = None, now: datetime | None = None) -> date | None:
     """Pin a dated TW close question to its exchange calendar date, including holidays."""
-    from app.market.taiwan_rules import TAIWAN_TZ, previous_taiwan_trading_day
-
     if not (_CLOSE_HINT_PATTERN.search(question) or "盤後" in question
             or re.search(r"(?:正式|官方|最終).{0,6}量|日\s*[KkＫｋ線]", question)):
         return None
+    return requested_tw_session_date(question, explicit_value=explicit_value, now=now)
+
+
+def requested_tw_session_date(question: str, *, explicit_value: Any = None, now: datetime | None = None) -> date | None:
+    """Resolve the requested calendar or trading day independently of dataset release."""
+    from app.market.taiwan_rules import TAIWAN_TZ, previous_taiwan_trading_day
+
     if explicit_value:
         return parse_market_trade_date(explicit_value)
     local_now = now or datetime.now(TAIWAN_TZ)
@@ -118,6 +123,8 @@ def requested_tw_close_date(question: str, *, explicit_value: Any = None, now: d
     if match := _MONTH_DAY_PATTERN.search(question):
         month, day = map(int, match.groups())
         return date(local_day.year - ((month, day) > (local_day.month, local_day.day)), month, day)
+    if re.search(r"昨天|昨日|yesterday", question, re.IGNORECASE):
+        return local_day - timedelta(days=1)
     if _PREVIOUS_SESSION_PATTERN.search(question):
         return previous_taiwan_trading_day(local_day, include_value=False)
     if any(term in question.casefold() for term in ("今日", "今天", "當日", "盤後", "today")):

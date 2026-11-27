@@ -608,6 +608,7 @@ def build_radar_v2_active_projection_from_db(
                 stock_ids,
                 decision_at=as_of_at,
                 materialized_by="watchlist.radar_v2",
+                own_transactions=True,
             )
         contexts = load_latest_cross_market_context_snapshots(
             db,

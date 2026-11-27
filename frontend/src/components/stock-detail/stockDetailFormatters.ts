@@ -379,10 +379,10 @@ export function valueTone(value: number | null | undefined) {
 
 export type PriceLimitStatus = "limit_up" | "limit_down" | null;
 
-export function estimatedPriceLimitStatus(value: number | null | undefined): PriceLimitStatus {
-  if (value === null || value === undefined || Number.isNaN(value)) return null;
-  if (value >= 9.5) return "limit_up";
-  if (value <= -9.5) return "limit_down";
+export function publishedPriceLimitStatus(price: number | null, limits?: { lower: number; upper: number } | null): PriceLimitStatus {
+  if (!limits || limits.lower >= limits.upper) return null;
+  if (price === limits.upper) return "limit_up";
+  if (price === limits.lower) return "limit_down";
   return null;
 }
 

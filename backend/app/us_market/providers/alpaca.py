@@ -13,6 +13,7 @@ from .errors import USProviderDataError
 
 
 PROVIDER_NAME = "alpaca"
+ALPACA_BAR_PAGE_SIZE = 10_000
 ALPACA_STOCK_BARS_URL = "https://data.alpaca.markets/v2/stocks/{symbol}/bars"
 
 
@@ -79,7 +80,7 @@ def fetch_alpaca_stock_bars_payload(
             category="configuration",
             message="Alpaca credentials are not configured.",
         )
-    if limit < 1 or limit > 10_000:
+    if limit < 1 or limit > ALPACA_BAR_PAGE_SIZE:
         raise ValueError("Alpaca bars limit must be between 1 and 10000")
     if feed not in {"sip", "iex"}:
         raise ValueError("Alpaca stock bars feed must be sip or iex")
@@ -117,17 +118,10 @@ def fetch_alpaca_stock_bars_payload(
 __all__ = ["fetch_alpaca_stock_bars_payload"]
 
 
-def fetch_alpaca_batch_page(*, symbols: tuple[str, ...], start: date, end: date,
-                           api_key_id: str, api_secret_key: str, resource: str,
-                           timeout_seconds: int = 25, page_token: str | None = None,
-                           end_at: datetime | None = None):
-    """One page only. The acquisition owner owns pagination and its budget."""
+def alpaca_batch_request(*, symbols, start, end, resource, page_token=None, end_at=None, start_at=None):
     symbols = tuple(dict.fromkeys(normalize_us_symbol(s) for s in symbols))
-    if not symbols or len(symbols) > 50 or start > end or (end - start).days >= 3650:
+    if not symbols or start > end or (end - start).days >= 3650:
         raise ValueError("ALPACA_BATCH_BOUNDS_INVALID")
-    if not api_key_id.strip() or not api_secret_key.strip():
-        raise USProviderDataError(provider=PROVIDER_NAME, code="ALPACA_CREDENTIALS_NOT_CONFIGURED",
-                                  category="configuration", message="Alpaca credentials are not configured.")
     params = {"symbols": ",".join(symbols), "start": start.isoformat(),
               "end": end.isoformat(), "sort": "asc"}
     if resource == "bars":
@@ -135,9 +129,13 @@ def fetch_alpaca_batch_page(*, symbols: tuple[str, ...], start: date, end: date,
         # Explicit session end, not midnight at the start of the requested day.
         if end_at is None:
             raise ValueError("ALPACA_BATCH_SESSION_END_REQUIRED")
-        params.update(timeframe="1Day", feed="sip", adjustment="raw", limit="10000",
+        params.update(timeframe="1Day", feed="sip", adjustment="raw", limit=str(ALPACA_BAR_PAGE_SIZE),
                       asof=end.isoformat(),
                       end=_rfc3339(end_at))
+        if start_at is not None:
+            if start_at > end_at:
+                raise ValueError("ALPACA_MINUTE_WINDOW_INVALID")
+            params.update(start=_rfc3339(start_at), timeframe="1Min")
     elif resource == "corporate_actions":
         url = "https://data.alpaca.markets/v1/corporate-actions"
         params.update(limit="1000", data_quality="all")
@@ -145,6 +143,19 @@ def fetch_alpaca_batch_page(*, symbols: tuple[str, ...], start: date, end: date,
         raise ValueError("ALPACA_BATCH_RESOURCE_UNSUPPORTED")
     if page_token:
         params["page_token"] = page_token
+    return url, params
+
+
+def fetch_alpaca_batch_page(*, symbols: tuple[str, ...], start: date, end: date,
+                            api_key_id: str, api_secret_key: str, resource: str,
+                            timeout_seconds: int = 25, page_token: str | None = None,
+                            end_at: datetime | None = None, start_at: datetime | None = None):
+    """One page only. The acquisition owner owns pagination and its budget."""
+    if not api_key_id.strip() or not api_secret_key.strip():
+        raise USProviderDataError(provider=PROVIDER_NAME, code="ALPACA_CREDENTIALS_NOT_CONFIGURED",
+                                  category="configuration", message="Alpaca credentials are not configured.")
+    url, params = alpaca_batch_request(symbols=symbols, start=start, end=end, resource=resource,
+                                       page_token=page_token, end_at=end_at, start_at=start_at)
     response = provider_get(url, provider=PROVIDER_NAME, resource=resource,
         target=",".join(symbols), params=params, timeout_seconds=timeout_seconds,
         headers={"APCA-API-KEY-ID": api_key_id, "APCA-API-SECRET-KEY": api_secret_key,

@@ -85,9 +85,9 @@ def test_eod_236_390_zero_canonical_postconditions_and_retry_bounds():
     assert run(AFTER_HOURS + timedelta(minutes=1))["results"][0]["reason"] == "cooldown"
     for minutes in (15, 30, 45):
         result = run(AFTER_HOURS + timedelta(minutes=minutes))
-    assert result["results"][0]["reason"] == "retry_budget_exhausted"
+    assert result["results"][0]["reason"] == "canonical_reread_incomplete"
     assert result["results"][1]["reason"] == "acquisition_plan_unfillable"
-    assert calls == ["SSO", "AMD", "SSO", "SSO"]  # Known incomplete only; zero-data failure stays excluded.
+    assert calls == ["SSO", "AMD", "SSO", "SSO", "SSO"]
     assert db.query(MarketIntradayBar).count() == 626  # no fabricated bars
     db.close()
 
@@ -130,7 +130,7 @@ def test_job_success_without_rows_cannot_complete_and_budget_reserves_failures()
     assert result["results"][1]["reason"] == "external_call_budget_exhausted"
 
 
-@pytest.mark.parametrize("now", [START, AFTER_HOURS + timedelta(days=6)])
+@pytest.mark.parametrize("now", [START, START - timedelta(days=6)])
 def test_eod_ineligible_date_never_opens_db(now):
     def forbidden(): raise AssertionError("DB opened for ineligible scope")
     with pytest.raises(ValueError):
@@ -187,7 +187,9 @@ def test_scheduler_is_opt_in_and_keeps_explicit_symbols_outside_streaming_hours(
         calls.append(kwargs)
         return dict(status="partial", succeeded_count=0, failed_count=2, reserved_external_call_count=kwargs["max_external_calls"], results=[])
     monkeypatch.setattr(scheduler, "_load_eod_durable_snapshot", lambda **_: None)
-    monkeypatch.setattr(scheduler, "expire_us_intraday_obligations", lambda **_: [])
+    monkeypatch.setattr(owner, "pending_us_intraday_dates", lambda *a, **kw: {})
+    monkeypatch.setattr(scheduler.settings, "enable_us_dynamic_equity_materializer_universe", False)
+    monkeypatch.setattr(scheduler.settings, "scheduler_us_intraday_reconciliation_max_external_calls", 2)
     monkeypatch.setattr(scheduler, "reconcile_us_intraday_session", reconcile)
     scheduler.reconcile_us_completed_intraday_bars(now=AFTER_HOURS)
     assert calls[0]["trade_date"] == DAY

@@ -143,7 +143,7 @@ def build_tw_sector_benchmark(
     """Build a bounded equal-weight sector index from canonical daily bars."""
 
     stock = (
-        db.query(StockMaster)
+        db.query(StockMaster.industry, StockMaster.category)
         .filter(StockMaster.stock_id == stock_id)
         .filter(StockMaster.is_active.is_(True))
         .first()
@@ -161,7 +161,7 @@ def build_tw_sector_benchmark(
 
     members = []
     for candidate in (
-        db.query(StockMaster)
+        db.query(StockMaster.stock_id, StockMaster.industry, StockMaster.category)
         .filter(StockMaster.is_active.is_(True))
         .filter(StockMaster.instrument_type == "stock")
         .filter(StockMaster.market.in_(("TWSE", "TPEX")))

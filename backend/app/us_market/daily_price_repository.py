@@ -150,7 +150,7 @@ class USDailyBarRepository:
             for descriptor in descriptors
         }
 
-    def preload_market_pair(self, *, start_date, end_date, available_at):
+    def preload_market_pair(self, *, start_date, end_date, available_at, member_symbols=None):
         """One bounded two-session join; never duplicate large raw payload text."""
         from app.db.models import USStockMaster
         from app.us_market.catalog_store import us_common_stock_universe_filters
@@ -158,12 +158,14 @@ class USDailyBarRepository:
         query = (self._db.query(USDailyPrice, RawFetchResult, SourceRegistry)
             .options(Load(RawFetchResult).load_only(RawFetchResult.id, RawFetchResult.source_id,
                 RawFetchResult.fetched_at, RawFetchResult.parser_version, RawFetchResult.content_hash, raiseload=True))
-            .join(USStockMaster, USStockMaster.symbol == USDailyPrice.symbol)
+            .outerjoin(USStockMaster, USStockMaster.symbol == USDailyPrice.symbol)
             .outerjoin(RawFetchResult, RawFetchResult.id == USDailyPrice.raw_result_id)
             .outerjoin(SourceRegistry, SourceRegistry.id == USDailyPrice.source_id)
-            .filter(*us_common_stock_universe_filters(), USDailyPrice.trade_date.in_((start_date, end_date)))
+            .filter(USDailyPrice.trade_date.in_((start_date, end_date)))
             .filter(or_(RawFetchResult.id.is_(None), RawFetchResult.fetched_at <= _aware_utc(available_at)))
             .order_by(USDailyPrice.symbol, USDailyPrice.provider, USDailyPrice.trade_date, USDailyPrice.id))
+        query = (query.filter(USDailyPrice.symbol.in_(member_symbols)) if member_symbols is not None else
+                 query.filter(*us_common_stock_universe_filters()))
         rows = query.limit(160_001).all()
         if len(rows) > 160_000:
             raise CandidateReadLimitExceeded("US market pair exceeds canonical row bound")

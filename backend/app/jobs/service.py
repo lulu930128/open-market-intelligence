@@ -3,7 +3,7 @@ import asyncio
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 import json
 import logging
 from math import isfinite
@@ -19,13 +19,44 @@ from sqlalchemy.orm import Session, load_only
 from app.config import settings
 from app.db.models import JobRun, utc_now
 from app.db.session import SessionLocal
-from app.db.write_coordination import run_with_sqlite_write_retry
+from app.db.write_coordination import SqliteWriteBusyError, run_with_sqlite_write_retry
 from app.jobs.cooperative import JobPaused, JobStopToken, current_job_stop
-from app.jobs.resumption import QUEUED_TASKS, RESUME_KEY, describe, validate
+from app.jobs.resumption import QUEUED_TASKS, RESUME_KEY, decode, describe, validate
 from app.utils.backfill_checkpoint import BackfillContextChanged
 
 
 logger = logging.getLogger(__name__)
+
+_runtime_scheduler = None
+
+
+def _schedule_tpex_retry(job_id, descriptor):
+    checkpoint = descriptor.get("checkpoint") or {}
+    if checkpoint.get("owner") != "tpex_price_month":
+        return
+    history = (checkpoint.get("state") or {}).get("results") or []
+    due = history[-1].get("provider_retry_at") if history else None
+    with _executor_lock:
+        scheduler = _runtime_scheduler
+        if scheduler is not None and due is not None:
+            scheduler.add_job(_resume_ready_tasks, "date", run_date=datetime.fromtimestamp(due, timezone.utc),
+                              id=f"tpex_daily_retry_{job_id}", replace_existing=True, misfire_grace_time=None)
+
+
+def attach_tpex_retry_scheduler(scheduler):
+    global _runtime_scheduler
+    with _executor_lock:
+        _runtime_scheduler = scheduler
+        paused = list(_paused_tasks.items())
+    for job_id, descriptor in paused:
+        _schedule_tpex_retry(job_id, descriptor)
+
+
+def detach_tpex_retry_scheduler(scheduler):
+    global _runtime_scheduler
+    with _executor_lock:
+        if _runtime_scheduler is scheduler:
+            _runtime_scheduler = None
 
 ACTIVE_STATUSES = {"queued", "running", "paused"}
 TERMINAL_STATUSES = {"success", "error"}
@@ -109,6 +140,9 @@ class PendingJobTask:
 
 
 _pending_tasks: dict[Future, PendingJobTask] = {}
+# A positive worker outcome awaiting ledger persistence. A slow or unobserved
+# worker can never be inferred dead from its age or absence from this map.
+_deferred_failures: dict[int, tuple[str, Any]] = {}
 _paused_tasks: dict[int, dict[str, Any]] = {}
 _resuming_jobs: set[int] = set()
 # The selected continuation owns the sole history slot even while its durable
@@ -211,7 +245,7 @@ def observe_job_quiescence() -> dict[str, Any]:
         unfinished_count = 0
         for future, task in _pending_tasks.items():
             raw_lane = task.lane
-            lane = raw_lane if raw_lane == "default" or raw_lane in _materialization_slots else "other"
+            lane = raw_lane if raw_lane in {"default", "fixed_research"} or raw_lane in _materialization_slots else "other"
             pending_by_lane[lane] = pending_by_lane.get(lane, 0) + 1
             done = future.done()
             if done:
@@ -527,6 +561,9 @@ def serialize_job(job: JobRun, *, include_payload: bool = True) -> dict[str, Any
             "error": "failed",
         }.get(str(job.status), str(job.status))
     )
+    if job.job_type in {"market.twse_daily_price_backfill", "market.tpex_daily_price_backfill"} and job.status == "success":
+        if result_status in {"partial_success", "error"}:
+            public_status = "partial" if result_status == "partial_success" else "failed"
 
     return {
         "id": job.id,
@@ -622,10 +659,13 @@ def find_active_job_by_target(
     db: Session,
     job_type: str,
     target: str | None = None,
+    *,
+    tw_eod_date: date | None = None,
+    tw_requires_repair: bool = False,
 ) -> JobRun | None:
     """Find an active lease regardless of request metadata differences."""
 
-    return (
+    candidates = (
         db.query(JobRun)
         .filter(
             JobRun.job_type == job_type,
@@ -633,8 +673,15 @@ def find_active_job_by_target(
             JobRun.target == target,
         )
         .order_by(JobRun.created_at.desc(), JobRun.id.desc())
-        .first()
     )
+    if tw_eod_date is not None:
+        for candidate in candidates:
+            request = json.loads(candidate.request_json or "{}")
+            if (request.get("expected_trade_date") in {None, tw_eod_date.isoformat()}
+                    and (not tw_requires_repair or request.get("repair", True))):
+                return candidate
+        return None
+    return candidates.first()
 
 
 def find_recent_successful_job(
@@ -747,54 +794,78 @@ class JobQuiescenceUnknown(RuntimeError):
 def _persist_job_pause(job_id, task, task_args, lane, checkpoint, *, reason="restart_paused"):
     """Future stays live through durable disposition AND Session close."""
     try:
-        descriptor = describe(task, task_args, lane)
-        with SessionLocal() as db:
+        def persist(db):
+            descriptor = describe(task, task_args, lane)
             job = get_job(db, job_id)
             previous = _from_json(job.result_json)
             # A repeatedly paused queued continuation retains its original state.
             prior = previous.get(RESUME_KEY) if isinstance(previous, dict) else None
+            saved_checkpoint = checkpoint
             if prior and checkpoint == {"safe_point": "not_started"}:
                 # A continuation can be queued twice before it starts. Retain
                 # its committed cursor, never downgrade it to a fresh replay.
-                checkpoint = prior["checkpoint"]
-            descriptor.update(previous_status=prior["previous_status"] if prior else job.status,
+                saved_checkpoint = prior["checkpoint"]
+            descriptor.update(previous_status=(prior["previous_status"]
+                              if prior and (job.status == "paused" or checkpoint == {"safe_point": "not_started"})
+                              else job.status),
                               previous_result=prior["previous_result"] if prior else previous,
-                              checkpoint=checkpoint)
+                              checkpoint=saved_checkpoint)
             validate(descriptor)
             job.status = "paused"
             job.message = ("Work slice complete; durable continuation pending."
                            if reason == "work_slice" else
+                           "SQLite writer busy; resume the same uncompleted scope."
+                           if reason == "sqlite_contention" else
                            "Waiting for admitted child outcomes; durable continuation pending."
                            if reason == "children_pending" else
+                           "TPEx dated report retry pending; retained completed dates."
+                           if reason == "tpex_daily_provider_retry" else
                            "Waiting for default executor capacity; durable continuation pending."
                            if reason == "default_capacity" else
+                           "Waiting for market background capacity; durable continuation pending."
+                           if reason == "market_background_capacity" else
                            "Waiting for research executor capacity; durable continuation pending."
                            if reason == "research_capacity" else "Restart paused; durable continuation pending.")
             job.error_message = None
             job.ended_at = None
             job.updated_at = utc_now()
-            if "current" in checkpoint:
-                job.progress_current = checkpoint["current"]
-                job.progress_total = max(checkpoint["total"], 1)
+            if "current" in saved_checkpoint:
+                job.progress_current = saved_checkpoint["current"]
+                job.progress_total = max(saved_checkpoint["total"], 1)
             result = {"status": "partial", "reason": reason, RESUME_KEY: descriptor}
             job.result_json = _to_json(result)
             job.result_summary_json = _to_result_summary_json(result)
             db.commit()
+            return descriptor
+
+        with SessionLocal() as db:
+            descriptor = _publish_job_transition(db, lambda: persist(db))
         with _executor_lock:
             _paused_tasks[job_id] = descriptor
+        _schedule_tpex_retry(job_id, descriptor)
     except Exception as exc:
         raise JobQuiescenceUnknown("JOB_PAUSE_PERSISTENCE_UNKNOWN") from exc
 
 
-def _task_execution_lane(task, requested="default"):
+def _us_market_background(identity, args):
+    return (identity in {
+        ("app.jobs.us_watchlist_research", "run_scan"),
+        ("app.jobs.backfill_tasks", "run_us_watchlist_resource_refresh_job"),
+        ("app.jobs.backfill_tasks", "run_us_priority_ohlc_reconcile_job"),
+    } or (identity == ("app.jobs.eod_coverage", "run_eod_coverage_reconcile_job")
+          and bool(args) and args[0] == "US"))
+
+
+def _task_execution_lane(task, requested="default", task_args=()):
     # Research computation must not wait behind long provider backfills.
     # The owner routing also applies to durable, not-yet-started claims.
     if (getattr(task, "__module__", None), getattr(task, "__name__", None)) in {
             ("app.jobs.tw_program_nomination", "run_analysis"),
             ("app.jobs.us_program_nomination", "run_analysis")}:
         return "research"
-    if (getattr(task, "__module__", None), getattr(task, "__name__", None)) == (
-            "app.jobs.us_watchlist_research", "run_scan"):
+    if (getattr(task, "__module__", None), getattr(task, "__name__", None)) == ("app.jobs.tw_fixed_research", "run_research"):
+        return "fixed_research"
+    if _us_market_background((getattr(task, "__module__", None), getattr(task, "__name__", None)), task_args):
         return "market_background"
     return requested
 
@@ -805,15 +876,22 @@ def _restore_paused_job(job_id, task, task_args, lane):
         result = _from_json(job.result_json)
         descriptor = result[RESUME_KEY]
         restored_task, restored_args = validate(descriptor)
-        if restored_task is not task or restored_args != task_args or _task_execution_lane(restored_task, descriptor["lane"]) != lane:
+        if (restored_task is not task or restored_args != task_args
+                or _task_execution_lane(restored_task, descriptor["lane"], restored_args) != lane):
             raise JobQuiescenceUnknown("JOB_RESUME_DESCRIPTOR_CHANGED")
         if job.status != "paused":
             raise JobQuiescenceUnknown("JOB_RESUME_STATE_CHANGED")
         if descriptor["checkpoint"].get("job_id", job_id) != job_id:
             raise JobQuiescenceUnknown("JOB_RESUME_PROVENANCE_CHANGED")
         job.status = descriptor["previous_status"]
-        job.result_json = _to_json(descriptor["previous_result"])
-        job.result_summary_json = _to_result_summary_json(descriptor["previous_result"])
+        keep_quantity_checkpoint = (
+            descriptor["module"] == "app.jobs.backfill_tasks"
+            and descriptor["name"] in {"run_twse_daily_price_job", "run_tpex_daily_price_job"}
+            and len(task_args) == 7 and task_args[-1] is True
+        )
+        if not keep_quantity_checkpoint:
+            job.result_json = _to_json(descriptor["previous_result"])
+            job.result_summary_json = _to_result_summary_json(descriptor["previous_result"])
         job.message = "Resuming after restart pause."
         job.updated_at = utc_now()
         db.commit()
@@ -826,11 +904,24 @@ def _is_tw_eod(identity, args):
             and bool(args) and args[0] == "TW")
 
 
+def _priority_tw_eod(identity, args):
+    if not _is_tw_eod(identity, args):
+        return False
+    target = args[2] if len(args) > 2 else None
+    if target is None:
+        return True
+    if isinstance(target, dict):
+        target = decode(target)  # The durable queue stores a typed date.
+    from app.market.taiwan_rules import expected_daily_price_date
+    now = utc_now()
+    return target in (expected_daily_price_date(now=now), expected_daily_price_date(now=now, allow_early_regular=True))
+
+
 def _tw_eod_waiting():
     # Called under the executor fence. Inspect the existing submitted Futures,
     # not just paused obligations; FIFO order alone cannot provide priority.
     return any(pending.lane == "default" and pending.started_at is None
-               and _is_tw_eod(pending.stop.task_identity, pending.stop.task_args)
+               and _priority_tw_eod(pending.stop.task_identity, pending.stop.task_args)
                for pending in _pending_tasks.values())
 
 
@@ -838,11 +929,24 @@ def _is_history(identity):
     return identity == ("app.jobs.taiwan_historical_input_repair", "run_taiwan_historical_input_repair_job")
 
 
-def _history_slot_busy():
-    # All callers hold _executor_lock, including reservation and Future publish.
-    return (_history_reservation is not None or any(
-        pending.lane == "default" and _is_history(pending.stop.task_identity)
-        for pending in _pending_tasks.values()))
+def history_capacity_requested() -> bool:
+    """Yield at a committed acquisition boundary when another default task actually waits."""
+    with _executor_lock:
+        running = sum(task.lane == "default" and task.started_at is not None for task in _pending_tasks.values())
+        return (_executor is not None and running >= _executor._max_workers
+                and any(task.lane == "default" and task.started_at is None
+                        and not _is_history(task.stop.task_identity) for task in _pending_tasks.values()))
+
+
+def _history_slot_busy(resuming_job=None):
+    # The reservation protects an in-flight admission. Each accepted history
+    # Future consumes one slot in the configured default JobService executor.
+    if _history_reservation is not None and _history_reservation != resuming_job:
+        return True
+    occupied = sum(task.lane == "default" and _is_history(task.stop.task_identity)
+                   for task in _pending_tasks.values())
+    workers = _executor._max_workers if _executor is not None else max(1, settings.job_worker_max_concurrency)
+    return occupied >= workers
 
 
 def _paused_history(descriptor):
@@ -878,17 +982,18 @@ def _resume_ready_tasks():
     with _executor_lock:
         # Existing durable obligations are the backlog. Admit TW EOD before
         # historical repairs instead of filling the executor's FIFO on rearm.
-        candidates = sorted(_paused_tasks, key=lambda job_id: (
-            not (_paused_tasks[job_id]["module"] == "app.jobs.eod_coverage"
-                 and _paused_tasks[job_id]["name"] == "run_eod_coverage_reconcile_job"
-                 and _paused_tasks[job_id]["args"]["value"][0] == "TW"),
-        ))
+        candidates = sorted(_paused_tasks, key=lambda job_id: not _priority_tw_eod(
+            (_paused_tasks[job_id]["module"], _paused_tasks[job_id]["name"]), _paused_tasks[job_id]["args"]["value"]))
     for job_id in candidates:
         with _executor_lock:
             candidate = _paused_tasks.get(job_id)
             if _admission_closed or _admission_pause is not None:
                 return
         if candidate is None:
+            continue
+        checkpoint = candidate["checkpoint"]
+        if (checkpoint.get("owner") == "tpex_price_month" and checkpoint["state"]["results"]
+                and checkpoint["state"]["results"][-1].get("provider_retry_at", 0) > time.time()):
             continue
         if (candidate["checkpoint"]["safe_point"] == "owner_children_pending"
                 and not _owner_children_ready(candidate)):
@@ -903,7 +1008,8 @@ def _resume_ready_tasks():
             if _paused_history(candidate) and _history_slot_busy():
                 continue  # Known full: no validate/submit/capacity-exception replay.
             if (candidate["lane"] == "default" and _tw_eod_waiting()
-                    and not _is_tw_eod((candidate["module"], candidate["name"]),
+                    and not _us_market_background((candidate["module"], candidate["name"]), candidate["args"]["value"])
+                    and not _priority_tw_eod((candidate["module"], candidate["name"]),
                                        candidate["args"]["value"])):
                 continue
             if _paused_history(candidate) and job_id != next(
@@ -919,6 +1025,7 @@ def _resume_ready_tasks():
             if _paused_history(descriptor):
                 _history_reservation = job_id
             _active_enqueues += 1
+        us_background_full = False
         try:
             task, args = validate(descriptor)
             submit_job_task(task, job_id, *args, execution_lane=descriptor["lane"], _resuming=True)
@@ -933,6 +1040,9 @@ def _resume_ready_tasks():
                 # a still-closed/paused gate exits at the next fenced check.
                 continue
             if str(exc) == "MARKET_MATERIALIZATION_QUEUE_FULL":
+                if _us_market_background((descriptor["module"], descriptor["name"]), descriptor["args"]["value"]):
+                    us_background_full = True
+                    continue  # Other lanes can still accept their waiting work.
                 return  # Still durable; next rearm/completion can dispatch it.
             raise
         finally:
@@ -948,7 +1058,7 @@ def _resume_ready_tasks():
                     # or busy-retry against a still-waiting EOD/history Future.
                     can_rearm = (not _paused_history(descriptor)
                                  or not _history_slot_busy() and not _tw_eod_waiting())
-                    if (can_rearm and job_id in _paused_tasks
+                    if (can_rearm and not us_background_full and job_id in _paused_tasks
                             and not any(t.job_id == job_id for t in _pending_tasks.values())):
                         candidates.append(job_id)
                     if _paused_history(descriptor) and can_rearm:
@@ -1011,6 +1121,8 @@ def resume_job_obligations(obligations: dict[int, dict[str, Any]]) -> int:
             for job_id, descriptor in obligations.items():
                 if job_id not in _resuming_jobs and not any(t.job_id == job_id for t in _pending_tasks.values()):
                     _paused_tasks[job_id] = descriptor
+        for job_id, descriptor in obligations.items():
+            _schedule_tpex_retry(job_id, descriptor)
         _resume_ready_tasks()
         return len(obligations)
 
@@ -1022,24 +1134,22 @@ def recover_paused_jobs(db: Session) -> int:
 
 def submit_job_task(task: JobTask, job_id: int, *task_args: Any,
                     execution_lane: str = "default", _resuming: bool = False) -> None:
-    execution_lane = _task_execution_lane(task, execution_lane)
+    execution_lane = _task_execution_lane(task, execution_lane, task_args)
     # Submit and register under the same fence. Immediate callbacks may re-enter.
     with _executor_lock:
         require_job_admission()
         if (execution_lane == "default"
                 and _is_history((getattr(task, "__module__", None), getattr(task, "__name__", None)))
                 and (_tw_eod_waiting()
-                     or _history_reservation is not None and _history_reservation != job_id
-                     or any(pending.lane == "default" and _is_history(pending.stop.task_identity)
-                            for pending in _pending_tasks.values())
+                     or _history_slot_busy(resuming_job=job_id)
                      or not _resuming and any(_paused_history(value) for value in _paused_tasks.values()))):
-            # Keep at most one queued/running history Future. Waiting for ALL
+            # Keep at most the executor capacity in history Futures. Waiting for ALL
             # normal work to disappear starves history under continuous updates.
             # Excess repairs retain the same durable pause owner; EOD still has
             # pre-start priority below. Executor/provider budgets do not change.
             raise JobExecutionCapacityFull("TW_HISTORICAL_REPAIR_DEFERRED")
         slots = None
-        if execution_lane != "default":
+        if execution_lane not in {"default", "fixed_research"}:
             slots = _materialization_slots.get(execution_lane)
             if slots is None:
                 raise ValueError("Unknown job execution lane")
@@ -1054,6 +1164,7 @@ def submit_job_task(task: JobTask, job_id: int, *task_args: Any,
                 if executor is None:
                     workers = (settings.taiwan_completed_materialization_concurrency
                                if execution_lane == "market_completed"
+                               else settings.taiwan_fixed_research_concurrency if execution_lane == "fixed_research"
                                else MARKET_BACKGROUND_MAX_IN_FLIGHT
                                if execution_lane == "market_background" else 1)
                     executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix=f"omi-{execution_lane}")
@@ -1071,7 +1182,7 @@ def submit_job_task(task: JobTask, job_id: int, *task_args: Any,
                     pause_before_start = _admission_closed or _admission_pause is not None
                     defer_to_eod = (not pause_before_start and execution_lane == "default"
                                     and tracked.stop.task_identity in QUEUED_TASKS
-                                    and not _is_tw_eod(tracked.stop.task_identity, task_args)
+                                    and not _priority_tw_eod(tracked.stop.task_identity, task_args)
                                     and _tw_eod_waiting())
                     if not pause_before_start and not defer_to_eod:
                         tracked.started_at = time.monotonic()
@@ -1150,6 +1261,11 @@ def submit_job_task(task: JobTask, job_id: int, *task_args: Any,
                     _pending_tasks.pop(done, None)
                 try:
                     _resume_ready_tasks()
+                    if execution_lane == "market_background" and not _admission_closed and _admission_pause is None:
+                        from app.jobs.taiwan_intraday_demand import wake_background_capacity_waiters
+                        from app.jobs.taiwan_intraday_bar_scheduler import wake_due_targets_on_capacity
+                        wake_background_capacity_waiters()
+                        wake_due_targets_on_capacity(_runtime_scheduler, now=utc_now())
                 except Exception:
                     with _executor_lock:
                         _enqueue_failures += 1
@@ -1235,19 +1351,19 @@ def _enqueue_job(
     try:
         submit_job_task(task, job.id, *task_args)
     except JobExecutionCapacityFull as exc:
-        lane = _task_execution_lane(task)
+        lane = _task_execution_lane(task, task_args=task_args)
         if str(exc) != "TW_HISTORICAL_REPAIR_DEFERRED" and not (
-                (lane == "research" or (getattr(task, "__module__", None), getattr(task, "__name__", None)) ==
-                 ("app.jobs.us_watchlist_research", "run_scan")) and str(exc) == "MARKET_MATERIALIZATION_QUEUE_FULL"):
+                lane in ("research", "market_background") and str(exc) == "MARKET_MATERIALIZATION_QUEUE_FULL"):
             raise
         _persist_job_pause(job.id, task, task_args, lane, {"safe_point": "not_started"},
-                           reason="research_capacity" if lane == "research" else "default_capacity")
+                           reason={"research": "research_capacity", "market_background": "market_background_capacity"}.get(
+                               lane, "default_capacity"))
         db.refresh(job)
         _resume_ready_tasks()  # Retain a completion racing pause persistence.
     except JobAdmissionClosed:
         # The enqueue was admitted before PREPARE, but committed after its fence.
         # It has never executed provider IO and needs a durable continuation.
-        _persist_job_pause(job.id, task, task_args, _task_execution_lane(task), {"safe_point": "not_started"})
+        _persist_job_pause(job.id, task, task_args, _task_execution_lane(task, task_args=task_args), {"safe_point": "not_started"})
         db.refresh(job)
     except Exception as exc:
         fail_job(db, job.id, error_message=f"Failed to submit job: {exc}")
@@ -1334,7 +1450,7 @@ def continue_job(db: Session, *, job_id: int, task: JobTask) -> bool:
                                reason="default_capacity")
             _resume_ready_tasks()
         except JobAdmissionClosed:
-            _persist_job_pause(job_id, task, (), "default", {"safe_point": "not_started"})
+            _persist_job_pause(job_id, task, (), _task_execution_lane(task), {"safe_point": "not_started"})
         except Exception as exc:
             fail_job(db, job_id, error_message=f"Failed to submit continuation: {exc}", result=previous)
         return True
@@ -1365,6 +1481,7 @@ def shutdown_job_executor(wait: bool = False) -> None:
 
 
 def mark_interrupted_jobs(db: Session) -> int:
+    from app.jobs.backfill_tasks import interrupted_quantity_descriptor
     from app.jobs.taiwan_intraday_demand import is_restart_handoff
 
     jobs = (
@@ -1381,6 +1498,15 @@ def mark_interrupted_jobs(db: Session) -> int:
     interrupted = 0
     for job in jobs:
         if is_restart_handoff(job):
+            continue
+        descriptor = interrupted_quantity_descriptor(db, job)
+        if descriptor is not None:
+            result = {"status": "partial", "reason": "restart_quantity_recovery", RESUME_KEY: descriptor}
+            job.status = "paused"
+            job.result_json = _to_json(result)
+            job.result_summary_json = _to_result_summary_json(result)
+            job.message = "Resuming original missing-only daily price obligation after restart."
+            job.updated_at = now
             continue
         interrupted += 1
         job.status = "error"
@@ -1465,18 +1591,74 @@ def fail_job(
 ) -> JobRun:
     db.rollback()
     job = get_job(db, job_id)
-    now = utc_now()
+    _set_failed(job, error_message, result)
+    db.commit()
+    db.refresh(job)
+    return job
+
+
+def _set_failed(job: JobRun, error_message: str, result: Any) -> None:
     job.status = "error"
     job.error_message = error_message
     job.message = "Job failed."
     job.result_json = _to_json(result)
     job.result_summary_json = _to_result_summary_json(result)
-    job.ended_at = now
-    job.updated_at = now
+    job.ended_at = job.updated_at = utc_now()
 
+
+def _record_worker_failure(db, job_id, message, result=None):
+    try:
+        run_with_sqlite_write_retry(db, lambda: fail_job(db, job_id, error_message=message, result=result))
+    except SqliteWriteBusyError:
+        defer_tw_worker_failure(job_id, message, result)
+        raise
+
+
+def defer_tw_worker_failure(job_id, message, result):
+    """Only the exact registered worker can attest its own failed terminal write."""
+    token = current_job_stop.get()
+    if token is None or token.job_id != job_id:
+        return
+    if (_is_tw_eod(token.task_identity, token.task_args) or
+            token.task_identity == ("app.jobs.taiwan_intraday_demand", "run_consumer_demand")):
+        with _executor_lock:
+            _deferred_failures[job_id] = (message, result)
+
+
+def deferred_worker_failure_ids() -> tuple[int, ...]:
+    with _executor_lock:
+        return tuple(_deferred_failures)
+
+
+def reconcile_failed_worker(db: Session, job: JobRun) -> bool:
+    """Called inside target admission, before returning an active duplicate."""
+    job_id = job.id
+    with _executor_lock:
+        failure = _deferred_failures.get(job_id)
+        if failure is None:
+            return False
+        if job.status not in ACTIVE_STATUSES:
+            # Another disposition already committed under this Job ID.
+            _deferred_failures.pop(job_id, None)
+            return False
+    # Keep the caller's BEGIN IMMEDIATE reservation through disposition.
+    _set_failed(job, *failure)
     db.commit()
-    db.refresh(job)
-    return job
+    with _executor_lock:
+        _deferred_failures.pop(job_id, None)
+    return True
+
+
+def _publish_job_transition(db: Session, action):
+    if db.get_bind().dialect.name != "sqlite":
+        return action()
+    if db.new or db.dirty or db.deleted or (
+        db.in_transaction() and db.connection().connection.driver_connection.in_transaction
+    ):
+        # Preserve the existing atomic commit if the worker already flushed or
+        # staged domain writes. Never roll them back to retry a journal update.
+        return action()
+    return run_with_sqlite_write_retry(db, action, reset_session_before_attempt=True, reserve_writer=True)
 
 
 def run_tracked_job(job_id: int, worker: JobWorker, *, expected_job_type: str | None = None) -> None:
@@ -1487,13 +1669,13 @@ def run_tracked_job(job_id: int, worker: JobWorker, *, expected_job_type: str | 
         total: int | None = None,
         message: str | None = None,
     ) -> None:
-        update_progress(
+        _publish_job_transition(db, lambda: update_progress(
             db=db,
             job_id=job_id,
             current=current,
             total=total,
             message=message,
-        )
+        ))
 
     try:
         if expected_job_type is not None:
@@ -1501,18 +1683,18 @@ def run_tracked_job(job_id: int, worker: JobWorker, *, expected_job_type: str | 
             if bound is None or bound.job_type != expected_job_type:
                 logger.error("Worker identity mismatch job=%s expected=%s", job_id, expected_job_type)
                 return
-        start_job(db, job_id, message="Job started.")
+        _publish_job_transition(db, lambda: start_job(db, job_id, message="Job started."))
         result = worker(db, progress)
-        complete_job(db, job_id, result=result)
+        _publish_job_transition(db, lambda: complete_job(db, job_id, result=result))
     except BackfillContextChanged:
         raise
     except JobExecutionError as exc:
         message, failed_result = str(exc), exc.result
-        run_with_sqlite_write_retry(db, lambda: fail_job(db, job_id, error_message=message, result=failed_result))
+        _record_worker_failure(db, job_id, message, result=failed_result)
         logger.warning("Tracked job %s failed its outcome contract: %s", job_id, exc)
     except Exception as exc:
         message = str(exc)
-        run_with_sqlite_write_retry(db, lambda: fail_job(db, job_id, error_message=message))
+        _record_worker_failure(db, job_id, message)
         logger.exception("Tracked job %s failed.", job_id)
     finally:
         try:

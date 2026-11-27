@@ -384,3 +384,16 @@ def test_default_transport_disables_redirects_and_forwards_remaining_timeout(see
     assert result["parse_status"] == "success"
     assert seeded.query(MarketDailyPrice).one().raw_result_id == result["raw_result_id"]
     assert "PROVIDER_REQUEST_FAILED" in result["limitations"]
+
+
+def test_dated_no_data_is_distinct_from_a_malformed_report():
+    from datetime import date
+    import json
+    import pytest
+    from app.parsers.twse_published_breadth import PublishedBreadthNoData, parse_tpex_published_breadth
+
+    payload = {"date": "20261124", "stat": "查無資料，請重新輸入日期查詢。"}
+    with pytest.raises(PublishedBreadthNoData, match="OFFICIAL_AGGREGATE_NO_DATA_FOR_DATE"):
+        parse_tpex_published_breadth(json.dumps(payload), trade_date=date(2026, 11, 24))
+    with pytest.raises(ValueError, match="TPEX_AGGREGATE_RESPONSE_INVALID"):
+        parse_tpex_published_breadth(json.dumps(payload), trade_date=date(2026, 11, 23))

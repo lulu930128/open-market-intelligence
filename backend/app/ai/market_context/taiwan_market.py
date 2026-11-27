@@ -25,6 +25,7 @@ from app.ai.market_payload_contract import (
 from app.ai.market_date_request import parse_market_trade_date
 from app.market.tw_bar_service import taiwan_requested_bar_scope
 from app.db.models import StockMaster
+from app.market.taiwan_rules import expected_daily_price_date
 from app.market.calendar_status import build_taiwan_calendar_status
 from app.market.index_resolution import project_taiwan_index_headline
 from app.market.taiwan_market_state import compose_taiwan_market_volume_state
@@ -34,6 +35,7 @@ from app.market.taiwan_industries import (
     normalize_tw_industry_label,
 )
 from app.market.trading_calendar import (
+    TAIWAN_TZ,
     taiwan_market_session_phase,
 )
 from app.market.tw_breadth_projection import project_breadth_coverage
@@ -616,11 +618,21 @@ def _market_breadth_from_index_summary(
     *,
     db: Session,
     dependencies: TaiwanMarketDependencies,
+    trade_date: date | None = None,
+    checked_at: datetime | None = None,
     warnings: list[str],
     source_refs: list[dict[str, Any]],
 ) -> dict[str, Any] | None:
     try:
-        summary = dependencies.get_market_index_summary(db, force_refresh=False)
+        kwargs = {}
+        if trade_date is not None and checked_at is not None:
+            from app.market.trading_calendar import TAIWAN_TZ
+            local_day = checked_at.astimezone(TAIWAN_TZ).date()
+            if trade_date > local_day:
+                raise ValueError("Requested breadth session has not started")
+            kwargs["requested_at"] = (datetime.combine(trade_date, datetime.max.time(), tzinfo=TAIWAN_TZ)
+                                      if trade_date < local_day else checked_at)
+        summary = dependencies.get_market_index_summary(db, force_refresh=False, **kwargs)
     except Exception as exc:
         warnings.append(f"Taiwan market index breadth unavailable: {exc}")
         return None
@@ -644,6 +656,10 @@ def _market_breadth_from_index_summary(
         completed_auctions.extend({**_json_event_value(item), "market": market}
             for item in historical if isinstance(item, dict))
         lanes = index_item.get("breadth_lanes") if isinstance(index_item, dict) else None
+        if trade_date is not None:
+            observed_day = (lanes or {}).get("trade_date") or (raw_breadth or {}).get("trade_date")
+            if _date_iso(observed_day) != trade_date.isoformat():
+                continue
         if isinstance(lanes, dict) and lanes.get("status") == "pending":
             # Project the owner's selected lane, including absent official counts.
             # Registered intraday coverage is diagnostic, not an official substitute.
@@ -1063,6 +1079,7 @@ def _market_breadth_from_index_summary(
         "advance_count": advance_count,
         "decline_count": decline_count,
         "unchanged_count": unchanged_count,
+        "unknown_count": total_count - advance_count - decline_count - unchanged_count,
         "total_count": total_count,
         "universe_count": universe_count,
         "coverage_count": coverage_count,
@@ -1224,6 +1241,7 @@ def _market_indices_capability(
     db: Session,
     dependencies: TaiwanMarketDependencies,
     generated_at: datetime | None = None,
+    trade_date: date | None = None,
 ) -> dict[str, Any]:
     checked_at = generated_at or (
         dependencies.now()
@@ -1233,13 +1251,24 @@ def _market_indices_capability(
     session_phase = taiwan_market_session_phase(checked_at)
     active_index_session = session_phase in {"regular", "closing_auction"}
     try:
+        summary_clock = checked_at
+        if trade_date is not None:
+            from app.market.trading_calendar import TAIWAN_TZ
+            local_now = checked_at.astimezone(TAIWAN_TZ)
+            if trade_date > local_now.date():
+                raise ValueError("Requested index session has not started")
+            if trade_date < local_now.date():
+                summary_clock = datetime.combine(trade_date, datetime.max.time(), tzinfo=TAIWAN_TZ)
+            session_phase = taiwan_market_session_phase(summary_clock)
+            active_index_session = session_phase in {"regular", "closing_auction"}
         summary = dependencies.get_market_index_summary(
             db,
-            force_refresh=False,
+            force_refresh=False, requested_at=summary_clock, indices_only=True,
         )
     except Exception as exc:
         return {
             "kind": "tw_market_indices",
+            "requested_trade_date": trade_date.isoformat() if trade_date else None,
             "status": "unavailable",
             "as_of": None,
             "items": [],
@@ -1270,7 +1299,7 @@ def _market_indices_capability(
         if item is None:
             continue
         headline = project_taiwan_index_headline(item)
-        if headline is None:
+        if headline is None or (trade_date is not None and str(headline.get("trade_date")) != trade_date.isoformat()):
             continue
         current_data_core = (
             item.get("current_data_core")
@@ -1312,7 +1341,7 @@ def _market_indices_capability(
         official_as_of = _json_scalar(
             (completed_official or {}).get("lineage", {}).get("event_at")
         )
-        trade_date = _date_iso(
+        official_trade_date = _date_iso(
             (completed_official or {}).get("trade_date")
             or official_as_of
         )
@@ -1340,7 +1369,7 @@ def _market_indices_capability(
                     "value": close,
                     "change": change,
                     "change_pct": change_pct,
-                    "trade_date": trade_date,
+                    "trade_date": official_trade_date,
                     "as_of": official_as_of,
                     "source": (completed_official or {}).get("lineage", {}).get("source"),
                 },
@@ -1359,6 +1388,8 @@ def _market_indices_capability(
                 "value": selected_value,
                 "latest_value": selected_value,
                 "previous_close": selected_previous_close,
+                "change_reference": headline.get("change_reference"),
+                "reference_trade_date": (headline.get("change_reference") or {}).get("trade_date"),
                 "change": selected_change,
                 "change_pct": selected_change_pct,
                 "trade_date": selected_trade_date,
@@ -1368,6 +1399,7 @@ def _market_indices_capability(
                 "resolution_quote_semantics": quote_semantics,
                 "current_for_requested_session": current_for_requested_session,
                 "decision_usable": bool(headline.get("decision_usable")),
+                "research_usable": bool(headline.get("research_usable")),
                 "coverage_status": headline.get("coverage_status"),
                 "finalization": finalization,
                 "provisional": provisional_estimate,
@@ -1442,7 +1474,9 @@ def _market_indices_capability(
     as_of = _latest_timestamp(selected_as_of_values)
     return {
         "kind": "tw_market_indices",
+        "trade_date": next(iter(selected_dates)) if len(selected_dates) == 1 and all(item.get("trade_date") for item in items) else None,
         "status": status,
+        "requested_trade_date": trade_date.isoformat() if trade_date else None,
         "as_of": as_of,
         "oldest_as_of": min(selected_as_of_values) if selected_as_of_values else None,
         "newest_as_of": max(selected_as_of_values) if selected_as_of_values else None,
@@ -2485,6 +2519,8 @@ def read_market_overview(
         date.fromisoformat(str(requested_trade_date))
         if requested_trade_date is not None else None
     )
+    session_value = data_params.get("requested_session_date")
+    requested_session = date.fromisoformat(str(session_value)) if session_value else pinned_trade_date
     requested_domains = {
         str(value).strip().lower()
         for value in data_params.get("requested_domains") or []
@@ -2504,7 +2540,6 @@ def read_market_overview(
         not requested_capabilities
         or requested_capabilities
         & {
-            "market.indices",
             "market.sectors",
             "market.breadth",
             "market.volume_state",
@@ -2536,6 +2571,27 @@ def read_market_overview(
             and domain not in excluded_domains
             and (not selective_request or domain in requested_domains)
         )
+
+    if "market.indices" in requested_capabilities and requested_capabilities <= {
+        "market.indices", "target.identity", "data.freshness",
+    } and not include_intraday:
+        indices = _market_indices_capability(db=db, dependencies=dependencies, generated_at=generated_at,
+                                            trade_date=requested_session)
+        freshness = _aggregate_freshness("market.indices", indices, dataset="market_index_summary")
+        aggregates = {"indices": indices, "freshness_by_capability": {"market.indices": freshness}}
+        slots = _market_aggregate_slots(market_aggregates=aggregates, payload_level=payload_level)
+        compact = {
+            "kind": "tw_market_compact_evidence", "version": "market_compact_evidence.v1",
+            "target": {"type": "market", "id": "TW", "label": "台股市場", "market": "TW"},
+            "payload_level": payload_level, "as_of": indices["as_of"], "market": aggregates,
+            "slots": slots, "freshness_by_capability": aggregates["freshness_by_capability"],
+        }
+        return _with_evidence_passport({
+            "kind": "market_overview", "generated_at": generated_at, "as_of": indices["as_of"],
+            "scope": {}, "data": {**compact, "compact": compact},
+            "missing": indices["missing"], "warnings": indices["warnings"],
+            "source_refs": [{"type": "resolved_market_data", "name": "tw.market_index.current"}],
+        }, freshness=freshness)
 
     omit_sample_rankings = (
         "sample_ranking" in excluded_domains
@@ -2605,7 +2661,7 @@ def read_market_overview(
             {"type": "resolved_market_data", "name": "tw.market_index.current"},
         )
         market_aggregates["indices"] = _market_indices_capability(
-            db=db,
+            trade_date=requested_session, db=db,
             dependencies=dependencies,
             generated_at=generated_at,
         )
@@ -2719,11 +2775,8 @@ def read_market_overview(
         }
         return _with_evidence_passport(envelope, freshness={"status": compact_health["status"]})
 
-    latest_trade_date = (
-        pinned_trade_date
-        if pinned_trade_date is not None
-        else dependencies.market_service.get_latest_trade_date(db)
-    )
+    released_day = expected_daily_price_date(now=generated_at)
+    expected_daily_date = pinned_trade_date or min(requested_session or released_day, released_day)
     for source_ref in cross_market.get("source_refs") or []:
         if isinstance(source_ref, dict):
             _append_source_ref_once(source_refs, source_ref)
@@ -2750,7 +2803,7 @@ def read_market_overview(
         source_refs=source_refs,
     )
     market_breadth = _market_breadth_from_index_summary(
-        db=db,
+        db=db, trade_date=requested_session, checked_at=generated_at,
         dependencies=dependencies,
         warnings=warnings,
         source_refs=source_refs,
@@ -2761,6 +2814,20 @@ def read_market_overview(
         and isinstance(market_breadth.get("markets"), dict)
         else {}
     )
+    breadth_only = bool(
+        breadth_by_market and "market.breadth" in requested_capabilities
+        and requested_capabilities <= {"market.breadth", "market.hot_groups", "target.identity", "data.freshness"}
+    )
+    # The snapshot service clamps unreleased dates. An exact request must never
+    # acquire that older snapshot's date or its observations.
+    daily_snapshot = (
+        dependencies.market_service.read_market_daily_snapshot(
+            db, trade_date=expected_daily_date, include_etf=False,
+        ) if not breadth_only and expected_daily_date <= released_day else None
+    )
+    if daily_snapshot and daily_snapshot.trade_date != expected_daily_date:
+        daily_snapshot = None
+    latest_trade_date = expected_daily_date if daily_snapshot and daily_snapshot.rows else None
     volume_state = _volume_state_with_breadth_current_value(
         volume_state,
         breadth=market_breadth,
@@ -2795,13 +2862,17 @@ def read_market_overview(
             )
 
     if latest_trade_date is None:
-        sample_coverage = _daily_sample_coverage(None)
+        sample_coverage = _daily_sample_coverage(daily_snapshot)
         if market_breadth is None:
             missing.append("market_breadth.full_market")
-        no_daily_warnings = [
-            "No market daily rows are available in the local database; movers and industry distribution are unavailable.",
-            *warnings,
-        ]
+        no_daily_warnings = list(warnings)
+        if breadth_only:
+            source_refs = [ref for ref in source_refs if ref.get("name") != "tw.daily.ohlcv"]
+        else:
+            missing.append("market_daily_price")
+            no_daily_warnings.insert(0,
+                "No market daily rows are available in the local database; movers and industry distribution are unavailable.")
+
         slots = _build_tw_market_slots(
             as_of=evidence_as_of,
             payload_level=payload_level,
@@ -2813,7 +2884,7 @@ def read_market_overview(
             cross_market=cross_market,
             market_chips=market_chips,
             volume_state=volume_state,
-            missing=list(dict.fromkeys(["market_daily_price", *missing])),
+            missing=list(dict.fromkeys(missing)),
             warnings=no_daily_warnings,
         )
         if "market.sectors" in requested_capabilities:
@@ -2865,12 +2936,16 @@ def read_market_overview(
             "scope": {},
             "data": {
                 "latest_trade_date": None,
+                "expected_daily_date": expected_daily_date.isoformat(),
                 "breadth": market_breadth or {},
                 "breadth_by_market": breadth_by_market,
                 "sample_breadth": {},
                 "sample_coverage": sample_coverage,
                 "top_gainers": [],
                 "top_losers": [],
+                "value_leaders": [],
+                "top_industries": [],
+                "weak_industries": [],
                 "index_intraday": index_intraday,
                 "cross_market": cross_market,
                 "market_chips": market_chips,
@@ -2884,33 +2959,22 @@ def read_market_overview(
                 "slots": slots,
                 "compact": compact,
             },
-            "missing": list(dict.fromkeys(["market_daily_price", *missing])),
+            "missing": list(dict.fromkeys(missing)),
             "warnings": no_daily_warnings,
             "source_refs": source_refs,
         }
         return _with_evidence_passport(
             envelope,
             freshness={
-                "is_current": False,
+                "is_current": bool(breadth_only and market_breadth.get("status") == "ready" and not missing
+                                   and _date_iso(market_breadth.get("trade_date")) ==
+                                   generated_at.astimezone(TAIWAN_TZ).date().isoformat()),
                 "missing": envelope["missing"],
                 "warnings": envelope["warnings"],
             },
         )
 
-    daily_snapshot = dependencies.market_service.read_market_daily_snapshot(
-        db,
-        trade_date=latest_trade_date,
-        include_etf=False,
-    )
     rows = list(daily_snapshot.rows)
-    if pinned_trade_date is not None and daily_snapshot.trade_date != pinned_trade_date:
-        # The daily snapshot owner may cap unreleased dates. An exact-date
-        # request must never relabel another session's rows as the requested day.
-        rows = []
-        daily_snapshot = None
-    if pinned_trade_date is not None and not rows:
-        missing.append("market_daily_price")
-        warnings.append(f"No market daily rows are available for requested trade_date {pinned_trade_date}.")
     sample_coverage = _daily_sample_coverage(daily_snapshot)
     stock_ids = sorted({row.stock_id for row in rows if row.stock_id})
     stock_industries: dict[str, str | None] = {}
@@ -2959,7 +3023,7 @@ def read_market_overview(
 
     advance_count = sum(1 for row in rows if (row.price_change or 0) > 0)
     decline_count = sum(1 for row in rows if (row.price_change or 0) < 0)
-    unchanged_count = sum(1 for row in rows if (row.price_change or 0) == 0)
+    unchanged_count = sum(1 for row in rows if row.price_change == 0)
     total_trade_value = sum(row.trade_value or 0 for row in rows) or None
     total_count = len(rows)
     average_change_pct = (
@@ -2984,6 +3048,7 @@ def read_market_overview(
         "advance_count": advance_count,
         "decline_count": decline_count,
         "unchanged_count": unchanged_count,
+        "unknown_count": total_count - advance_count - decline_count - unchanged_count,
         "total_count": total_count,
         "trade_value": total_trade_value,
         "average_change_pct": average_change_pct,

@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import asdict
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from enum import Enum
 from hashlib import sha256
 import json
+from bisect import bisect_left
 from math import isfinite
 from typing import Any, Literal
 
@@ -36,6 +37,7 @@ from app.market.technical_parameters import (
 from app.market.tw_bar_contracts import TaiwanBarSeriesRead, TaiwanDerivedBucketCoverage
 from app.market.tw_bar_service import reuse_taiwan_technical_calculation
 from app.market.trading_calendar import TAIWAN_TZ
+from app.market.taiwan_rules import TAIWAN_DAILY_REGULAR_SCOPE
 from app.market_data.contracts import (
     AuthorityClass,
     BarFinalization,
@@ -44,7 +46,7 @@ from app.market_data.contracts import (
 )
 
 
-INPUT_QUALITY_VERSION = "tw.technical.input_quality.v6"
+INPUT_QUALITY_VERSION = "tw.technical.input_quality.v7"
 
 
 class TaiwanTechnicalStatus(str, Enum):
@@ -107,6 +109,7 @@ class TaiwanTechnicalAvailability(CanonicalModel):
     # Scopes describe existing inputs; they never shorten the calculation seed.
     scopes: dict[str, TaiwanTechnicalInputScope]
     methods: dict[str, TaiwanTechnicalMethodAvailability]
+    daily_quantity_gap: dict[str, date] | None = None
     messages: tuple[str, ...] = ()
 
 
@@ -220,11 +223,18 @@ def _terminal_current_partial_index(series: TaiwanBarSeriesRead, *, allow_early_
         return -1
     state = series.bar_states[-1]
     bar = series.bars[-1]
+    if series.requested_interval == "1m" and state.persisted and state.source_interval == "1m":
+        at = series.history.requested_to
+        if (bar.finalization is BarFinalization.PROVISIONAL and bar.start_at <= at < bar.end_at
+                and state.gap_reason is None and any(item.market_semantics_usable and item.current_session
+                    and item.trade_date == bar.start_at.astimezone(TAIWAN_TZ).date() for item in series.session_resolution)):
+            return len(series.bars) - 1
     if series.derived and series.base_interval == "1m" and series.requested_interval.endswith(("m", "h")):
         coverage = next((item for item in series.bucket_coverage if item.bucket_start == bar.start_at), None)
         manifest = next((item for item in series.session_resolution
                          if item.trade_date == bar.start_at.astimezone(TAIWAN_TZ).date()), None)
         if (bar.finalization is BarFinalization.PROVISIONAL
+            and bar.start_at <= series.history.requested_to < bar.end_at
             and state.finalization is BarFinalization.PROVISIONAL
             and state.authority is AuthorityClass.DERIVED and not state.persisted and not state.official
             and state.source_interval == "1m" and state.missing_evidence_count == 0
@@ -235,9 +245,24 @@ def _terminal_current_partial_index(series: TaiwanBarSeriesRead, *, allow_early_
         return -1
     if series.requested_interval != "1d":
         return -1
+    # The released regular-session RWD row supersedes the minute-derived
+    # observation while the full-session daily release is still outstanding.
+    if (state.research_eligible and state.official and state.persisted and state.source_interval == "1d"
+            and state.release_status.value == "pending_release" and state.authority is AuthorityClass.EXCHANGE
+            and state.finalization is bar.finalization is BarFinalization.FINAL
+            and bar.derivation_kind == TAIWAN_DAILY_REGULAR_SCOPE and "OFFICIAL_FINAL_PENDING" in bar.limitations
+            and bar.lineage.raw_receipt_id and bar.end_at <= series.history.requested_to):
+        return len(series.bars) - 1
+    # A complete regular session can close before the official daily release.
+    # The derived close remains an observation, outside the completed seed.
+    closed_session = (
+        bar.finalization is BarFinalization.FINAL and bar.end_at <= series.history.requested_to
+        and bar.lineage.source == "tw.current_session.daily_projection"
+        and state.missing_evidence_count == 0 and state.gap_reason is None
+    )
     if not (
-        bar.finalization is BarFinalization.PROVISIONAL
-        and state.finalization is BarFinalization.PROVISIONAL
+        (bar.finalization is BarFinalization.PROVISIONAL or closed_session)
+        and state.finalization is bar.finalization
         and state.authority is AuthorityClass.DERIVED
         and not state.official
         and not state.persisted
@@ -260,6 +285,7 @@ def _current_partial_observation(
     observation_revision: str,
     parameters: TechnicalAnalysisParameters,
     method_ids: frozenset[str] | None = None,
+    incomplete_range: bool = False,
 ) -> TaiwanTechnicalCurrentPartial:
     sanitized = dict(point)
     for key in _VOLUME_BASED_INDICATORS:
@@ -285,6 +311,14 @@ def _current_partial_observation(
         for name in indicator_method_catalog(parameters).keys()
         if method_ids is None or name in method_ids
     }
+    if incomplete_range:
+        for name, method in indicator_method_catalog(parameters).items():
+            if name in applicability and name not in {"ma", "rsi", "ema_macd", "roc"}:
+                for key in method["output_fields"]:
+                    if key in sanitized:
+                        sanitized[key] = None
+                if name not in _VOLUME_BASED_INDICATORS:
+                    applicability[name] = "not_applicable_missing_session_range"
     return TaiwanTechnicalCurrentPartial(
         bar_time=bar_time,
         point=sanitized,
@@ -294,6 +328,7 @@ def _current_partial_observation(
         limitations=(
             "TW_CURRENT_PARTIAL_NOT_DECISION_USABLE",
             "TW_CURRENT_PARTIAL_VOLUME_INDICATORS_NOT_APPLICABLE",
+            *(("TW_CURRENT_PARTIAL_RANGE_INCOMPLETE",) if incomplete_range else ()),
         ),
     )
 
@@ -360,6 +395,7 @@ def _input_quality(
     eligible: bool,
     allow_early_regular: bool = False,
     include_details: bool = True,
+    intraday_gaps: tuple = (),
 ) -> dict[str, Any]:
     """Qualify recent completed inputs; report wider history separately."""
     required = max(
@@ -451,12 +487,13 @@ def _input_quality(
     window_eligible = len(window_states) == len(window) and all(
         _calculation_eligible(state, allow_early_regular=allow_early_regular) for state in window_states
     )
+    window_gap_count = (bisect_left(intraday_gaps, window[-1].end_at) -
+                        bisect_left(intraday_gaps, window[0].start_at)) if window else 0
+    if window_gap_count:
+        reasons.append("TW_TECHNICAL_DECISION_WINDOW_GAP")
     if not window_eligible:
         reasons.append("TW_TECHNICAL_BAR_STATE_NOT_ELIGIBLE")
-    # Intraday coverage remains a separate gate; this policy only relaxes
-    # completed daily/weekly/monthly requested-history completeness.
-    if interval not in {"1d", "1w", "1mo"} and not bars.history.requested_coverage_satisfied:
-        reasons.append("TW_TECHNICAL_HISTORY_INCOMPLETE")
+    # Retain series-wide coverage separately from each method's dependency window.
     history_warnings = []
     if history_unknown:
         history_warnings.append("TW_TECHNICAL_HISTORY_CALENDAR_COVERAGE_UNKNOWN")
@@ -491,12 +528,14 @@ def _input_quality(
             "available_bars": len(window),
             "from_time": window[0].start_at.isoformat() if window else None,
             "to_time": window[-1].end_at.isoformat() if window else None,
-            "continuous": window_ordered and not window_missing and component_known and not window_unknown,
+            "continuous": window_ordered and not window_missing and not window_gap_count and component_known and not window_unknown,
+            "missing_intraday_bucket_count": window_gap_count,
             "calendar_unknown_day_count": window_unknown,
             "missing_trading_day_count": window_missing,
             "eligible": window_eligible and eligible,
         },
         "history_coverage": {
+            "missing_intraday_bucket_count": len(intraday_gaps),
             "calendar_unknown_day_count": history_unknown,
             "calendar_unknown_years": sorted({day.year for day in unknown_dates}),
             "calendar_unknown_from": min(unknown_dates).isoformat() if unknown_dates else None,
@@ -513,7 +552,7 @@ def _input_quality(
 
 def _availability(
     bars: TaiwanBarSeriesRead, *, points, response_points, decision_bar_count: int,
-    parameters: TechnicalAnalysisParameters, warmup, allow_early_regular: bool,
+    parameters: TechnicalAnalysisParameters, warmup, allow_early_regular: bool, intraday_gaps: tuple = (),
 ) -> TaiwanTechnicalAvailability:
     """Describe exact numeric inputs without recomputing or changing their seed."""
     completed = bars.bars[:decision_bar_count]
@@ -531,9 +570,16 @@ def _availability(
         return isinstance(value, (int, float)) and not isinstance(value, bool) and isfinite(value)
 
     methods = {}
+    quantity_gaps = {}
     catalog = indicator_method_catalog(parameters)
     for name, warm in warmup.items():
         method = catalog[name]
+        if name == "vwap" and warm["status"] == "unavailable":
+            methods[name] = TaiwanTechnicalMethodAvailability(
+                numeric_status="unavailable", dependency=method["input_dependency"],
+                requires_price_basis=method["requires_price_basis"], input_scope=scope(()),
+                research_usable=False, reason_codes=("TW_VWAP_NOT_APPLICABLE_FOR_INTERVAL",))
+            continue
         available = all(numeric(latest.get(field)) for field in method["output_fields"])
         if name == "squeeze":
             value = latest.get("squeeze") or {}
@@ -545,7 +591,8 @@ def _availability(
                           "available" if available else
                           "warming_up" if warm["status"] == "warming_up" else "unavailable")
         quality = _input_quality(bars, decision_bar_count=decision_bar_count,
-            warmup={name: warm}, eligible=bool(points), allow_early_regular=allow_early_regular, include_details=False)
+            warmup={name: warm}, eligible=bool(points), allow_early_regular=allow_early_regular,
+            include_details=False, intraday_gaps=intraday_gaps)
         reasons = list(quality["reason_codes"])
         if name == "cmf" and len(completed) >= parameters.cmf_period:
             volumes = [bar.volume.value if bar.volume is not None else None
@@ -555,11 +602,29 @@ def _availability(
             elif all(value == 0 for value in volumes):
                 reasons.append("TW_CMF_ZERO_TOTAL_VOLUME")
         full_seed = method["input_dependency"] == "full_seed"
+        inputs = completed if full_seed else completed[-warm["required_bars"]:]
+        if name in {"pvo", "obv", "volume_ma", "mfi"} and any(bar.volume is None for bar in inputs):
+            reasons.append("TW_TECHNICAL_SEED_VOLUME_MISSING" if full_seed else "TW_TECHNICAL_WINDOW_VOLUME_MISSING")
+        if bars.requested_interval in {"1d", "1w", "1mo"} and any(reason in reasons for reason in (
+                "TW_TECHNICAL_SEED_VOLUME_MISSING", "TW_TECHNICAL_WINDOW_VOLUME_MISSING", "TW_CMF_VOLUME_MISSING")):
+            for bar in inputs:
+                if bar.volume is None:
+                    quantity_gaps[bar.start_at.astimezone(TAIWAN_TZ).date()] = bar.end_at.astimezone(TAIWAN_TZ).date()
+        if (name == "williams_r" and not available and len(inputs) >= warm["required_bars"]
+                and max(bar.high_price for bar in inputs) == min(bar.low_price for bar in inputs)):
+            reasons.append("TW_WILLIAMS_R_ZERO_PRICE_RANGE")
+        gap_count = len(intraday_gaps)
+        if name == "vwap" and completed and bars.base_interval == "1m":
+            session_day = completed[-1].start_at.astimezone(TAIWAN_TZ).date()
+            inputs = tuple(bar for bar in completed if bar.start_at.astimezone(TAIWAN_TZ).date() == session_day)
+            gap_count = sum(stamp.astimezone(TAIWAN_TZ).date() == session_day for stamp in intraday_gaps)
+            if any(bar.volume is None for bar in inputs):
+                reasons.append("TW_VWAP_SESSION_VOLUME_MISSING")
         if full_seed:
             historical = quality["history_coverage"]
             if historical["calendar_unknown_day_count"] or "TW_TECHNICAL_HISTORY_COMPONENT_COVERAGE_UNKNOWN" in historical["reason_codes"]:
                 reasons.append("TW_TECHNICAL_SEED_COVERAGE_UNKNOWN")
-            if historical["missing_trading_day_count"]:
+            if historical["missing_trading_day_count"] or gap_count:
                 reasons.append("TW_TECHNICAL_SEED_GAP")
             if "TW_TECHNICAL_HISTORY_ORDER_INVALID" in historical["reason_codes"]:
                 reasons.append("TW_TECHNICAL_BAR_ORDER_INVALID")
@@ -573,7 +638,7 @@ def _availability(
         methods[name] = TaiwanTechnicalMethodAvailability(
             numeric_status=numeric_status, dependency=method["input_dependency"],
             requires_price_basis=method["requires_price_basis"],
-            input_scope=scope(completed if full_seed else completed[-warm["required_bars"]:]),
+            input_scope=scope(inputs),
             research_usable=not [reason for reason in reasons if reason != "OFFICIAL_FINAL_PENDING"],
             reason_codes=tuple(dict.fromkeys(reasons)))
     applicable = [method for name, method in methods.items() if warmup[name]["status"] != "unavailable"]
@@ -586,6 +651,8 @@ def _availability(
         bar_count=len(response_points))
     required = max((warm["required_bars"] for warm in warmup.values() if warm["status"] != "unavailable"), default=1)
     return TaiwanTechnicalAvailability(
+        daily_quantity_gap=({"from_date": min(quantity_gaps), "to_date": max(quantity_gaps.values()),
+                             "latest_period_from": max(quantity_gaps)} if quantity_gaps else None),
         numeric_status=numeric_status, requested_price_view="analysis" if basis is not None else "raw",
         effective_price_basis=str(basis.get("price_basis", "unknown")) if basis is not None else "raw_unadjusted",
         basis_status="not_requested" if basis is None else "ready" if basis.get("status") == "ready" else "unresolved",
@@ -671,6 +738,30 @@ def build_taiwan_technical_capability_contract() -> dict[str, Any]:
 
 class TaiwanTechnicalService:
     """Calculate from one exact resolved Bar object; never read DB/provider."""
+
+    def daily_overlay_observation(
+        self, seed: TaiwanBarSeriesRead, overlay: TaiwanBarSeriesRead, *,
+        session_date: date, parameters: TechnicalAnalysisParameters, method_ids: frozenset[str] | None,
+    ) -> TaiwanTechnicalCurrentPartial | None:
+        """Apply a resolved, provisional session bar to the already qualified daily seed."""
+        if (seed.instrument != overlay.instrument or seed.requested_interval != "1d"
+                or overlay.requested_interval != "1d" or len(overlay.bars) != 1
+                or _terminal_current_partial_index(overlay) != 0
+                or any(not state.technical_eligible for state in seed.bar_states)):
+            return None
+        bar = overlay.bars[0]
+        if (bar.start_at.astimezone(TAIWAN_TZ).date() != session_date
+                or (seed.bars and seed.bars[-1].start_at >= bar.start_at)):
+            return None
+        points = calculate_canonical_indicator_points(
+            [*_bar_points(seed), *_bar_points(overlay)], parameters=parameters,
+            interval="1d", method_ids=method_ids,
+        )
+        revision = sha256(f"{seed.identity.series_revision}:{overlay.identity.series_revision}".encode()).hexdigest()
+        return _current_partial_observation(
+            point=points[-1], bar_time=bar.start_at, observation_revision=revision,
+            parameters=parameters, method_ids=method_ids, incomplete_range=bool(overlay.bar_states[0].gap_reason),
+        )
 
     def session_average(self, bars: TaiwanBarSeriesRead) -> dict[str, Any]:
         """Fixed-basis session estimate, reusing canonical indicator math.
@@ -766,6 +857,35 @@ class TaiwanTechnicalService:
             **({"method_ids": sorted(method_ids)} if method_ids is not None else {}),
             **({"selection_mode": "implicit"} if method_ids is not None and not strict_method_selection else {}),
         }
+        intraday_gaps = ()
+        original_bar_count = len(bars.bars)
+        if bars.base_interval == "1m" and bars.requested_interval not in {"1d", "1w", "1mo"}:
+            # Missing minutes and incomplete aggregates are evidence about a
+            # gap, never indicator inputs. Earlier gaps cannot erase later prices.
+            gaps = {item.bucket_start for item in bars.bucket_coverage if
+                    (getattr(item, "missing_evidence_count", 0) or item.status.value == "missing_evidence")}
+            for before, after in zip(bars.bucket_coverage, bars.bucket_coverage[1:]):
+                if (before.bucket_end < after.bucket_start
+                        and before.bucket_end.astimezone(TAIWAN_TZ).date() == after.bucket_start.astimezone(TAIWAN_TZ).date()):
+                    gaps.add(before.bucket_end)
+            qualified = []
+            for i, (bar, state) in enumerate(zip(bars.bars, bars.bar_states, strict=True)):
+                if state.technical_eligible:
+                    qualified.append(i)
+                elif (i == original_bar_count - 1 and
+                      _terminal_current_partial_index(bars.model_copy(update={
+                          "bars": (bar,), "bar_states": (state,)})) == 0):
+                    qualified.append(i)
+                else:
+                    gaps.add(bar.start_at)
+            # A missing opening minute has no price row. Its coverage still
+            # belongs to the requested seed, including the session VWAP.
+            start = bars.history.requested_from
+            last_completed_end = next((bars.bars[i].end_at for i in reversed(qualified)
+                                       if bars.bar_states[i].technical_eligible), None)
+            intraday_gaps = tuple(sorted(t for t in gaps if last_completed_end and start <= t < last_completed_end))
+            bars = bars.model_copy(update={"bars": tuple(bars.bars[i] for i in qualified),
+                                           "bar_states": tuple(bars.bar_states[i] for i in qualified)})
         partial_index = _terminal_current_partial_index(bars, allow_early_regular=allow_early_regular)
         period_partial = bool(
             bars.bars and bars.requested_interval in {"1w", "1mo"}
@@ -773,6 +893,7 @@ class TaiwanTechnicalService:
                 [],
                 timeframe={"1w": "weekly", "1mo": "monthly"}[bars.requested_interval],
                 latest_observation_date=bars.bars[-1].end_at.astimezone(TAIWAN_TZ).date(),
+                forming_component=bars.bars[-1].finalization is BarFinalization.PROVISIONAL,
             )["status"] == "current_partial"
         )
         if period_partial and all(state.technical_eligible for state in bars.bar_states[:-1]):
@@ -830,6 +951,7 @@ class TaiwanTechnicalService:
                         ),
                         parameters=resolved,
                         method_ids=method_ids,
+                        incomplete_range=bool(bars.bar_states[-1].gap_reason),
                     )
             warming = any(item["status"] == "warming_up" for item in warmup.values())
             if not points and current_partial is not None:
@@ -855,6 +977,7 @@ class TaiwanTechnicalService:
             warmup=warmup,
             eligible=bool(points) and partial_index != -1,
             allow_early_regular=allow_early_regular,
+            intraday_gaps=intraday_gaps,
         )
         if bars.analysis_basis is not None:
             input_quality["analysis_basis"] = bars.analysis_basis
@@ -876,13 +999,13 @@ class TaiwanTechnicalService:
         )
         availability = _availability(bars, points=points, response_points=response_points,
             decision_bar_count=decision_bar_count, parameters=resolved, warmup=warmup,
-            allow_early_regular=allow_early_regular)
+            allow_early_regular=allow_early_regular, intraday_gaps=intraday_gaps)
         selected_methods = {name: item for name, item in availability.methods.items()
                             if (method_ids is not None and strict_method_selection)
                             or warmup[name]["status"] != "unavailable"}
         method_reasons = [reason for item in selected_methods.values() for reason in item.reason_codes]
         reasons = list(dict.fromkeys((*input_quality["reason_codes"], *method_reasons)))
-        research_usable = input_quality["research_usable"] and all(item.research_usable for item in selected_methods.values())
+        research_usable = any(item.research_usable for item in selected_methods.values())
         input_quality.update(status="partial" if reasons else "ready", decision_usable=not reasons,
             research_usable=research_usable, reason_codes=reasons,
             availability=availability.model_dump(mode="json"))
@@ -910,9 +1033,13 @@ class TaiwanTechnicalService:
             status = TaiwanTechnicalStatus.PARTIAL
         technical_input_revision = (
             _bar_subset_revision(bars, stop=decision_bar_count)
-            if current_partial is not None or period_partial
+            if (current_partial is not None or period_partial) and not intraday_gaps
             else snapshot_revision or bars.identity.series_revision
         )
+        if bars.base_interval == "1m":
+            # Intraday seeds span more than today's snapshot, including
+            # evidence which excludes missing or incomplete historical buckets.
+            technical_input_revision = bars.identity.series_revision
         return TaiwanTechnicalSeriesRead(
             instrument=bars.instrument,
             interval=bars.requested_interval,

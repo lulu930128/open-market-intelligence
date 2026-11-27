@@ -48,7 +48,7 @@ NOW = datetime(2026, 10, 1, 12, 0, tzinfo=ET)
     ("2026-10-02", "2026-10-01T12:00:00-04:00", "regular", Scope.INELIGIBLE, "US_INTRADAY_SESSION_NOT_COMPLETED"),
     ("2026-09-07", "2026-10-01T12:00:00-04:00", "regular", Scope.INELIGIBLE, "US_INTRADAY_NO_TRADING_SESSION"),
     ("2026-09-26", "2026-10-01T12:00:00-04:00", "regular", Scope.INELIGIBLE, "US_INTRADAY_NO_TRADING_SESSION"),
-    ("2026-01-02", "2026-10-01T12:00:00-04:00", "regular", Scope.INELIGIBLE, "US_INTRADAY_HISTORY_OUTSIDE_BOUNDED_HORIZON"),
+    ("2026-01-02", "2026-10-01T12:00:00-04:00", "regular", Scope.COMPLETED_HISTORY, None),
 ])
 def test_requested_scope_and_completed_guard(day, clock, session, expected, reason):
     now = datetime.fromisoformat(clock)

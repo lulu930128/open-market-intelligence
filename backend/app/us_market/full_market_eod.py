@@ -10,11 +10,13 @@ from __future__ import annotations
 from datetime import date, datetime, timezone
 from typing import Any
 
-from sqlalchemy import func
+from sqlalchemy import and_, case, func
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app.db.models import RawFetchResult, SourceRegistry, USDailyPrice, USStockMaster
+from app.db.models import FetchLog, RawFetchResult, SourceRegistry, USCompanyProfile, USDailyPrice, USStockMaster
+from app.db.write_coordination import run_with_sqlite_write_retry
+from app.market.exchange_calendar_cache import exchange_calendar_read_scope
 from app.market_data.contracts import InstrumentType
 from app.market_data.eod_coverage import (
     CoverageComputation,
@@ -25,13 +27,122 @@ from app.market_data.eod_coverage import (
     _universe_hash,
 )
 from app.us_market.daily_market_state import expected_us_completed_daily_state
-from app.us_market.catalog_store import us_common_stock_universe_filters
+from app.us_market.catalog_store import directory_receipts, eod_listing_universe, read_eod_halts, us_common_stock_universe_filters
 from app.us_market.daily_ohlcv_platform import USDailyOhlcvPlatform
 from app.us_market.daily_price_eligibility import us_daily_sql_eligibility_filters, us_daily_expected_receipt_filter
 from app.utils.owner_checkpoint import OwnerOutcomeUnknown
 
 
 class USFullMarketEodLifecycle:
+    def refresh_listing_directory_if_due(self, db: Session, *, now: datetime) -> dict:
+        from app.us_market.service import sync_us_symbol_master, sync_us_sec_company_data
+        from app.us_market.errors import USMarketConfigurationError, USMarketDataFetchError
+        from app.us_market.trading_calendar import US_MARKET_TIMEZONE
+        last = db.query(func.min(USStockMaster.last_seen_at)).filter(
+            USStockMaster.is_active.is_(True), USStockMaster.listing_source == "nasdaq_trader").scalar()
+        db.rollback()
+        local_day = now.astimezone(US_MARKET_TIMEZONE).date()
+        if (last and last.replace(tzinfo=timezone.utc).astimezone(US_MARKET_TIMEZONE).date() >= local_day
+                and db.query(FetchLog.id).filter(FetchLog.job_name.like("us_market.nasdaq_listing_directory.%"),
+                    FetchLog.status == "success", FetchLog.ended_at >= now.astimezone(US_MARKET_TIMEZONE)
+                    .replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)).first()):
+            return {"status": "current", "last_seen_at": last.isoformat()}
+        directory = sync_us_symbol_master(db, include_sec_company_data=False, deactivate_missing=True)
+        try:
+            directory["sec_issuer_mapping"] = sync_us_sec_company_data(db)
+        except (USMarketConfigurationError, USMarketDataFetchError) as exc:
+            directory["sec_issuer_mapping"] = {"status": "unavailable", "reason": type(exc).__name__}
+        return directory
+
+    @exchange_calendar_read_scope()
+    def refresh_batch_daily(self, db: Session, *, trade_date: date, progress=None) -> dict:
+        """Fill missing comparison-session and EOD observations using the history page owner."""
+        from time import monotonic
+        from app.market_data.contracts import InstrumentKey, Market
+        from app.us_market.daily_price_transaction import USDailyPriceTransaction
+        from functools import partial
+        from app.us_market.history_platform import _plan, read_cached_history_page
+        from app.us_market.history_acquisition import daily_symbol_batches, history_pages
+        from app.us_market.market_data.descriptors import ALPACA_BATCH_DAILY_DESCRIPTOR as descriptor
+        from app.us_market.trading_calendar import previous_us_trading_day, US_MARKET_TIMEZONE
+
+        now = datetime.now(timezone.utc)
+        knowledge_day = now.astimezone(US_MARKET_TIMEZONE).replace(hour=0, minute=0, second=0, microsecond=0)
+        read_cached = partial(read_cached_history_page, db, knowledge_day=knowledge_day.astimezone(timezone.utc))
+        if trade_date > self.expected_trade_date(now=now):
+            raise ValueError("US_EOD_SESSION_NOT_RELEASED")
+        calls = written = checked = cache_hits = 0
+        raw_ids = []
+        started = monotonic()
+        write_seconds = 0.0
+        days = (previous_us_trading_day(trade_date, include_value=False), trade_date)
+        eligible_providers = {}
+        for day in days:
+            records = (db.query(USDailyPrice.symbol, USDailyPrice.provider, USDailyPrice.price_basis)
+                       .join(RawFetchResult, RawFetchResult.id == USDailyPrice.raw_result_id)
+                       .join(SourceRegistry, SourceRegistry.id == USDailyPrice.source_id)
+                       .filter(USDailyPrice.trade_date == day, us_daily_expected_receipt_filter(day),
+                               *us_daily_sql_eligibility_filters(instrument_type=InstrumentType.STOCK)))
+            by_symbol = {}
+            for symbol, provider, basis in records:
+                by_symbol.setdefault(symbol, set()).add((provider, basis))
+            eligible_providers[day] = by_symbol
+        gaps = []
+        for day, other in (days, days[::-1]):
+            coverage = self.compute_coverage(db, expected_trade_date=day)
+            members = []
+            for member in coverage.members:
+                providers = eligible_providers[day].get(member.symbol, set())
+                if (member.venue != "UNKNOWN" and ("alpaca", "raw") not in providers
+                        and not providers.intersection(eligible_providers[other].get(member.symbol, set()))):
+                    members.append(member)
+            db.rollback()
+            by_symbol = {member.symbol: member for member in members}
+            pending = [[by_symbol[symbol] for symbol in symbols] for symbols in
+                       daily_symbol_batches(by_symbol, day=day, max_symbols=descriptor.max_symbols_per_call)]
+            day_checked = 0
+            while pending:
+                batch = pending.pop(0)
+                instruments = {m.symbol: InstrumentKey(market=Market.US, symbol=m.symbol, venue=m.venue,
+                    instrument_type=InstrumentType.STOCK) for m in batch}
+                requirement, plan = _plan(descriptor, symbols=instruments, start=day, end=day, now=now,
+                                          scope=US_SCOPE_KEY, dataset_id=US_DATASET_ID)
+                from app.observability.provider_http import ProviderHttpError
+                try:
+                    pages = list(history_pages(requirement, plan, instruments=instruments, read_cached_page=read_cached))
+                except ProviderHttpError as exc:
+                    if exc.failure.http_status_code not in {400, 404, 413, 414, 422, 431}:
+                        raise
+                    calls += 1
+                    if len(batch) > 1:
+                        middle = len(batch) // 2
+                        pending[:0] = [batch[:middle], batch[middle:]]
+                        continue
+                    gaps.append({"symbol": batch[0].symbol, "date": str(day), "http_status": exc.failure.http_status_code})
+                    pages = []
+                returned = set()
+                for page in pages:
+                    writing = monotonic()
+                    persisted = run_with_sqlite_write_retry(db,
+                        lambda: USDailyPriceTransaction(db).persist_bar_acquisition(requirement, page.acquisition),
+                        reset_session_before_attempt=True, reserve_writer=True)
+                    write_seconds += monotonic() - writing
+                    raw_ids.extend(persisted.raw_result_ids)
+                    calls += page.acquisition.summary.external_calls
+                    cache_hits += int(page.acquisition.summary.external_calls == 0)
+                    written += persisted.observations_written
+                    returned.update(bar.instrument.symbol for bar in page.acquisition.observations)
+                if pages:
+                    gaps.extend({"symbol": s, "date": str(day), "reason": "ALPACA_NO_DAILY_BAR_IN_RESPONSE",
+                                 "raw_result_ids": list(persisted.raw_result_ids)} for s in instruments.keys() - returned)
+                checked += len(batch)
+                day_checked += len(batch)
+                if progress:
+                    progress(day_checked, len(members), f"US Alpaca batch {day}: {day_checked}/{len(members)}")
+        return {"provider": "alpaca", "external_call_count": calls, "observations_written": written,
+                "checked_symbol_dates": checked, "raw_result_ids": raw_ids, "write_seconds": write_seconds,
+                "elapsed_seconds": monotonic() - started, "cache_hits": cache_hits, "gaps": gaps}
+
     def refresh_grouped_daily(self, db: Session, *, trade_date: date,
                               now: datetime | None = None, acquisition=None) -> dict:
         """Explicit one-date bulk command through the shared refresh planner."""
@@ -47,7 +158,7 @@ class USFullMarketEodLifecycle:
             raise ValueError("grouped EOD command requires a clean Session")
         now = now or datetime.now(timezone.utc)
         with db.no_autoflush:
-            members = db.query(USStockMaster.symbol, USStockMaster.exchange).filter(*us_common_stock_universe_filters()).all()
+            members, _ = eod_listing_universe(db, trade_date)
         if len(members) > 20_000:
             raise ValueError("US grouped universe exceeds 20000 symbol bound")
         instruments = {row.symbol: InstrumentKey(market=Market.US, symbol=row.symbol,
@@ -86,21 +197,111 @@ class USFullMarketEodLifecycle:
                 "persistence": persistence.model_dump(mode="json") if persistence else None,
                 "reconciliation": reconciliation}
 
-    def publish_distribution(self, db: Session, *, now: datetime | None = None) -> dict:
+    def refresh_action_interval(self, db: Session, *, trade_date, now):
+        from functools import partial
+        from app.market_data.contracts import InstrumentKey, Market
+        from app.us_market.corporate_action_history import market_interval_proofs
+        from app.us_market.history_platform import acquire_action_interval, read_cached_history_page
+        from app.us_market.market_data.descriptors import ALPACA_ACTIONS_DESCRIPTOR
+        from app.us_market.trading_calendar import previous_us_trading_day, us_daily_price_finalization_time
+
+        start = previous_us_trading_day(trade_date, include_value=False)
+        release = us_daily_price_finalization_time(trade_date)
+        if now < release:
+            raise ValueError("US_EOD_SESSION_NOT_RELEASED")
+        rows, _ = eod_listing_universe(db, trade_date)
+        covered = market_interval_proofs(db, symbols=(r.symbol for r in rows), start=start, end=trade_date,
+                                         cutoff=now, observed_since=release)
+        targets = [r for r in rows if r.symbol not in covered]
+        db.rollback()
+        totals = {"status": "complete" if rows else "empty_universe", "symbol_count": len(rows),
+                  "already_covered_symbols": len(covered), "external_call_count": 0,
+                  "raw_result_ids": sorted({raw for proof in covered.values() for raw in proof["raw_result_ids"]}),
+                  "date_basis": "process_date", "from_date": start.isoformat(), "to_date": trade_date.isoformat()}
+        batch_size = ALPACA_ACTIONS_DESCRIPTOR.max_symbols_per_call
+        for offset in range(0, len(targets), batch_size):
+            instruments = {r.symbol: InstrumentKey(market=Market.US, symbol=r.symbol, venue=r.exchange,
+                           instrument_type=InstrumentType.STOCK) for r in targets[offset:offset + batch_size]}
+            outcome = acquire_action_interval(db, instruments=instruments, start=start, end=trade_date, now=now,
+                    scope=US_SCOPE_KEY, cached=partial(read_cached_history_page, db, knowledge_day=release))
+            totals["external_call_count"] += outcome["external_call_count"]
+            totals["raw_result_ids"].extend(outcome["raw_result_ids"])
+            if outcome["status"] != "complete":
+                totals["status"] = outcome["status"]
+        totals["raw_result_ids"] = list(dict.fromkeys(totals["raw_result_ids"]))
+        return totals
+
+    def distribution_due(self, db: Session, now: datetime) -> bool:
+        from app.config import settings
+        from app.db.models import MarketDatasetCoverageCheckpoint
+        from app.us_market.market_data.descriptors import US_CORPORATE_ACTION_DATASET
+        from app.us_market.sector_distribution import read_us_sector_distribution
+        from app.us_market.daily_price_repository import _aware_utc
+
+        snapshot = read_us_sector_distribution(db, now=now)
+        if snapshot.freshness_status != "current" or not snapshot.evaluated_at:
+            return True
+        if (snapshot.coverage.get("listing_directory", {}).get("status") != "source_dated"
+                and directory_receipts(db, self.expected_trade_date(now=now), now)):
+            return True
+        interval = snapshot.coverage.get("corporate_action_interval", {})
+        if settings.alpaca_api_key_id and settings.alpaca_api_secret_key and interval.get("unknown_symbols") != 0:
+            return True
+        action_revision = db.query(func.max(MarketDatasetCoverageCheckpoint.checked_at)).filter(
+            MarketDatasetCoverageCheckpoint.dataset_id == US_CORPORATE_ACTION_DATASET,
+            MarketDatasetCoverageCheckpoint.checked_at <= now).scalar()
+        if action_revision and _aware_utc(action_revision) > datetime.fromisoformat(snapshot.evaluated_at):
+            return True
+        latest = (db.query(func.max(USCompanyProfile.updated_at))
+                  .join(USStockMaster, USStockMaster.symbol == USCompanyProfile.symbol)
+                  .filter(*us_common_stock_universe_filters()).scalar())
+        return bool(latest and _aware_utc(latest) > datetime.fromisoformat(snapshot.evaluated_at))
+
+    @exchange_calendar_read_scope()
+    def publish_distribution(self, db: Session, *, now: datetime | None = None, trade_date: date | None = None) -> dict:
         """Reuse the EOD checkpoint writer; reads never build this projection."""
         from app.market_data.eod_coverage import persist_eod_coverage
         from app.us_market.sector_distribution import build_us_sector_distribution
 
         now = now or datetime.now(timezone.utc)
-        # Pin the SQLite read generation through publication. A concurrent
-        # daily correction must make the write upgrade fail (BUSY_SNAPSHOT),
-        # rather than let an older build overwrite its invalidation marker.
+        if db.new or db.dirty or db.deleted:
+            raise ValueError("US EOD publication requires a clean Session")
+        latest_released = self.expected_trade_date(now=now)
+        if trade_date and trade_date > latest_released:
+            raise ValueError("US_EOD_SESSION_NOT_RELEASED")
+        basis = trade_date or latest_released
+        from app.us_market.trading_calendar import previous_us_trading_day
+        reference = previous_us_trading_day(basis, include_value=False)
+        # Pin the expensive read, then compare the input revisions in a short
+        # writer transaction. Unrelated intraday/TW commits can proceed.
+        def input_revision():
+            from app.db.models import MarketDatasetCoverageCheckpoint
+            from app.us_market.market_data.descriptors import US_CORPORATE_ACTION_DATASET
+            receipts = tuple(directory_receipts(db, basis, now))
+            membership = receipts if dated else (receipts, tuple(db.query(USStockMaster.symbol, USStockMaster.exchange)
+                    .filter(*us_common_stock_universe_filters()).order_by(USStockMaster.symbol)))
+            profiles = (db.query(func.count(USCompanyProfile.id), func.max(USCompanyProfile.updated_at))
+                        .filter(USCompanyProfile.symbol.in_(symbols)).one())
+            prices = (db.query(func.count(USDailyPrice.id), func.max(USDailyPrice.updated_at))
+                      .filter(USDailyPrice.symbol.in_(symbols), USDailyPrice.trade_date.in_((basis, reference))).one())
+            actions = db.query(func.max(MarketDatasetCoverageCheckpoint.id)).filter(
+                MarketDatasetCoverageCheckpoint.dataset_id == US_CORPORATE_ACTION_DATASET,
+                MarketDatasetCoverageCheckpoint.checked_at <= now).scalar()
+            return membership, profiles, prices, actions
+
         connection = db.connection()
         if connection.dialect.name == "sqlite" and not connection.connection.driver_connection.in_transaction:
             connection.exec_driver_sql("BEGIN")
-        coverage = self.compute_coverage(db, expected_trade_date=self.expected_trade_date(now=now))
+        coverage = self.compute_coverage(db, expected_trade_date=basis, available_at=now)
+        symbols = [member.symbol for member in coverage.members]
+        dated = coverage.provider_diagnostics[0]["status"] == "source_dated"
+        revision = input_revision()
         snapshot = build_us_sector_distribution(db, now=now, coverage=coverage)
-        row = persist_eod_coverage(db, coverage, detail_extra={"us_sector_distribution": snapshot.model_dump(mode="json")})
+        def publish():
+            if input_revision() != revision:
+                raise RuntimeError("US_EOD_INPUT_REVISED_DURING_PUBLICATION")
+            return persist_eod_coverage(db, coverage, detail_extra={"us_sector_distribution": snapshot.model_dump(mode="json")})
+        row = run_with_sqlite_write_retry(db, publish, reset_session_before_attempt=True, reserve_writer=True)
         return {"checkpoint_id": row.id, "status": snapshot.status, "coverage": snapshot.coverage}
 
     def expected_trade_date(self, *, now: datetime | None = None) -> date:
@@ -112,13 +313,9 @@ class USFullMarketEodLifecycle:
         db: Session,
         *,
         expected_trade_date: date,
+        available_at: datetime | None = None,
     ) -> CoverageComputation:
-        rows = (
-            db.query(USStockMaster.symbol, USStockMaster.exchange)
-            .filter(*us_common_stock_universe_filters())
-            .order_by(USStockMaster.symbol.asc())
-            .all()
-        )
+        rows, directory = eod_listing_universe(db, expected_trade_date, available_at)
         members = tuple(
             UniverseMember(
                 symbol=str(row.symbol),
@@ -139,17 +336,15 @@ class USFullMarketEodLifecycle:
                 .join(SourceRegistry, SourceRegistry.id == USDailyPrice.source_id)
                 .filter(*eligibility_filters)
             )
-            usable_expected_symbols = {
-                str(symbol)
-                for (symbol,) in (
-                    canonical_rows.with_entities(USDailyPrice.symbol)
-                    .filter(USDailyPrice.symbol.in_(symbols))
-                    .filter(USDailyPrice.trade_date == expected_trade_date)
-                    .filter(us_daily_expected_receipt_filter(expected_trade_date))
-                    .distinct()
-                    .all()
-                )
-            }
+            # Keep rejected/missing lineage rows visible without a second scan
+            # of the entire expected session.
+            accepted = and_(*eligibility_filters, us_daily_expected_receipt_filter(expected_trade_date))
+            expected_rows = dict(db.query(USDailyPrice.symbol, func.max(case((accepted, 1), else_=0)))
+                .outerjoin(RawFetchResult, RawFetchResult.id == USDailyPrice.raw_result_id)
+                .outerjoin(SourceRegistry, SourceRegistry.id == USDailyPrice.source_id)
+                .filter(USDailyPrice.symbol.in_(symbols), USDailyPrice.trade_date == expected_trade_date)
+                .group_by(USDailyPrice.symbol).all())
+            usable_expected_symbols = {symbol for symbol, valid in expected_rows.items() if valid}
             # A canonical row on the requested date already proves its maximum
             # eligible date <= requested date. Avoid joining its entire history.
             # Uncovered symbols retain the exact same canonical eligibility scan.
@@ -171,17 +366,7 @@ class USFullMarketEodLifecycle:
             } if remaining_symbols else {}
             latest_by_symbol = {symbol: expected_trade_date for symbol in usable_expected_symbols}
             latest_by_symbol.update(historical_latest)
-            observed_expected_symbols = {
-                str(symbol)
-                for (symbol,) in (
-                    db.query(USDailyPrice.symbol)
-                    .filter(USDailyPrice.symbol.in_(symbols))
-                    .filter(USDailyPrice.trade_date == expected_trade_date)
-                    .distinct()
-                    .all()
-                )
-            }
-            for symbol in observed_expected_symbols - usable_expected_symbols:
+            for symbol in expected_rows.keys() - usable_expected_symbols:
                 latest_by_symbol[symbol] = expected_trade_date
         current, partial, stale, missing = _classify_symbols(
             members=members,
@@ -204,6 +389,8 @@ class USFullMarketEodLifecycle:
             partial_symbols=partial,
             stale_symbols=stale,
             missing_symbols=missing,
+            provider_diagnostics=({"resource": "nasdaq_listing_directory", **directory},
+                {"resource": "nasdaq_trade_halts", **read_eod_halts(db, expected_trade_date, available_at or datetime.now(timezone.utc))}),
         )
 
     def refresh_symbol(
@@ -212,12 +399,23 @@ class USFullMarketEodLifecycle:
         *,
         symbol: str,
         expected_trade_date: date,
-        max_external_calls: int = 2,
+        max_external_calls: int | None = None,
+        require_comparison: bool = False,
+        excluded_providers: tuple[str, ...] = (),
     ) -> dict[str, Any]:
         try:
-            refreshed = USDailyOhlcvPlatform(db).refresh(
+            if excluded_providers:
+                from app.us_market.market_data.descriptors import US_DAILY_PROVIDER_DESCRIPTORS
+                remaining = tuple(d for d in US_DAILY_PROVIDER_DESCRIPTORS if d.provider_key not in excluded_providers)
+                if not remaining:
+                    raise ValueError("NO_ELIGIBLE_DAILY_FALLBACK_PROVIDER")
+                platform = USDailyOhlcvPlatform(db, descriptors=remaining)
+            else:
+                platform = USDailyOhlcvPlatform(db)
+            acquire = platform.ensure_history_coverage if require_comparison else platform.refresh
+            refreshed = acquire(
                 symbol=symbol,
-                bars=5,
+                bars=2 if require_comparison else 5,
                 to_date=expected_trade_date,
                 max_provider_calls=max_external_calls,
             )
@@ -235,6 +433,12 @@ class USFullMarketEodLifecycle:
             ),
             "postcondition_met": refreshed.postcondition_satisfied,
             "projection": refreshed.projection,
+            "raw_result_ids": list(refreshed.result.persistence.raw_result_ids),
+            "provider_health": [
+                {"provider": health.provider, "detail_code": health.detail_code,
+                 "retry_after_seconds": health.retry_after_seconds}
+                for health in refreshed.result.provider_health
+            ],
             "external_call_count": (
                 refreshed.result.acquisition.external_calls
                 if refreshed.result.acquisition is not None else None

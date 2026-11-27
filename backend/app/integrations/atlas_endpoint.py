@@ -18,6 +18,7 @@ from app.config import settings
 
 MAX_BYTES = 768 * 1024
 _deadline: ContextVar[float | None] = ContextVar("atlas_deadline", default=None)
+_identity_timeout: ContextVar[float | None] = ContextVar("atlas_identity_timeout", default=None)
 _lock = threading.Lock()
 _cache: dict = {}
 
@@ -74,7 +75,7 @@ def fetch_json(url: str, params: dict, *, max_bytes: int = MAX_BYTES, timeout: f
 def _identity(base: str, expected: dict | None = None) -> dict:
     try:
         code, data = fetch_json(base + "/api/v1/runtime", {}, max_bytes=8192,
-                                timeout=settings.omi_atlas_endpoint_health_timeout_seconds)
+                                timeout=_identity_timeout.get() or settings.omi_atlas_endpoint_health_timeout_seconds)
     except (requests.RequestException, ValueError, UnicodeError, RecursionError) as exc:
         raise AtlasEndpointError("atlas_endpoint_health_failed") from exc
     if code != 200 or not isinstance(data, dict):
@@ -129,7 +130,8 @@ def resolve_endpoint(*, force: bool = False) -> str:
     if settings.omi_atlas_endpoint_mode == "static":
         return static
     key = (static, settings.omi_atlas_endpoint_state_path,
-           settings.omi_atlas_endpoint_health_timeout_seconds, settings.omi_atlas_endpoint_cache_ttl_seconds)
+           _identity_timeout.get() or settings.omi_atlas_endpoint_health_timeout_seconds,
+           settings.omi_atlas_endpoint_cache_ttl_seconds)
     if not _lock.acquire(timeout=_remaining()):
         raise requests.Timeout("Atlas discovery lock budget exhausted")
     try:
@@ -150,8 +152,10 @@ def resolve_endpoint(*, force: bool = False) -> str:
         _lock.release()
 
 
-def request_json(path: str, params: dict, *, fetch=None):
-    token = _deadline.set(time.monotonic() + settings.omi_atlas_timeout_seconds)
+def request_json(path: str, params: dict, *, fetch=None, total_timeout=None):
+    budget = total_timeout if total_timeout is not None else settings.omi_atlas_timeout_seconds
+    token = _deadline.set(time.monotonic() + budget)
+    identity = _identity_timeout.set(budget / 2 if total_timeout is not None else None)
     try:
         base = resolve_endpoint()
         try:
@@ -166,4 +170,5 @@ def request_json(path: str, params: dict, *, fetch=None):
             _remaining()
             return (fetch or fetch_json)(updated + path, params)
     finally:
+        _identity_timeout.reset(identity)
         _deadline.reset(token)

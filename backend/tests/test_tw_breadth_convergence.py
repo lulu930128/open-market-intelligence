@@ -146,6 +146,33 @@ def test_completed_breadth_legacy_entry_cannot_fetch_or_estimate_limits():
         engine.dispose()
 
 
+def test_partial_scan_quote_uses_immutable_per_symbol_receipt_without_changing_market_counts():
+    from app.market.tw_intraday_state import persist_taiwan_intraday_stock_states
+    from test_tw_breadth_semantics import acquire
+    db, engine = _db()
+    try:
+        first = _build_payload("TWSE", ["2330"], [message()], 0)
+        acquired = acquire(db, first, NOW)
+        rid = acquired.persistence.raw_result_ids[0]
+        persist_taiwan_intraday_stock_states(db, now=NOW, rows=[
+            {**first["component_stock_rows"][0], "raw_result_id": f"raw_fetch_result:{rid}",
+             "provider": "twse_mis", "source": "twse_mis_live_breadth"}])
+        next_at = NOW + timedelta(minutes=2)
+        partial = _build_payload("TWSE", ["2330", "2454"], [message("2454", t="10:17:00")], 1)
+        acquire(db, partial, next_at)
+        assert "2330" not in read_breadth_price_states(db, venue="TWSE", requested_at=next_at)
+        lookup = dict(venue="TWSE", requested_at=next_at, symbols=("2330", "2454"))
+        retained = read_breadth_price_states(db, **lookup)
+        assert retained["2330"]["lineage"]["raw_receipt_id"] == f"raw_fetch_result:{rid}"
+        assert retained["2330"]["price_as_of"] == NOW
+        assert retained["2454"]["price_as_of"] == next_at
+        for clock in (NOW - timedelta(seconds=1), NOW + timedelta(days=1)):
+            assert not read_breadth_price_states(db, **{**lookup, "requested_at": clock})
+    finally:
+        db.close()
+        engine.dispose()
+
+
 def test_completed_official_lane_stays_pending_without_published_receipt():
     from app.market.tw_current_market_platform import read_taiwan_breadth_lanes
     db, engine = _db()

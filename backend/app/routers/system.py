@@ -18,7 +18,7 @@ from app.us_market.intraday_materializer import (
     US_RECURRING_MATERIALIZER_PROFILE,
     us_intraday_materializer_runtime_summary,
 )
-from app.jobs.us_intraday_materializer_scheduler import us_eod_runtime_summary
+from app.jobs.us_intraday_materializer_scheduler import released_minute_runtime_summary, us_eod_runtime_summary
 from app.us_market.ohlc_priority import PRIORITY_US_INDEX_SYMBOLS
 from app.jobs.us_index_data_repair_gate import (
     us_index_data_repair_runtime_summary,
@@ -51,6 +51,10 @@ def health_check():
     )
     us_daily_rollout = us_daily_rollout_snapshot()
     fugle_health = summarize_fugle_realtime_runtime()
+    us_intraday = us_intraday_materializer_runtime_summary()
+    equity_run = (us_intraday.get("runs_by_lane", {}).get("equity_active") or {}).get("intraday.bars") or {}
+    equity_selection = equity_run.get("selection") or {}
+    dynamic_equity = settings.enable_us_dynamic_equity_materializer_universe
     return {
         "status": "ok",
         "app_name": settings.app_name,
@@ -100,6 +104,7 @@ def health_check():
             "us_intraday_reconciliation": us_eod_runtime_summary(),
             "us_intraday_materializer": {
                 "enabled": settings.enable_us_intraday_materializer,
+                "last_committed_sip_windows_in_process": released_minute_runtime_summary(),
                 "configured_symbols": [
                     item.strip().upper()
                     for item in settings.scheduler_us_intraday_materializer_symbols.split(",")
@@ -114,12 +119,13 @@ def health_check():
                 "equity_lane": {
                     "enabled": settings.enable_us_intraday_materializer,
                     "instrument_type": "stock",
-                    "max_symbols": settings.scheduler_us_intraday_materializer_max_symbols,
-                    "universe_owner": (
-                        "configuration+portfolio+watchlist"
-                        if settings.enable_us_dynamic_equity_materializer_universe
-                        else "configuration"
-                    ),
+                    "max_symbols": (equity_selection.get("capacity") if dynamic_equity else
+                                    settings.scheduler_us_intraday_materializer_max_symbols),
+                    "configured_max_symbols": settings.scheduler_us_intraday_materializer_max_symbols,
+                    "eligible_count": equity_selection.get("unique_eligible_count"),
+                    "selected_count": equity_selection.get("selected_count"),
+                    "selection_observed_at": equity_run.get("started_at"),
+                    "universe_owner": "scheduler_priority_round_robin" if dynamic_equity else "configuration",
                 },
                 "index_lane": {
                     "enabled": (
@@ -151,7 +157,7 @@ def health_check():
                 },
                 "retention_enabled": settings.enable_us_quote_retention_scheduler,
                 "retention_days": settings.us_quote_snapshot_retention_days,
-                **us_intraday_materializer_runtime_summary(),
+                **us_intraday,
             },
             "us_index_data_repair_gate": {
                 "enabled": settings.enable_us_index_data_repair_gate,

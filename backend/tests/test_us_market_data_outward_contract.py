@@ -91,7 +91,7 @@ def test_us_breadth_has_registered_market_projection() -> None:
     )
     assert "market.breadth" in selection["required"]
     assert selection["unsupported_capabilities"] == []
-    assert dict(CAPABILITIES["market.breadth"].market_schema_versions)["US"] == "us.market.breadth.v1"
+    assert dict(CAPABILITIES["market.breadth"].market_schema_versions)["US"] == "us.market.breadth.v2"
     projected, unavailable = project_selected_data(
         response={"target": {"type": "market", "market": "US"}, "result": {"data": {}}},
         selection=selection,

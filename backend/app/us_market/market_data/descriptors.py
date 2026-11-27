@@ -306,11 +306,12 @@ ALPACA_ACTIONS_RESOURCE_ID = "alpaca.corporate_actions.history"
 ALPACA_BATCH_DAILY_DESCRIPTOR = ProviderCapabilityDescriptorV2(
     provider_key="alpaca", market=Market.US, capability_id="daily.ohlcv",
     resource_id=ALPACA_BATCH_DAILY_RESOURCE_ID, authority=AuthorityClass.VENDOR,
-    target_kinds=(DescriptorTargetKind.DATASET,), dataset_ids=(US_WATCHLIST_HISTORY_DATASET,),
+    target_kinds=(DescriptorTargetKind.DATASET,),
+    dataset_ids=(US_WATCHLIST_HISTORY_DATASET, "us.daily.ohlcv.full_market", "us.daily.ohlcv.priority_research"),
     instrument_types=(InstrumentType.STOCK, InstrumentType.ETF), intervals=("1d",),
     supported_sessions=(MarketSession.CLOSED,), acquisition_modes=(AcquisitionMode.FETCH,),
     priority=100, can_produce_final=True, max_timeout_seconds=120,
-    max_external_calls_per_attempt=20, max_symbols_per_call=50, max_range_days=3650,
+    max_external_calls_per_attempt=20, max_symbols_per_call=20_000, max_range_days=3650,
     allow_unknown_health=True, limitations=("DELAYED_SIP_EVIDENCE", "RAW_PRICE_BASIS"),
 )
 ALPACA_ACTIONS_DESCRIPTOR = ProviderCapabilityDescriptorV2(
@@ -320,7 +321,7 @@ ALPACA_ACTIONS_DESCRIPTOR = ProviderCapabilityDescriptorV2(
     instrument_types=(InstrumentType.STOCK, InstrumentType.ETF),
     supported_sessions=(MarketSession.CLOSED,), acquisition_modes=(AcquisitionMode.FETCH,),
     priority=100, can_produce_final=False, max_timeout_seconds=120,
-    max_external_calls_per_attempt=20, max_symbols_per_call=50, max_range_days=3650,
+    max_external_calls_per_attempt=20, max_symbols_per_call=20_000, max_range_days=3650,
     allow_unknown_health=True, limitations=("PROVIDER_EVENT_PUBLICATION_MAY_BE_DELAYED",),
 )
 
@@ -392,8 +393,28 @@ US_QUOTE_PROVIDER_DESCRIPTORS = (
     TWELVE_QUOTE_DESCRIPTOR,
 )
 
+ALPACA_MINUTE_RESOURCE_ID = "alpaca.sip.stock_bars.1m"
+ALPACA_MINUTE_DESCRIPTOR = ProviderCapabilityDescriptorV2(
+    provider_key="alpaca", market=Market.US, capability_id="intraday.bars",
+    resource_id=ALPACA_MINUTE_RESOURCE_ID, authority=AuthorityClass.VENDOR,
+    target_kinds=(DescriptorTargetKind.INSTRUMENT,),
+    instrument_types=(InstrumentType.STOCK, InstrumentType.ETF), intervals=("1m",),
+    supported_sessions=YAHOO_INTRADAY_DESCRIPTOR.supported_sessions,
+    acquisition_modes=(AcquisitionMode.FETCH,), priority=105, can_produce_live=False,
+    max_timeout_seconds=25, max_external_calls_per_attempt=1, max_symbols_per_call=1,
+    max_range_days=5, supports_dated_queries=True, max_lookback_days=3650,
+    allow_unknown_health=True, limitations=("DELAYED_SIP_EVIDENCE",),
+)
+
+ALPACA_BATCH_MINUTE_DESCRIPTOR = ALPACA_MINUTE_DESCRIPTOR.model_copy(update={
+    "resource_id": "alpaca.sip.stock_bars.batch.1m",
+    "target_kinds": (DescriptorTargetKind.DATASET,), "dataset_ids": ("us.intraday.bars",),
+    "max_external_calls_per_attempt": 20, "max_symbols_per_call": 20_000,
+})
+
 US_INTRADAY_PROVIDER_DESCRIPTORS = (
     YAHOO_INTRADAY_DESCRIPTOR,
+    ALPACA_MINUTE_DESCRIPTOR,
     TWELVE_INTRADAY_DESCRIPTOR,
 )
 
@@ -403,6 +424,7 @@ US_QUOTE_REGISTERED_DESCRIPTORS = (
 )
 
 US_INTRADAY_REGISTERED_DESCRIPTORS = (
+    ALPACA_BATCH_MINUTE_DESCRIPTOR,
     MASSIVE_INDEX_INTRADAY_DESCRIPTOR,
     *US_INTRADAY_PROVIDER_DESCRIPTORS,
 )

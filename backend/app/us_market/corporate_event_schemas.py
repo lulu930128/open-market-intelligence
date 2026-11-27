@@ -7,23 +7,28 @@ from pydantic import BaseModel, Field, model_validator
 
 
 class USCorporateActionCoverageRead(BaseModel):
-    """Event-only evidence; no existing producer persists interval completeness.
-
-    A future complete state requires a producer-owned, range-bound checkpoint.
-    Event count, a recent fetch or an empty event list cannot provide that proof.
-    """
+    """Event inventory or interval evidence from the corporate-action history owner."""
 
     applicability: Literal["required", "not_applicable"] = "required"
-    status: Literal["unknown", "not_applicable"] = "unknown"
+    status: Literal["unknown", "not_applicable", "complete"] = "unknown"
     observed_event_count: int = Field(default=0, ge=0)
-    observed_event_scope: Literal["all_cached_symbol_events"] = "all_cached_symbol_events"
-    completeness_checkpoint: None = None
+    observed_event_scope: Literal["all_cached_symbol_events", "provider_query_interval"] = "all_cached_symbol_events"
+    completeness_checkpoint: int | None = Field(default=None, gt=0)
+    raw_result_ids: list[int] = Field(default_factory=list)
+    from_date: date | None = None
+    to_date: date | None = None
+    limitations: list[str] = Field(default_factory=list)
     reason_codes: list[str] = Field(default_factory=lambda: ["CORPORATE_ACTION_INTERVAL_PROOF_MISSING"])
 
     @model_validator(mode="after")
     def _validate_applicability(self) -> "USCorporateActionCoverageRead":
         if (self.applicability == "not_applicable") != (self.status == "not_applicable"):
             raise ValueError("Corporate action coverage must match applicability")
+        if self.status == "complete" and not (
+            self.completeness_checkpoint and self.raw_result_ids and self.from_date and self.to_date
+            and self.from_date <= self.to_date and self.observed_event_scope == "provider_query_interval"
+        ):
+            raise ValueError("Corporate action coverage requires a receipted interval")
         return self
 
 
@@ -70,6 +75,10 @@ class USCorporateEventRead(BaseModel):
     source: str
     source_type: str = "provider_api"
     source_event_id: str | None = None
+    source_checkpoint_id: int | None = None
+    raw_result_ids: list[int] = Field(default_factory=list)
+    old_symbol: str | None = None
+    new_symbol: str | None = None
     source_url: str | None = None
     first_seen_at: datetime
     last_seen_at: datetime

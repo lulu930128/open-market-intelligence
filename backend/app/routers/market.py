@@ -375,10 +375,13 @@ def refresh_taiwan_corporate_event_calendar(
 def backfill_taiwan_corporate_event_calendar_history(
     years: int = Query(default=5, ge=1, le=10),
     db: Session = Depends(get_db),
+    provider: Literal["twse_ex_dividend_history", "tpex_ex_dividend_history", "mops_conference_history"] | None = None,
+    force: bool = True,
 ):
     return backfill_taiwan_corporate_event_history(
         years=years,
-        force=True,
+        force=force,
+        **({"provider": provider} if provider is not None else {}),
         db=db,
     )
 

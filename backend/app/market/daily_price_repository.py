@@ -7,9 +7,10 @@ selection, commit, or rollback.
 
 from __future__ import annotations
 
+from calendar import monthrange
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import date, datetime, time, timezone
+from datetime import date, datetime, time, timedelta, timezone
 import hashlib
 from urllib.parse import urlencode
 from decimal import Decimal
@@ -41,7 +42,7 @@ from app.market.taiwan_rules import (
     TAIWAN_DAILY_REGULAR_SCOPE, taiwan_daily_price_release_at,
     taiwan_daily_regular_research_at,
 )
-from app.market.providers.tw_official_daily import FULL_SHARE_CONTRACTS, TWSE_RWD_DAILY_PARSER_VERSION
+from app.market.providers.tw_official_daily import FULL_SHARE_CONTRACTS, TPEX_DAILY_PARSER_VERSION, TWSE_RWD_DAILY_PARSER_VERSION
 from app.market.official_index_contract import taiwan_index_close_release_at
 from app.market.trading_calendar import TAIWAN_TZ, next_taiwan_trading_day
 from app.market_data.candidate_repository import (
@@ -70,6 +71,9 @@ from app.sources.defaults import (
     TWSE_RWD_DAILY_TRADING_SOURCE_NAME,
 )
 
+
+_REPLAYABLE_DAILY_PARSERS = frozenset({None, "twse_stock_day_v1", "twse_mi_index_allbut0999.v1",
+    "tpex_trading_stock_v1", TPEX_DAILY_PARSER_VERSION})
 
 _RAW_FETCH_LINEAGE_COLUMNS = (
     RawFetchResult.id,
@@ -314,12 +318,90 @@ def _daily_report_url(resource: str, trade_date: date) -> str:
     return url
 
 
+def _replay_daily_receipt(raw, source_name, symbol, day):
+    """Re-decode an original, hash-verified official response for this instrument."""
+    from app.market.backfill import _TWSE_MONTH_FIELDS, _build_twse_stock_day_url
+    from app.parsers.twse_stock_day import parse_twse_stock_day_raw
+    from app.market.providers.tw_official_daily import (
+        TWSE_DAILY_RESOURCE_ID, TWSE_RWD_DAILY_RESOURCE_ID, TPEX_DAILY_RESOURCE_ID, TPEX_DATED_DAILY_RESOURCE_ID,
+        parse_tpex_dated_daily_payload, parse_tpex_official_daily_payload, endpoint_for_resource,
+        parse_twse_official_daily_payload, parse_twse_rwd_official_daily_payload,
+    )
+    if not verified_daily_receipt_content(raw):
+        return {}
+    try:
+        if (source_name == TWSE_DAILY_TRADING_SOURCE_NAME and raw.parser_version == "twse_stock_day_v1"
+                and raw.url == _build_twse_stock_day_url(symbol, day.replace(day=1))):
+            payload = json.loads(raw.raw_text)
+            if (not isinstance(payload, dict) or payload.get("stat") != "OK"
+                    or symbol not in str(payload.get("title", "")).split()
+                    or (payload.get("fields") or [])[:9] != _TWSE_MONTH_FIELDS):
+                return {}
+            records, skipped = parse_twse_stock_day_raw(raw_text=raw.raw_text, stock_id=symbol,
+                source_id=raw.source_id, raw_result_id=raw.id, start_date=day.replace(day=1),
+                end_date=date(day.year, day.month, monthrange(day.year, day.month)[1]))
+            if skipped:
+                return {}
+        elif (source_name == TWSE_RWD_DAILY_TRADING_SOURCE_NAME
+              and raw.parser_version == "twse_mi_index_allbut0999.v1"
+              and raw.url == _daily_report_url(TWSE_RWD_DAILY_RESOURCE_ID, day)):
+            parsed = parse_twse_rwd_official_daily_payload(raw.raw_text, target_symbols=frozenset({symbol}))
+            records = [record.model_dump() for record in parsed.records if record.trading_scope is None]
+        elif (source_name == TWSE_DAILY_TRADING_SOURCE_NAME and raw.parser_version is None
+              and raw.url == _daily_report_url(TWSE_DAILY_RESOURCE_ID, day)):
+            parsed = parse_twse_official_daily_payload(raw.raw_text, target_symbols=frozenset({symbol}))
+            records = [record.model_dump() for record in parsed.records if record.trading_scope is None]
+        elif (source_name == TPEX_DAILY_QUOTES_SOURCE_NAME and raw.parser_version == TPEX_DAILY_PARSER_VERSION
+                and raw.url == endpoint_for_resource(TPEX_DAILY_RESOURCE_ID)):
+            # The regular-session report proves the prices only. Volume, value
+            # and trade count are scoped differently from a full-share day.
+            payload = json.loads(raw.raw_text)
+            if not isinstance(payload, list):
+                return {}
+            candidates = [item for item in payload if isinstance(item, dict) and item.get("SecuritiesCompanyCode") == symbol]
+            if len(candidates) != 1:
+                return {}
+            parsed = parse_tpex_official_daily_payload(json.dumps(candidates), target_symbols=frozenset({symbol}))
+            records = [item.model_dump() for item in parsed.records]
+        elif (source_name == TPEX_DAILY_QUOTES_SOURCE_NAME and raw.parser_version is None
+                and raw.url == endpoint_for_resource(TPEX_DATED_DAILY_RESOURCE_ID)
+                    + f"?date={day.year-1911:03d}/{day:%m/%d}&response=json"):
+            parsed = parse_tpex_dated_daily_payload(raw.raw_text, target_symbols=frozenset({symbol}), expected_date=day)
+            if parsed.matched_row_count != 1:
+                return {}
+            records = [item.model_dump() for item in parsed.records]
+        elif (source_name == TPEX_DAILY_QUOTES_SOURCE_NAME and raw.parser_version == "tpex_trading_stock_v1"):
+            from app.market.backfill import _build_tpex_trading_stock_url, _parse_tpex_trading_stock_raw
+            if raw.url != _build_tpex_trading_stock_url(symbol, day.replace(day=1)):
+                return {}
+            table = json.loads(raw.raw_text)["tables"][0]
+            fields = tuple(table.get("fields") or ())
+            if (fields not in {("日 期", unit, "成交仟元", "開盤", "最高", "最低", "收盤", "漲跌", "筆數")
+                              for unit in ("成交張數", "成交仟股")}
+                    or str(table.get("subtitle") or "").split()[:1] != [symbol]
+                    or table.get("date") != day.strftime("%Y%m01")):
+                return {}
+            records, skipped = _parse_tpex_trading_stock_raw(raw.raw_text, symbol, None, raw.source_id, raw.id,
+                day.replace(day=1), day.replace(day=monthrange(day.year, day.month)[1]))
+            if skipped:
+                return {}
+        else:
+            return {}
+        by_day = {item["trade_date"]: item for item in records}
+        return by_day if len(by_day) == len(records) else {}
+    except (ValueError, TypeError, KeyError, IndexError, AttributeError):
+        return {}
+
+
 class TaiwanOfficialDailyBarRepository:
     """Load one venue-scoped instrument from existing official daily storage."""
 
-    def __init__(self, db: Session, *, available_at: datetime | None = None, allow_early_regular: bool = False) -> None:
+    def __init__(self, db: Session, *, available_at: datetime | None = None, allow_early_regular: bool = False, price_only_research: bool = False, receipt_replays: dict | None = None, request_reads: dict | None = None) -> None:
         self._db = db
         self._allow_early_regular = allow_early_regular
+        self._price_only_research = price_only_research
+        self._receipt_replays = receipt_replays
+        self._request_reads = request_reads
         self._available_at = (
             _as_aware_utc(available_at).replace(tzinfo=None)
             if available_at is not None
@@ -327,8 +409,21 @@ class TaiwanOfficialDailyBarRepository:
         )
         self._latest_batch: dict[str, list] | None = None
         self._latest_batch_dates: dict[str, date] = {}
+        self._etf_trading_units = {}
+        self._etf_listing_references = {}
         self._capture_daily_candidate_read = False
-        self._daily_candidate_handoff: tuple[int, datetime | None, DailyBarCandidateRead] | None = None
+        self._daily_candidate_handoff: tuple[int, datetime | None, DailyBarCandidateRead, dict] | None = None
+
+    def _turnover_currency(self, kind, symbol, venue, day, name):
+        from app.market.providers.tw_etf import daily_turnover_currency
+        known = daily_turnover_currency(kind, symbol)
+        if known:
+            return known
+        from app.market.tw_etf import read_etf_turnover_references
+        if (venue, day) not in self._etf_trading_units:
+            self._etf_trading_units[venue, day] = read_etf_turnover_references(
+                self._db, venue, day, cutoff=self._available_at, listing_cache=self._etf_listing_references)
+        return daily_turnover_currency(kind, symbol, self._etf_trading_units[venue, day], instrument_name=name)
 
     def _price_rows(self, *, symbols=None, end_date=date.max, start_date=None, trade_dates=None, row_ids=None):
         """One receipt-visible revision per source/symbol/day, in the same reader.
@@ -479,6 +574,105 @@ class TaiwanOfficialDailyBarRepository:
                 self._latest_batch[row.stock_id].append((row, raw, source, lineage))
                 self._latest_batch_dates[row.stock_id] = latest_date
 
+    def _latest_candidate_rows(self, instrument, end_date, source_names, max_rows, *, observed_only=False):
+        # Discover the latest N stored dates through the symbol/date indexes
+        # before ranking receipt-visible revisions. Both current and immutable
+        # tables participate; neither the probe nor the date certifies a bar.
+        remaining = 5000 * len(source_names) + 1
+        if self._available_at is None:
+            yield from self._latest_candidate_window(
+                instrument, source_names, date.min, end_date, remaining, max_rows, observed_only=observed_only,
+            )
+            return
+        models = (MarketDailyPrice, MarketDailyPriceRevision)
+        dates = set()
+        for model in models:
+            dates.update(day for (day,) in self._db.query(model.trade_date).filter(
+                model.stock_id == instrument.symbol, model.trade_date <= end_date,
+            ).distinct().order_by(model.trade_date.desc()).limit(max_rows))
+        if not dates:
+            return
+        lower = sorted(dates, reverse=True)[:max_rows][-1]
+        for row in self._latest_candidate_window(instrument, source_names, lower, end_date, remaining, max_rows, observed_only=observed_only):
+            remaining -= 1
+            yield row
+        # Missing or unqualified latest dates still get the original history
+        # search, preserving its total row bound and all eligibility checks.
+        if remaining and len(dates) >= max_rows and lower > date.min:
+            yield from self._latest_candidate_window(
+                instrument, source_names, date.min, date.fromordinal(lower.toordinal() - 1), remaining, max_rows, observed_only=observed_only,
+            )
+
+    def _latest_candidate_window(self, instrument, source_names, first_date, last_date, row_limit, max_rows, *, observed_only=False):
+        price = self._price_rows(symbols=(instrument.symbol,), start_date=first_date, end_date=last_date)
+        query = (
+            self._db.query(
+                price,
+                RawFetchResult,
+                SourceRegistry,
+                MarketDailyPriceLineage,
+            )
+            .options(load_only(*_RAW_FETCH_LINEAGE_COLUMNS))
+            .outerjoin(RawFetchResult, RawFetchResult.id == price.raw_result_id)
+            .join(SourceRegistry, SourceRegistry.id == price.source_id)
+            .outerjoin(
+                MarketDailyPriceLineage,
+                MarketDailyPriceLineage.daily_price_id == price.id,
+            )
+            .filter(price.stock_id == instrument.symbol)
+            .filter(price.trade_date <= last_date)
+            .filter(SourceRegistry.source_name.in_(source_names))
+        )
+        if self._available_at is not None:
+            query = query.filter(
+                or_(
+                    RawFetchResult.fetched_at <= self._available_at,
+                    and_(
+                        RawFetchResult.id.is_(None),
+                        price.updated_at <= self._available_at,
+                    ),
+                )
+            )
+        if observed_only:
+            # The horizon includes observed gaps. Avoid decoding ORM entities or
+            # receipt bodies merely to locate the first day of the subsequent read.
+            query = query.with_entities(
+                price.trade_date, price.source_id, RawFetchResult.source_id,
+                RawFetchResult.status_code, RawFetchResult.error_message,
+                RawFetchResult.content_hash, RawFetchResult.fetched_at,
+            )
+        return (
+            query.order_by(price.trade_date.desc(), price.id.desc())
+            .filter(price.trade_date >= first_date)
+            .limit(row_limit)
+            .yield_per(min(max_rows, 256))
+        )
+
+    def _replayed_daily_row_matches(self, instrument, row, raw_result, source, replayed_receipts):
+        if (raw_result is not None and (instrument.venue == "TWSE" or self._price_only_research and instrument.venue == "TPEX")
+                and instrument.instrument_type in {InstrumentType.STOCK, InstrumentType.ETF}
+                and row.source_id == raw_result.source_id and row.raw_result_id == raw_result.id and raw_result.status_code == 200
+                and not raw_result.error_message and raw_result.content_hash
+                and row.canonical_market in {None, "TW"} and row.venue in {None, instrument.venue}
+                and row.instrument_type in {None, instrument.instrument_type.value}
+                and row.official is not False and row.authority in {None, "exchange"}
+                and row.finalization in {None, "final", "corrected"}
+                and row.release_status in {None, "released"} and row.derivation_kind is None
+                and row.reconciliation_status != "mismatched"
+                and raw_result.parser_version in _REPLAYABLE_DAILY_PARSERS
+                and _as_aware_utc(raw_result.fetched_at) >= taiwan_daily_price_release_at(row.trade_date)):
+            receipt_key = (raw_result.id, raw_result.content_hash, raw_result.parser_version, source.source_name, instrument.symbol)
+            if receipt_key not in replayed_receipts:
+                replayed_receipts[receipt_key] = _replay_daily_receipt(
+                    raw_result, source.source_name, instrument.symbol, row.trade_date)
+            proof = replayed_receipts[receipt_key].get(row.trade_date)
+            return proof is not None and all(
+                _decimal(proof[key]) == _decimal(getattr(row, key)) if proof.get(key) is not None
+                and getattr(row, key) is not None else proof.get(key) is getattr(row, key)
+                for key in ("open_price", "high_price", "low_price", "close_price",
+                            "trade_volume", "trade_value", "transaction_count", "price_change"))
+        return False
+
     def latest_candidate_start_date(
         self,
         *,
@@ -504,43 +698,26 @@ class TaiwanOfficialDailyBarRepository:
         bindings = _bindings_for_instrument(instrument)
         source_names = tuple(item.source_name for item in bindings)
         binding_by_source = {item.source_name: item for item in bindings}
-        price = self._price_rows(symbols=(instrument.symbol,), end_date=end_date)
-        query = (
-            self._db.query(
-                price,
-                RawFetchResult,
-                SourceRegistry,
-                MarketDailyPriceLineage,
-            )
-            .options(load_only(*_RAW_FETCH_LINEAGE_COLUMNS))
-            .outerjoin(RawFetchResult, RawFetchResult.id == price.raw_result_id)
-            .join(SourceRegistry, SourceRegistry.id == price.source_id)
-            .outerjoin(
-                MarketDailyPriceLineage,
-                MarketDailyPriceLineage.daily_price_id == price.id,
-            )
-            .filter(price.stock_id == instrument.symbol)
-            .filter(price.trade_date <= end_date)
-            .filter(SourceRegistry.source_name.in_(source_names))
-        )
-        if self._available_at is not None:
-            query = query.filter(
-                or_(
-                    RawFetchResult.fetched_at <= self._available_at,
-                    and_(
-                        RawFetchResult.id.is_(None),
-                        price.updated_at <= self._available_at,
-                    ),
-                )
-            )
-        rows = (
-            query.order_by(price.trade_date.desc(), price.id.desc())
-            .limit(5000 * len(bindings) + 1)
-            .yield_per(min(max_rows, 256))
-        )
+        if (include_observed_history and max_rows > 1 and not self._allow_early_regular
+                and instrument.instrument_type in {InstrumentType.STOCK, InstrumentType.ETF}):
+            # Every final stock/ETF receipt must satisfy these observation
+            # requirements. Qualification of the bars themselves stays in the
+            # canonical read; an early regular receipt needs the full path below.
+            dates = set()
+            for day, source_id, raw_source_id, status, error, digest, fetched_at in self._latest_candidate_rows(
+                instrument, end_date, source_names, max_rows, observed_only=True,
+            ):
+                if (raw_source_id == source_id and status == 200 and not error and digest
+                        and fetched_at is not None and _as_aware_utc(fetched_at) >= taiwan_daily_price_release_at(day)):
+                    dates.add(day)
+                    if len(dates) == max_rows:
+                        return day
+            return min(dates, default=None)
+        rows = self._latest_candidate_rows(instrument, end_date, source_names, max_rows)
+        replayed = self._receipt_replays if self._receipt_replays is not None else {}
         eligible_dates: list[date] = []
         seen_dates: set[date] = set()
-        oldest_observed = None
+        observed_dates: set[date] = set()
         for row, raw, source, lineage in rows:
             # A historical receipt can establish the calculation horizon even when
             # its volume/qualification prevents the bar from entering the series.
@@ -549,7 +726,11 @@ class TaiwanOfficialDailyBarRepository:
                     and raw is not None and raw.source_id == row.source_id
                     and raw.status_code == 200 and not raw.error_message and raw.content_hash
                     and _as_aware_utc(raw.fetched_at) >= taiwan_daily_price_release_at(row.trade_date)):
-                oldest_observed = row.trade_date
+                observed_dates.add(row.trade_date)
+                if len(observed_dates) >= max_rows:
+                    # This caller requested a horizon including observed gaps.
+                    # Expanding through rejected history can overflow its next read.
+                    return row.trade_date
             if row.trade_date in seen_dates:
                 continue
             binding = binding_by_source.get(source.source_name)
@@ -614,14 +795,16 @@ class TaiwanOfficialDailyBarRepository:
                     )
                 )
             )
+            if not eligible and binding and not binding.materialized and max_rows == 1:
+                eligible = self._replayed_daily_row_matches(instrument, row, raw, source, replayed)
             if not eligible:
                 continue
             seen_dates.add(row.trade_date)
             eligible_dates.append(row.trade_date)
             if len(eligible_dates) >= max_rows:
                 break
-        if oldest_observed is not None and len(eligible_dates) < max_rows:
-            return min(oldest_observed, eligible_dates[-1]) if eligible_dates else oldest_observed
+        if observed_dates and len(eligible_dates) < max_rows:
+            return min(observed_dates | seen_dates)
         return eligible_dates[-1] if eligible_dates else None
 
     def has_qualified_final_row(self, *, row: MarketDailyPrice, instrument: InstrumentKey) -> bool:
@@ -644,12 +827,8 @@ class TaiwanOfficialDailyBarRepository:
             for series in stored.series for row_id, bar in zip(series.storage_row_ids, series.bars, strict=True)
         )
 
-    def load_daily_bars(self, query: DailyBarCandidateQuery) -> DailyBarCandidateRead:
-        instrument = query.instrument
-        bindings = _bindings_for_instrument(instrument)
-        binding_by_source = {item.source_name: item for item in bindings}
-
-        price = self._price_rows(symbols=(query.instrument.symbol,), start_date=query.start_date, end_date=query.end_date)
+    def _stored_daily_rows(self, instrument, start, end, sources, limit):
+        price = self._price_rows(symbols=(instrument.symbol,), start_date=start, end_date=end)
         stored_query = (
             self._db.query(
                 price,
@@ -668,9 +847,9 @@ class TaiwanOfficialDailyBarRepository:
                 MarketDailyPriceLineage.daily_price_id == price.id,
             )
             .filter(price.stock_id == instrument.symbol)
-            .filter(price.trade_date >= query.start_date)
-            .filter(price.trade_date <= query.end_date)
-            .filter(SourceRegistry.source_name.in_(tuple(binding_by_source)))
+            .filter(price.trade_date >= start)
+            .filter(price.trade_date <= end)
+            .filter(SourceRegistry.source_name.in_(sources))
         )
         if self._available_at is not None:
             stored_query = stored_query.filter(
@@ -682,16 +861,63 @@ class TaiwanOfficialDailyBarRepository:
                     ),
                 )
             )
-        rows = self._latest_batch.get(instrument.symbol, []) if self._latest_batch is not None else (
-            stored_query.order_by(price.trade_date.asc(), price.id.asc())
-            .limit(query.max_rows * len(bindings) + 129)
-            .all()
-        )
-        if len(rows) > query.max_rows * len(bindings) + 128:
+        return stored_query.order_by(price.trade_date.asc(), price.id.asc()).limit(limit).all()
+
+    def _daily_rows_for_window(self, query, sources):
+        instrument = query.instrument
+        start, end = query.start_date, query.end_date
+        limit = query.max_rows * len(sources) + 128
+        cache = self._request_reads
+        key = ("daily_storage_rows", id(self._db), self._available_at, instrument.symbol, instrument.venue,
+               instrument.instrument_type, sources)
+        previous = cache.get(key) if cache is not None else None
+        if self._latest_batch is not None:
+            rows = self._latest_batch.get(instrument.symbol, [])
+        elif previous and previous[0] <= end and previous[1] >= start:
+            covered_start, covered_end, saved = previous
+            rows = [row for row in saved if start <= row[0].trade_date <= end]
+            if start < covered_start:
+                rows = self._stored_daily_rows(instrument, start, covered_start - timedelta(days=1), sources, limit + 1) + rows
+            if end > covered_end and len(rows) <= limit:
+                rows.extend(self._stored_daily_rows(instrument, covered_end + timedelta(days=1), end, sources, limit + 1))
+        else:
+            rows = self._stored_daily_rows(instrument, start, end, sources, limit + 1)
+        if len(rows) > limit:
             raise CandidateReadLimitExceeded(
                 "daily candidate read exceeded max_rows; narrow the requested range"
             )
+        if cache is not None and self._latest_batch is None and (not previous or start < previous[0] or end > previous[1]):
+            cache[key] = (start, end, rows)
+        return rows
 
+    def load_daily_bars(self, query: DailyBarCandidateQuery) -> DailyBarCandidateRead:
+        instrument = query.instrument
+        bindings = _bindings_for_instrument(instrument)
+        binding_by_source = {item.source_name: item for item in bindings}
+        rows = self._daily_rows_for_window(query, tuple(binding_by_source))
+
+        # Request-local only. Many daily rows point to the same monthly receipt.
+        replayed_receipts = self._receipt_replays if self._receipt_replays is not None else {}
+
+        def replay_key(raw, source):
+            return (raw.id, raw.content_hash, raw.parser_version, source.source_name, instrument.symbol)
+        # Load legacy payloads by their referenced primary keys. Fetching each
+        # deferred URL and body separately issued hundreds of SELECTs per stock.
+        replay_ids = {
+            raw.id for row, raw, source, _ in rows if raw is not None
+            and replay_key(raw, source) not in replayed_receipts
+            and (instrument.venue == "TWSE" or self._price_only_research)
+            and instrument.instrument_type in {InstrumentType.STOCK, InstrumentType.ETF}
+            and raw.source_id == row.source_id and raw.status_code == 200 and raw.content_hash
+            and raw.parser_version in _REPLAYABLE_DAILY_PARSERS
+            and not _receipt_is_release_qualified(trade_date=row.trade_date, fetched_at=raw.fetched_at,
+                instrument_type=instrument.instrument_type, price=row, source_name=source.source_name,
+                receipt=raw, allow_early_regular=self._allow_early_regular)
+        }
+        if replay_ids:
+            self._db.query(RawFetchResult).options(load_only(
+                RawFetchResult.raw_text, RawFetchResult.url,
+            )).filter(RawFetchResult.id.in_(replay_ids)).all()
         bars_by_source: dict[str, list[BarObservation]] = {}
         storage_ids_by_source: dict[str, list[int]] = {}
         raw_ids_by_source: dict[str, list[int | None]] = {}
@@ -702,6 +928,8 @@ class TaiwanOfficialDailyBarRepository:
             if binding is None:
                 continue
             priority_by_source[source.source_name] = max(int(source.priority), 0)
+            replayed = False
+            price_only = False
             component_hashes: tuple[str, ...] = ()
             if binding.materialized:
                 try:
@@ -762,21 +990,24 @@ class TaiwanOfficialDailyBarRepository:
                 price=row, source_name=source.source_name, receipt=raw_result,
                 allow_early_regular=self._allow_early_regular,
             ):
-                rejections.append(
-                    CandidateRowRejection(
-                        provider=binding.provider,
-                        source=source.source_name,
-                        storage_row_id=row.id,
-                        raw_result_id=(
-                            raw_result.id if raw_result is not None else None
-                        ),
-                        event_date=row.trade_date,
-                        reason_code=("DAILY_RECEIPT_PREDATES_RELEASE" if raw_result is None or
-                                _as_aware_utc(raw_result.fetched_at) < taiwan_daily_price_release_at(row.trade_date)
-                                else "DAILY_FULL_SHARES_OR_RELEASE_UNQUALIFIED"),
+                replayed = self._replayed_daily_row_matches(instrument, row, raw_result, source, replayed_receipts)
+                price_only = replayed and instrument.venue == "TPEX"
+                if not replayed:
+                    rejections.append(
+                        CandidateRowRejection(
+                            provider=binding.provider,
+                            source=source.source_name,
+                            storage_row_id=row.id,
+                            raw_result_id=(
+                                raw_result.id if raw_result is not None else None
+                            ),
+                            event_date=row.trade_date,
+                            reason_code=("DAILY_RECEIPT_PREDATES_RELEASE" if raw_result is None or
+                                    _as_aware_utc(raw_result.fetched_at) < taiwan_daily_price_release_at(row.trade_date)
+                                    else "DAILY_FULL_SHARES_OR_RELEASE_UNQUALIFIED"),
+                        )
                     )
-                )
-                continue
+                    continue
             if (
                 not binding.materialized
                 and instrument.instrument_type is InstrumentType.INDEX
@@ -836,6 +1067,7 @@ class TaiwanOfficialDailyBarRepository:
                 continue
 
             start_at = datetime.combine(row.trade_date, time(9, 0), tzinfo=TAIWAN_TZ)
+            currency = self._turnover_currency(instrument.instrument_type, instrument.symbol, instrument.venue, row.trade_date, row.stock_name)
             end_at = datetime.combine(row.trade_date, time(13, 30), tzinfo=TAIWAN_TZ)
             raw_contract_version = (
                 materialized_lineage.materialization_version
@@ -870,12 +1102,12 @@ class TaiwanOfficialDailyBarRepository:
                             if raw_result is not None
                             else materialized_lineage.lineage_digest
                         ),
-                        component_content_hashes=component_hashes,
+                        component_content_hashes=(raw_result.content_hash,) if replayed else component_hashes,
                         materialization_version=(
                             materialized_lineage.materialization_version
                             if binding.materialized
                             and materialized_lineage is not None
-                            else None
+                            else "tw.official_daily.receipt_replay.v1" if replayed else None
                         ),
                     ),
                     interval="1d",
@@ -890,27 +1122,27 @@ class TaiwanOfficialDailyBarRepository:
                             value=Decimal(row.trade_volume),
                             unit=QuantityUnit.SHARE,
                         )
-                        if row.trade_volume is not None
+                        if row.trade_volume is not None and not price_only
                         else None
                     ),
                     volume_status=(
                         "not_applicable"
                         if instrument.instrument_type is InstrumentType.INDEX
                         else "observed"
-                        if row.trade_volume is not None
+                        if row.trade_volume is not None and not price_only
                         else "missing"
                     ),
                     price_basis="raw",
                     instrument_name=row.stock_name,
                     turnover_value=(
                         Decimal(row.trade_value)
-                        if row.trade_value is not None
+                        if row.trade_value is not None and not price_only and currency
                         else None
                     ),
                     turnover_currency=(
-                        "TWD" if row.trade_value is not None else None
+                        currency if row.trade_value is not None and not price_only else None
                     ),
-                    trade_count=row.transaction_count,
+                    trade_count=row.transaction_count if not price_only else None,
                     price_change=(
                         _decimal(row.price_change)
                         if row.price_change is not None
@@ -919,10 +1151,11 @@ class TaiwanOfficialDailyBarRepository:
                     finalization=(
                         BarFinalization(row.finalization)
                         if row.finalization
-                        else BarFinalization.UNKNOWN
+                        else BarFinalization.FINAL if replayed else BarFinalization.UNKNOWN
                     ),
                     derivation_kind=row.derivation_kind,
-                    limitations=TAIWAN_DAILY_REGULAR_LIMITATIONS if row.release_status == TAIWAN_DAILY_REGULAR_RESEARCH_RELEASE else (
+                    limitations=(("TPEX_MONTHLY_FULL_SHARES_UNAVAILABLE" if raw_result.parser_version == "tpex_trading_stock_v1"
+                                  else "TPEX_PRICE_REPLAY_FULL_SHARES_UNQUALIFIED"),) if price_only else TAIWAN_DAILY_REGULAR_LIMITATIONS if row.release_status == TAIWAN_DAILY_REGULAR_RESEARCH_RELEASE else (
                         TAIWAN_DAILY_REGULAR_LIMITATIONS[-1:] if row.derivation_kind == TAIWAN_DAILY_REGULAR_SCOPE else ()
                     ),
                 )
@@ -974,42 +1207,22 @@ class TaiwanOfficialDailyBarRepository:
         )
         if self._capture_daily_candidate_read:
             self._capture_daily_candidate_read = False
-            self._daily_candidate_handoff = (id(self._db), self._available_at, result)
+            accepted = {row_id for series in result.series for row_id in series.storage_row_ids}
+            accepted.update(item.storage_row_id for item in rejections if item.reason_code == "MISSING_REQUIRED_OHLC")
+            activity = self._activity_by_date(instrument, ((row, raw, source) for row, raw, source, _ in rows
+                                                            if row.id in accepted))
+            self._daily_candidate_handoff = (id(self._db), self._available_at, result, activity)
         return result
 
-    def resolve_daily_days(self, *, instrument, start_date, end_date, resolved_bars, max_rows: int = 5000):
-        """Read official activity and event evidence; resolve one state per date."""
-        from datetime import timedelta
-        from app.market.trading_calendar import has_taiwan_calendar_year, is_taiwan_trading_day
-        from app.market.tw_corporate_events import (
-            read_taiwan_instrument_event_evidence, resolve_taiwan_historical_status,
-            resolve_taiwan_price_basis,
-        )
-        from app.market.tw_daily_day_state import TaiwanDailyEvidence, resolve_taiwan_daily_day_state
-        available = (_as_aware_utc(self._available_at) if self._available_at else datetime.now(timezone.utc))
-        events = read_taiwan_instrument_event_evidence(instrument=instrument, available_at=available)
-        query = DailyBarCandidateQuery(
-            instrument=instrument, start_date=start_date, end_date=end_date, max_rows=max_rows)
-        captured = self._daily_candidate_handoff
-        self._daily_candidate_handoff = None
-        stored = (captured[2] if captured is not None
-            and self._available_at is not None
-            and captured[:2] == (id(self._db), self._available_at)
-            and captured[2].query == query else self.load_daily_bars(query))
-        ids = {item.storage_row_id for item in stored.rejections if item.reason_code == "MISSING_REQUIRED_OHLC"}
-        ids.update(row_id for series in stored.series for row_id in series.storage_row_ids)
-        price = self._price_rows(symbols=(instrument.symbol,), start_date=start_date, end_date=end_date)
-        rows = (self._db.query(price, RawFetchResult, SourceRegistry)
-                .options(load_only(*_RAW_FETCH_LINEAGE_COLUMNS, RawFetchResult.status_code, RawFetchResult.error_message))
-                .join(RawFetchResult, RawFetchResult.id == price.raw_result_id)
-                .join(SourceRegistry, SourceRegistry.id == price.source_id)
-                .filter(price.id.in_(ids)).all()) if ids else []
+    @staticmethod
+    def _activity_by_date(instrument, rows):
+        from app.market.tw_daily_day_state import TaiwanDailyEvidence
+        bindings = {item.source_name: item for item in _bindings_for_instrument(instrument) if not item.materialized}
         activity = {}
         for row, raw, source in rows:
-            if raw.status_code != 200 or raw.error_message or not raw.content_hash:
+            if raw is None or raw.status_code != 200 or raw.error_message or not raw.content_hash:
                 continue
-            binding = next((item for item in _bindings_for_instrument(instrument)
-                            if item.source_name == source.source_name and not item.materialized), None)
+            binding = bindings.get(source.source_name)
             if binding is None:
                 continue
             activity.setdefault(row.trade_date, []).append(TaiwanDailyEvidence(
@@ -1019,6 +1232,31 @@ class TaiwanOfficialDailyBarRepository:
                     authority=AuthorityClass.EXCHANGE, fetched_at=_as_aware_utc(raw.fetched_at),
                     raw_receipt_id=f"raw_fetch_result:{raw.id}", content_hash=raw.content_hash,
                     observation_id=f"market_daily_price:{row.id}", cache_hit=True)))
+        return activity
+
+    def resolve_daily_days(self, *, instrument, start_date, end_date, resolved_bars, max_rows: int = 5000):
+        """Read official activity and event evidence; resolve one state per date."""
+        from datetime import timedelta
+        from app.market.trading_calendar import has_taiwan_calendar_year, is_taiwan_trading_day
+        from app.market.tw_corporate_events import (
+            read_taiwan_instrument_event_evidence, resolve_taiwan_historical_status,
+            resolve_taiwan_price_basis,
+        )
+        from app.market.tw_daily_day_state import resolve_taiwan_daily_day_state
+        available = (_as_aware_utc(self._available_at) if self._available_at else datetime.now(timezone.utc))
+        events = read_taiwan_instrument_event_evidence(instrument=instrument, available_at=available)
+        query = DailyBarCandidateQuery(
+            instrument=instrument, start_date=start_date, end_date=end_date, max_rows=max_rows)
+        captured = self._daily_candidate_handoff
+        self._daily_candidate_handoff = None
+        if (captured is not None and self._available_at is not None
+                and captured[:2] == (id(self._db), self._available_at) and captured[2].query == query):
+            activity = captured[3]
+        else:
+            # Compute activity from the same qualified rows even outside a gateway scope.
+            with self.completed_daily_candidate_read_scope():
+                self.load_daily_bars(query)
+                activity = self._daily_candidate_handoff[3]
         prices = {}
         for bar in resolved_bars:
             prices.setdefault(bar.start_at.astimezone(TAIWAN_TZ).date(), []).append(bar)
@@ -1075,7 +1313,8 @@ class TaiwanOfficialDailyBarRepository:
                         open_price=prior.close_price, high_price=prior.close_price,
                         low_price=prior.close_price, close_price=prior.close_price,
                         volume=Quantity(value=Decimal(0), unit=QuantityUnit.SHARE), volume_status="observed",
-                        turnover_value=Decimal(0), turnover_currency="TWD", trade_count=0, price_change=Decimal(0),
+                        turnover_value=Decimal(0) if prior.turnover_currency else None,
+                        turnover_currency=prior.turnover_currency, trade_count=0, price_change=Decimal(0),
                         price_basis="raw", finalization=BarFinalization.FINAL,
                         derivation_kind="official_zero_trade_carry_forward",
                         limitations=("DERIVED_PREVIOUS_CLOSE_NOT_AN_EXECUTED_PRICE",
@@ -1245,7 +1484,12 @@ class TaiwanOfficialDailyBarRepository:
                 SourceRegistry,
                 StockMaster,
             )
-            .options(load_only(*(getattr(raw, column.key) for column in _RAW_FETCH_LINEAGE_COLUMNS)))
+            .options(
+                load_only(*(getattr(raw, column.key) for column in _RAW_FETCH_LINEAGE_COLUMNS)),
+                load_only(SourceRegistry.source_name, SourceRegistry.parser_type,
+                          SourceRegistry.priority, SourceRegistry.reliability_level),
+                load_only(StockMaster.stock_id, StockMaster.market, StockMaster.instrument_type, StockMaster.stock_name),
+            )
             .outerjoin(raw, raw.id == price.raw_result_id)
             .outerjoin(SourceRegistry, SourceRegistry.id == price.source_id)
             .join(StockMaster, StockMaster.stock_id == price.stock_id)
@@ -1328,6 +1572,11 @@ class TaiwanOfficialDailyBarRepository:
             if _missing_ohlc(row):
                 rejected += 1
                 rejection_reasons.append((row.stock_id, "DAILY_REQUIRED_OHLC_MISSING"))
+                counts = (row.trade_volume, row.trade_value, row.transaction_count)
+                if (len(_missing_ohlc(row)) == 4 and all(v is not None and v >= 0 for v in counts)
+                        and str(source.reliability_level or "").strip().lower() in _TRUSTED_OFFICIAL_RELIABILITY):
+                    rejection_reasons.append((row.stock_id, "TRADE_ACTIVITY_WITHOUT_PRICE"
+                                              if any(counts) else "VERIFIED_NO_TRADE"))
                 continue
             if str(source.reliability_level or "").strip().lower() not in (
                 _TRUSTED_OFFICIAL_RELIABILITY
@@ -1340,6 +1589,7 @@ class TaiwanOfficialDailyBarRepository:
                 if str(stock.instrument_type or "").strip().lower() in {"etf", "exchange_traded_fund"}
                 else InstrumentType.STOCK
             )
+            currency = self._turnover_currency(instrument_type, row.stock_id, binding.venue, row.trade_date, row.stock_name)
             try:
                 bar = BarObservation(
                     instrument=InstrumentKey(
@@ -1376,9 +1626,9 @@ class TaiwanOfficialDailyBarRepository:
                     volume_status="observed" if row.trade_volume is not None else "missing",
                     price_basis="raw",
                     turnover_value=(
-                        Decimal(row.trade_value) if row.trade_value is not None else None
+                        Decimal(row.trade_value) if row.trade_value is not None and currency else None
                     ),
-                    turnover_currency="TWD" if row.trade_value is not None else None,
+                    turnover_currency=currency if row.trade_value is not None else None,
                     trade_count=row.transaction_count,
                     price_change=(
                         _decimal(row.price_change) if row.price_change is not None else None
@@ -1438,30 +1688,93 @@ class TaiwanOfficialDailyBarRepository:
             limitations=tuple(limitations),
         )
 
+    def odd_lot_activity(self, venue, day, lane):
+        from app.market.providers.tw_official_daily import odd_lot_source, odd_lot_url, parse_odd_lot_activity
+        query = self._db.query(RawFetchResult).join(SourceRegistry).filter(
+            SourceRegistry.source_name == odd_lot_source(venue, lane), RawFetchResult.url == odd_lot_url(venue, lane, day),
+            RawFetchResult.fetched_at >= taiwan_daily_price_release_at(day).astimezone(timezone.utc),
+            RawFetchResult.parser_version == "tw_odd_lot_activity.v1", RawFetchResult.status_code == 200)
+        if self._available_at is not None:
+            query = query.filter(RawFetchResult.fetched_at <= self._available_at)
+        raw = query.order_by(RawFetchResult.fetched_at.desc(), RawFetchResult.id.desc()).first()
+        if raw is None or raw.error_message or not verified_daily_receipt_content(raw):
+            return None
+        try:
+            return raw.id, raw.content_hash, parse_odd_lot_activity(raw.raw_text, venue, lane, day)
+        except (ValueError, KeyError, IndexError, TypeError):
+            return None
+
+    def _stored_daily_report_rows(self, resource, trade_date, *, since, as_of):
+        from app.market.providers.tw_official_daily import (
+            TPEX_DATED_DAILY_RESOURCE_ID, TWSE_RWD_DAILY_RESOURCE_ID, parser_version_for_resource, source_name_for_resource,
+        )
+        query = self._db.query(RawFetchResult).join(SourceRegistry).filter(
+            SourceRegistry.source_name == source_name_for_resource(resource),
+            RawFetchResult.fetched_at >= since, RawFetchResult.fetched_at <= _as_aware_utc(as_of))
+        if resource not in {TWSE_RWD_DAILY_RESOURCE_ID, TPEX_DATED_DAILY_RESOURCE_ID}:
+            next_session = taiwan_daily_price_release_at(next_taiwan_trading_day(trade_date))
+            query = query.filter(RawFetchResult.fetched_at < next_session.astimezone(timezone.utc))
+        return query.filter(RawFetchResult.url == _daily_report_url(resource, trade_date), RawFetchResult.status_code == 200,
+            RawFetchResult.parser_version == parser_version_for_resource(resource), RawFetchResult.error_message.is_(None)
+        ).order_by(RawFetchResult.fetched_at.desc(), RawFetchResult.id.desc())
+
+    def twse_regular_close_receipt(self, symbol, trade_date, *, as_of):
+        """Find the retained board-lot-only report, even after the full-market report arrived."""
+        from app.market.providers.tw_official_daily import TWSE_RWD_DAILY_RESOURCE_ID, parse_twse_rwd_official_daily_payload
+        since = taiwan_daily_regular_research_at(trade_date).astimezone(timezone.utc)
+        if _as_aware_utc(as_of) < since:
+            return None
+        reports = self._stored_daily_report_rows(TWSE_RWD_DAILY_RESOURCE_ID, trade_date, since=since, as_of=as_of).filter(
+            RawFetchResult.fetched_at < taiwan_daily_price_release_at(trade_date).astimezone(timezone.utc))
+        for (identity,) in reports.with_entities(RawFetchResult.id):
+            raw = self._db.get(RawFetchResult, identity)
+            if not verified_daily_receipt_content(raw):
+                return None
+            try:
+                report = parse_twse_rwd_official_daily_payload(raw.raw_text, target_symbols=frozenset({symbol}))
+            except (ValueError, TypeError):
+                return None
+            if report.matched_row_count != 1 or len(report.records) != 1 or report.records[0].trade_date != trade_date:
+                return None
+            row = report.records[0]
+            if row.trading_scope == "regular_session":
+                return raw.id, row
+        return None
+
+    def traded_listing_identities(self, venue, names, trade_date, *, as_of):
+        """Positive same-name trades can settle a historical symbol/venue reuse."""
+        from app.market.providers.tw_official_daily import (
+            TPEX_DATED_DAILY_RESOURCE_ID, TWSE_RWD_DAILY_RESOURCE_ID,
+            parse_tpex_dated_daily_payload, parse_twse_rwd_official_daily_payload,
+        )
+        resource = TWSE_RWD_DAILY_RESOURCE_ID if venue == "TWSE" else TPEX_DATED_DAILY_RESOURCE_ID
+        raw = self._stored_daily_report_rows(resource, trade_date,
+            since=taiwan_daily_regular_research_at(trade_date).astimezone(timezone.utc), as_of=as_of).first()
+        if raw is None or not self.verifies_report(raw, resource, trade_date):
+            return set()
+        targets = frozenset(names)
+        try:
+            report = (parse_twse_rwd_official_daily_payload(raw.raw_text, target_symbols=targets)
+                      if venue == "TWSE" else parse_tpex_dated_daily_payload(
+                          raw.raw_text, target_symbols=targets, expected_date=trade_date))
+        except (ValueError, TypeError):
+            return set()
+        return {r.symbol for r in report.records if r.venue == venue and r.trade_date == trade_date
+                and r.trade_volume > 0 and r.instrument_name == names.get(r.symbol)}
+
     def stored_daily_repair_receipt(self, route, trade_date, *, as_of):
         """Locate an immutable venue report for missing daily bars; parser verifies its session."""
         from app.market.daily_ohlcv_acquisition import StoredDailyReceipt
         from app.market.providers.tw_official_daily import (
             TWSE_RWD_DAILY_RESOURCE_ID, TPEX_DAILY_RESOURCE_ID, TPEX_DAILY_CLOSE_RESOURCE_ID, TPEX_DATED_DAILY_RESOURCE_ID,
-            parser_version_for_resource, source_name_for_resource,
+            source_name_for_resource,
         )
         resource = route.resource_id
         if resource not in {TWSE_RWD_DAILY_RESOURCE_ID, TPEX_DAILY_RESOURCE_ID, TPEX_DAILY_CLOSE_RESOURCE_ID, TPEX_DATED_DAILY_RESOURCE_ID}:
             return None
         source_name = source_name_for_resource(resource)
-        query = self._db.query(RawFetchResult).join(SourceRegistry).filter(
-            SourceRegistry.source_name == source_name,
-            RawFetchResult.parser_version == parser_version_for_resource(resource),
-            RawFetchResult.status_code == 200, RawFetchResult.error_message.is_(None),
-            RawFetchResult.fetched_at >= taiwan_daily_price_release_at(trade_date).astimezone(timezone.utc),
-            RawFetchResult.fetched_at <= _as_aware_utc(as_of),
-        )
-        url = _daily_report_url(resource, trade_date)
-        if resource not in {TWSE_RWD_DAILY_RESOURCE_ID, TPEX_DATED_DAILY_RESOURCE_ID}:
-            next_session = taiwan_daily_price_release_at(next_taiwan_trading_day(trade_date))
-            query = query.filter(RawFetchResult.fetched_at < next_session.astimezone(timezone.utc))
-        raw = query.filter(RawFetchResult.url == url).order_by(
-            RawFetchResult.fetched_at.desc(), RawFetchResult.id.desc()).first()
+        raw = self._stored_daily_report_rows(resource, trade_date,
+            since=taiwan_daily_price_release_at(trade_date).astimezone(timezone.utc), as_of=as_of).first()
         if raw is None or not verified_daily_receipt_content(raw):
             return None
         return StoredDailyReceipt(raw_result_id=raw.id, provider=route.provider_key, source=source_name,
@@ -1487,7 +1800,6 @@ class TaiwanOfficialDailyBarRepository:
             query = self._db.query(RawFetchResult, SourceRegistry).join(
                 SourceRegistry, SourceRegistry.id == RawFetchResult.source_id
             ).filter(SourceRegistry.source_name == source_name_for_resource(resource),
-                     RawFetchResult.parser_version == parser_version_for_resource(resource),
                      RawFetchResult.fetched_at >= taiwan_daily_price_release_at(trade_date).astimezone(timezone.utc),
                      RawFetchResult.fetched_at <= _as_aware_utc(as_of))
             url = _daily_report_url(resource, trade_date)
@@ -1499,10 +1811,13 @@ class TaiwanOfficialDailyBarRepository:
             else:
                 if resource in {TWSE_DAILY_RESOURCE_ID, TPEX_DAILY_CLOSE_RESOURCE_ID} and _as_aware_utc(as_of) >= end:
                     later_snapshot = query.filter(RawFetchResult.fetched_at >= end, RawFetchResult.url == url,
-                        RawFetchResult.status_code == 200, RawFetchResult.error_message.is_(None)).order_by(
+                        RawFetchResult.parser_version == parser_version_for_resource(resource), RawFetchResult.status_code == 200, RawFetchResult.error_message.is_(None)).order_by(
                         RawFetchResult.fetched_at.desc(), RawFetchResult.id.desc()).first()
                 query = query.filter(RawFetchResult.fetched_at < end)
-            rows.extend(query.order_by(RawFetchResult.fetched_at.desc(), RawFetchResult.id.desc())
+            exact_order = (case((RawFetchResult.url == url, 0), else_=1),) if resource in {
+                TWSE_RWD_DAILY_RESOURCE_ID, TPEX_DATED_DAILY_RESOURCE_ID} else ()
+            rows.extend(query.filter(RawFetchResult.parser_version == parser_version_for_resource(resource)).order_by(
+                        *exact_order, RawFetchResult.fetched_at.desc(), RawFetchResult.id.desc())
                         .limit(max_receipts_per_source).all())
             if later_snapshot is not None:
                 rows.append(later_snapshot)

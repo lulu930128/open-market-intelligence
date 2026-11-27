@@ -702,6 +702,14 @@ class JobRetryTests(unittest.TestCase):
         self.assertEqual(task_args, (600, "UMC", 20, 20, 2, ["^GSPC", "^SOX"]))
         self.assertEqual(retried_request, request)
 
+        request.update(max_runtime_seconds=None, continuation_remaining_count=167,
+                       expected_trade_date="2026-11-24")
+        job.request_json = json.dumps(request)
+        _, dated_args, retried_request = _retry_config(job)
+        self.assertIsNone(dated_args[0])
+        self.assertEqual(dated_args[-2:], (167, "2026-11-24"))
+        self.assertEqual(retried_request, request)
+
     def test_retry_config_recreates_bounded_us_intraday_minute_repair(self) -> None:
         request = {
             "apply": False,

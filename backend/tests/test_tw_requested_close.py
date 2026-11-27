@@ -8,7 +8,7 @@ from sqlalchemy.exc import OperationalError
 
 from app.ai import agentic_execution, ask_tool_stage, query_plan
 from app.ai.decision_envelope_v4 import _resolve_requested_tw_close
-from app.ai.market_date_request import requested_tw_close_date
+from app.ai.market_date_request import requested_tw_close_date, requested_tw_session_date
 from app.ai.schemas import AiAskV4Request
 
 
@@ -95,3 +95,14 @@ def test_priority_insert_busy_returns_no_provider_dispatch(monkeypatch):
     assert runs[0]["error"] == "LOCAL_WRITER_BUSY_BEFORE_PROVIDER_DISPATCH"
     db.rollback.assert_called_once()
     dispatch.assert_not_called()
+
+
+def test_current_and_calendar_requests_do_not_require_finalized_daily():
+    monday = datetime(2026, 11, 23, 9, 10, tzinfo=ZoneInfo("Asia/Taipei"))
+    assert requested_tw_session_date("昨天的指數", now=monday).isoformat() == "2026-11-22"
+    assert requested_tw_session_date("上一個交易日的指數", now=monday).isoformat() == "2026-11-20"
+    request = AiAskV4Request(question="2026-11-24 盤中指數", selection={"include": ["market.indices"]})
+    plan = query_plan.build_query_plan(payload=request, scope_type="market", target_market="TW",
+                                       question_intent="market", effective_mode="data_only")
+    assert plan.selection["requested_session_date"] == "2026-11-24"
+    assert "close_trade_date" not in plan.selection

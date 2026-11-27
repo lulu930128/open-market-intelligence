@@ -8,7 +8,7 @@ from unittest.mock import patch
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
-from app.db.models import Base, MarketDailyPrice, RawFetchResult, SourceRegistry, StockMaster
+from app.db.models import Base, RawFetchResult, SourceRegistry, StockMaster
 from app.main import app
 from app.market.stock_price_map import (
     _resolve_price_map_status,
@@ -19,6 +19,7 @@ from app.market.stock_price_map_schemas import StockPriceMapRead
 from app.market.technical_evidence import build_tw_stock_price_map_evidence
 from app.market.trading_calendar import TAIWAN_TZ, previous_taiwan_trading_day
 from app.sources.defaults import TWSE_RWD_DAILY_TRADING_SOURCE_NAME
+from test_tw_daily_candidate_repository import _materialized_daily_row
 
 
 def make_session() -> Session:
@@ -42,23 +43,20 @@ def add_daily_fixture(db: Session) -> None:
     while len(dates) < 90:
         dates.append(previous_taiwan_trading_day(dates[-1], include_value=False))
     for index, trade_date in enumerate(reversed(dates)):
-        raw=RawFetchResult(source_id=source.id,status_code=200,raw_text="{}",content_hash=f"fixture-{trade_date}",
-            fetched_at=(datetime.combine(trade_date,datetime.min.time(),tzinfo=TAIWAN_TZ)+timedelta(hours=16)).astimezone(timezone.utc))
-        db.add(raw)
-        db.flush()
         close = 100.0 + index
-        db.add(MarketDailyPrice(
-            source_id=source.id,
-            raw_result_id=raw.id,
+        fetched_at = datetime.combine(trade_date, datetime.min.time(), tzinfo=TAIWAN_TZ) + timedelta(hours=16)
+        row = _materialized_daily_row(
+            source=source, raw=RawFetchResult(fetched_at=fetched_at.astimezone(timezone.utc)),
             trade_date=trade_date,
             stock_id="2330",
-            stock_name="台積電",
             open_price=close - 1,
             high_price=close + 2,
             low_price=close - 2,
             close_price=close,
             trade_volume=1_000_000 + index,
-        ))
+        )
+        row.stock_name = "台積電"
+        db.add(row)
     db.commit()
 
 

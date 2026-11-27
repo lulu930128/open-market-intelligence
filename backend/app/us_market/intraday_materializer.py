@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from datetime import date, datetime, timedelta, timezone
+import hashlib
 import logging
 import json
 import re
@@ -29,10 +30,11 @@ from app.market_data.provider_catalog import ProviderResourceRouteV2
 from app.us_market.intraday_platform import USIntradayMarketPlatform
 from app.us_market.market_data.descriptors import (
     US_QUOTE_REGISTERED_DESCRIPTORS, US_INTRADAY_REGISTERED_DESCRIPTORS,
+    US_QUOTE_PROVIDER_DESCRIPTORS, US_INTRADAY_PROVIDER_DESCRIPTORS,
 )
 from app.us_market.intraday_profiles import (
     US_BOOTSTRAP_INTRADAY_PROFILE,
-    US_CURRENT_MARKET_BOOTSTRAP_DEFAULT_MAX_EXTERNAL_CALLS,
+    us_current_market_bootstrap_call_budget,
     US_RECURRING_INTRADAY_PROFILE,
     USIntradayOperationProfile,
 )
@@ -40,7 +42,7 @@ from app.us_market.session_policy import us_session_for_timestamp
 from app.us_market.symbols import US_INDEX_SYMBOLS, normalize_us_symbol
 from app.us_market.trading_calendar import US_MARKET_TIMEZONE, is_us_trading_day
 from app.us_market.active_equity_targets import us_active_equity_viewer_summary
-from app.us_market.historical_intraday import completed_intraday_window, regular_intraday_coverage
+from app.us_market.historical_intraday import completed_intraday_window, session_intraday_coverage
 
 
 logger = logging.getLogger(__name__)
@@ -68,21 +70,20 @@ _RUN_COUNTERS: dict[tuple[str, USMaterializerCapability], dict[str, Any]] = {}
 # JobRun holds bounded operational obligations, never canonical coverage truth.
 _EOD_LOCK = Lock()
 _EOD_JOB_TYPE = "us.intraday_eod_obligation"
-_EOD_HISTORY_DAYS = 5
-_EOD_MAX_ATTEMPTS = 3
 _EOD_COOLDOWN = timedelta(minutes=15)
 
 
-def _eod_target(symbol: str, trade_date: date) -> str:
-    return f"us-eod:{symbol}:{trade_date.isoformat()}:NY:regular:1m"
+def _eod_target(symbol: str, trade_date: date, session_scope: str = "regular") -> str:
+    return f"us-eod:{symbol}:{trade_date.isoformat()}:NY:{session_scope}:1m"
 
 
-def resolve_us_eod_universe(configured_symbols: str, *, max_symbols: int = 2) -> dict[str, Any]:
+def resolve_us_eod_universe(configured_symbols: str, *, max_symbols: int | None = None) -> dict[str, Any]:
+    max_symbols = max_symbols or max(1, len(configured_symbols.split(",")))
     universe = resolve_us_materializer_universe(
-        configured_symbols, max_symbols=20, lane_id="equity_eod",
+        configured_symbols, max_symbols=max_symbols, lane_id="equity_eod",
         owner="explicit_completed_session_reconciliation")
     universe["configured_symbol_sample"] = universe["symbols"][:3]
-    valid = (1 <= max_symbols <= 2 and universe["configured_count"] <= max_symbols
+    valid = (1 <= max_symbols and universe["configured_count"] <= max_symbols
              and universe["rejected_count"] == 0)
     universe.update(scope_valid=valid, max_symbols=max_symbols)
     if not valid:
@@ -92,7 +93,7 @@ def resolve_us_eod_universe(configured_symbols: str, *, max_symbols: int = 2) ->
 
 
 def read_us_eod_job_snapshot(
-    *, configured_symbols: str, now: datetime, max_symbols: int = 2,
+    *, configured_symbols: str, now: datetime, max_symbols: int | None = None,
     session_factory: Callable[[], Any] = SessionLocal,
 ) -> dict[str, Any]:
     """Startup/background-only bounded ledger read; no acquisition or mutation."""
@@ -107,14 +108,13 @@ def read_us_eod_job_snapshot(
     db = None
     try:
         db = session_factory()
-        # Two index range seeks, six most recent targets each; no ledger-wide scan.
-        rows = []
-        for symbol in universe["symbols"]:
-            prefix = f"us-eod:{symbol}:"
-            rows.extend(db.query(JobRun).filter(
-                JobRun.job_type == _EOD_JOB_TYPE,
-                JobRun.target >= prefix, JobRun.target < prefix + "~",
-            ).order_by(JobRun.target.desc()).limit(6).all())
+        from sqlalchemy import func
+        # Count the actual configured obligation set, but transfer only the
+        # latest twelve diagnostics to the health response.
+        jobs = db.query(JobRun).filter(JobRun.job_type == _EOD_JOB_TYPE,
+            func.json_extract(JobRun.request_json, "$.symbol").in_(universe["symbols"]))
+        total = jobs.count()
+        rows = jobs.order_by(JobRun.id.desc()).limit(snapshot["limit"]).all()
         for row in rows:
             request = json.loads(row.request_json)
             snapshot["jobs"].append({
@@ -125,7 +125,7 @@ def read_us_eod_job_snapshot(
                 "next_retry_at": request.get("next_retry_at"),
                 "last_recorded_result": json.loads(row.result_json or "{}"),
             })
-        snapshot.update(snapshot_available=True, job_run_count=len(rows))
+        snapshot.update(snapshot_available=True, job_run_count=total, truncated=total > len(rows))
     except Exception as exc:
         snapshot.update(reason="durable_snapshot_unavailable", error_type=type(exc).__name__)
     finally:
@@ -222,17 +222,18 @@ def _eod_retryable_attempt(attempt: dict[str, Any]) -> bool:
 
 def _eod_admit(db: Any, *, symbol: str, trade_date: date, now: datetime,
                evidence: dict[str, Any], allow_call: bool, recover_orphan: bool = False,
+               session_scope: str = "regular",
                planned_resource: ProviderResourceRouteV2 | None = None,
                route_unavailable: bool = False) -> dict[str, Any]:
     _eod_begin(db)
     try:
-        target = _eod_target(symbol, trade_date)
+        target = _eod_target(symbol, trade_date, session_scope)
         job = db.query(JobRun).filter_by(job_type=_EOD_JOB_TYPE, target=target).one_or_none()
         if job is None:
             job = job_service.create_job_record(
                 db, _EOD_JOB_TYPE, target=target,
                 request={"symbol": symbol, "trade_date": trade_date.isoformat(),
-                         "session_scope": "regular", "interval": "1m", "attempts": []},
+                         "session_scope": session_scope, "interval": "1m", "attempts": []},
             )
             job.status = "error"  # enrolled, no provider reservation yet
             db.flush()
@@ -252,6 +253,16 @@ def _eod_admit(db: Any, *, symbol: str, trade_date: date, now: datetime,
         excluded = tuple(a["planned_resource"]["provider_key"] for a in attempts) if history_valid else ()
         blocked = tuple(dict.fromkeys(a["planned_resource"]["provider_key"] for a in attempts
                         if not _eod_retryable_attempt(a))) if history_valid else ()
+        if history_valid:
+            latest_routes = {a["planned_resource"]["provider_key"]: a for a in attempts}
+            for provider, attempt in latest_routes.items():
+                if (attempt.get("unchanged_source_response") and attempt.get("coverage_revision")
+                        and attempt["coverage_revision"] == evidence.get("coverage_revision")):
+                    # The next dated session may carry a late correction. After a
+                    # post-date recheck, wait for an actual canonical revision.
+                    observed_day = datetime.fromisoformat(attempt["reserved_at"]).astimezone(US_MARKET_TIMEZONE).date()
+                    if observed_day > trade_date or now.astimezone(US_MARKET_TIMEZONE).date() <= trade_date:
+                        blocked = tuple(dict.fromkeys((*blocked, provider)))
         retryable = tuple(provider for provider in dict.fromkeys(excluded) if provider not in blocked)
         if planned_resource is not None and (
             planned_resource.capability_id != "intraday.bars"
@@ -268,7 +279,6 @@ def _eod_admit(db: Any, *, symbol: str, trade_date: date, now: datetime,
         reason = (
             "active_or_interrupted_reservation" if active is not None
             else "canonical_cache_already_satisfied" if evidence["postcondition_satisfied"]
-            else "retry_budget_exhausted" if len(attempts) >= _EOD_MAX_ATTEMPTS
             else "legacy_route_history_unknown" if not history_valid
             else "cooldown" if next_retry and now < datetime.fromisoformat(next_retry)
             else "external_call_budget_exhausted" if not allow_call
@@ -322,8 +332,16 @@ def _eod_finish(db: Any, item: dict[str, Any], *, now: datetime) -> None:
         request["attempts"][-1]["error_type"] = item.get("error_type")
         request["attempts"][-1]["acquisition_limitations"] = item.get("acquisition_limitations", [])
         request["attempts"][-1]["selected_resources"] = item.get("selected_resources", [])
-        for key in ("external_call_count", "external_call_count_unknown", "persistence_committed"):
+        for key in ("external_call_count", "external_call_count_unknown", "persistence_committed",
+                    "observations_written", "raw_result_ids", "coverage_revision"):
             request["attempts"][-1][key] = item.get(key)
+        finished = request["attempts"][-1]
+        receipts = finished["raw_result_ids"]
+        finished["unchanged_source_response"] = bool(receipts and finished["observations_written"] == 0
+            and finished["persistence_committed"] and any(
+                prior.get("raw_result_ids") == receipts and prior.get("persistence_committed")
+                and prior["planned_resource"]["resource_id"] == finished["planned_resource"]["resource_id"]
+                for prior in request["attempts"][:-1]))
         job.request_json = json.dumps(request)
         job.status = "success" if item["postcondition_satisfied"] else "error"
         job.result_json = json.dumps(item)
@@ -335,81 +353,53 @@ def _eod_finish(db: Any, item: dict[str, Any], *, now: datetime) -> None:
         raise
 
 
-def expire_us_intraday_obligations(
-    *, configured_symbols: str, now: datetime, max_symbols: int = 2,
-    session_factory: Callable[[], Any] = SessionLocal,
-) -> list[dict[str, Any]]:
-    """Bounded operational terminalization; never infer canonical completeness."""
-    universe = resolve_us_eod_universe(configured_symbols, max_symbols=max_symbols)
-    if not universe["scope_valid"]:
-        raise ValueError("US_EOD_INVALID_EXPLICIT_SCOPE")
-    symbols = universe["symbols"]
-    if not symbols:
-        return []
-    cutoff = (now.astimezone(US_MARKET_TIMEZONE).date() - timedelta(days=5)).isoformat()
-    db = session_factory()
-    try:
-        with _eod_worker_lease(db) as acquired:
-            if not acquired:
-                return []
-            _eod_begin(db)
-            rows = []
-            for symbol in symbols:
-                prefix = f"us-eod:{symbol}:"
-                # Bound both the range seek and returned rows. Old terminal rows
-                # do not cause an ever-growing scan on each tick.
-                rows.extend(db.query(JobRun).filter(
-                    JobRun.job_type == _EOD_JOB_TYPE,
-                    JobRun.target >= prefix, JobRun.target < prefix + cutoff,
-                ).order_by(JobRun.target.desc()).limit(6).all())
-            expired = []
-            for job in rows:
-                request = json.loads(job.request_json)
-                item = json.loads(job.result_json or "{}")
-                if job.status == "success" or item.get("unfillable_reason") == "retention_expired":
+def pending_us_intraday_dates(symbols, *, through: date, session_factory=SessionLocal):
+    """Read the existing ledger's unfinished dates; preserve legacy regular job identities."""
+    admitted = set(symbols)
+    dates = {}
+    seen = {}
+    with session_factory() as db:
+        for target, status in db.query(JobRun.target, JobRun.status).filter(JobRun.job_type == _EOD_JOB_TYPE):
+            parts = target.split(":")
+            if len(parts) == 6 and parts[0] == "us-eod" and parts[1] in admitted:
+                day = date.fromisoformat(parts[2])
+                if day > through:
                     continue
-                item.update(symbol=request["symbol"], trade_date=request["trade_date"],
-                            job_id=job.id, postcondition_satisfied=False,
-                            reason="retention_expired", unfillable_reason="retention_expired",
-                            next_retry_at=None, terminalized_at=now.isoformat())
-                request["next_retry_at"] = None
-                job.request_json = json.dumps(request)
-                job.result_json = json.dumps(item)
-                job.status = "error"
-                job.updated_at = now
-                expired.append(item)
-            db.commit()
-            return expired
-    except Exception:
-        db.rollback()
-        raise
-    finally:
-        db.close()
+                seen.setdefault(parts[1], {}).setdefault(day, set()).add(parts[4])
+                if status != "success":
+                    dates.setdefault(day, set()).add(parts[1])
+    for symbol, recorded in seen.items():
+        day = min(recorded)
+        while day < through:
+            if not {"regular", "all"} <= recorded.get(day, set()) and is_us_trading_day(day):
+                dates.setdefault(day, set()).add(symbol)
+            day += timedelta(days=1)
+    return {day: sorted(values) for day, values in dates.items()}
 
 
 def reconcile_us_intraday_session(
-    *, configured_symbols: str, trade_date: date, max_symbols: int = 2,
-    max_external_calls: int = 2, now: datetime | None = None,
+    *, configured_symbols: str, trade_date: date, max_symbols: int | None = None,
+    max_external_calls: int | None = None, now: datetime | None = None, session_scope: str = "regular",
     session_factory: Callable[[], Any] = SessionLocal,
     platform_factory: Callable[[Any], Any] = USIntradayMarketPlatform,
     publish: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Durably reserve bounded attempts, then acquire and canonical reread."""
     requested_at = now or datetime.now(timezone.utc)
-    start, end = completed_intraday_window(trade_date, now=requested_at)
-    if (requested_at.astimezone(US_MARKET_TIMEZONE).date() - trade_date).days > _EOD_HISTORY_DAYS:
-        raise ValueError("US_EOD_RECONCILIATION_OUTSIDE_BOUNDED_HORIZON")
-    if not 1 <= max_symbols <= 2 or not 0 <= max_external_calls <= 2:
-        raise ValueError("US EOD permits at most two symbols and two calls per run")
+    start, end = completed_intraday_window(trade_date, now=requested_at, session_scope=session_scope)
+    if max_external_calls is not None and max_external_calls < 0:
+        raise ValueError("US EOD call budget must be nonnegative")
     universe = resolve_us_eod_universe(configured_symbols, max_symbols=max_symbols)
     if not universe["scope_valid"]:
         raise ValueError("US_EOD_INVALID_EXPLICIT_SCOPE")
+    if max_external_calls is None:
+        max_external_calls = len(universe["symbols"])
     started = time.monotonic()
     result = _base_result(capability="intraday.bars", now=requested_at,
                           phase=us_session_for_timestamp(requested_at), lane_id="equity_eod",
                           profile=US_BOOTSTRAP_MATERIALIZER_PROFILE)
-    result.update(trade_date=trade_date.isoformat(), session_scope="regular", interval="1m",
-                  budget_scope="durable_job_run", max_attempts=_EOD_MAX_ATTEMPTS,
+    result.update(trade_date=trade_date.isoformat(), session_scope=session_scope, interval="1m",
+                  budget_scope="durable_job_run", max_attempts=None,
                   cooldown_seconds=int(_EOD_COOLDOWN.total_seconds()), universe=universe,
                   requested_count=len(universe["symbols"]), reserved_external_call_count=0)
     if not _EOD_LOCK.acquire(blocking=False):
@@ -424,20 +414,27 @@ def reconcile_us_intraday_session(
                     return _finish_run("intraday.bars", result, started_monotonic=started)
                 platform = platform_factory(db)
 
-                def inspect(symbol: str) -> dict[str, Any]:
+                def inspect(symbol: str, read_at: datetime = requested_at) -> dict[str, Any]:
                     # Release any snapshot retained by the pre-acquisition read.
                     db.rollback()
                     read = platform.read_intraday_bars_for_trade_date(
-                        symbol=symbol, trade_date=trade_date, bars=1000, now=requested_at,
-                        completed_regular=True)
+                        symbol=symbol, trade_date=trade_date, bars=1000, now=read_at,
+                        **({"completed_regular": True} if session_scope == "regular" else {"completed_scope": session_scope}))
                     bars = tuple(bar for bar in read.result.resolved.bars if start <= bar.start_at < end)
-                    coverage = regular_intraday_coverage([bar.start_at for bar in bars], trade_date=trade_date)
+                    coverage = dict(getattr(read, "projection", {}).get("coverage") or
+                                    session_intraday_coverage([bar.start_at for bar in bars], trade_date=trade_date, session_scope=session_scope))
                     coverage["unfinalized_count"] = sum(
                         bar.finalization not in {BarFinalization.FINAL, BarFinalization.CORRECTED} for bar in bars)
                     coverage["corrected_count"] = sum(bar.finalization == BarFinalization.CORRECTED for bar in bars)
                     usable = bool(read.result.resolved.health.facts_usable)
-                    complete = coverage["coverage_status"] == "complete" and coverage["unfinalized_count"] == 0 and usable
+                    complete = (coverage["coverage_status"] == "complete" and coverage["unfinalized_count"] == 0
+                                and (usable or (not bars and bool(coverage.get("raw_result_id")))))
+                    revision = hashlib.sha256(json.dumps([
+                        (bar.start_at.isoformat(), str(bar.finalization),
+                         getattr(getattr(bar, "lineage", None), "raw_receipt_id", None)) for bar in bars
+                    ]).encode()).hexdigest()
                     return {"coverage": coverage, "postcondition_satisfied": complete,
+                            "coverage_revision": revision,
                             "facts_usable": usable,
                             "status": "complete" if complete else "partial" if bars else "missing"}
 
@@ -447,7 +444,7 @@ def reconcile_us_intraday_session(
                     result["results"].append(item)
                     try:
                         evidence = inspect(symbol)
-                        item.update(_eod_admit(db, symbol=symbol, trade_date=trade_date, now=requested_at,
+                        item.update(_eod_admit(db, symbol=symbol, trade_date=trade_date, now=requested_at, session_scope=session_scope,
                                               evidence=evidence, allow_call=result["reserved_external_call_count"] < max_external_calls,
                                               recover_orphan=True))
                         if item["reason"] != "route_pending":
@@ -455,7 +452,7 @@ def reconcile_us_intraday_session(
 
                         def reserve_route(route: ProviderResourceRouteV2) -> None:
                             admission = _eod_admit(
-                                db, symbol=symbol, trade_date=trade_date, now=requested_at,
+                                db, symbol=symbol, trade_date=trade_date, now=requested_at, session_scope=session_scope,
                                 evidence=inspect(symbol),
                                 allow_call=result["reserved_external_call_count"] < max_external_calls,
                                 planned_resource=route,
@@ -466,9 +463,10 @@ def reconcile_us_intraday_session(
                             result["reserved_external_call_count"] += 1
 
                         generation = us_intraday_cache_generation(symbol)
+                        reread_at = requested_at
                         try:
                             refreshed = platform.refresh_intraday_bars(
-                                symbol=symbol, trade_date=trade_date, session_scope="regular",
+                                symbol=symbol, trade_date=trade_date, session_scope=session_scope,
                                 bars=1000, now=requested_at, require_live=False,
                                 max_provider_calls=1, profile=US_BOOTSTRAP_MATERIALIZER_PROFILE,
                                 excluded_providers=tuple(item["excluded_providers"]),
@@ -482,7 +480,7 @@ def reconcile_us_intraday_session(
                                     and acquisition.external_calls == 0 and not acquisition.resource_attempts
                                     and not refreshed.postcondition_satisfied):
                                 refreshed = platform.refresh_intraday_bars(
-                                    symbol=symbol, trade_date=trade_date, session_scope="regular",
+                                    symbol=symbol, trade_date=trade_date, session_scope=session_scope,
                                     bars=1000, now=requested_at, require_live=False,
                                     max_provider_calls=1, profile=US_BOOTSTRAP_MATERIALIZER_PROFILE,
                                     excluded_providers=tuple(item["retry_excluded_providers"]),
@@ -497,6 +495,12 @@ def reconcile_us_intraday_session(
                             persistence = getattr(refreshed.result, "persistence", None)
                             item["persistence_committed"] = bool(getattr(persistence, "committed", False))
                             item["observations_written"] = int(getattr(persistence, "observations_written", 0) or 0)
+                            item["raw_result_ids"] = list(getattr(persistence, "raw_result_ids", ()) or ())
+                            # The acquired rows can become knowable after reservation.
+                            # Use the same committed-receipt cutoff as the Gateway.
+                            completion = getattr(refreshed.result, "resolution_at", None)
+                            if isinstance(completion, datetime):
+                                reread_at = max(requested_at, completion)
                         except Exception as exc:
                             db.rollback()
                             item["error_type"] = type(exc).__name__
@@ -514,7 +518,7 @@ def reconcile_us_intraday_session(
                             # can conservatively schedule an extra cache-only publish.
                             item["consumer_cache_invalidated"] = us_intraday_cache_generation(symbol) != generation
                         try:
-                            item.update(inspect(symbol))
+                            item.update(inspect(symbol, reread_at))
                             item["reason"] = ("canonical_reread_complete" if item["postcondition_satisfied"]
                                               else "provider_error" if item.get("error_type") or item.get("acquisition_status") == "failed"
                                               else "canonical_reread_incomplete")
@@ -532,13 +536,11 @@ def reconcile_us_intraday_session(
                                     item["consumer_cache_publish_deferred_symbols"] = publication.get("consumer_cache_publish_deferred_symbols", [])
                                 except Exception as exc:
                                     item["consumer_cache_publish_error"] = type(exc).__name__
-                        if not item["postcondition_satisfied"] and item["attempt_count"] >= _EOD_MAX_ATTEMPTS:
-                            item["unfillable_reason"] = "retry_budget_exhausted"
                         if item["acquisition_attempted"]:
                             _eod_finish(db, item, now=requested_at)
                         else:
                             item.update(_eod_admit(
-                                db, symbol=symbol, trade_date=trade_date, now=requested_at,
+                                db, symbol=symbol, trade_date=trade_date, now=requested_at, session_scope=session_scope,
                                 evidence=item, allow_call=True, route_unavailable=True,
                             ))
                     except Exception as exc:
@@ -577,13 +579,13 @@ def _materializer_lock_for(
 def resolve_us_materializer_universe(
     configured_symbols: str,
     *,
-    max_symbols: int,
+    max_symbols: int | None = None,
     lane_id: str = "equity_research",
     instrument_type: USMaterializerInstrumentType = "stock",
     owner: str = "configuration",
 ) -> dict[str, Any]:
-    if max_symbols < 1 or max_symbols > 20:
-        raise ValueError("US intraday materializer max_symbols must be between 1 and 20")
+    if max_symbols is not None and max_symbols < 1:
+        raise ValueError("US intraday materializer max_symbols must be positive")
 
     ordered: dict[str, None] = {}
     rejected: list[str] = []
@@ -600,6 +602,7 @@ def resolve_us_materializer_universe(
         ordered[normalized] = None
 
     configured = list(ordered)
+    max_symbols = len(configured) if max_symbols is None else max_symbols
     selected = configured[:max_symbols]
     return {
         "contract_version": "omi.us.materializer.universe.v1",
@@ -840,8 +843,8 @@ def materialize_us_intraday_capability(
     capability: USMaterializerCapability,
     *,
     configured_symbols: str,
-    max_symbols: int = 2,
-    max_provider_calls: int = 2,
+    max_symbols: int | None = None,
+    max_provider_calls: int | None = None,
     max_external_calls: int | None = None,
     lane_id: str = "equity_research",
     instrument_type: USMaterializerInstrumentType = "stock",
@@ -857,15 +860,19 @@ def materialize_us_intraday_capability(
 
     if capability not in {"quote.snapshot", "intraday.bars"}:
         raise ValueError("Unsupported US intraday materializer capability")
-    if max_provider_calls < 1 or max_provider_calls > 2:
-        raise ValueError("max_provider_calls must be between 1 and 2")
+    if max_provider_calls is None:
+        max_provider_calls = len(US_QUOTE_PROVIDER_DESCRIPTORS if capability == "quote.snapshot" else US_INTRADAY_PROVIDER_DESCRIPTORS)
+    if max_symbols is None:
+        max_symbols = max(1, len(set(configured_symbols.split(","))))
+    if not 1 <= max_provider_calls <= 8:
+        raise ValueError("max_provider_calls exceeds shared RequestBounds")
     effective_max_external_calls = (
         max_symbols * max_provider_calls
         if max_external_calls is None
         else max_external_calls
     )
-    if effective_max_external_calls < 1 or effective_max_external_calls > 40:
-        raise ValueError("max_external_calls must be between 1 and 40")
+    if effective_max_external_calls < 1:
+        raise ValueError("max_external_calls must be positive")
 
     requested_at = now or datetime.now(timezone.utc)
     started_monotonic = time.monotonic()
@@ -1182,32 +1189,33 @@ def bootstrap_us_current_market(
     *,
     equity_symbols: str,
     index_symbols: str,
-    max_external_calls: int = US_CURRENT_MARKET_BOOTSTRAP_DEFAULT_MAX_EXTERNAL_CALLS,
+    max_external_calls: int | None = None,
     now: datetime | None = None,
     session_factory: Callable[[], Any] = SessionLocal,
     platform_factory: Callable[[Any], Any] = USIntradayMarketPlatform,
 ) -> dict[str, Any]:
     """Run an explicit, bounded, idempotent cold-cache bootstrap plan."""
 
-    if max_external_calls < 1 or max_external_calls > 20:
-        raise ValueError("bootstrap max_external_calls must be between 1 and 20")
+    if max_external_calls is None:
+        symbol_count = sum(len({s.strip() for s in group.split(",") if s.strip()}) for group in (equity_symbols, index_symbols))
+        max_external_calls = us_current_market_bootstrap_call_budget(symbol_count)
+    if max_external_calls < 1:
+        raise ValueError("bootstrap max_external_calls must be positive")
     remaining = max_external_calls
     runs: list[dict[str, Any]] = []
     configured_plans = (
-        ("index_current", "index", "quote.snapshot", index_symbols, 6),
-        ("index_current", "index", "intraday.bars", index_symbols, 6),
-        ("equity_research", "stock", "quote.snapshot", equity_symbols, 2),
-        ("equity_research", "stock", "intraday.bars", equity_symbols, 2),
+        ("index_current", "index", "quote.snapshot", index_symbols),
+        ("index_current", "index", "intraday.bars", index_symbols),
+        ("equity_research", "stock", "quote.snapshot", equity_symbols),
+        ("equity_research", "stock", "intraday.bars", equity_symbols),
     )
     plans = tuple(plan for plan in configured_plans if plan[3].strip())
-    for lane_id, instrument_type, capability, symbols, max_symbols in plans:
+    for lane_id, instrument_type, capability, symbols in plans:
         if remaining <= 0:
             break
         run = materialize_us_intraday_capability(
             capability,
             configured_symbols=symbols,
-            max_symbols=max_symbols,
-            max_provider_calls=2,
             max_external_calls=remaining,
             lane_id=lane_id,
             instrument_type=instrument_type,

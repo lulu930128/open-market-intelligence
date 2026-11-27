@@ -23,6 +23,7 @@ from app.sources.defaults import (
 )
 from app.stocks.service import sync_stocks_from_market_daily
 from app.market.trading_calendar import TAIWAN_TZ
+from app.market.tw_corporate_events import refresh_taiwan_delistings
 
 
 logger = logging.getLogger(__name__)
@@ -235,11 +236,21 @@ def refresh_stock_master_profiles(db: Session, *, expected_date: date) -> dict[s
         coverage.append({"source_name": name, "source_id": source.id if source else None,
                          "current": current, "raw_result_id": receipt[0] if receipt else None})
     current_count = sum(row["current"] for row in coverage)
-    return {"status": "success" if current_count == len(names) else "partial_success" if current_count else "error",
+    db.rollback()  # Release the final profile read snapshot before the official venue requests.
+    lifecycle = (refresh_taiwan_delistings(expected_date=expected_date)
+                 if any(row["status"] in {"success", "skipped_current"} for row in results) else {})
+    lifecycle_ready = all(v["status"] in {"success", "skipped_current"} for v in lifecycle.values())
+    from app.market.tw_etf import refresh_etf_listing_catalog
+    etf_catalog = refresh_etf_listing_catalog(db, expected_date=expected_date)
+    etf_ready = all(v["status"] in {"success", "skipped_current"} for v in etf_catalog.values())
+    return {"status": "success" if current_count == len(names) and lifecycle_ready and etf_ready else "partial_success" if current_count or etf_ready else "error",
+            "venue_lifecycle": lifecycle,
+            "etf_catalog": etf_catalog,
             "results": results,
             "coverage": {"expected_key": expected_date.isoformat(),
                 "basis": "successful_parsed_receipt_acquisition_date", "source_count": len(names),
-                "current_source_count": current_count, "complete": current_count == len(names), "sources": coverage}}
+                "current_source_count": current_count, "complete": current_count == len(names) and lifecycle_ready and etf_ready,
+                "sources": coverage}}
 
 
 def run_stock_master_bootstrap_job(

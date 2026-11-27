@@ -10,7 +10,6 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from hashlib import sha256
 import json
-import re
 from threading import Event, Lock, Thread
 from time import monotonic
 
@@ -18,7 +17,7 @@ from app.config import settings
 from app.market.providers._http import get
 from app.market.providers.fugle_realtime import (
     FugleStreamRecord, TAIPEI_TZ, _decimal, _event_time, _iso_time, _microsecond_time, _lots,
-    _validate_stock_payload_identity, fugle_quote_acquisition,
+    _validate_stock_payload_identity, fugle_opening_trade_at, fugle_quote_acquisition, is_fugle_stock_symbol,
 )
 from app.market.tw_intraday_capabilities import (
     FUGLE_HTTP_INTRADAY_PARSER_VERSION, FUGLE_HTTP_INTRADAY_RESOURCE_ID,
@@ -28,7 +27,7 @@ from app.market.tw_realtime_capabilities import (
     FUGLE_PROVIDER, FUGLE_HTTP_QUOTE_PARSER_VERSION,
     FUGLE_HTTP_QUOTE_RESOURCE_ID, FUGLE_HTTP_QUOTE_SOURCE,
 )
-from app.market_data.contracts import BarObservation, ProviderResourceHealth, SourceLineage
+from app.market_data.contracts import BarObservation, InstrumentType, ProviderResourceHealth, QuoteObservation, SourceLineage
 from app.market_data.gateway import BarAcquisitionResult, QuoteAcquisitionResult
 from app.market_data.integration_contracts import (
     AcquisitionResourceAttempt, AcquisitionSummary, BarCapabilityRequest,
@@ -68,7 +67,7 @@ def read_fugle_http(kind: str, symbol: str, timeout_seconds: int) -> FugleHttpPa
     # 00679B). Keep this a bounded ASCII path segment; instrument eligibility
     # still belongs to StockMaster and the canonical acquisition route.
     supported_symbol = isinstance(symbol, str) and (
-        re.fullmatch(r"[0-9]{4,6}[A-Z]?", symbol)
+        is_fugle_stock_symbol(symbol)
         or (kind == "quote" and symbol in {"IX0001", "IX0043"})
         or (kind == "snapshot_quotes" and symbol in {"TSE", "OTC"})
     )
@@ -77,18 +76,23 @@ def read_fugle_http(kind: str, symbol: str, timeout_seconds: int) -> FugleHttpPa
     key = str(settings.fugle_api_key or "").strip()
     if not key:
         return FugleHttpPayload(error="FUGLE_CREDENTIAL_MISSING")
+    deadline = monotonic() + max(0.1, min(float(timeout_seconds), 5.0))
+    if not _transport.acquire(timeout=max(0, deadline - monotonic())):
+        return FugleHttpPayload(error="FUGLE_PREVIOUS_TRANSPORT_IN_FLIGHT")
     with _lock:
         now = monotonic()
         while _calls and _calls[0] <= now - 60:
             _calls.popleft()
         if now < _cooldown_until or len(_calls) >= 60:
+            _transport.release()
             return FugleHttpPayload(error="FUGLE_RATE_LIMITED", retry_after_seconds=60)
-        if not _transport.acquire(blocking=False):
+        budget = deadline - now
+        if budget <= 0:
+            _transport.release()
             return FugleHttpPayload(error="FUGLE_PREVIOUS_TRANSPORT_IN_FLIGHT")
         _calls.append(now)
     done = Event()
     outcome: list[FugleHttpPayload] = []
-    budget = max(0.1, min(float(timeout_seconds), 5.0))
 
     def run() -> None:
         global _cooldown_until
@@ -126,7 +130,7 @@ def read_fugle_http(kind: str, symbol: str, timeout_seconds: int) -> FugleHttpPa
             done.set()
 
     Thread(target=run, name="fugle-http", daemon=True).start()
-    if not done.wait(budget):
+    if not done.wait(max(0, deadline - monotonic())):
         return FugleHttpPayload(error="FUGLE_TIMEOUT", external_calls=1)
     return outcome[0]
 
@@ -251,15 +255,28 @@ class FugleHttpAdapter:
                         limits.append(f"FUGLE_REJECTED_BAR_COUNT:{rejected}")
                 else:
                     at = _event_time("aggregates", data)
-                    if at is None or at > received or at.date() != trade_date:
+                    if at is None or at.date() != trade_date:
                         raise ValueError("FUGLE_QUOTE_EVENT_INVALID")
-                    record = FugleStreamRecord("aggregates", data["symbol"], data, raw, digest, at, received, 0)
-                    mapped = fugle_quote_acquisition(record, requirement).observations[0]
-                    observations = (mapped.model_copy(update={"lineage": mapped.lineage.model_copy(update={
-                        "source": source, "raw_contract_version": parser})}),)
+                    if at > received:
+                        opened = fugle_opening_trade_at(data, trade_date=trade_date, received_at=received)
+                        if opened is None:
+                            raise ValueError("FUGLE_QUOTE_EVENT_INVALID")
+                        limits.append("FUGLE_LAST_TRADE_CLOCK_AFTER_RECEIPT")
+                        observations = (QuoteObservation(instrument=requirement.target.instrument,
+                            trade_date=trade_date, currency="TWD", state="partial", trade_state="unknown",
+                            open_price=_decimal(data["openPrice"], positive=True), first_trade_at=opened,
+                            lineage=SourceLineage(provider=FUGLE_PROVIDER, source=source, authority="vendor",
+                                event_at=opened, received_at=received, fetched_at=received,
+                                raw_contract_version=parser, content_hash=digest)),)
+                    else:
+                        record = FugleStreamRecord("aggregates", data["symbol"], data, raw, digest, at, received, 0)
+                        mapped = fugle_quote_acquisition(record, requirement).observations[0]
+                        observations = (mapped.model_copy(update={"lineage": mapped.lineage.model_copy(update={
+                            "source": source, "raw_contract_version": parser})}),)
             except (ValueError, TypeError, KeyError) as exc:
                 error = str(exc) if str(exc).startswith("FUGLE_") else "FUGLE_SCHEMA_INVALID"
-        status = "failed" if error else "completed" if observations else "partial"
+        status = ("failed" if error else "partial" if not observations or
+                  "FUGLE_LAST_TRADE_CLOCK_AFTER_RECEIPT" in limits else "completed")
         if error:
             limits.append(error)
         elif not observations:
@@ -310,6 +327,9 @@ class FugleHttpAdapter:
                     raise ValueError("OHLC missing")
                 end = start + timedelta(minutes=1)
                 volume = _lots(row.get("volume"))
+                if requirement.target.instrument.instrument_type in {InstrumentType.STOCK, InstrumentType.ETF} and (
+                        volume is None or volume.value <= 0):
+                    raise ValueError("regular equity candle has no positive trade volume")
                 bar = BarObservation(instrument=requirement.target.instrument,
                     lineage=SourceLineage(provider=FUGLE_PROVIDER, source=FUGLE_HTTP_INTRADAY_SOURCE,
                         authority="vendor", raw_contract_version=FUGLE_HTTP_INTRADAY_PARSER_VERSION,

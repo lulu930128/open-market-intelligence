@@ -10,6 +10,7 @@ import time
 from typing import Any
 
 from sqlalchemy.orm import Session
+from sqlalchemy.exc import DBAPIError
 
 from app.market.next_session_plan import build_tw_stock_next_session_plan
 from app.market.price_map_snapshot_repository import read_input_revisions, snapshot_storage_available, read_price_map_external_revision
@@ -1070,8 +1071,10 @@ def build_tw_stock_price_map(
                     **({"timeframe": structure_timeframe} if structure_timeframe != "daily" else {}),
                 )
             except Exception as exc:  # truthful partial projection; read path stays cache-only
+                if isinstance(exc, (DBAPIError, TimeoutError)) and "read_node_deadline" in getattr(db, "info", {}):
+                    raise
                 evidence_error = type(exc).__name__
-        if cache_key is not None:
+        if cache_key is not None and evidence_error is None:
             _write_basis_cache(
                 cache_key,
                 report=report,

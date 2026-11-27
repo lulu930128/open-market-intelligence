@@ -19,10 +19,12 @@ from app.db.models import (
     SourceRegistry,
     TaiwanCurrentBreadthSnapshot,
     TaiwanCurrentIndexSnapshot,
+    TaiwanIntradayStockState,
 )
 from app.market.trading_calendar import TAIWAN_TZ, TAIWAN_SESSION_OPEN_TIME, TAIWAN_SESSION_CLOSE_TIME, is_taiwan_trading_day, taiwan_evidence_session
 from app.market.tw_current_market_capabilities import (
     FUGLE_HTTP_CURRENT_INDEX_DESCRIPTOR,
+    FUGLE_INDEX_PREVIOUS_CLOSE_LINEAGE_LIMITATION,
     TW_CURRENT_BREADTH_CAPABILITY_ID,
     TW_CURRENT_BREADTH_DATASET_ID,
     TW_CURRENT_INDEX_CAPABILITY_ID,
@@ -46,6 +48,7 @@ from app.market_data.contracts import (
     Market,
     MarketBreadthObservation,
     MarketIndexObservation,
+    IndexPreviousCloseReference,
     MarketIndexOpeningObservation,
     MarketSession,
     ObservationState,
@@ -552,11 +555,15 @@ class TaiwanCurrentMarketRepository:
                 continue
             if row.source == "fugle_http_index_quote":
                 from app.market.providers.fugle_http import index_trade_value_observation
+                from app.market.providers.fugle_realtime import _decimal as fugle_decimal
                 try:
-                    amount = index_trade_value_observation(json.loads(raw.raw_text or "{}"),
+                    payload = json.loads(raw.raw_text or "{}")
+                    amount = index_trade_value_observation(payload,
                         scope=target.scope_key, lineage=observation.lineage)
+                    reported = fugle_decimal(payload.get("previousClose"), positive=True)
                     observation = MarketIndexObservation.model_validate({**observation.model_dump(),
-                        "cumulative_trade_value": amount})
+                        "cumulative_trade_value": amount,
+                        "provider_reported_previous_close": reported if reported == previous_close else None})
                 except (KeyError, TypeError, ValueError):
                     if not exact_minute:
                         continue
@@ -565,6 +572,18 @@ class TaiwanCurrentMarketRepository:
                     rejections.append(CandidateRowRejection(provider=row.provider,
                         source=row.source, storage_row_id=row.id, raw_result_id=raw.id,
                         event_date=row.trade_date, reason_code="INVALID_INDEX_TRADE_VALUE_COMPANION"))
+            limitations = binding.persistent_limitations
+            if row.previous_close_reference_json and FUGLE_INDEX_PREVIOUS_CLOSE_LINEAGE_LIMITATION in limitations:
+                try:
+                    reference = IndexPreviousCloseReference.model_validate_json(row.previous_close_reference_json)
+                    observation = MarketIndexObservation.model_validate(
+                        {**observation.model_dump(), "previous_close_reference": reference})
+                except (ValueError, TypeError):
+                    rejections.append(CandidateRowRejection(provider=row.provider, source=row.source,
+                        storage_row_id=row.id, raw_result_id=raw.id, event_date=row.trade_date,
+                        reason_code="INVALID_PREVIOUS_CLOSE_REFERENCE"))
+                else:
+                    limitations = tuple(code for code in limitations if code != FUGLE_INDEX_PREVIOUS_CLOSE_LINEAGE_LIMITATION)
             amount_role = "cumulative_trade_value" in requirement.quality.required_fields
             if amount_role:
                 amount = observation.cumulative_trade_value
@@ -582,7 +601,7 @@ class TaiwanCurrentMarketRepository:
                     freshness=freshness,
                     provider_priority=binding.descriptor.priority,
                     session=observation.session,
-                    limitations=binding.persistent_limitations,
+                    limitations=limitations,
                 )
             )
         candidates.sort(key=lambda item: item.provider_priority)
@@ -1280,6 +1299,120 @@ __all__ = [
 ]
 
 
+def _retained_symbol_prices(db, *, venue, symbols, states, expected_date, requested_at):
+    """Recover the original acquisition by the canonical stock state's receipt pointer."""
+    from app.market.providers.tw_current_market import CurrentMarketProviderPayload, parse_current_breadth_observation
+
+    model = TaiwanIntradayStockState
+    if not inspect(db.connection()).has_table(model.__tablename__):
+        return
+    pointers = {}
+    for code, state in states.items():
+        lineage = state["lineage"]
+        if lineage["received_at"] < lineage["fetched_at"] and lineage["source"] == "twse_mis_live_breadth":
+            pointers.setdefault(int(lineage["raw_receipt_id"].split(":")[1]), set()).add(code)
+    rows = db.query(model.stock_id, model.price_as_of, model.component_raw_result_ids_json).filter(
+        model.provider == "twse_mis", model.market == venue, model.trade_date == expected_date,
+        model.stock_id.in_(symbols), model.has_actual_trade.is_(True), model.price_semantics == "actual_trade",
+        model.price_as_of <= requested_at.astimezone(TAIPEI_TZ).replace(tzinfo=None),
+    )
+    for code, event, refs in rows:
+        prior = states.get(code)
+        if prior and prior["price_as_of"] >= event.replace(tzinfo=TAIPEI_TZ):
+            continue
+        try:
+            values = json.loads(refs or "[]")
+        except ValueError:
+            continue
+        for ref in values if isinstance(values, list) else ():
+            if isinstance(ref, str) and ref.startswith("raw_fetch_result:"):
+                identity = ref.removeprefix("raw_fetch_result:")
+                if identity.isdecimal():
+                    pointers.setdefault(int(identity), set()).add(code)
+    binding = current_source_binding(provider="twse_mis", source="twse_mis_live_breadth")
+    receipts = db.query(RawFetchResult.id, RawFetchResult.raw_text, RawFetchResult.content_hash,
+                        RawFetchResult.fetched_at, RawFetchResult.status_code, RawFetchResult.error_message
+                        ).join(SourceRegistry, SourceRegistry.id == RawFetchResult.source_id).filter(
+        SourceRegistry.source_name == binding.source, RawFetchResult.parser_version == binding.parser_version)
+    cutoff = requested_at.astimezone(timezone.utc)
+    # A later collection can replace the snapshot at the same exchange event.
+    # For an earlier as-of request, recover visible wire receipts within the two
+    # adjacent snapshot IDs. No historical raw-source table scan is needed.
+    snapshot = TaiwanCurrentBreadthSnapshot
+    anchor = db.query(snapshot.event_at, snapshot.fetched_at, snapshot.raw_result_id, snapshot.source_id).filter_by(
+        venue=venue, trade_date=expected_date, source=binding.source).filter(
+        snapshot.event_at <= requested_at.astimezone(TAIPEI_TZ).replace(tzinfo=None))
+    upper = anchor.order_by(snapshot.event_at.desc(), snapshot.id.desc()).first()
+    if upper and upper.fetched_at and _aware(upper.fetched_at) > cutoff:
+        lower = (anchor.filter(snapshot.event_at < upper.event_at, snapshot.fetched_at <= cutoff)
+                 .order_by(snapshot.event_at.desc(), snapshot.id.desc()).first())
+        if lower and lower.raw_result_id and upper.raw_result_id:
+            ids = db.query(RawFetchResult.id).filter(RawFetchResult.source_id == upper.source_id,
+                RawFetchResult.id.between(lower.raw_result_id, upper.raw_result_id),
+                RawFetchResult.fetched_at <= cutoff, RawFetchResult.status_code == 200,
+                RawFetchResult.error_message.is_(None), RawFetchResult.parser_version == binding.parser_version)
+            for (raw_id,) in ids:
+                pointers.setdefault(raw_id, set()).update(symbols)
+    if not pointers:
+        return
+    for rid, raw, digest, fetched, status, error in receipts.filter(RawFetchResult.id.in_(pointers)).yield_per(1):
+        try:
+            if not raw or sha256(raw.encode("utf-8")).hexdigest() != digest:
+                continue
+            body = json.loads(raw)
+            codes = pointers[rid]
+            if body.get("acquisition_fallback"):
+                for code in codes:
+                    if states.get(code, {}).get("lineage", {}).get("raw_receipt_id") == f"raw_fetch_result:{rid}":
+                        del states[code]
+                # Legacy materializations replaced the snapshot at the same venue
+                # event with a later guard receipt. The original arrival time and
+                # acquisition identity survive in its payload. Seek between real
+                # receipt IDs; only the original body is admissible at the cutoff.
+                received = datetime.fromisoformat(body["observation_received_at"]).astimezone(timezone.utc)
+                acquisition = (body.get("acquisition_diagnostics") or {}).get("acquisition_id")
+                if received > cutoff or not acquisition:
+                    continue
+                floor = (db.query(TaiwanCurrentBreadthSnapshot.raw_result_id)
+                         .filter_by(venue=venue, trade_date=expected_date, source=binding.source)
+                         .filter(TaiwanCurrentBreadthSnapshot.fetched_at < received)
+                         .order_by(TaiwanCurrentBreadthSnapshot.fetched_at.desc()).first())
+                if not floor:
+                    continue
+                originals = receipts.filter(RawFetchResult.id.between(floor[0], rid), RawFetchResult.fetched_at == received,
+                                            RawFetchResult.status_code == 200, RawFetchResult.error_message.is_(None))
+                for orig_id, orig_raw, orig_hash, orig_fetched, status, error in originals:
+                    original = json.loads(orig_raw)
+                    if (not original.get("acquisition_fallback") and original.get("market") == venue
+                            and (original.get("acquisition_diagnostics") or {}).get("acquisition_id") == acquisition
+                            and sha256(orig_raw.encode("utf-8")).hexdigest() == orig_hash):
+                        rid, body, digest, fetched = orig_id, original, orig_hash, orig_fetched
+                        break
+                else:
+                    continue
+            if (status != 200 or error or _aware(fetched) > cutoff or body.get("market") != venue
+                    or body.get("trade_date") != expected_date.isoformat()):
+                continue
+            selected = {code: body["price_states"][code] for code in codes
+                        if code in (body.get("price_states") or {})}
+            observation = parse_current_breadth_observation(binding=binding, venue=venue,
+                payload=CurrentMarketProviderPayload(payload={**body, "price_states": selected}, status="available"),
+                fetched_at=_aware(fetched), content_hash=digest)
+            for code, state in observation.price_states.items():
+                lineage = state.lineage
+                if (lineage.content_hash != digest or lineage.fetched_at != _aware(fetched)
+                        or lineage.provider != binding.descriptor.provider_key or lineage.source != binding.source
+                        or not lineage.received_at or lineage.received_at > requested_at
+                        or state.trade_date != expected_date or state.price_as_of > requested_at):
+                    continue
+                if code not in states or state.price_as_of > states[code]["price_as_of"]:
+                    value = state.model_dump(mode="python")
+                    value["lineage"]["raw_receipt_id"] = f"raw_fetch_result:{rid}"
+                    states[code] = value
+        except (ValueError, TypeError, AttributeError, KeyError):
+            logger.warning("Invalid retained %s breadth price receipt %s", venue, rid)
+
+
 def read_breadth_price_states(db: Session, *, venue: str, requested_at: datetime,
                             symbols: tuple[str, ...] | None = None,
                             trade_date: date | None = None) -> dict[str, dict]:
@@ -1330,11 +1463,11 @@ def read_breadth_price_states(db: Session, *, venue: str, requested_at: datetime
             break
         candidate = visible.filter(tuple_(TaiwanCurrentBreadthSnapshot.event_at, TaiwanCurrentBreadthSnapshot.id)
                                    < (candidate.event_at, candidate.id)).first()
-    if row is None or not row[0]:
-        return {}
     try:
-        raw_states = {single_symbol: json.loads(row[0])} if single_symbol else json.loads(row[0])
-        if batch_symbols:
+        raw_states = {}
+        if row is not None and row[0]:
+            raw_states = {single_symbol: json.loads(row[0])} if single_symbol else json.loads(row[0])
+        if batch_symbols and isinstance(raw_states, list):
             raw_states = {symbol: value for symbol, value in zip(batch_symbols, raw_states) if value is not None}
         if not isinstance(raw_states, dict):
             raise ValueError("price states must be an object")
@@ -1375,4 +1508,7 @@ def read_breadth_price_states(db: Session, *, venue: str, requested_at: datetime
             and state.trade_date == expected_date
             and state.price_as_of <= requested_at):
             states[code] = state.model_dump(mode="python")
+    if symbols:
+        _retained_symbol_prices(db, venue=venue, symbols=symbols, states=states,
+                                expected_date=expected_date, requested_at=requested_at)
     return states

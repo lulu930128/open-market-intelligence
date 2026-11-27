@@ -859,19 +859,21 @@ class CalendarStatusIntegrationTests(unittest.TestCase):
                 "get_watchlist_radar_daily_coverage",
                 return_value={
                     "complete": True,
-                    "reconciliation_complete": True,
+                    "reconciliation_complete": False,
                     "snapshot_date": "2026-07-07",
                     "covered_count": 35,
                     "expected_count": 35,
-                    "pending_evaluation_count": 0,
+                    "pending_evaluation_count": 18,
                 },
-            ),
+            ) as coverage,
             patch.object(scheduler.job_service, "enqueue_job") as enqueue,
         ):
             scheduler.enqueue_watchlist_radar_auto_snapshot()
+            coverage.return_value.update(reconciliation_complete=True, pending_evaluation_count=0)
+            scheduler.enqueue_watchlist_radar_auto_snapshot()
 
         enqueue.assert_not_called()
-        fake_db.close.assert_called_once()
+        self.assertEqual(fake_db.close.call_count, 2)
 
     def test_watchlist_radar_auto_snapshot_job_is_registered_as_cron_job(self) -> None:
         fake_scheduler = SimpleNamespace(add_job=Mock())

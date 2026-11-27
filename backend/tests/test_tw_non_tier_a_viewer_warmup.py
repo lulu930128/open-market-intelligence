@@ -54,7 +54,7 @@ def test_viewer_command_non_tier_a_materializes_only_real_supplied_bars(monkeypa
     monkeypatch.setattr(demand.jobs, "submit_job_task", lambda task, job_id, **kw: dispatches.append(job_id))
     monkeypatch.setattr(demand, "_now", lambda: NOW)
     tier_a = [str(7000 + index) for index in range(32)]
-    monkeypatch.setattr(universe, "_configured_symbols", lambda: tier_a + [code])
+    monkeypatch.setattr(universe, "_configured_symbols", lambda: tier_a)
     monkeypatch.setattr(universe, "_lease_symbols", lambda: [])
     assert universe.settings.scheduler_taiwan_intraday_bar_max_symbols == 32
     count = {"missing": 0, "partial": 2, "ready": 60}[coverage]
@@ -78,7 +78,7 @@ def test_viewer_command_non_tier_a_materializes_only_real_supplied_bars(monkeypa
             db.commit()
             plan = universe.resolve_taiwan_intraday_target_universe(db)
             assert code not in plan["symbols"]
-            assert {"stock_id": code, "reason": "scheduler_hard_cap", "origins": ["configured"]} in plan["skipped_targets"]
+            assert all(item["stock_id"] != code for item in plan["skipped_targets"])
             job, created = bootstrap.enqueue_taiwan_intraday_viewer_warmup(db, code, NOW)
             assert created and job is not None
             job_id = job.id
@@ -106,7 +106,7 @@ def test_viewer_command_non_tier_a_materializes_only_real_supplied_bars(monkeypa
             assert entry["row_count"] == count
             selection = entry["health_dimensions"]["acquisition_selection"]
             assert selection["status"] == "not_selected"
-            assert selection["reason"] == "scheduler_hard_cap"
+            assert selection["reason"] == "not_in_bounded_plan"
             assert selection["continuous_live_guaranteed"] is False
             if coverage == "ready":
                 assert job.status == "success"

@@ -54,7 +54,7 @@ logger = logging.getLogger(__name__)
 
 
 def _persist_published_breadth(db: Session, raw: RawFetchResult, trade_date, *, venue: str = "TWSE") -> str | None:
-    from app.parsers.twse_published_breadth import parse_twse_published_breadth, parse_tpex_published_breadth
+    from app.parsers.twse_published_breadth import PublishedBreadthNoData, parse_twse_published_breadth, parse_tpex_published_breadth
 
     if not inspect(db.connection()).has_table(TaiwanPublishedBreadthSnapshot.__tablename__):
         return "PUBLISHED_BREADTH_SCHEMA_PENDING"
@@ -71,6 +71,8 @@ def _persist_published_breadth(db: Session, raw: RawFetchResult, trade_date, *, 
             raise ValueError("TWSE_AGGREGATE_RECEIPT_HASH_MISMATCH")
         parser = parse_twse_published_breadth if venue == "TWSE" else parse_tpex_published_breadth
         payload = parser(raw.raw_text, trade_date=trade_date).model_dump_json()
+    except PublishedBreadthNoData as exc:
+        error = str(exc)
     except (ValueError, TypeError) as exc:
         logger.warning("Published breadth receipt %s rejected: %s", raw.id, exc)
         error = "OFFICIAL_AGGREGATE_RECEIPT_REJECTED"
@@ -80,7 +82,9 @@ def _persist_published_breadth(db: Session, raw: RawFetchResult, trade_date, *, 
 
 
 def _source_defaults(receipt: RawFetchReceiptV1) -> dict[str, object]:
+    from app.market.providers.tw_official_daily import ODD_LOT_REPORTS, odd_lot_source
     if receipt.source not in {
+        *(odd_lot_source(*key) for key in ODD_LOT_REPORTS),
         TPEX_DATED_DAILY_QUOTES_SOURCE_NAME,
         TPEX_DAILY_CLOSE_QUOTES_SOURCE_NAME,
         TWSE_DAILY_TRADING_SOURCE_NAME,
@@ -284,6 +288,48 @@ class TaiwanOfficialDailyTransaction:
                 for column in MarketDailyPrice.__table__.columns
             }))
             self._db.flush()
+
+    def persist_reported_activity(self, day, diagnostics):
+        """Keep exact full-share activity from the EOD qualifier without creating prices."""
+        from app.market.providers.tw_official_daily import (
+            FULL_SHARE_ACTIVITY_DESCRIPTORS, parser_version_for_resource, source_name_for_resource)
+        for report in diagnostics:
+            activity = report.get("full_share_activity")
+            if not activity:
+                continue
+            raw = self._db.query(RawFetchResult.id, RawFetchResult.source_id, RawFetchResult.fetched_at,
+                RawFetchResult.content_hash, RawFetchResult.parser_version).filter_by(id=report["raw_result_id"]).one()
+            source = self._db.get(SourceRegistry, raw.source_id)
+            descriptor = FULL_SHARE_ACTIVITY_DESCRIPTORS.get(report.get("resource_id"))
+            if (descriptor is None or source is None or not source.enabled
+                    or report.get("venue") not in descriptor.venue_scope or report.get("trade_date") != day.isoformat()
+                    or source.source_name != source_name_for_resource(descriptor.resource_id)
+                    or report["source"] != source.source_name or raw.content_hash != report.get("content_hash")
+                    or raw.parser_version != parser_version_for_resource(descriptor.resource_id)):
+                raise ValueError("Full-share activity source changed")
+            rows = {row.stock_id: row for row in self._db.query(MarketDailyPrice).filter(
+                MarketDailyPrice.source_id == source.id, MarketDailyPrice.trade_date == day,
+                MarketDailyPrice.stock_id.in_(tuple(activity))).all()}
+            for symbol, fact in activity.items():
+                row = rows.get(symbol)
+                if row is not None:
+                    if row.raw_result_id == raw.id or any(value is not None for value in
+                            (row.open_price, row.high_price, row.low_price, row.close_price)):
+                        continue
+                    previous = self._db.get(RawFetchResult, row.raw_result_id) if row.raw_result_id else None
+                    if previous is not None and (previous.fetched_at, previous.id) > (raw.fetched_at, raw.id):
+                        continue
+                    self._retain_daily_revision(row)
+                else:
+                    row = MarketDailyPrice(stock_id=symbol, source_id=source.id, trade_date=day)
+                    self._db.add(row)
+                row.raw_result_id = raw.id
+                row.canonical_market, row.venue, row.instrument_type = "TW", report["venue"], fact["instrument_type"]
+                row.official, row.authority, row.finalization, row.release_status = True, "exchange", "final", "released"
+                row.reconciliation_status = "pending"
+                row.trade_volume, row.trade_value, row.transaction_count = fact["volume"], fact["turnover"], fact["count"]
+                self._db.flush()
+                self._retain_daily_revision(row)
 
     def upsert_official_bar(
         self,

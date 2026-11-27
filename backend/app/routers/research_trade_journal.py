@@ -4,6 +4,7 @@
     app.include_router(research_trade_journal.router,
                        prefix="/api/research/trade-proposals", tags=["research"])
 """
+from datetime import date
 from typing import Callable, TypeVar, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -95,6 +96,19 @@ def get_us_scan(db: Session = Depends(get_db)):
 def get_retention_status():
     from app.jobs.research_retention import retention_status
     return retention_status()
+
+
+@router.get("/fixed-postclose")
+def get_fixed_postclose(basis: date | None = None, stock_id: str | None = Query(None, pattern=r"^[0-9]{4}$"),
+                        offset: int = Query(0, ge=0), limit: int = Query(100, ge=1, le=100),
+                        db: Session = Depends(get_db)):
+    from app.research.fixed_history import history
+    try:
+        return history(db, basis=basis, stock_id=stock_id, offset=offset, limit=limit)
+    except OperationalError as exc:
+        if "no such table: tw_fixed_research_" in str(exc.orig):
+            raise HTTPException(503, detail="FIXED_RESEARCH_MIGRATION_0109_REQUIRED") from exc
+        raise
 
 
 class AiNomination(StockNomination):

@@ -1,6 +1,8 @@
-from datetime import date
+from bisect import bisect_right
+from datetime import date, timedelta
 from time import monotonic
 
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from app.config import settings
@@ -102,6 +104,7 @@ def run_tpex_daily_price_job(
 ) -> None:
     def worker(db: Session, progress: ProgressCallback):
         progress(0, 1, "Backfilling TPEx daily prices.")
+        from app.market.providers.tw_official_daily import TPEX_DATED_DAILY_DESCRIPTOR
         return backfill_tpex_trading_stock(
             db=db,
             stock_id=stock_id,
@@ -112,9 +115,138 @@ def run_tpex_daily_price_job(
             skip_existing_months=skip_existing_months,
             missing_only=missing_only,
             **period_checkpoint_arguments(db, 'tpex_price_month', yield_after_period=missing_only),
+            **({"timeout_seconds": TPEX_DATED_DAILY_DESCRIPTOR.max_timeout_seconds,
+                "recover_transport_failures": True} if missing_only else {}),
         )
 
     run_tracked_job(job_id, worker)
+
+
+def interrupted_quantity_descriptor(db, job):
+    """Bind a crashed missing-only GET job to its original canonical range."""
+    import json
+    from math import isfinite
+    from app.jobs.resumption import RESUME_KEY, describe, period_binding, validate
+    from app.market.backfill import native_quantity_window
+    from app.market.tw_instrument import resolve_taiwan_instrument
+
+    tasks = {"market.twse_daily_price_backfill": run_twse_daily_price_job,
+             "market.tpex_daily_price_backfill": run_tpex_daily_price_job}
+    task = tasks.get(job.job_type)
+    if task is None:
+        return None
+    try:
+        instrument = resolve_taiwan_instrument(db, job.target)
+        window = native_quantity_window(db, instrument=instrument, job_type=job.job_type,
+                                        target=job.target, request_json=job.request_json)
+        if not window or (window[1] - window[0]).days > 5000:
+            return None
+        request = json.loads(job.request_json)
+        delay = request.get("sleep_seconds", 0.8)
+        if type(delay) not in (int, float) or not isfinite(delay) or delay < 0:
+            return None
+        args = (job.target, *window, request.get("source_id"), float(delay), False, True)
+        previous = json.loads(job.result_json) if job.result_json else None
+        if isinstance(previous, dict) and RESUME_KEY in previous:
+            saved = previous[RESUME_KEY]
+            if validate(saved) != (task, args) or saved["checkpoint"].get("job_id", job.id) != job.id:
+                return None
+            return saved
+        descriptor = describe(task, args, "default")
+        descriptor.update(previous_status=job.status, previous_result=previous,
+                          checkpoint={"safe_point": "tw_quantity_replan_from_store",
+                                      "job_id": job.id, "binding": period_binding((task.__module__, task.__name__), args)})
+        validate(descriptor)
+        return descriptor
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
+def admit_taiwan_quantity_repair(db, *, stock_id, start, end, deadline):
+    """Cover a technical input window using the native missing-only period workers."""
+    from app.jobs import service as jobs
+    from app.market.backfill import _missing_price_plan, native_quantity_window
+    from app.market.tw_instrument import resolve_taiwan_instrument
+    from app.market.taiwan_rules import expected_daily_price_date
+    from app.market_data.contracts import InstrumentType
+
+    instrument = resolve_taiwan_instrument(db, stock_id)
+    if instrument.instrument_type not in {InstrumentType.STOCK, InstrumentType.ETF}:
+        raise ValueError("TW_DAILY_QUANTITY_UNSUPPORTED_INSTRUMENT")
+    if not start <= end <= expected_daily_price_date():
+        raise ValueError("TW_DAILY_QUANTITY_INVALID_RELEASE_WINDOW")
+    job_type = f"market.{instrument.venue.lower()}_daily_price_backfill"
+    task = run_twse_daily_price_job if instrument.venue == "TWSE" else run_tpex_daily_price_job
+    missing = range(start.toordinal(), end.toordinal() + 1)
+    blocked = []
+    period_checked = False
+    receipts = []
+    position = 0
+    admission_error = None
+    while position < len(missing):
+        cursor = date.fromordinal(missing[position])
+        # Each claim commits independently. Re-read overlapping obligations under
+        # the same target reservation after every commit, including across processes.
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            break
+        try:
+            # The initial window, or the remainder after an active reservation,
+            # can fit one native period. Check it outside the writer reservation.
+            if not period_checked and cursor.replace(day=1) == end.replace(day=1):
+                plan = _missing_price_plan(db, stock_id, cursor, end)
+                db.rollback()
+                missing = [day.toordinal() for day in plan["dates"]]
+                blocked = plan["blocked"]
+                position = 0
+                period_checked = True
+                continue
+            with jobs.job_target_transaction(db, max_wait_seconds=remaining):
+                active = db.query(JobRun.id, JobRun.status, JobRun.request_json).filter(
+                    JobRun.job_type == job_type, JobRun.target == stock_id,
+                    JobRun.status.in_(jobs.ACTIVE_STATUSES)).all()
+                spans = []
+                for job_id, status, payload in active:
+                    window = native_quantity_window(db, instrument=instrument, job_type=job_type,
+                                                    target=stock_id, request_json=payload)
+                    if window is None:
+                        continue
+                    span_start, span_end = window
+                    if span_end >= cursor and span_start <= end:
+                        spans.append((span_start, span_end, job_id, status))
+                covering = [span for span in spans if span[0] <= cursor]
+                if covering:
+                    _, through, job_id, status = max(covering, key=lambda span: span[1])
+                    created = False
+                else:
+                    # Same range contract as both public stock backfill commands.
+                    through = min(date.fromordinal(missing[-1]), cursor + timedelta(days=5000))
+                    if spans:
+                        through = min(through, min(span[0] for span in spans) - timedelta(days=1))
+                    through = date.fromordinal(missing[bisect_right(missing, through.toordinal()) - 1])
+                    request = dict(stock_id=stock_id, start_date=cursor, end_date=through,
+                                   source_id=None, sleep_seconds=0.8, skip_existing_months=False, missing_only=True)
+                    job, created = jobs.enqueue_job(
+                        db, job_type=job_type, target=stock_id, request=request, task=task,
+                        task_args=(stock_id, cursor, through, None, 0.8, False, True))
+                    job_id, status = job.id, job.status
+                through = min(through, end)
+                receipts.append(dict(job_id=job_id, status=status, deduplicated=not created,
+                                     from_date=cursor.isoformat(), to_date=through.isoformat(),
+                                     status_url=f"/api/ai/refresh-status/{job_id}"))
+                position = bisect_right(missing, through.toordinal())
+        except (jobs.JobExecutionCapacityFull, jobs.JobAdmissionClosed):
+            if not receipts:
+                raise
+            break
+        except (OperationalError, jobs.SqliteWriteBusyError) as exc:
+            db.rollback()
+            cause = getattr(exc, "orig", exc)
+            admission_error = {"from_date": cursor.isoformat(), "status": "admission_unconfirmed",
+                               "reason": getattr(cause, "sqlite_errorname", None) or type(cause).__name__}
+            break
+    pending = date.fromordinal(missing[position]) if position < len(missing) else None
+    return receipts, pending, blocked, admission_error
 
 
 def run_market_daily_metrics_job(
@@ -644,7 +776,7 @@ def run_watchlist_radar_auto_snapshot_job(
         checkpoint_args = period_checkpoint_arguments(db, "radar_snapshot_scope", yield_after_period=True)
         if checkpoint_args.get("resume_state") is None:
             progress(0, 1, "Running watchlist radar snapshot automation.")
-        return run_watchlist_radar_automation(
+        result = run_watchlist_radar_automation(
             db=db,
             group_ids=group_ids,
             modes=modes,
@@ -660,6 +792,19 @@ def run_watchlist_radar_auto_snapshot_job(
             progress_callback=progress,
             **checkpoint_args,
         )
+        if result.get("status") == "error":
+            raise JobExecutionError("Radar snapshot collection failed.", result=result)
+        if result.get("status") == "partial_success":
+            result["status"] = "partial"
+            coverage = result["coverage"]
+            if coverage["complete"] and coverage["pending_evaluation_count"] and not result["error_count"]:
+                result["message"] = (
+                    f"Saved all {coverage['covered_count']} radar scopes. "
+                    f"{coverage['pending_evaluation_count']} scope outcomes remain pending."
+                )
+            else:
+                result["message"] = "Radar snapshot run partially completed. See scope coverage and errors."
+        return result
 
     run_tracked_job(job_id, worker)
 
@@ -919,7 +1064,7 @@ def run_us_ohlc_history_repair_job(
 
 def run_us_priority_ohlc_reconcile_job(
     job_id: int,
-    max_runtime_seconds: int,
+    max_runtime_seconds: int | None,
     cursor_symbol: str | None,
     max_symbols: int = 20,
     max_external_calls: int = 20,
@@ -931,7 +1076,18 @@ def run_us_priority_ohlc_reconcile_job(
     def worker(_db: Session, progress: ProgressCallback):
         from app.jobs.owner_continuation import owner_continuation_arguments
 
+        import json
+        job = _db.get(JobRun, job_id)
+        previous_pass = None
+        if isinstance(job, JobRun):
+            prior_id = json.loads(job.request_json or "{}").get("prior_pass_job_id")
+            prior = _db.get(JobRun, prior_id) if prior_id else None
+            if prior and prior.job_type == job.job_type and prior.target == job.target and prior.status == "success":
+                previous_pass = json.loads(prior.result_json or "{}").get("pass_audit")
+            _db.rollback()
         return reconcile_us_priority_ohlc(
+            batch_research_history=True,
+            previous_pass=previous_pass,
             max_runtime_seconds=max_runtime_seconds,
             cursor_symbol=cursor_symbol,
             max_symbols=max_symbols,
@@ -1068,11 +1224,13 @@ def run_us_watchlist_resource_refresh_job(
     outputsize: str,
     adjusted: bool,
     sleep_seconds: float,
+    symbols_filter: list[str] | None = None,
 ) -> None:
     def worker(db: Session, progress: ProgressCallback):
         progress(0, 1, "Refreshing US watchlist resources.")
         return us_market_service.refresh_us_watchlist_resources(
             db=db,
+            **({"symbols_filter": symbols_filter} if symbols_filter is not None else {}),
             group_id=group_id,
             include_children=include_children,
             enabled_only=enabled_only,
@@ -1084,6 +1242,8 @@ def run_us_watchlist_resource_refresh_job(
             adjusted=adjusted,
             sleep_seconds=sleep_seconds,
             progress_callback=progress,
+            **period_checkpoint_arguments(db, "us_watchlist_resource_symbol",
+                                          yield_after_period=include_sec_facts and not sleep_seconds),
         )
 
     run_tracked_job(job_id, worker)

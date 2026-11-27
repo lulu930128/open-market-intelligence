@@ -209,7 +209,8 @@ class AiAskRefactorModuleTests(unittest.TestCase):
     ("prefer_live", False, 2, "background_in_progress"),
     ("require_live", True, 2, "background_in_progress"),
 ])
-def test_intraday_partial_answer_does_not_wait_for_background_repair(policy, fallback, count, status):
+@pytest.mark.parametrize("tool", ["tw.refresh_intraday_bars", "tw.refresh_daily_price"])
+def test_tw_partial_answer_does_not_wait_for_background_repair(policy, fallback, count, status, tool):
     assembled = SimpleNamespace(
         analysis_digest={}, result_source_refs=[{"type": "table", "name": "market_intraday_bar"}],
         combined_missing=["intraday_missing_minutes"], combined_warnings=["partial evidence"],
@@ -217,13 +218,18 @@ def test_intraday_partial_answer_does_not_wait_for_background_repair(policy, fal
         response_analysis={}, reasoning_steps=[],
     )
     job = {"job_id": 123, "status": "running", "poll_url": "/api/ai/refresh-status/123"}
-    run = {"tool": "tw.refresh_intraday_bars", "status": "background_running",
+    run = {"tool": tool, "status": "background_running",
            "request_status": "background_in_progress", "operation_status": "pending", "job": job}
     result = {"kind": "stock_context", "data": {"compact": {"intraday_bars": {
         "enabled": True, "series": {"1m": {"interval": "1m", "points": [{"close": 100}] * count,
         "returned_point_count": count, "is_partial": True, "freshness_status": "partial",
         "current_session_coverage": {"status": "partial_prefix", "repair_recommended": True}}},
     }}}}
+    freshness = {"is_current": False, "missing": [], "warnings": []}
+    if tool == "tw.refresh_daily_price":
+        freshness["daily_quantity_gap"] = {"from_date": "2024-05-01", "to_date": "2024-05-31"}
+        result["data"] = {"compact": {"technical_indicators": {"timeframes": {"weekly": {
+            "completed": {"time": "2024-05-06", "close": 100} if count else None}}}}}
     response = ask_finalizer.finalize_ask_response(
         payload=AiAskRequest(question="2330 intraday", target={"type": "tw_stock", "id": "2330"},
                              realtime_policy=policy, refresh_policy={"fallback_to_cached": fallback}),
@@ -231,13 +237,14 @@ def test_intraday_partial_answer_does_not_wait_for_background_repair(policy, fal
             display_name="TSMC", confidence="high", source="test"),
         requested_mode="data_only", effective_mode="data_only", action="omi.ask",
         result=result, response_target={"type": "tw_stock", "id": "2330"}, assembled=assembled,
-        policy={}, tool_plan={}, tool_runs=[run], freshness_result={"is_current": False, "missing": [], "warnings": []},
+        policy={}, tool_plan={}, tool_runs=[run], freshness_result=freshness,
         progress=SimpleNamespace(evidence_passport=lambda _: None, answer_ready=lambda **_: None),
     )
     assert response["request_status"] == status
     assert run["operation_status"] == "pending"
     assert run["job"] == job
-    assert result["data"]["compact"]["intraday_bars"]["series"]["1m"]["is_partial"]
+    if tool == "tw.refresh_intraday_bars":
+        assert result["data"]["compact"]["intraday_bars"]["series"]["1m"]["is_partial"]
     if status == "completed":
         assert response["fallback_used"]
         assert response["cached_data_returned"]

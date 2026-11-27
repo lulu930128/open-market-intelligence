@@ -278,6 +278,32 @@ class WatchlistRadarAutomationTests(unittest.TestCase):
         self.assertEqual(result["group_ids"], [root.id, child.id])
         self.assertEqual(result["coverage"]["status"], "complete")
 
+    def test_contention_resumes_failed_scope_without_replaying_completed_scope(self) -> None:
+        groups = [self.add_group(name).id for name in ("first", "second")]
+        checkpoints = []
+        visited = []
+
+        def bundle(**kwargs):
+            group_id = kwargs["group_id"]
+            visited.append(group_id)
+            if visited == groups:
+                raise radar_automation.SqliteWriteBusyError("SQLITE_BUSY_SNAPSHOT")
+            radar = self.radar_payload(group_id=group_id, trade_date="2026-07-07", results=[])
+            return radar, radar["results"]
+
+        args = dict(db=self.db, group_ids=groups, modes=["action"],
+                    evaluate_before_date=date(2026, 7, 7), checkpoint=checkpoints.append)
+        with patch.object(radar_automation.radar_service, "get_watchlist_group_radar_bundle", side_effect=bundle):
+            with self.assertRaises(radar_automation.SqliteWriteBusyError):
+                radar_automation.run_watchlist_radar_automation(**args)
+            cursor = checkpoints[-1]
+            self.assertTrue(cursor["retry_current_scope"])
+            self.assertEqual(cursor["current"], 1)
+            result = radar_automation.run_watchlist_radar_automation(**args, resume_state=cursor["state"])
+        self.assertEqual(visited, [*groups, groups[-1]])
+        self.assertEqual(result["saved_count"], 2)
+        self.assertEqual(result["coverage"]["status"], "complete")
+
     def test_automation_rejects_stale_snapshot_date(self) -> None:
         group = self.add_group()
         stale_radar = self.radar_payload(

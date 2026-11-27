@@ -40,8 +40,10 @@ def validate_owner_state(state, *, safe=False):
         raise ValueError("JOB_OWNER_STATE_INVALID")
     budget = identity["budget"]
     if (type(budget) is not dict or set(budget) != {"symbols", "calls", "runtime", "attempts"}
-            or any(type(v) is not int or v < 0 for v in budget.values())
-            or budget["symbols"] < len(items) or budget["runtime"] < 1):
+            or any(type(budget[k]) is not int or budget[k] < 0 for k in ("symbols", "calls", "attempts"))
+            or budget["symbols"] < len(items)
+            or not ((owner == "us_priority_symbols" and budget["runtime"] is None)
+                    or (type(budget["runtime"]) is int and budget["runtime"] > 0))):
         raise ValueError("JOB_OWNER_STATE_INVALID")
     try:
         for key in ("date", "release"):
@@ -74,12 +76,17 @@ def validate_owner_state(state, *, safe=False):
         if owner == "us_priority_symbols" and (delta["checked"] != 1 or not 0 <= delta["repaired"] <= delta["satisfied"] <= 1 or delta["rotated"] not in (0, 1)):
             raise ValueError("JOB_OWNER_STATE_INVALID")
         if owner == "us_priority_symbols" and (
-                set(outcome) != {"error", "unresolved", "usage_unknown"}
+                set(outcome) - {"evidence_revision"} != {"error", "unresolved", "usage_unknown"}
                 or type(outcome["usage_unknown"]) is not bool
                 or any(outcome[k] is not None and type(outcome[k]) is not dict for k in ("error", "unresolved"))
                 or delta["satisfied"] != int(outcome["error"] is None and outcome["unresolved"] is None)
                 or delta["rotated"] != int(item in state["context"]["rotatable"])):
             raise ValueError("JOB_OWNER_STATE_INVALID")
+        if owner == "us_priority_symbols" and outcome.get("evidence_revision") is not None:
+            revision = outcome["evidence_revision"]
+            if not (type(revision) is list and len(revision) == 2 and type(revision[0]) is int
+                    and revision[0] >= 0 and (revision[1] is None or type(revision[1]) is str)):
+                raise ValueError("JOB_OWNER_STATE_INVALID")
         if owner == "tw_bootstrap_children" and (delta["admitted"] != 1 or delta["calls"] != 0):
             raise ValueError("JOB_OWNER_STATE_INVALID")
         if owner == "tw_bootstrap_children" and (

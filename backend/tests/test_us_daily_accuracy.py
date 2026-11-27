@@ -254,6 +254,10 @@ def test_revision_invalidates_distribution_and_recomputes_chart_technical_truth(
     US_FULL_MARKET_EOD_LIFECYCLE.publish_distribution(db, now=saturday)
     before_snapshot = read_us_sector_distribution(db, now=saturday)
     assert before_snapshot.freshness_status == "current"
+    from app.us_market.daily_price_transaction import USDailyPriceTransaction
+    USDailyPriceTransaction(db)._invalidate_distribution({saturday.date() - timedelta(days=1): {"NONMEMBER"}}, [99])
+    db.flush()
+    assert read_us_sector_distribution(db, now=saturday).freshness_status == "current"
     assert read_us_sector_distribution(db, now=saturday + timedelta(days=1)).freshness_status == "current"
     due_snapshot = read_us_sector_distribution(db, now=NOW)
     assert due_snapshot.freshness_status == "stale"
@@ -367,7 +371,6 @@ def test_holiday_does_not_expire_completed_daily_and_historical_target_is_stable
 
 
 def test_concurrent_snapshot_publication_cannot_overwrite_correction(tmp_path, monkeypatch):
-    from sqlalchemy.exc import OperationalError
     from app.us_market import sector_distribution
     from app.us_market.full_market_eod import US_FULL_MARKET_EOD_LIFECYCLE
     engine = create_engine(f"sqlite:///{(tmp_path / 'snapshot-race.db').as_posix()}")
@@ -388,7 +391,7 @@ def test_concurrent_snapshot_publication_cannot_overwrite_correction(tmp_path, m
             platform(writer, "TSM").refresh(symbol="TSM", bars=1, now=NOW, max_provider_calls=1)
             return snapshot
         monkeypatch.setattr(sector_distribution, "build_us_sector_distribution", revise_after_build)
-        with pytest.raises(OperationalError, match="locked"):
+        with pytest.raises(RuntimeError, match="US_EOD_INPUT_REVISED_DURING_PUBLICATION"):
             US_FULL_MARKET_EOD_LIFECYCLE.publish_distribution(publisher, now=saturday)
         publisher.rollback()
         latest = sector_distribution.read_us_sector_distribution(publisher, now=NOW)

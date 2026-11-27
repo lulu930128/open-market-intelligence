@@ -429,6 +429,15 @@ class TaiwanPublicQuoteCandidateReader:
                             freshness=freshness,
                             provider_priority=stored.provider_priority,
                             session=stored.market_session or requirement.session,
+                            prefer_latest_event=(
+                                not self._session_close and not limits_demand and not amount_demand
+                                and requirement.session in {MarketSession.CONTINUOUS, MarketSession.CLOSING_AUCTION,
+                                                            MarketSession.CLOSE_RESOLUTION, MarketSession.POST_CLOSE}
+                                and actual_trade and same_trade_date
+                                and observation.state in (ObservationState.AVAILABLE, ObservationState.STALE)
+                                and local_event_at.date() == expected_trade_date
+                                and event_at <= requirement.requested_at
+                            ),
                         )
                     )
             freshness_values.append(freshness)

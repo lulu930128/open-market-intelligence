@@ -28,6 +28,9 @@ ORIGINAL_DISCOVER = nomination.discover_trade_proposals
 
 @pytest.fixture
 def harness(tmp_path, monkeypatch):
+    # This suite exercises the existing general rotation on its reserved slot.
+    from app.jobs import tw_fixed_research
+    monkeypatch.setattr(tw_fixed_research, "dispatch_day", lambda **kwargs: {})
     state = SimpleNamespace(now=REQUESTED_AT.astimezone(TAIWAN_TZ), versions="v1", symbols=["2330"],
                             requests=[], publications=[], pending=[])
     monkeypatch.setattr(observation, "read_settings", lambda db=None: observation.TaiwanObservationSettings())
@@ -108,6 +111,7 @@ def test_startup_registers_only_current_research_owner(monkeypatch):
     assert [j.id for j in jobs.get_jobs()] == ["taiwan_mid_swing_research"]
     job = jobs.get_jobs()[0]
     assert job.func is scheduler.run_taiwan_mid_swing_research and job.max_instances == 1 and job.coalesce
+    assert job.kwargs == {"scheduled": True}
     assert not hasattr(scheduler, "_add_taiwan_swing_research_job")
     monkeypatch.setattr(scheduler.settings, "enable_taiwan_mid_swing_research_scheduler", False)
     assert not scheduler._add_taiwan_mid_swing_research_job(jobs)
@@ -827,3 +831,17 @@ def test_qualified_batch_is_queued_once_without_timer_side_throttling(harness):
     harness.run()
     assert [call.args[1] for call in program.enqueue_analysis.call_args_list] == harness.symbols
     assert not any(item["program_analysis_pending"] for item in harness.read()["deferred"].values())
+
+
+def test_mixed_family_no_match_reopens_prior_terminal_general_checkpoint(harness, monkeypatch):
+    from app.jobs import taiwan_historical_input_repair as repair
+    screening = {"reversal":{"status":"data_blocked","reasons":["TW_ANALYSIS_PRICE_BASIS_UNRESOLVED"]},
+        "trend":{"status":"data_blocked","reasons":["TW_TECHNICAL_SEED_VOLUME_MISSING"]},
+        "range":{"status":"data_blocked","reasons":["DAILY_BASIS_MISMATCH"]},
+        "volume":{"status":"no_match","reasons":["VOLUME_NO_MATCH"]}}
+    harness.score.return_value.update(families=screening,qualified_directions=[],signals=[])
+    harness.run()
+    row=harness.read()["deferred"]["2330"]
+    assert row["detail_outcome"]=="data_blocked" and row["quality_status"]=="partial"
+    assert "TW_ANALYSIS_PRICE_BASIS_UNRESOLVED" in row["reason_codes"]
+    assert repair.historical_repair_candidate({"missing": row["reason_codes"]})

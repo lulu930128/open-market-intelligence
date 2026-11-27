@@ -19,7 +19,10 @@ class AiRefreshStatusRead(BaseModel):
     kind: Literal["ai_refresh_status"] = "ai_refresh_status"
     version: Literal["omi.ai.refresh.status.v1"] = "omi.ai.refresh.status.v1"
     job_id: int
-    job_type: Literal["ai.tool_refresh", "tw.bootstrap_intraday_base_1m"] = "ai.tool_refresh"
+    job_type: Literal[
+        "ai.tool_refresh", "tw.bootstrap_intraday_base_1m",
+        "market.twse_daily_price_backfill", "market.tpex_daily_price_backfill",
+    ] = "ai.tool_refresh"
     status: str
     operation_status: str
     evidence_status: str

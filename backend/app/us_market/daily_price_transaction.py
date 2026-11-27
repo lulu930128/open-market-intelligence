@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from collections import defaultdict
+from datetime import date, datetime, timezone
 from decimal import Decimal
 import json
 from sqlalchemy import tuple_
@@ -26,6 +27,7 @@ from app.market_data.integration_contracts import (
     RefreshRequirementV1,
 )
 from app.us_market.market_data.descriptors import (
+    ALPACA_BATCH_DAILY_RESOURCE_ID,
     MASSIVE_GROUPED_DAILY_RESOURCE_ID,
     us_daily_descriptor_for_resource,
     us_provider_auth_type,
@@ -61,7 +63,7 @@ class USDailyPriceTransaction:
                 raw = (self._db.query(RawFetchResult).join(SourceRegistry)
                        .filter(SourceRegistry.source_name == receipt.source,
                                RawFetchResult.content_hash == receipt.content_hash,
-                               RawFetchResult.parser_version == receipt.parser_version,
+                               RawFetchResult.parser_version == receipt.parser_version, RawFetchResult.url == receipt.url,
                                RawFetchResult.fetched_at == receipt.fetched_at.astimezone(timezone.utc)).first())
                 if raw is None:
                     return "unknown"
@@ -97,7 +99,8 @@ class USDailyPriceTransaction:
                 source_name=receipt.source,
                 source_type="api",
                 category="market_data",
-                endpoint_url=receipt.url,
+                endpoint_url=(receipt.url.partition("?")[0] if receipt.url and
+                              receipt.resource_id == ALPACA_BATCH_DAILY_RESOURCE_ID else receipt.url),
                 enabled=True,
                 priority=descriptor.priority,
                 parser_type=receipt.parser_version,
@@ -118,6 +121,7 @@ class USDailyPriceTransaction:
             .filter(RawFetchResult.source_id == source.id)
             .filter(RawFetchResult.content_hash == receipt.content_hash)
             .filter(RawFetchResult.parser_version == receipt.parser_version)
+            .filter(RawFetchResult.url == receipt.url)
             .filter(RawFetchResult.fetched_at == receipt.fetched_at.astimezone(timezone.utc))
             .first()
         )
@@ -139,7 +143,7 @@ class USDailyPriceTransaction:
         self._db.flush()
         return raw, True
 
-    def _invalidate_distribution(self, changed_dates: set, raw_ids: list[int]) -> None:
+    def _invalidate_distribution(self, changes: dict[date, set[str]], raw_ids: list[int]) -> None:
         """Invalidate only dependent checkpoints, in the bar-write transaction.
 
         No GET scan or new revision store. Both the selected date and its next
@@ -148,7 +152,11 @@ class USDailyPriceTransaction:
         from app.market_data.eod_coverage import US_DATASET_ID, US_SCOPE_KEY
         from app.us_market.trading_calendar import next_us_trading_day
 
-        dates = sorted(changed_dates | {next_us_trading_day(day) for day in changed_dates})
+        dependencies = defaultdict(set)
+        for day, symbols in changes.items():
+            dependencies[day].update(symbols)
+            dependencies[next_us_trading_day(day)].update(symbols)
+        dates = sorted(dependencies)
         for offset in range(0, len(dates), 250):
             rows = self._db.query(MarketDatasetCoverageCheckpoint).filter(
                 MarketDatasetCoverageCheckpoint.dataset_id == US_DATASET_ID,
@@ -159,6 +167,13 @@ class USDailyPriceTransaction:
                 detail = json.loads(row.detail_json or "{}")
                 snapshot = detail.get("us_sector_distribution")
                 if not isinstance(snapshot, dict):
+                    continue
+                if "US_DAILY_EVIDENCE_REVISED_REBUILD_REQUIRED" in snapshot.get("limitations", []):
+                    continue  # The first committed invalidation already requests a rebuild.
+                members = {item.get("symbol") for item in detail.get("symbol_classifications", [])
+                           if isinstance(item, dict) and item.get("classification") != "not_eligible"}
+                if (members and None not in members and len(members) == row.universe_count
+                        and members.isdisjoint(dependencies[row.expected_trade_date])):
                     continue
                 snapshot["freshness_status"] = "stale"
                 snapshot["status"] = "partial"
@@ -184,19 +199,20 @@ class USDailyPriceTransaction:
             if requirement.request.price_basis != "raw":
                 raise ValueError("US daily canonical persistence currently requires raw prices")
 
-        receipt_index: dict[tuple[str, str], tuple[SourceRegistry, RawFetchResult]] = {}
+        receipt_index: dict[tuple[str, str], tuple[SourceRegistry, RawFetchResult, str | None]] = {}
         raw_ids: list[int] = []
         receipts_written = 0
         observations_written = 0
         observations_inserted = 0
         observations_updated = 0
         observations_unchanged = 0
-        changed_dates: set = set()
-        changed_symbols: set[str] = set()
+        changes: dict[date, set[str]] = defaultdict(set)
         if self._db.new or self._db.dirty or self._db.deleted:
             raise ValueError("US daily transaction requires a clean Session")
         commit_started = False
         grouped = any(receipt.resource_id == MASSIVE_GROUPED_DAILY_RESOURCE_ID for receipt in acquisition.receipts)
+        batch_daily = any(receipt.resource_id == ALPACA_BATCH_DAILY_RESOURCE_ID for receipt in acquisition.receipts)
+        new_prices = []
         try:
             for receipt in acquisition.receipts:
                 key = (receipt.provider, receipt.source)
@@ -204,7 +220,9 @@ class USDailyPriceTransaction:
                     raise ValueError("duplicate provider/source receipt in acquisition")
                 source = self._source(receipt)
                 raw, created = self._raw_receipt(source, receipt)
-                receipt_index[key] = (source, raw)
+                bar_url = (raw.url.partition("?")[0] if raw.url and
+                           receipt.resource_id == ALPACA_BATCH_DAILY_RESOURCE_ID else raw.url)
+                receipt_index[key] = (source, raw, bar_url)
                 raw_ids.append(raw.id)
                 receipts_written += int(created)
 
@@ -238,7 +256,7 @@ class USDailyPriceTransaction:
                     raise ValueError(
                         "canonical observation has no matching raw provider/source receipt"
                     )
-                source, raw = source_raw
+                source, raw, bar_url = source_raw
                 if observation.lineage.content_hash != raw.content_hash:
                     raise ValueError("canonical observation content hash mismatches receipt")
                 trade_date = observation.end_at.date()
@@ -293,19 +311,21 @@ class USDailyPriceTransaction:
                     "volume_status": volume_status,
                 }
                 if row is None:
-                    row = USDailyPrice(
+                    values = dict(
                         provider=observation.lineage.provider,
                         symbol=observation.instrument.symbol,
                         trade_date=trade_date,
                         currency="USD",
-                        source_url=raw.url,
+                        source_url=bar_url,
                         **incoming,
                     )
-                    self._db.add(row)
+                    if batch_daily:
+                        new_prices.append(values)
+                    else:
+                        self._db.add(USDailyPrice(**values))
                     observations_written += 1
                     observations_inserted += 1
-                    changed_dates.add(trade_date)
-                    changed_symbols.add(observation.instrument.symbol)
+                    changes[trade_date].add(observation.instrument.symbol)
                 else:
                     revised = any(not _same_value(getattr(row, name), incoming[name])
                         for name in ("open_price", "high_price", "low_price", "close_price",
@@ -318,16 +338,17 @@ class USDailyPriceTransaction:
                     )
                     for name, value in incoming.items():
                         setattr(row, name, value)
-                    row.source_url = raw.url
                     if unchanged:
                         observations_unchanged += 1
                     else:
+                        row.source_url = bar_url
                         observations_written += 1
                         observations_updated += 1
-                        changed_dates.add(trade_date)
-                        changed_symbols.add(observation.instrument.symbol)
-            if changed_dates:
-                self._invalidate_distribution(changed_dates, raw_ids)
+                        changes[trade_date].add(observation.instrument.symbol)
+            if new_prices:
+                self._db.execute(USDailyPrice.__table__.insert(), new_prices)
+            if changes:
+                self._invalidate_distribution(changes, raw_ids)
             commit_started = True
             self._db.commit()
         except Exception as exc:
@@ -340,7 +361,7 @@ class USDailyPriceTransaction:
             raise
         from app.us_market.intraday_read_model_cache import invalidate_us_intraday_read_cache
 
-        for symbol in changed_symbols:
+        for symbol in {symbol for symbols in changes.values() for symbol in symbols}:
             invalidate_us_intraday_read_cache(symbol)
         return PersistenceSummary(
             attempted=True,

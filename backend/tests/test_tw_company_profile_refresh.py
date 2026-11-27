@@ -16,6 +16,10 @@ from test_tw_price_map_screening import sessions
 
 @pytest.mark.parametrize("parse_failure", [False, True])
 def test_registered_refresh_parses_master_and_rereads_lineage(sessions, monkeypatch, parse_failure):
+    monkeypatch.setattr("app.market.tw_etf.refresh_etf_listing_catalog", lambda *a, **kw: {
+        "TWSE": {"status": "success"}, "TPEX": {"status": "success"}})
+    monkeypatch.setattr(bootstrap, "refresh_taiwan_delistings", lambda **_: {
+        "TWSE": {"status": "success"}, "TPEX": {"status": "success"}})
     day = datetime.now(timezone.utc).astimezone(bootstrap.TAIWAN_TZ).date()
     calls = []
     def refresh(db, source_id):
@@ -54,6 +58,8 @@ def test_registered_refresh_parses_master_and_rereads_lineage(sessions, monkeypa
 
 
 def test_disabled_profile_source_stays_partial_without_fetch(sessions, monkeypatch):
+    monkeypatch.setattr("app.market.tw_etf.refresh_etf_listing_catalog", lambda *a, **kw: {
+        "TWSE": {"status": "error"}, "TPEX": {"status": "error"}})
     refresh = Mock(side_effect=AssertionError("disabled source IO"))
     monkeypatch.setattr(bootstrap, "refresh_source", refresh)
     with sessions() as db:

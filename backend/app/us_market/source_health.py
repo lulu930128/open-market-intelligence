@@ -563,7 +563,8 @@ def _sec_facts_entry(
 ) -> USSourceHealthEntry:
     query = db.query(USSecCompanyFact)
     if symbol is not None:
-        query = query.filter(USSecCompanyFact.symbol == symbol)
+        from app.us_market.fundamentals_store import issuer_fact_filter
+        query = query.filter(issuer_fact_filter(db, symbol))
 
     if symbol is None:
         return _entry_from_query(

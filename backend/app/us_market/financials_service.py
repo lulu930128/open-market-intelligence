@@ -32,6 +32,7 @@ from app.us_market.symbols import normalize_us_symbol
 
 
 US_FINANCIAL_CONTRACT_VERSION = "omi.financial.v1"
+MAX_FINANCIAL_PERIODS = 12
 SUPPORTED_MODES = frozenset({"current_comparable", "as_reported_as_of"})
 SUPPORTED_FORMS = ("10-K", "10-K/A", "10-Q", "10-Q/A")
 MAX_RAW_FACT_ROWS = 20_000
@@ -259,7 +260,7 @@ def build_us_sec_financial_contract(
 ) -> dict[str, Any]:
     if mode not in SUPPORTED_MODES:
         raise ValueError(f"Unsupported US financial contract mode: {mode}")
-    if periods < 4 or periods > 12:
+    if periods < 4 or periods > MAX_FINANCIAL_PERIODS:
         raise ValueError("periods must be between 4 and 12")
 
     stock = catalog_store.get_us_stock(db, symbol=symbol)
@@ -322,7 +323,7 @@ def build_us_sec_financial_contract(
     }
     rows = (
         db.query(USSecCompanyFact)
-        .filter(USSecCompanyFact.symbol == normalized_symbol)
+        .filter(fundamentals_store.issuer_fact_filter(db, normalized_symbol))
         .filter(USSecCompanyFact.form.in_(SUPPORTED_FORMS))
         .filter(USSecCompanyFact.tag.in_(all_tags))
         .order_by(
@@ -337,7 +338,7 @@ def build_us_sec_financial_contract(
         str(value[0])
         for value in (
             db.query(USSecCompanyFact.taxonomy)
-            .filter(USSecCompanyFact.symbol == normalized_symbol)
+            .filter(fundamentals_store.issuer_fact_filter(db, normalized_symbol))
             .distinct()
             .all()
         )

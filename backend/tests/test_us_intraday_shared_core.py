@@ -108,7 +108,7 @@ def _seed_daily_previous_close(
         content_hash=content_hash,
         raw_text="fixture",
         parser_version="yahoo.chart.v8",
-        fetched_at=datetime.combine(trade_date, time(21, 0), tzinfo=UTC),
+        fetched_at=datetime.combine(trade_date + timedelta(days=1), time(5, 0), tzinfo=UTC),
     )
     db.add(raw)
     db.flush()
@@ -622,7 +622,8 @@ def test_noncanonical_duplicate_minute_is_rejected_and_marks_dataset_partial() -
     )
     db.commit()
 
-    read = platform.read_intraday_bars(symbol="AAPL", bars=100, now=now)
+    # Evaluate after both stored knowledge timestamps, including the invalid row.
+    read = platform.read_intraday_bars(symbol="AAPL", bars=100, now=now + timedelta(seconds=21))
 
     assert len(read.result.resolved.bars) == 1
     assert {
@@ -879,7 +880,8 @@ def test_persisted_quote_is_bound_to_intraday_and_ranking_read_surfaces() -> Non
     assert trend["current_source_status"]["provider_snapshot_freshness"] == "fresh"
     assert trend["current_source_status"]["trade_recency"] == "current"
     USIntradayTrendRead.model_validate(trend)
-    assert trend["quote_snapshot"]["quote"]["previous_close"] == "200.0"
+    assert trend["quote_snapshot"]["quote"]["previous_close"] is None
+    assert trend["quote_snapshot"]["quote"]["provider_previous_close_hint"] == "200.0"
     assert trend["current_observation"]["previous_close"] is None
     assert "CANONICAL_US_DAILY_PREVIOUS_CLOSE_MISSING" in trend[
         "current_observation"
@@ -918,13 +920,14 @@ def test_quote_current_observation_uses_exact_canonical_daily_previous_close() -
             "AAPL", db=db, now=now + timedelta(seconds=30)
         )
 
-    assert trend["quote_snapshot"]["quote"]["previous_close"] == "200.0"
+    assert trend["quote_snapshot"]["quote"]["previous_close"] == "199.0"
+    assert trend["quote_snapshot"]["quote"]["provider_previous_close_hint"] == "200.0"
     assert trend["previous_close"] == 199.0
     assert trend["previous_close_trade_date"] == "2026-08-27"
     assert trend["previous_close_provider"] == "yahoo_chart"
     assert trend["current_observation"]["previous_close"] == 199.0
     assert overlay is not None
-    assert overlay["previous_close"] is None
+    assert overlay["previous_close"] == 199.0
 
 
 def test_newer_persisted_bar_wins_over_older_quote_on_current_observation() -> None:
@@ -1044,7 +1047,11 @@ def test_chart_session_scope_does_not_change_headline_or_hide_other_coverage() -
     # Market Truth does not promote a pre-market-only observation to the
     # regular-session current price after the regular session has begun.
     assert regular["current_observation"] is None
-    assert regular["session_coverage"] == {
+    coverage = regular["session_coverage"]
+    assert coverage["coverage_status"] == "in_progress"
+    assert coverage["missing_slot_count"] == coverage["sessions"]["regular"]["elapsed_slot_count"]
+    assert coverage["sessions"]["regular"]["pending_slot_count"] + coverage["missing_slot_count"] == 390
+    assert {
         "trade_date": "2026-08-31",
         "expected_trade_date": "2026-08-31",
         "latest_available_trade_date": "2026-08-31",
@@ -1056,7 +1063,7 @@ def test_chart_session_scope_does_not_change_headline_or_hide_other_coverage() -
         "has_extended_hours": True,
         "requested_scope": "regular",
         "requested_point_count": 0,
-    }
+    }.items() <= coverage.items()
     assert regular["regular_point_count"] == 0
     assert regular["extended_point_count"] == 2
     assert extended["session_coverage"]["requested_point_count"] == 2
@@ -1137,7 +1144,11 @@ def test_active_session_does_not_project_previous_session_cache_as_today() -> No
 
     assert trend["points"] == []
     assert trend["current_observation"] is None
-    assert trend["session_coverage"] == {
+    coverage = trend["session_coverage"]
+    assert coverage["coverage_status"] == "in_progress"
+    assert coverage["sessions"]["after_hours"]["coverage_status"] == "not_started"
+    assert coverage["missing_slot_count"] == sum(s["elapsed_slot_count"] for s in coverage["sessions"].values())
+    assert {
         "trade_date": None,
         "expected_trade_date": "2026-09-02",
         "latest_available_trade_date": "2026-09-01",
@@ -1149,7 +1160,7 @@ def test_active_session_does_not_project_previous_session_cache_as_today() -> No
         "has_extended_hours": False,
         "requested_scope": "all",
         "requested_point_count": 0,
-    }
+    }.items() <= coverage.items()
     assert trend["bar_source_status"]["event_trade_date"] == "2026-09-01"
     assert trend["bar_source_status"]["expected_trade_date"] == "2026-09-02"
     assert trend["bar_source_status"]["current_session_satisfied"] is False
@@ -1755,7 +1766,7 @@ def test_intraday_repository_does_not_reread_an_exhausted_provider(
     batch = repository.read_bar_candidates(requirement)
 
     assert batch.candidates == ()
-    assert calls == [("yahoo_chart", None), ("twelve_data", None)]
+    assert calls == [("yahoo_chart", None), ("alpaca", None), ("twelve_data", None)]
 
 
 def test_trade_date_read_is_bounded_to_one_eastern_calendar_date() -> None:
@@ -1778,7 +1789,8 @@ def test_trade_date_read_is_bounded_to_one_eastern_calendar_date() -> None:
     )
     assert request.end_at.astimezone(US_EASTERN).date() == trade_date
     assert request.end_at.astimezone(US_EASTERN).time() == time(23, 59, 59, 999999)
-    assert read.result.requirement.bounds.max_rows <= 2000
+    from app.us_market.market_data.descriptors import US_INTRADAY_PROVIDER_DESCRIPTORS
+    assert read.result.requirement.bounds.max_rows == 1000 * len(US_INTRADAY_PROVIDER_DESCRIPTORS)
 
 
 def test_intraday_cache_and_provider_acquisition_horizons_are_separate() -> None:

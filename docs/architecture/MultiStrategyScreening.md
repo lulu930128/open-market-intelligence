@@ -1,5 +1,17 @@
 # 台股研究方向與特殊事件篩選
 
+## 盤後固定研究股
+
+固定名單由 observation-screening 的 `fixed-stocks` 子資源管理，使用原 AppSetting store。策略 revision 與名單 revision 各自保存。PUT 需帶讀取時的名單 revision，並以 StockMaster 的 active TWSE／TPEx 普通股驗證新增及啟用項目。空名單持久有效。名單按台北日期保存變更，同一交易日已執行的研究保留。
+
+原 swing scheduler 在完成日、官方發布、執行窗口及 admission 檢查後，按交易日與代號建立每檔啟用股票的義務，提交至 JobService，再於同一 tick 執行一般輪巡。JobService 依可用 worker 續取下一檔，各自開啟 DB session。逐日設定與逐股結果由 migration 0109 的資料表保存，原全市場 checkpoint 持續使用原游標與策略 revision。停機期間按名單時間線及可驗證日曆補建，跨日重建保留當次 knowledge cutoff。
+
+缺資料時，原歷史補件 Job 以官方交易日、日／週／月方法需求與公司事件證據決定工作。每次提交保留確切日期及官方回執；仍有可執行缺口即接續同一 Job，於月份邊界可讓出已有其他工作等待的容量。完成補件與價格結構發布後，喚醒對應交易日和股票。重查依據為輸入版本、實際錯誤的到期時間及未完成的 owner 工作。同交易場所、同年度報表沿用同一快取及來源範圍。個別 family 有結果時保留其觀察；全體狀態另檢查各啟用 family 的資料完整性。
+
+固定研究先算七方向及量能事件，另讀日／週／月的完成技術、可用價格結構、量價、公司事件、法人與財務資料，再由原資格 owner 判斷能否繼續進出場研究。未出現訊號時保留 NO_SETUP，資料不足時保存 DATA_BLOCKED 與重查時間。Journal observation 與 program analysis 沿用既有 identity。研究結果的交易日、取得時間、各方向資格與方案狀態可分別查證。
+
+`GET /api/research/trade-proposals/fixed-postclose` 預設讀最近已建義務的交易日。單一 `basis` 讀當日清單，單一 `stock_id` 讀個股歷史，兩者同時提供則讀取完整個股當日證據與 Journal 引用。未建義務的日期回報 `session_recorded=false`。
+
 ## 整理分析器與首次突破研究（方案 B）
 
 `screening.version=4` 只執行 LEFT V2、RIGHT V2、Consolidation V1，以及獨立 volume／選配 accumulation。

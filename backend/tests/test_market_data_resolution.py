@@ -654,6 +654,38 @@ def test_default_bar_resolution_keeps_whole_series_selection() -> None:
     assert result.composition.status is BarSeriesCompositionStatus.NOT_APPLIED
 
 
+@pytest.mark.parametrize(
+    "mode,minutes_later,selected",
+    [
+        (BarSeriesResolutionMode.LATEST_STALE_CANDIDATE, 30, "later"),
+        (BarSeriesResolutionMode.SINGLE_CANDIDATE, 30, "primary"),
+        (BarSeriesResolutionMode.LATEST_STALE_CANDIDATE, 0, "primary"),
+    ],
+)
+def test_latest_stale_bar_mode_uses_bucket_time_only_to_break_stale_ties(mode, minutes_later, selected):
+    requirement = _current_bar_requirement()
+    requirement = requirement.model_copy(update={
+        "request": requirement.request.model_copy(update={"series_resolution": mode}),
+    })
+    candidates = [
+        BarSeriesCandidate(
+            bars=(_current_minute_bar(provider, minute, "100"),),
+            freshness=EvidenceFreshness.FRESH,
+            provider_priority=priority,
+            session=MarketSession.CONTINUOUS,
+        )
+        for provider, minute, priority in [("primary", 1, 0), ("later", 3, 1)]
+    ]
+    result = resolve_bar_series(
+        candidates, policy=RealtimePolicy.CACHE_ONLY, now=NOW + timedelta(minutes=minutes_later),
+        max_age=timedelta(minutes=5), requirement=requirement,
+    )
+    assert result.health.selected_provider == selected
+    assert result.health.status is (
+        ResolvedEvidenceStatus.STALE if minutes_later else ResolvedEvidenceStatus.SELECTED
+    )
+
+
 def test_completed_bar_composition_fills_history_and_reports_conflicts() -> None:
     priority = BarSeriesCandidate(
         bars=(_daily_bar("priority", 2, "202"), _daily_bar("priority", 3, "203")),
@@ -741,6 +773,26 @@ def test_current_cache_composition_keeps_baseline_and_overlays_closed_live_tail(
     assert result.composition.filled_bucket_count == 3
     assert result.composition.conflict_bucket_count == 2
     assert result.health.selected_session is MarketSession.CONTINUOUS
+
+
+def test_observed_chart_fills_distinct_minutes_and_preserves_forming_bar():
+    request = _current_bar_requirement()
+    request = request.model_copy(update={"request": request.request.model_copy(update={
+        "series_resolution": BarSeriesResolutionMode.COMPOSE_OBSERVED_BY_TIMESTAMP,
+    })})
+    early = _current_minute_bar("early", 0, "100")
+    price_only = _current_minute_bar("early", 3, "103").model_copy(update={"volume": None, "volume_status": "missing"})
+    measured = _current_minute_bar("sip", 3, "103")
+    final = _current_minute_bar("sip", 4, "104")
+    provisional = _current_minute_bar("early", 4, "105").model_copy(update={"finalization": BarFinalization.PROVISIONAL})
+    forming = _current_minute_bar("early", 5, "106").model_copy(update={"finalization": BarFinalization.PROVISIONAL})
+    result = resolve_bar_series([
+        BarSeriesCandidate((early, price_only, provisional, forming), EvidenceFreshness.FRESH, provider_priority=1),
+        BarSeriesCandidate((measured, final), EvidenceFreshness.STALE, provider_priority=2),
+    ], policy=RealtimePolicy.CACHE_ONLY, now=NOW, max_age=timedelta(minutes=5), requirement=request)
+    assert result.bars == (early, measured, final, forming)
+    assert result.composition.conflict_bucket_count == 2
+    assert not result.health.research_usable
 
 
 def test_current_composition_keeps_valid_prefix_when_latest_bar_is_hard_invalid() -> None:

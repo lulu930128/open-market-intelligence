@@ -101,7 +101,7 @@ def _us_daily_row(
         source_id=source.id,
         content_hash=content_hash,
         raw_text="fixture",
-        fetched_at=datetime(2026, 8, 22, tzinfo=timezone.utc),
+        fetched_at=datetime(2026, 8, 22, 5, tzinfo=timezone.utc),
         parser_version="yahoo.chart.v8",
     )
     db.add(raw)
@@ -217,6 +217,12 @@ def test_us_coverage_uses_official_active_non_etf_non_test_stock_universe(db: Se
             USStockMaster(symbol="C", exchange="NASDAQ", asset_type="stock", is_active=True),
             USStockMaster(symbol="D", exchange="NYSE", asset_type="stock", is_active=True),
             USStockMaster(symbol="ETF1", exchange="NYSE Arca", asset_type="ETF", is_active=True),
+            USStockMaster(symbol="ADAMK", security_name="Adamas Trust - Senior Notes Due 2031", asset_type="stock", is_active=True),
+            USStockMaster(symbol="AFGB", security_name="American Financial Group Subordinated Debentures due 2059", asset_type="stock", is_active=True),
+            USStockMaster(symbol="EAI", security_name="Entergy First Mortgage Bonds, Series Due 2066", asset_type="stock", is_active=True),
+            USStockMaster(symbol="VXX", security_name="iPath VIX Short-Term Futures ETN", asset_type="stock", is_active=True),
+            USStockMaster(symbol="MET$E", nasdaq_symbol="MET-E", listing_source="nasdaq_trader",
+                          security_name="MetLife, Inc. Depositary Shares", asset_type="stock", is_active=True),
             USStockMaster(
                 symbol="TEST",
                 exchange="NASDAQ",
@@ -1115,3 +1121,25 @@ def test_tw_call_budget_reserves_each_venue_before_fallback_and_rotates(db, monk
         assert not result["postcondition_met"]
         now[0] += timedelta(seconds=61)
     assert venues == ["TWSE", "TPEX", "TWSE", "TPEX"]
+
+
+def test_tw_terminal_write_failure_is_reconciled_under_original_target(db, monkeypatch):
+    from app.db.write_coordination import SqliteWriteBusyError
+    from app.jobs.cooperative import JobStopToken, current_job_stop
+
+    job = job_service.create_job(db, job_type="market_data.eod_coverage_reconcile", target="TW:full_market_stock_universe")
+    token = JobStopToken(job_id=job.id, task_identity=("app.jobs.eod_coverage", "run_eod_coverage_reconcile_job"),
+                         task_args=("TW",))
+    assert not job_service.reconcile_failed_worker(db, job)
+    context = current_job_stop.set(token)
+    try:
+        monkeypatch.setattr(job_service, "run_with_sqlite_write_retry", Mock(side_effect=SqliteWriteBusyError("busy")))
+        with pytest.raises(SqliteWriteBusyError):
+            job_service._record_worker_failure(db, job.id, "original checkpoint failure", {"stage": "checkpoint"})
+    finally:
+        current_job_stop.reset(context)
+    same, created = eod_coverage_jobs.enqueue_eod_coverage_reconcile(db, market="TW")
+    assert not created and same.id == job.id
+    assert same.status == "error" and same.ended_at and same.error_message == "original checkpoint failure"
+    assert json.loads(same.result_json) == {"stage": "checkpoint"}
+    assert not job_service.reconcile_failed_worker(db, same)

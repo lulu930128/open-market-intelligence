@@ -451,10 +451,10 @@ class TaiwanIntradayMarketCapabilityTests(unittest.TestCase):
             weekend["expected_observation_date"],
             "2026-09-04",
         )
-        self.assertEqual(monday_open["status"], "partial")
+        self.assertEqual(monday_open["status"], "missing")
         self.assertEqual(
             monday_open["freshness_status"],
-            "stale_for_expected_session",
+            "missing",
         )
         self.assertFalse(monday_open["facts_usable"])
         self.assertFalse(monday_open["decision_usable"])
@@ -896,7 +896,8 @@ class TaiwanIntradayMarketCapabilityTests(unittest.TestCase):
         self.assertEqual(first["pagination"]["total_eligible_count"], 4)
         self.assertEqual(first["coverage"]["ranking_excluded_count"], 0)
         self.assertFalse(first["rows"][0]["decision_usable"])
-        self.assertFalse(second["rows"][0]["intraday_research_usable"])
+        self.assertTrue(second["rows"][0]["intraday_research_usable"])
+        self.assertFalse(second["rows"][0]["decision_usable"])
 
     def test_groups_keep_stale_day_facts_but_exclude_stale_rolling_metrics(self) -> None:
         now = datetime(2026, 9, 15, 10, 14, tzinfo=TAIWAN_TZ)
@@ -922,7 +923,8 @@ class TaiwanIntradayMarketCapabilityTests(unittest.TestCase):
         self.assertEqual(group["observation_freshness"], "current")
         self.assertEqual(group["observation_received_freshness"], "current")
         self.assertEqual(group["last_trade_recency"], "stale")
-        self.assertFalse(group["intraday_research_usable"])
+        self.assertTrue(group["intraday_research_usable"])
+        self.assertFalse(group["short_horizon_usable"])
         # Current day-direction evidence does not require a recent trade;
         # short-horizon metrics and execution retain their independent gates.
         self.assertTrue(group["breadth_usable"])

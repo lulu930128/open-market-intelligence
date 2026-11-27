@@ -219,13 +219,15 @@ async function fetchUsIntradayTrend(
   sessionScope: USIntradaySessionScope,
   interval: USProfessionalIntradayTimeframe = "1m",
   sinceRevision?: string | null,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  tradeDate?: string
 ) {
   return fetchJson<IntradayTrendResponse>(
     `/api/us-market/intraday/${encodeURIComponent(symbol)}`,
     {
       session_scope: sessionScope,
       interval,
+      ...(tradeDate ? { trade_date: tradeDate } : {}),
       ...(sinceRevision ? { since_revision: sinceRevision } : {}),
     },
     { signal }
@@ -1133,7 +1135,8 @@ export default function USStockDetailPanel({
   const [marketTruth, setMarketTruth] = useState<USMarketTruthRead | null>(null);
   const [marketResearch, setMarketResearch] = useState<(USMarketResearchRead & { snapshotRevision: string | null }) | null>(null);
   const [professionalIntraday, setProfessionalIntraday] =
-    useState<IntradayTrendResponse | null>(null);
+    useState<(IntradayTrendResponse & { chartDate: string }) | null>(null);
+  const [professionalTradeDate, setProfessionalTradeDate] = useState("");
   const [companyProfile, setCompanyProfile] = useState<USCompanyProfileRead | null>(null);
   const [corporateActions, setCorporateActions] = useState<USCorporateActionRead[]>([]);
   const [corporateEventSummary, setCorporateEventSummary] =
@@ -1346,6 +1349,7 @@ export default function USStockDetailPanel({
   const professionalIntradayMatchesSelection = Boolean(
     selectedSymbol &&
       professionalIntraday &&
+      professionalIntraday.chartDate === professionalTradeDate &&
       usSymbolKey(professionalIntraday.symbol ?? professionalIntraday.stock_id) ===
         usSymbolKey(selectedSymbol) &&
       professionalIntraday.session_scope === intradaySessionScope &&
@@ -1387,7 +1391,7 @@ export default function USStockDetailPanel({
       : null;
   const researchRequestKey = `${usSymbolKey(selectedSymbol)}:${researchTimeframe}:${dailyRevision}`;
   const researchLoadState = researchRequest.key === researchRequestKey ? researchRequest.state : "idle";
-  const professionalRequestKey = `${usSymbolKey(selectedSymbol)}:${intradaySessionScope}:${professionalTimeframe}`;
+  const professionalRequestKey = `${usSymbolKey(selectedSymbol)}:${intradaySessionScope}:${professionalTimeframe}:${professionalTradeDate}`;
   const professionalLoadState = professionalRequest.key === professionalRequestKey ? professionalRequest.state : "idle";
   // This gates optional IO on the selected chart's first attempt, including error.
   // Headline/identity and the selected chart never await Research or SEC.
@@ -1684,7 +1688,7 @@ export default function USStockDetailPanel({
     professionalChartData.length > 0;
   const professionalLatestClose =
     chartFocusMode && professionalIsIntraday
-      ? latestProfessionalPoint?.close ?? latestClose
+      ? latestProfessionalPoint?.close ?? (professionalTradeDate ? null : latestClose)
       : latestClose;
   const professionalDrawingContext = useMemo(
     () => ({
@@ -2569,10 +2573,11 @@ export default function USStockDetailPanel({
       setProfessionalRequest({ key: professionalRequestKey, state: "loading" });
       try {
         const response = await fetchUsIntradayTrend(symbol, intradaySessionScope,
-          professionalTimeframe as USProfessionalIntradayTimeframe, snapshot?.snapshot_revision, controller.signal);
+          professionalTimeframe as USProfessionalIntradayTimeframe, snapshot?.snapshot_revision, controller.signal, professionalTradeDate);
         if (controller.signal.aborted || requestSeq.current !== generation) return;
         if (usSymbolKey(response.symbol ?? response.stock_id) !== usSymbolKey(symbol)
-          || response.session_scope !== intradaySessionScope || response.effective_interval !== professionalTimeframe) {
+          || response.session_scope !== intradaySessionScope || response.effective_interval !== professionalTimeframe
+          || (professionalTradeDate && response.requested_trade_date !== professionalTradeDate)) {
           throw new Error("US professional chart response does not match the requested symbol/scope/interval");
         }
         if (response.response_mode === "unchanged") {
@@ -2583,9 +2588,9 @@ export default function USStockDetailPanel({
         } else {
           snapshot = response;
         }
-        setProfessionalIntraday(snapshot);
+        setProfessionalIntraday({ ...snapshot, chartDate: professionalTradeDate });
         setProfessionalRequest({ key: professionalRequestKey, state: "success" });
-        publishIntradaySourceStatus(symbol, response);
+        if (!professionalTradeDate) publishIntradaySourceStatus(symbol, response);
         consecutiveFailures = 0;
         pollDelay = ["pre_market", "regular", "after_hours"].includes(response.market_phase ?? "")
           ? US_INTRADAY_REFRESH_MS : 60_000;
@@ -2598,7 +2603,7 @@ export default function USStockDetailPanel({
         publishDetailDataStatus(tRef.current("usStockDetail.errors.intradayAggregationFailed"), error);
       } finally {
         inFlight = false;
-        if (!controller.signal.aborted && requestSeq.current === generation) {
+        if (!controller.signal.aborted && requestSeq.current === generation && !snapshot?.is_historical) {
           timer = window.setTimeout(() => { void readIntraday(); }, pollDelay);
         }
       }
@@ -2616,7 +2621,7 @@ export default function USStockDetailPanel({
         ? { key: professionalRequestKey, state: "idle" } : previous);
     };
   }, [chartFocusMode, intradaySessionScope, pageVisible, professionalTimeframe,
-    professionalRequestKey, professionalRetry, publishDetailDataStatus, publishIntradaySourceStatus, selectedSymbol]);
+    professionalRequestKey, professionalTradeDate, professionalRetry, publishDetailDataStatus, publishIntradaySourceStatus, selectedSymbol]);
 
   const queueChartDrawingRemoteSave = useCallback((
     drawingsToSave: ChartDrawing[],
@@ -3889,25 +3894,55 @@ export default function USStockDetailPanel({
             <button type="button" className="ml-3 underline" onClick={() => professionalIsIntraday ? setProfessionalRetry((value) => value + 1) : selectedSymbol && void loadChartData(selectedSymbol, timeframe, dailySnapshotRevision)}>{t("common.retry")}</button>
           </div>
         ) : null}
+        {chartFocusMode && professionalIsIntraday ? (
+          <div className="flex flex-wrap items-center gap-3 border-b border-omi-border px-4 py-2 text-xs">
+            <label className="flex items-center gap-2">
+              {t("usStockDetail.extendedHours.tradeDate")}
+              <input type="date" className="border border-omi-border bg-omi-surface px-2 py-1"
+                value={professionalTradeDate} onChange={(event) => setProfessionalTradeDate(event.target.value)} />
+            </label>
+            <select aria-label={t("usStockDetail.extendedHours.title")} value={intradaySessionScope}
+              className="border border-omi-border bg-omi-surface px-2 py-1"
+              onChange={(event) => setIntradaySessionScope(event.target.value as USIntradaySessionScope)}>
+              {usIntradaySessionScopeOptions.map((scope) => (
+                <option key={scope} value={scope}>{sessionScopeLabel(t, scope)}</option>
+              ))}
+            </select>
+            {professionalTradeDate ? <button type="button" className="underline" onClick={() => setProfessionalTradeDate("")}>
+              {timeframeLabel(t, "today")}
+            </button> : null}
+            {professionalIntradayMatchesSelection && professionalIntraday?.is_historical ? (
+              <span role="status" className="text-omi-text-muted">
+                {t(`usStockDetail.extendedHours.coverage.${professionalIntraday.session_coverage?.coverage_status}`)}
+                {Object.entries(professionalIntraday.session_coverage?.sessions ?? {}).map(([phase, row]) => (
+                  <span key={phase} className="ml-2">{sessionPhaseLabel(t, phase)} {row.observed_slot_count}/{row.expected_point_count}</span>
+                ))}
+                {professionalIntraday.session_coverage?.source_absent_slot_count ? (
+                  <span className="ml-2">{t("usStockDetail.extendedHours.sourceAbsent", { count: professionalIntraday.session_coverage.source_absent_slot_count })}</span>
+                ) : null}
+              </span>
+            ) : null}
+          </div>
+        ) : null}
         {chartFocusMode ? (
           <ProfessionalChartPanel
             title={`${selectedDisplaySymbol} ${selectedDisplayName}`}
             priceSummary={
-              <div className={`flex items-baseline gap-2 ${valueTone(change)}`}>
+              <div className={`flex items-baseline gap-2 ${valueTone(professionalIsIntraday && professionalTradeDate ? null : change)}`}>
                 <PriceUpdatePulse
                   value={professionalLatestClose}
-                  direction={change}
-                  resetKey={`${selectedSymbol ?? "empty"}:us-professional:${professionalTimeframe}`}
+                  direction={professionalIsIntraday && professionalTradeDate ? null : change}
+                  resetKey={`${selectedSymbol ?? "empty"}:us-professional:${professionalTimeframe}:${professionalTradeDate}`}
                   className="text-2xl font-bold leading-none tracking-normal tabular-nums"
                 >
                   {formatNumber(professionalLatestClose)}
                 </PriceUpdatePulse>
-                <span className="text-sm font-semibold tabular-nums">
-                  {formatNumber(change)}
-                </span>
-                <span className="text-sm font-semibold tabular-nums">
-                  ({formatPct(changePct)})
-                </span>
+                {!(professionalIsIntraday && professionalTradeDate) && (
+                  <>
+                    <span className="text-sm font-semibold tabular-nums">{formatNumber(change)}</span>
+                    <span className="text-sm font-semibold tabular-nums">({formatPct(changePct)})</span>
+                  </>
+                )}
               </div>
             }
             timeframeOptions={usProfessionalTimeframeOptions.map((option) => ({
@@ -3942,7 +3977,7 @@ export default function USStockDetailPanel({
             message={
               successMessage ||
               (provisionalOverlay && !professionalIsIntraday) ||
-              (professionalIsIntraday && visibleBarSourcePresentation) ? (
+              (professionalIsIntraday && !professionalTradeDate && visibleBarSourcePresentation) ? (
                 <>
                   {provisionalOverlay && !professionalIsIntraday ? (
                     <div data-testid="us-provisional-daily-focus" className="p-3 text-xs text-omi-warning">
@@ -3954,7 +3989,7 @@ export default function USStockDetailPanel({
                       {successMessage.text}
                     </div>
                   ) : null}
-                  {professionalIsIntraday && visibleBarSourcePresentation ? (
+                  {professionalIsIntraday && !professionalTradeDate && visibleBarSourcePresentation ? (
                     <div
                       className={[
                         "border-b px-5 py-3 text-sm",

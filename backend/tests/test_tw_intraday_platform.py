@@ -636,11 +636,13 @@ def test_cache_only_history_and_trend_do_not_call_provider_or_commit(monkeypatch
             "raw_text" not in statement.lower()
             for statement in raw_receipt_selects
         )
-        assert all(
-            "content_hash" in statement.lower()
-            and "parser_version" in statement.lower()
-            for statement in raw_receipt_selects
-        )
+        for statement in raw_receipt_selects:
+            sql = statement.lower()
+            if "from taiwan_current_breadth_snapshot join raw_fetch_result" in sql:
+                # This lookup only locates a snapshot visible at the requested cutoff.
+                assert "raw_fetch_result.fetched_at <=" in sql
+            else:
+                assert "content_hash" in sql and "parser_version" in sql
         assert history["read_policy"] == "cache_only"
         assert history["point_count"] == 1
         assert history["finalized_bar_count"] == 1

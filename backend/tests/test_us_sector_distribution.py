@@ -34,6 +34,41 @@ def stock(db, symbol, **kwargs):
     db.add(USStockMaster(**values))
 
 
+def test_dated_listing_membership_survives_symbol_change_and_respects_knowledge_time(db, monkeypatch):
+    from app.us_market import sources
+    from app.us_market.catalog_store import eod_listing_universe, upsert_us_symbol_records
+
+    directory = (
+        "Symbol|Security Name|Market Category|Test Issue|Financial Status|Round Lot Size|ETF|NextShares\n"
+        "OLD|Old Co - Common Stock|Q|N|N|100|N|N\n"
+        "WAR|Old Co Warrants|Q|N|N|100|N|N\nFile Creation Time: 1023202616:00|||||||",
+        "ACT Symbol|Security Name|Exchange|CQS Symbol|ETF|Round Lot Size|Test Issue|NASDAQ Symbol\n"
+        "ETF1|ETF1|N|ETF1|Y|100|N|ETF1\nFile Creation Time: 1023202616:00||||||",
+    )
+    monkeypatch.setattr(sources.nasdaq, "fetch_symbol_directory_payloads", lambda **_: directory)
+    evidence = {}
+    records = sources.fetch_symbol_directories(
+        include_sec_company_data=False, sec_user_agent="", timeout_seconds=1,
+        minimum_directory_date=DAY, directory_evidence=evidence,
+    )
+    evidence["fetched_at"] = NOW
+    first = upsert_us_symbol_records(db, records, directory_evidence=evidence)["directory"]
+    assert len(first["raw_result_ids"]) == 2
+    assert upsert_us_symbol_records(db, records, directory_evidence=evidence)["directory"] == first
+    db.query(USStockMaster).filter_by(symbol="OLD").one().is_active = False
+    stock(db, "NEW")
+    db.commit()
+    members, proof = eod_listing_universe(db, DAY, available_at=NOW)
+    assert [member.symbol for member in members] == ["OLD"]
+    assert proof == {"status": "source_dated", **first}
+    earlier, unknown = eod_listing_universe(db, DAY, available_at=NOW - timedelta(seconds=1))
+    assert [member.symbol for member in earlier] == ["NEW"]
+    assert unknown["status"] == "current_catalog_proxy"
+    snapshot = read_us_sector_distribution(db, now=NOW)
+    assert snapshot.coverage["listing_directory"] == proof
+    assert snapshot.coverage["universe_count"] == 1
+
+
 def profile(db, symbol, provider="alphavantage", sector="TECHNOLOGY", industry="SEMICONDUCTORS", fetched=None):
     db.add(USCompanyProfile(symbol=symbol, provider=provider, sector=sector, industry=industry,
                             fetched_at=fetched or datetime(2026, 8, 1, tzinfo=timezone.utc)))

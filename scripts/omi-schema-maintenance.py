@@ -462,6 +462,9 @@ def runtime_summary(observed: dict, database: Path | None) -> dict:
         "runtime_started": control.get("serving_backend", {}).get("runtime_started"),
         "readyz_status": observed.get("readyz", {}).get("status"),
         "restart_available": control.get("restart", {}).get("available"),
+        "binding_observation_complete": bool(binding.get("pid") and control.get("owner_id")
+                                             and backend.get("pid") and owned.get("child_pid")
+                                             and control.get("application_release_id") and owned.get("release_id")),
         "database_configuration_match": target_matches,
         "database_handle_binding": "UNVERIFIED",
         "maintenance_owner": "UNVERIFIED",
@@ -524,7 +527,9 @@ def start_compatibility(*, database_url: str, lock_path: Path, database: Path | 
     if base_url:
         compatible = compatible and runtime["database_configuration_match"]
     return dict(result, compatible=bool(compatible),
-                reason="COMPATIBLE" if compatible else "SCHEMA_OR_BINDING_INCOMPATIBLE",
+                reason=("COMPATIBLE" if compatible else "LIVE_BINDING_OBSERVATION_INCOMPLETE"
+                        if base_url and not runtime["binding_observation_complete"]
+                        else "SCHEMA_OR_BINDING_INCOMPATIBLE"),
                 backend_pid=runtime["backend_pid"], owner_id=runtime["owner_id"],
                 configured_target=({"database_path": str(configured), "schema_lock_path": str(lock_path)}
                                    if upgrade and compatible else None),

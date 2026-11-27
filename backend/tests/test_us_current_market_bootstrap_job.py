@@ -17,25 +17,19 @@ from app.jobs.us_current_market_bootstrap import (
 )
 from app.jobs.schemas import USCurrentMarketBootstrapJobRequest
 from app.routers.jobs import enqueue_us_current_market_bootstrap_operator
-from app.us_market.intraday_profiles import (
-    US_CURRENT_MARKET_BOOTSTRAP_DEFAULT_MAX_EXTERNAL_CALLS,
-    US_CURRENT_MARKET_BOOTSTRAP_FALLBACK_HEADROOM,
-    US_CURRENT_MARKET_BOOTSTRAP_NORMAL_PATH_CALLS,
-)
+from app.us_market.intraday_profiles import us_current_market_bootstrap_call_budget
 
 
-def test_bootstrap_job_default_budget_reserves_two_fallback_calls() -> None:
-    request = USCurrentMarketBootstrapJobRequest()
-
-    assert request.max_external_calls == (
-        US_CURRENT_MARKET_BOOTSTRAP_NORMAL_PATH_CALLS
-        + US_CURRENT_MARKET_BOOTSTRAP_FALLBACK_HEADROOM
-    )
-    assert (
-        request.max_external_calls
-        == US_CURRENT_MARKET_BOOTSTRAP_DEFAULT_MAX_EXTERNAL_CALLS
-        == 18
-    )
+def test_bootstrap_job_derives_default_budget_from_requested_scope() -> None:
+    request = USCurrentMarketBootstrapJobRequest(equity_symbols=["AAPL", "TSM", "MSFT", "KO", "NVDA"])
+    assert request.max_external_calls is None
+    with (patch("app.jobs.us_current_market_bootstrap.job_service.find_active_job_by_target", return_value=None),
+          patch("app.jobs.us_current_market_bootstrap.job_service.enqueue_job") as enqueue):
+        enqueue_us_current_market_bootstrap(None, equity_symbols=",".join(request.equity_symbols),
+                                            index_symbols=",".join(request.index_symbols))
+    receipt = enqueue.call_args.kwargs["request"]
+    assert receipt["equity_symbols"] == request.equity_symbols
+    assert receipt["max_external_calls"] == us_current_market_bootstrap_call_budget(11) > 20
 
 
 def test_enqueue_bootstrap_normalizes_bounded_target_and_tracks_job() -> None:
@@ -65,12 +59,12 @@ def test_enqueue_bootstrap_normalizes_bounded_target_and_tracks_job() -> None:
         kwargs = enqueue.call_args.kwargs
         assert kwargs["job_type"] == US_CURRENT_MARKET_BOOTSTRAP_JOB_TYPE
         assert kwargs["request"] == {
-            "equity_symbols": ["AAPL", "TSM"],
+            "equity_symbols": ["AAPL", "TSM", "MSFT"],
             "index_symbols": ["^GSPC", "^DJI"],
             "max_external_calls": 8,
         }
-        assert kwargs["task_args"] == ("AAPL,TSM", "^GSPC,^DJI", 8)
-        assert kwargs["progress_total"] == 3
+        assert kwargs["task_args"] == ("AAPL,TSM,MSFT", "^GSPC,^DJI", 8)
+        assert kwargs["progress_total"] == 4
     finally:
         db.close()
         engine.dispose()
@@ -98,7 +92,7 @@ def test_bootstrap_target_normalization_never_expands_symbol_scope() -> None:
         index_symbols=["^GSPC", "AAPL", "^DJI"],
     )
 
-    assert equity == ["AAPL", "TSM"]
+    assert equity == ["AAPL", "TSM", "MSFT"]
     assert indexes == ["^GSPC", "^DJI"]
 
 

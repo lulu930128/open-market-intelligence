@@ -77,13 +77,17 @@ def test_production_dict_route_collects_non_watchlist_etf(db, venue, symbol, att
     calls = []
     result = refresh_taiwan_official_daily_venue(db, venue=venue, trade_date=DAY, requested_at=NOW,
         route_state=state, refresh_published=False, acquisition=executor([symbol], calls))
-    assert result["inserted_count"] == 1
+    expected_sources = 1 if attempted else 2
+    assert result["inserted_count"] == expected_sources
     read = read_taiwan_official_daily(db, stock_id=symbol, from_date=DAY, to_date=DAY, requested_at=NOW)
     bar = read.resolved.bars[0]
     assert (bar.instrument.symbol, bar.instrument.venue, bar.instrument.instrument_type.value) == (symbol, venue.upper(), "etf")
     assert bar.finalization.value == "final" and bar.end_at.date() == DAY
     assert bar.lineage.raw_receipt_id == f"raw_fetch_result:{result['raw_result_id']}"
-    assert db.query(MarketDailyPrice).count() == 1 and list_taiwan_stock_universe(db) == []
+    rows = db.query(MarketDailyPrice).all()
+    assert len({row.source_id for row in rows}) == len(rows) == expected_sources
+    assert {(row.stock_id, row.trade_date) for row in rows} == {(symbol, DAY)}
+    assert list_taiwan_stock_universe(db) == []
     assert owner.compute_eod_coverage(db, market="TW", expected_trade_date=DAY, taiwan_daily_qualifier=qualifier).etf_coverage.current_symbols == {symbol}
 
 
@@ -91,8 +95,9 @@ def test_stock_complete_etf_missing_drives_existing_job_and_preserves_stock(db, 
     db.add(StockMaster(stock_id="2330", market="TWSE", instrument_type="stock")); db.commit()
     refresh_taiwan_official_daily_venue(db, venue="TWSE", trade_date=DAY, requested_at=NOW,
         route_state={}, refresh_published=False, acquisition=executor(["2330"], []))
-    stock = db.query(MarketDailyPrice).one()
-    before = (stock.id, stock.raw_result_id, stock.updated_at)
+    before = [(row.id, row.raw_result_id, row.updated_at) for row in
+              db.query(MarketDailyPrice).filter_by(stock_id="2330").order_by(MarketDailyPrice.id)]
+    assert len(before) == 2
     monkeypatch.setattr(owner, "utc_now", lambda: NOW)
     old = owner.reconcile_eod_coverage(db, market="TW", expected_trade_date=DAY, taiwan_daily_qualifier=qualifier)
     assert old["postcondition_met"] and old["attempted_count"] == 0
@@ -118,8 +123,9 @@ def test_stock_complete_etf_missing_drives_existing_job_and_preserves_stock(db, 
     assert states == [{}] and result["postcondition_met"] and result["current_count"] == result["universe_count"] == 1
     etf = result["checkpoint"]["detail"]["etf_coverage"]
     assert etf["universe_count"] == etf["current_count"] == 1 and etf["postcondition_met"]
-    db.expire_all(); stock = db.get(MarketDailyPrice, before[0])
-    assert (stock.id, stock.raw_result_id, stock.updated_at) == before
+    db.expire_all()
+    assert [(row.id, row.raw_result_id, row.updated_at) for row in
+            db.query(MarketDailyPrice).filter_by(stock_id="2330").order_by(MarketDailyPrice.id)] == before
     assert [s.stock_id for s in list_taiwan_stock_universe(db)] == ["2330"]
     assert not owner.should_enqueue_eod_reconcile(db, market="TW", expected_trade_date=DAY, now=NOW, taiwan_daily_qualifier=qualifier)
 
@@ -161,7 +167,9 @@ def test_alias_single_refresh_batch_and_cache_only_reread(db):
     result = refresh_taiwan_official_daily(db, stock_id="0050", trade_date=DAY,
         requested_at=NOW, acquisition=executor(["0050"], []))
     assert result.persistence.committed
-    assert db.query(MarketDailyPrice).one().instrument_type == "etf"
+    rows = db.query(MarketDailyPrice).all()
+    assert len(rows) == len({row.source_id for row in rows}) == 2
+    assert {(row.stock_id, row.instrument_type) for row in rows} == {("0050", "etf")}
     statements = []
     def record(_c, _cu, statement, *_args): statements.append(statement)
     event.listen(db.get_bind(), "before_cursor_execute", record)

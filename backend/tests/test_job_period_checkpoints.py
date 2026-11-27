@@ -31,6 +31,7 @@ def database(tmp_path, monkeypatch):
     monkeypatch.setattr(service.settings, "job_worker_max_concurrency", 1)
     with Session(engine) as db:
         db.add(m.StockMaster(stock_id="2330", stock_name="fixture", market="TWSE"))
+        db.add(m.StockMaster(stock_id="3105", stock_name="fixture", market="TPEX", instrument_type="stock"))
         for name, category, parser in [
             ("TWSE price", "price", "price"), ("TPEX price", "price", "price"),
             ("TWSE revenue", "monthly_revenue", "monthly_revenue"),
@@ -45,17 +46,41 @@ def database(tmp_path, monkeypatch):
     engine.dispose()
 
 
-def price_provider(monkeypatch, venue, on_call):
+def price_provider(monkeypatch, venue, on_call, *, tpex_qualified=False):
+    if venue == "tpex":
+        # This suite exercises the period/Future owner. Its TPEx dependency
+        # is the dated daily service, which commits before returning a receipt.
+        def missing_plan(db, stock, start, end, repair_dates=None):
+            assert stock == "3105"
+            day = start.replace(day=2)
+            exists = tpex_qualified or db.query(m.MarketDailyPrice.id).filter_by(stock_id=stock, trade_date=day).first()
+            return {"dates": [] if exists else [day], "requested_dates": [day.isoformat()],
+                    "blocked": [], "qualified_count": int(bool(exists)), "listing_boundary": None}
+
+        def dated_daily(db, *, stock_id, trade_date, **kwargs):
+            assert stock_id == "3105"
+            on_call(trade_date.strftime("%m"))
+            exists = db.query(m.MarketDailyPrice.id).filter_by(stock_id=stock_id, trade_date=trade_date).first()
+            if not exists:
+                db.add(m.MarketDailyPrice(stock_id=stock_id, source_id=2, trade_date=trade_date, close_price=10))
+            db.commit()
+            return SimpleNamespace(postcondition_satisfied=True, limitations=[],
+                acquisition=SimpleNamespace(external_calls=1, limitations=[]),
+                persistence=SimpleNamespace(raw_result_ids=(), observations_written=int(not exists),
+                                            observations_unchanged=int(bool(exists))))
+
+        monkeypatch.setattr(backfill, "_missing_price_plan", missing_plan)
+        monkeypatch.setattr("app.market.daily_ohlcv_platform.refresh_taiwan_official_daily", dated_daily)
+        return
     def fetch(url, **kwargs):
         assert kwargs["timeout"] == 30
-        month = (parse_qs(urlparse(url).query)["date"][0][4:6] if venue == "twse"
-                 else kwargs["data"]["date"][5:7])
+        month = parse_qs(urlparse(url).query)["date"][0][4:6]
         on_call(month)
         rows = [[f"115/{month}/02", "1000", "10000", "10", "11", "9", "10", "0", "1"]]
-        payload = {"stat": "OK", "data": rows} if venue == "twse" else {"stat": "ok", "tables": [{"data": rows}]}
+        payload = {"stat": "OK", "data": rows}
         return SimpleNamespace(text=json.dumps(payload), status_code=200,
                                headers={"content-type": "application/json"}, ok=True)
-    monkeypatch.setattr(backfill, "http_get" if venue == "twse" else "http_post", fetch)
+    monkeypatch.setattr(backfill, "http_get", fetch)
 
 
 @pytest.mark.parametrize("venue", ["twse", "tpex"])
@@ -82,7 +107,7 @@ def test_price_original_owner_pause_resume_without_refetch(database, monkeypatch
     monkeypatch.setattr(backfill.BackfillProgress, "advance", advance)
     event.listen(Session, "before_commit", before_commit)
     task = getattr(backfill_tasks, f"run_{venue}_daily_price_job")
-    args = ("2330", date(2026, 1, 1), date(2026, 2, 28), 1 if venue == "twse" else 2, 0.0, False)
+    args = ("2330" if venue == "twse" else "3105", date(2026, 1, 1), date(2026, 2, 28), 1 if venue == "twse" else 2, 0.0, False)
     job_id = make_job(database)
     service.submit_job_task(task, job_id, *args)
     try:
@@ -124,7 +149,7 @@ def test_price_each_boundary_is_transaction_free(database, monkeypatch, venue, b
         fetched.append(month)
         if branch == "provider_error":
             raise TimeoutError("fixture provider timeout")
-    price_provider(monkeypatch, venue, on_call)
+    price_provider(monkeypatch, venue, on_call, tpex_qualified=branch == "skip")
     token = JobStopToken()
     token.requested.set()
     context = current_job_stop.set(token)
@@ -145,7 +170,7 @@ def test_price_each_boundary_is_transaction_free(database, monkeypatch, venue, b
                 checkpoint_after_transaction(db, value)
             fn = backfill.backfill_twse_stock_day if venue == "twse" else backfill.backfill_tpex_trading_stock
             with pytest.raises(JobPaused):
-                fn(db, "2330", date(2026, 1, 1), date(2026, 2, 28),
+                fn(db, "2330" if venue == "twse" else "3105", date(2026, 1, 1), date(2026, 2, 28),
                    1 if venue == "twse" else 2, 0, branch == "skip", checkpoint=checkpoint)
         assert len(checkpoints) == 1
         assert checkpoints[0]["current"] == (0 if branch in {"provider_error", "commit_error"} else 1)
@@ -164,7 +189,7 @@ def test_release_window_change_retains_paused_obligation_and_blocks(database, mo
     task = getattr(backfill_tasks, f"run_{venue}_daily_price_job")
     job_id = make_job(database)
     monkeypatch.setattr(backfill, "expected_daily_price_date", lambda: date(2026, 1, 30))
-    service.submit_job_task(task, job_id, "2330", date(2026, 1, 1), date(2026, 2, 28),
+    service.submit_job_task(task, job_id, "2330" if venue == "twse" else "3105", date(2026, 1, 1), date(2026, 2, 28),
                             1 if venue == "twse" else 2, 0.0, False)
     wait_idle()
     assert snapshot(database, job_id)["status"] == "paused"
@@ -366,25 +391,29 @@ def test_repaused_queued_continuation_keeps_committed_cursor(database, monkeypat
 def test_price_parsed_is_not_inserted_and_resume_keeps_true_counts(database, monkeypatch, venue, inserted):
     fetched = []
     price_provider(monkeypatch, venue, lambda month: (fetched.append(month), service.request_job_pause()))
-    parser = "parse_twse_stock_day_raw" if venue == "twse" else "_parse_tpex_trading_stock_raw"
-    real_parser = getattr(backfill, parser)
-    def parse(**kwargs):
-        rows, skipped = real_parser(**kwargs)
-        return rows * 3, skipped
-    monkeypatch.setattr(backfill, parser, parse)
-    real_save = backfill._save_market_rows
-    # Persistence fixture models duplicate / partial-existing rows. The owner
-    # reports actual inserted rows independently of parser cardinality.
-    monkeypatch.setattr(backfill, "_save_market_rows", lambda db, rows: real_save(db, rows[:inserted]))
+    if venue == "twse":
+        real_parser = backfill.parse_twse_stock_day_raw
+        def parse(**kwargs):
+            rows, skipped = real_parser(**kwargs)
+            return rows * 3, skipped
+        monkeypatch.setattr(backfill, "parse_twse_stock_day_raw", parse)
+        real_save = backfill._save_market_rows
+        monkeypatch.setattr(backfill, "_save_market_rows", lambda db, rows: real_save(db, rows[:inserted]))
+    elif not inserted:
+        with Session(database) as db:
+            db.add_all(m.MarketDailyPrice(stock_id="3105", source_id=2, trade_date=date(2026, month, 2), close_price=10)
+                       for month in (1, 2))
+            db.commit()
+    parsed_per_month = 3 if venue == "twse" else 1
     task = getattr(backfill_tasks, f"run_{venue}_daily_price_job")
     job_id = make_job(database)
-    service.submit_job_task(task, job_id, "2330", date(2026, 1, 1), date(2026, 2, 28),
+    service.submit_job_task(task, job_id, "2330" if venue == "twse" else "3105", date(2026, 1, 1), date(2026, 2, 28),
                             1 if venue == "twse" else 2, 0.0, False)
     wait_idle()
     assert snapshot(database, job_id)["status"] == "paused"
     with Session(database) as db:
         state = service.read_paused_job_obligations(db)[job_id]["checkpoint"]["state"]
-        assert state["totals"]["total_parsed_count"] == 3
+        assert state["totals"]["total_parsed_count"] == parsed_per_month
         assert state["totals"]["total_inserted_count"] == inserted
         assert state["results"][0]["inserted_count"] == inserted
     price_provider(monkeypatch, venue, fetched.append)
@@ -392,7 +421,7 @@ def test_price_parsed_is_not_inserted_and_resume_keeps_true_counts(database, mon
     wait_idle()
     saved = snapshot(database, job_id)
     assert saved["status"] == "success" and fetched == ["01", "02"]
-    assert saved["result"]["parsed_count"] == 6
+    assert saved["result"]["parsed_count"] == 2 * parsed_per_month
     assert saved["result"]["inserted_count"] == 2 * inserted
 
 
@@ -437,7 +466,7 @@ def test_new_process_resumes_price_cursor_without_refetch(database, monkeypatch,
     price_provider(monkeypatch, venue, lambda _: service.request_job_pause())
     job_id = make_job(database)
     service.submit_job_task(getattr(backfill_tasks, f"run_{venue}_daily_price_job"), job_id,
-                            "2330", date(2026, 1, 1), date(2026, 2, 28),
+                            "2330" if venue == "twse" else "3105", date(2026, 1, 1), date(2026, 2, 28),
                             1 if venue == "twse" else 2, 0.0, False)
     wait_idle()
     assert snapshot(database, job_id)["status"] == "paused"

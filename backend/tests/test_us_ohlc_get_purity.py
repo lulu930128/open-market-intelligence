@@ -105,7 +105,7 @@ def test_public_refresh_rejects_provider_override_before_refresh() -> None:
                 provider="auto",
                 db=object(),
             ),
-            "app.routers.us_market.refresh_us_daily_ohlcv",
+            "app.routers.us_market.resolve_us_instrument_identity",
         ),
     ],
 )

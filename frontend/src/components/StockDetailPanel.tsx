@@ -74,7 +74,7 @@ import {
   IndexDetailDataPanel,
   IndexListPanel,
   MetricRow,
-  estimatedPriceLimitStatus,
+  publishedPriceLimitStatus,
   finiteNumber,
   formatDateTime,
   formatNumber,
@@ -756,6 +756,7 @@ export default function StockDetailPanel({
       todaySnapshotReasonCodes,
       todaySource,
       todayStockId,
+      todayPresentationDate,
       todayTradeDate,
       todayTrend,
       todayUpdatedAt,
@@ -932,12 +933,15 @@ export default function StockDetailPanel({
   const selectedIndexSnapshot =
     indexProduct?.indexId === "TPEX" ? tpexIndex : taiexIndex;
   const latestToday = todayTrend[todayTrend.length - 1] ?? null;
-  const selectedQuoteDepth = quoteDepth?.stock_id === stockId ? quoteDepth : null;
+  const selectedQuoteDepth = quoteDepth?.stock_id === stockId &&
+    (effectiveTimeframe !== "today" || (todayPresentationDate && quoteDepth?.presentation_trade_date === todayPresentationDate))
+    ? quoteDepth : null;
   const resolvedTodayCurrentObservation =
     quoteDepthCurrentObservation(selectedQuoteDepth);
   const resolvedTodayPreviousClose =
-    taiwanReferencePrice(selectedQuoteDepth, effectiveTimeframe === "today" ? todayTradeDate : selectedQuoteDepth?.presentation_trade_date) ??
-    (isIndexProduct ? selectedIndexSnapshot?.previous_close ?? null : null);
+    taiwanReferencePrice(selectedQuoteDepth, effectiveTimeframe === "today" ? todayPresentationDate : selectedQuoteDepth?.presentation_trade_date) ??
+    (isIndexProduct && (effectiveTimeframe !== "today" || (todayPresentationDate && normalizeIsoDate(selectedIndexSnapshot?.time) === todayPresentationDate))
+      ? selectedIndexSnapshot?.previous_close ?? null : null);
   const resolvedTodayPriceDiagnostics =
     quoteDepthPriceDiagnostics(selectedQuoteDepth);
   const resolvedTodaySource =
@@ -1139,10 +1143,13 @@ export default function StockDetailPanel({
     chartFocusMode && professionalIsIntraday && latestTodayDisplayPrice !== null && todayReferenceClose
       ? ((latestTodayDisplayPrice - todayReferenceClose) / todayReferenceClose) * 100
       : latestChangePct;
-  const professionalHeaderLimitStatus = isIndexProduct
-    ? null
-    : estimatedPriceLimitStatus(professionalLatestChangePct);
-  const headerLimitStatus = isIndexProduct ? null : estimatedPriceLimitStatus(latestChangePct);
+  const publishedLimits = selectedQuoteDepth?.session_price_limits;
+  const todayLimits = !isIndexProduct && publishedLimits && publishedLimits.trade_date === todayPresentationDate
+    ? publishedLimits : null;
+  const headerLimitStatus = effectiveTimeframe === "today" && selectedQuoteDepth?.headline_trade_date === todayPresentationDate
+    ? publishedPriceLimitStatus(latestClose, todayLimits) : null;
+  const professionalHeaderLimitStatus = professionalIsIntraday && normalizeIsoDate(latestProfessionalChart?.time) === todayPresentationDate
+    ? publishedPriceLimitStatus(professionalLatestClose, todayLimits) : headerLimitStatus;
   const displayTime =
     effectiveTimeframe === "today" && resolvedTodayCurrentObservation?.observed_at
       ? formatDateTime(resolvedTodayCurrentObservation.observed_at)
@@ -1766,7 +1773,8 @@ export default function StockDetailPanel({
                 revealKey={`${stockId}:${effectiveTimeframe}`}
                 refreshIntervalMs={TAIWAN_INTRADAY_REFRESH_MS}
                 updatedAt={resolvedTodayUpdatedAt}
-                priceLimitEnabled={todayCapabilities.supports_price_limit}
+                priceLimitEnabled={todayCapabilities.supports_price_limit && !!todayLimits}
+                sessionLimits={todayLimits}
                 priceDiagnostics={resolvedTodayPriceDiagnostics}
                 tradeDate={todayTradeDate}
                 currentObservation={resolvedTodayCurrentObservation}

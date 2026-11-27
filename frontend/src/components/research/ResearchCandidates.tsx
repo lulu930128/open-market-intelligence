@@ -12,6 +12,7 @@ import { ReversalReactionView } from "./LeftReversalEvidence";
 import { rightPhases } from "./RightTrendEvidence";
 import { consolidationPhases } from "./ConsolidationEvidence";
 import ProgramAnalysis from "./ProgramAnalysis";
+import FixedPostclose from "./FixedPostclose";
 import USObservationScan from "./USObservationScan";
 import { buildDashboardHref } from "@/components/market-dashboard/selection/dashboardRoutes";
 import styles from "./ResearchCandidates.module.css";
@@ -210,6 +211,7 @@ export default function ResearchCandidates({ initialMarket, initialSelected, ini
     <header className={styles.header}><div><Link href="/" prefetch={false}>返回 OMI 工作台</Link><h1>股票研究候選</h1>
       <p>比較盤後篩選與手動提名的研究方案，追蹤條件與資料限制。</p></div>
       <button type="button" disabled={busy} onClick={reloadList}>重新讀取清單</button></header>
+    {market === "TW" && <FixedPostclose open={openProposal} />}
     <section className={`${styles.panel} ${styles.nominationPanel}`} aria-label="指定股票研究">
       <details><summary>指定股票研究<span className={styles.summaryHint}>手動提名 1～5 檔</span></summary>
       <p className={styles.muted}>目前市場：{market === "US" ? "美股 · 僅限啟用中的觀察名單，日期使用紐約交易日" : "台股"}</p>

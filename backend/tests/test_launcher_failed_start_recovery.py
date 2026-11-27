@@ -36,6 +36,27 @@ try {
 '''
 
 
+@pytest.mark.parametrize("valid_frame", [True, False])
+def test_late_original_startup_frame_can_confirm_only_its_own_generation(tmp_path, valid_frame):
+    confirm = "if (-not $type.GetMethod('ConfirmStartupExit',$flags).Invoke($session,@($receipt))) { throw 'FIXTURE_NOT_CONFIRMED' }"
+    late = r"""
+    Set-Field '<StartupFailure>k__BackingField' 'OWNED_START_UNKNOWN'
+    Set-Field 'terminal' $true
+    $pending = [Threading.Tasks.TaskCompletionSource[string]]::new()
+    Set-Field 'pendingStartupFrame' $pending.Task
+    if (-not $child.WaitForExit(4000) -or -not $runner.WaitForExit(4000)) {throw 'FIXTURE_EXIT_UNKNOWN'}
+    $null=$session.RefreshStartupExit()
+    if ($session.CanRecoverFailedStart) {throw 'UNCONFIRMED_WITHOUT_ORIGINAL_FRAME'}
+    FAULT_FRAME
+    $pending.SetResult($wire.GetMethod('Encode').Invoke($null,@($receipt)))
+    $null=$session.RefreshStartupExit()
+    """
+    late = late.replace("FAULT_FRAME", "" if valid_frame else "$receipt['instance']=[Guid]::NewGuid().ToString('D')")
+    script = RECOVERY_CS.replace(confirm, late).replace("FAULT", "").replace("CHECK", "")
+    script = script.replace("EXPECTED", "$true" if valid_frame else "$false").replace("JOURNAL", str(tmp_path / "journal"))
+    assert not _run_isolated_launcher(tmp_path, script)["calls"]
+
+
 def test_failed_start_has_separate_recovery_authority(tmp_path):
     script = RECOVERY_CS.replace('JOURNAL', str(tmp_path / 'journal')).replace('FAULT', '').replace('EXPECTED', '$true').replace('CHECK', '')
     assert not _run_isolated_launcher(tmp_path, script)['calls']

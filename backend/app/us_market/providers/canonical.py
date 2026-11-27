@@ -610,8 +610,11 @@ def canonical_alpaca_stock_bars_payload(
     payload: Mapping[str, Any],
     fetched_at: datetime,
     provider_symbol: str | None = None,
+    interval: str = "1d",
 ) -> CanonicalUSMarketData:
-    """Convert one already-acquired Alpaca SIP historical daily response."""
+    """Convert one already-acquired Alpaca SIP stock-bar response."""
+    if interval not in {"1d", "1m"}:
+        raise ValueError("Unsupported Alpaca stock-bar interval")
 
     if instrument.market is not Market.US:
         raise ValueError("Alpaca US adapter requires a US instrument")
@@ -623,6 +626,9 @@ def canonical_alpaca_stock_bars_payload(
     if payload_symbol != expected_symbol:
         raise ValueError("Alpaca payload symbol does not match the provider symbol")
     raw_bars = payload.get("bars")
+    if (interval == "1m" and "bars" in payload and raw_bars is None and payload.get("symbol") == expected_symbol
+            and "next_page_token" in payload and payload["next_page_token"] is None):
+        raw_bars = []
     if isinstance(raw_bars, Mapping):
         raw_bars = raw_bars.get(expected_symbol)
     if not isinstance(raw_bars, Sequence) or isinstance(raw_bars, (str, bytes)):
@@ -659,18 +665,21 @@ def canonical_alpaca_stock_bars_payload(
             tzinfo=US_EASTERN,
         )
         open_price, high_price, low_price, close_price = ohlc
+        if interval == "1m":
+            start_at = provider_at
+            end_at = provider_at + timedelta(minutes=1)
         volume = _quantity(row.get("v"))
         bars.append(
             BarObservation(
                 instrument=instrument,
                 lineage=_lineage(
                     provider="alpaca",
-                    source="alpaca.sip.stock_bars.1d",
+                    source=f"alpaca.sip.stock_bars.{interval}",
                     event_at=end_at,
                     fetched_at=fetched_at,
                     raw_contract_version="alpaca.stock_bars.v2",
                 ),
-                interval="1d",
+                interval=interval,
                 start_at=start_at,
                 end_at=end_at,
                 open_price=open_price,
@@ -702,8 +711,9 @@ def canonical_alpaca_stock_bars_payload(
     return CanonicalUSMarketData(
         instrument=instrument,
         provider="alpaca",
-        interval="1d",
+        interval=interval,
         price_basis="raw",
+        provider_timeframe=ProviderTimeframe.DELAYED if interval == "1m" else None,
         snapshot=_snapshot_from_bars(
             instrument=instrument,
             bars=canonical_bars,

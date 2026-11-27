@@ -12,7 +12,8 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 from app.utils.backfill_checkpoint import BackfillContextChanged, BackfillProgress
 
-from app.db.write_coordination import run_with_sqlite_write_retry
+from app.db.write_coordination import SqliteWriteBusyError, is_sqlite_locked_error, run_with_sqlite_write_retry
+from sqlalchemy.exc import OperationalError
 from app.db.models import (
     RadarOutcomePath,
     RadarUniverseObservation,
@@ -21,7 +22,7 @@ from app.db.models import (
     WatchlistRadarSnapshotItem,
     WatchlistRadarSnapshotRun,
 )
-from app.market.tw_daily_freshness import read_taiwan_daily_freshness
+from app.market.tw_daily_freshness import latest_taiwan_daily_date
 from app.watchlists.radar_rule_contract import (
     RADAR_V1_FROZEN_AT,
     RADAR_V1_LIFECYCLE_STATUS,
@@ -110,7 +111,7 @@ def get_watchlist_radar_v2_outcome_due_coverage(
     resolved_modes = _normalize_modes(modes)
     latest_available_trade_date = as_of_trade_date
     if latest_available_trade_date is None:
-        latest_available_trade_date = read_taiwan_daily_freshness(db).latest_date
+        latest_available_trade_date = latest_taiwan_daily_date(db)
     query = (
         db.query(RadarOutcomePath)
         .join(
@@ -196,7 +197,7 @@ def reconcile_watchlist_radar_v2_outcomes(
         # Resume using the ledger's attempt order across groups as well as paths.
         # Missing-bar attempts move to the back; no new cursor/queue is required.
         with measure_outcome_phase(timing, "scope_query"):
-            due_before = as_of_trade_date or read_taiwan_daily_freshness(db).latest_date
+            due_before = as_of_trade_date or latest_taiwan_daily_date(db)
             attempted = dict(((group_id, mode), attempted_at) for group_id, mode, attempted_at in (
                 db.query(RadarUniverseObservation.group_id, RadarUniverseObservation.mode,
                          func.min(RadarOutcomePath.evaluated_at))
@@ -788,38 +789,21 @@ def run_watchlist_radar_automation(
                     scope_finished()
                     continue
 
+                active_radar = radar_active_v2_service.build_radar_v2_active_projection_from_db(
+                    db=db, radar=radar, universe_items=v2_universe,
+                    materialize_cross_market_snapshots=True,
+                )
                 def persist_active_scope():
-                    active_radar = (
-                        radar_active_v2_service.build_radar_v2_active_projection_from_db(
-                            db=db,
-                            radar=radar,
-                            universe_items=v2_universe,
-                            materialize_cross_market_snapshots=True,
-                        )
+                    return radar_active_v2_service.persist_radar_v2_active(
+                        db=db, radar=active_radar, group_id=group_id, mode=mode,
                     )
-                    active_result = radar_active_v2_service.persist_radar_v2_active(
-                        db=db,
-                        radar=active_radar,
-                        group_id=group_id,
-                        mode=mode,
-                    )
-                    active_outcomes = (
-                        radar_shadow_v2_service.evaluate_pending_radar_v2_outcomes(
-                            db=db,
-                            evaluation_ids=active_result["evaluation_ids"],
-                            group_id=group_id,
-                            mode=mode,
-                            rule_version=str(active_result["rule_version"]),
-                        )
-                    )
-                    return active_radar, active_result, active_outcomes
 
-                active_radar, active_result, active_outcomes = (
-                    run_with_sqlite_write_retry(
-                        db,
-                        persist_active_scope,
-                        reset_session_before_attempt=True,
-                    )
+                active_result = run_with_sqlite_write_retry(
+                    db, persist_active_scope, reset_session_before_attempt=True, reserve_writer=True)
+                active_outcomes = radar_shadow_v2_service.evaluate_pending_radar_v2_outcomes(
+                    db=db, evaluation_ids=active_result["evaluation_ids"],
+                    group_id=group_id, mode=mode, rule_version=str(active_result["rule_version"]),
+                    propagate_contention=True,
                 )
                 state.totals["radar_active_persisted_count"] += int(
                     active_result["evaluation_created_count"]
@@ -844,6 +828,13 @@ def run_watchlist_radar_automation(
                     )
             except Exception as exc:
                 db.rollback()
+                if isinstance(exc, SqliteWriteBusyError) or (
+                    isinstance(exc, OperationalError) and is_sqlite_locked_error(exc)
+                ):
+                    logger.warning("Radar contention date=%s group=%s mode=%s cursor=%s",
+                                   before_date, group_id, mode, state.completed, exc_info=True)
+                    state.checkpoint(retry_current_scope=True)
+                    raise
                 error = {
                     "group_id": group_id,
                     "mode": mode,

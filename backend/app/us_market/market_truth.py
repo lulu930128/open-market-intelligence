@@ -11,6 +11,7 @@ from uuid import uuid4
 from sqlalchemy.orm import Session
 
 from app.market.calendar_status import build_us_calendar_status
+from app.market.exchange_calendar_cache import exchange_calendar_read_scope
 from app.market_data.contracts import (
     BarFinalization,
     BarObservation,
@@ -36,7 +37,7 @@ from app.us_market.close_resolution_policy import (
 from app.us_market.daily_market_state import expected_us_completed_daily_state
 from app.us_market.daily_ohlcv_platform import USDailyOhlcvPlatform
 from app.us_market.intraday_platform import USIntradayMarketPlatform
-from app.us_market.historical_intraday import completed_intraday_window, regular_intraday_coverage
+from app.us_market.historical_intraday import completed_intraday_window, regular_intraday_coverage, session_intraday_coverage
 from app.research.technical.aggregation import aggregate_intraday_payload
 from app.us_market.market_truth_contracts import (
     USChangeCalculationStatus,
@@ -1291,6 +1292,7 @@ def _compose_us_intraday_series_projection(
         market_phase=snapshot.market_phase,
     )
     trade_date = date_selection.selected_trade_date
+    coverage_date = trade_date or (date_selection.expected_trade_date if date_selection.current_session_expected else None)
     current_points = tuple(
         point
         for point in points
@@ -1345,11 +1347,22 @@ def _compose_us_intraday_series_projection(
         else "partial"
     )
     interval = bars.bars[0].interval if bars.bars else "1m"
+    scoped_observation = None
+    if bars.composition and bars.composition.applied:
+        requested = current_points if requested_scope == "all" else regular if requested_scope == "regular" else (
+            *pre_market, *close_boundary, *after_hours)
+        if requested:
+            latest = max(requested, key=lambda item: item.start_at)
+            selected = next(bar for bar in reversed(bars.bars) if bar.start_at == latest.start_at)
+            health = bars.health.model_copy(update={"selected_provider": selected.lineage.provider,
+                                                     "selected_source": selected.lineage.source})
+            scoped_observation = _bar_observation(bars.model_copy(update={"bars": (selected,), "health": health}),
+                                                  evaluated_at=evaluated_at, market_phase=snapshot.market_phase)
     return USIntradaySeriesProjection(
         evaluated_at=evaluated_at,
         truth_revision=snapshot.truth_revision,
-        intraday_revision=snapshot.component_revisions.intraday_revision
-        or semantic_fingerprint(()),
+        intraday_revision=(semantic_fingerprint(bars) if bars.composition and bars.composition.applied
+                           else snapshot.component_revisions.intraday_revision or semantic_fingerprint(())),
         instrument=snapshot.instrument,
         trade_date=trade_date,
         expected_trade_date=date_selection.expected_trade_date,
@@ -1359,6 +1372,7 @@ def _compose_us_intraday_series_projection(
         selection_reason=date_selection.selection_reason,
         interval=interval,
         requested_scope=requested_scope,
+        scoped_observation=scoped_observation,
         regular_points=regular,
         pre_market_points=pre_market,
         after_hours_points=after_hours,
@@ -1370,6 +1384,11 @@ def _compose_us_intraday_series_projection(
         continuity=continuity,
         regular_session_completed=trade_date is not None and evaluated_at >= session_close,
         regular_session_coverage=coverage or None,
+        requested_session_coverage=session_intraday_coverage(
+            [point.start_at for point in current_points], trade_date=coverage_date, session_scope=requested_scope,
+            unfinalized_times=[point.start_at for point in current_points if point.finalization not in
+                               {BarFinalization.FINAL, BarFinalization.CORRECTED}], evaluated_at=evaluated_at,
+        ) if coverage_date is not None else {},
         limitations=bars.health.limitations,
     )
 
@@ -1409,6 +1428,7 @@ def read_us_intraday_series_projection(
     ).series
 
 
+@exchange_calendar_read_scope()
 def read_us_market_truth_bundle(
     db: Session,
     *,
@@ -1429,9 +1449,17 @@ def read_us_market_truth_bundle(
         components=components,
         evaluated_at=evaluated_at,
     )
+    chart_bars = components.bars_read.result.resolved
+    # A single-source headline and closing reference retain their original
+    # authority. A chart can also show observed minutes from another session.
+    if (snapshot.instrument.instrument_type is not InstrumentType.INDEX and chart_bars.bars
+            and chart_bars.bars[-1].start_at.astimezone(US_MARKET_TIMEZONE).date()
+            == evaluated_at.astimezone(US_MARKET_TIMEZONE).date()
+            and sum(candidate.eligible for candidate in chart_bars.candidates) > 1):
+        chart_bars = USIntradayMarketPlatform(db).read_observed_chart_series(components.bars_read)
     series = _compose_us_intraday_series_projection(
         snapshot=snapshot,
-        bars=components.bars_read.result.resolved,
+        bars=chart_bars,
         evaluated_at=evaluated_at,
         requested_scope=requested_scope,
         latest_available_trade_date=components.latest_intraday_trade_date,
@@ -1441,12 +1469,13 @@ def read_us_market_truth_bundle(
     if include_session_summary:
         daily = components.daily_read.result.resolved
         pace = read_us_session_volume_pace(
-            db, series=series, intraday=components.bars_read.result.resolved, daily=daily,
+            db, series=series, intraday=chart_bars, daily=daily,
         )
         summary = project_us_session_summary(snapshot=snapshot, series=series, daily=daily, pace=pace)
     return USMarketTruthBundle(snapshot=snapshot, series=series, session_summary=summary, volume_pace=pace)
 
 
+@exchange_calendar_read_scope()
 def read_us_historical_intraday_trend(
     db: Session, *, symbol: str, trade_date: date | str, evaluated_at: datetime,
     session_scope: str = "regular", interval: str = "1m",
@@ -1455,14 +1484,14 @@ def read_us_historical_intraday_trend(
     start, _ = completed_intraday_window(trade_date, now=evaluated_at, session_scope=session_scope)
     read = USIntradayMarketPlatform(db).read_intraday_bars_for_trade_date(
         symbol=symbol, trade_date=start.date(), bars=1000, now=evaluated_at,
-        completed_regular=session_scope == "regular",
+        completed_scope=session_scope,
     )
     resolved = read.result.resolved
-    regular_coverage = regular_intraday_coverage([bar.start_at for bar in resolved.bars], trade_date=start.date())
+    coverage = read.projection["coverage"]
     points = []
     for bar in resolved.bars:
         session = us_session_for_timestamp(bar.start_at)
-        if session not in {MarketSession.CONTINUOUS, MarketSession.PRE_OPEN, MarketSession.POST_CLOSE}:
+        if session not in {MarketSession.CONTINUOUS, MarketSession.PRE_OPEN, MarketSession.POST_CLOSE, MarketSession.CLOSING_AUCTION}:
             continue
         if session_scope == "regular" and session is not MarketSession.CONTINUOUS:
             continue
@@ -1473,33 +1502,44 @@ def read_us_historical_intraday_trend(
             "open": float(bar.open_price), "high": float(bar.high_price), "low": float(bar.low_price),
             "volume": float(bar.volume.value) if bar.volume else None,
             "session": "regular" if session is MarketSession.CONTINUOUS else "pre_market" if session is MarketSession.PRE_OPEN else "after_hours",
+            "market_session": session.value,
             "finalized": bar.finalization in {BarFinalization.FINAL, BarFinalization.CORRECTED},
             "is_partial": bar.finalization not in {BarFinalization.FINAL, BarFinalization.CORRECTED},
         })
     points.sort(key=lambda point: point["time"])
-    complete = session_scope == "regular" and regular_coverage["coverage_status"] == "complete" and all(point["finalized"] for point in points)
+    complete = (coverage["coverage_status"] == "complete" and all(point["finalized"] for point in points)
+                and (resolved.health.facts_usable or (not points and bool(coverage.get("raw_result_id")))))
+    facts_usable = resolved.health.facts_usable or (complete and not points and bool(coverage.get("raw_result_id")))
     status = "historical" if complete else "partial" if points else "missing"
     source_status = {
-        "status": status, "provider": resolved.health.selected_provider,
+        "status": status, "provider": resolved.health.selected_provider or "unresolved",
         "source": resolved.health.selected_source, "is_live": False, "is_realtime": False,
-        "facts_usable": resolved.health.facts_usable, "research_usable": resolved.health.research_usable and complete,
+        "facts_usable": facts_usable,
+        "research_usable": bool(points) and complete and resolved.health.research_usable
+                           and "PARTIAL_US_MARKET_VOLUME" not in resolved.health.limitations,
         "decision_usable": False, "event_trade_date": start.date().isoformat(),
         "requested_trade_date": start.date().isoformat(),
         "is_historical": True, "is_partial": not complete,
-        "session_coverage": regular_coverage,
+        "has_usable_data": facts_usable, "freshness_status": status,
+        "session_coverage": coverage,
         "selected_event_at": resolved.health.selected_event_at.isoformat() if resolved.health.selected_event_at else None,
     }
     payload = aggregate_intraday_payload({
-        "symbol": symbol, "points": points, "point_count": len(points),
+        "stock_id": symbol, "symbol": symbol, "points": points, "point_count": len(points),
         "latest_point": points[-1] if points else None, "trade_date": start.date().isoformat(),
-        "session_scope": session_scope, "interval": "1m", "source": resolved.health.selected_source,
+        "session_scope": session_scope, "interval": "1m", "source": resolved.health.selected_source or "unavailable",
     }, interval=interval, session_scope=session_scope)
     payload.update(
-        requested_trade_date=start.date().isoformat(), status=status, is_partial=not complete,
+        requested_trade_date=start.date().isoformat(), status=status, is_partial=not complete, is_historical=True,
         is_live=False, is_realtime=False, decision_usable=False,
-        facts_usable=resolved.health.facts_usable, research_usable=source_status["research_usable"],
+        facts_usable=facts_usable, research_usable=source_status["research_usable"],
         source_status=source_status, bar_source_status=source_status,
-        session_coverage={"trade_date": start.date().isoformat(), "requested_scope": session_scope, **regular_coverage},
+        session_coverage={"trade_date": start.date().isoformat(), "requested_scope": session_scope,
+                          "requested_point_count": len(points),
+                          "regular_point_count": sum(point["session"] == "regular" for point in points),
+                          "extended_point_count": sum(point["session"] != "regular" for point in points),
+                          "has_extended_hours": any(point["session"] != "regular" for point in points),
+                          "selection_reason": "REQUESTED_COMPLETED_US_SESSION", **coverage},
         warnings=list(resolved.health.limitations) + ([] if complete else ["Historical intraday session coverage is incomplete."]),
     )
     for point in payload["points"]:

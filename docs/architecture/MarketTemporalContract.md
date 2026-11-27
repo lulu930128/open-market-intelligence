@@ -272,6 +272,8 @@ Derived label 必須保留其 constituent fields；consumer 不得只收到單�
 
 ## Taiwan session-close example
 
+交易所收盤後依個股最後成交價計算的即時廣度，可以同時具有 `post_close` 與 `provisional=true`。正式發布的收盤廣度仍須符合發布及確認條件。個股最後成交、收盤快照與快照收件時間各自保留。若沒有收盤撮合成交，當日完整整股分時紀錄可用相同交易日、標的與市場的交易所收盤累計量交叉核對。已驗證的無成交分鐘只增加覆蓋，不產生 OHLCV。
+
 14:00 後、official daily 尚未發布：
 
 ```text

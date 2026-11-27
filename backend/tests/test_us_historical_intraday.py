@@ -17,10 +17,71 @@ from test_us_intraday_shared_core import _db, _yahoo_bars_payload
 NOW = datetime(2026, 9, 7, 13, tzinfo=timezone.utc)
 
 
-@pytest.mark.parametrize("day", ["2026-09-07", "2026-09-08", "2026-09-06", "2026-01-02"])
+def test_live_coverage_counts_only_elapsed_slots_and_keeps_future_sessions_pending():
+    from app.us_market.historical_intraday import session_intraday_coverage
+
+    opened = datetime(2026, 11, 25, 14, 30, tzinfo=timezone.utc)
+    coverage = session_intraday_coverage(
+        [opened], trade_date=opened.date(), session_scope="all",
+        evaluated_at=opened + timedelta(minutes=2),
+    )
+    assert coverage["expected_point_count"] == 960
+    assert coverage["missing_slot_count"] == 331
+    assert coverage["sessions"]["regular"]["unverified_slot_count"] == 1
+    assert coverage["sessions"]["regular"]["pending_slot_count"] == 388
+    assert coverage["sessions"]["after_hours"]["coverage_status"] == "not_started"
+    assert coverage["sessions"]["after_hours"]["source_absent_slot_count"] is None
+
+
+@pytest.mark.parametrize("empty", [False, True])
+def test_full_sip_receipt_certifies_only_reported_aggregates(empty):
+    from urllib.parse import urlencode
+    from app.us_market.market_data.descriptors import ALPACA_MINUTE_DESCRIPTOR, ALPACA_MINUTE_RESOURCE_ID
+    db = _db()
+    day = date(2026, 9, 4)
+    start, end = completed_intraday_window(day, now=NOW, session_scope="all")
+    query = urlencode({"start": start.isoformat(), "end": end.isoformat(),
+                       "feed": "sip", "adjustment": "raw", "timeframe": "1Min"})
+    rows = None if empty else [{"t": start.isoformat(), "o": 101, "h": 102, "l": 100, "c": 101, "v": 12}]
+    def fetch(route, req):
+        return ({"symbol": "AAPL", "bars": rows, "next_page_token": None},
+                "https://data.alpaca.markets/v2/stocks/AAPL/bars?" + query)
+    platform = USIntradayMarketPlatform(db, bar_descriptors=(ALPACA_MINUTE_DESCRIPTOR,),
+        acquisition=USIntradayAcquisitionExecutor(fetchers={ALPACA_MINUTE_RESOURCE_ID: fetch}, clock=lambda: NOW))
+    outcome = platform.refresh_intraday_bars(symbol="AAPL", trade_date=day, session_scope="all", now=NOW)
+    proof = outcome.projection["coverage"]
+    assert outcome.postcondition_satisfied and proof["coverage_status"] == "complete"
+    assert proof["source_absent_slot_count"] == (960 if empty else 959)
+    assert all(row["unverified_slot_count"] == 0 and row["coverage_status"] == "complete"
+               for row in proof["sessions"].values())
+    assert sum(row["source_absent_slot_count"] for row in proof["sessions"].values()) == proof["source_absent_slot_count"]
+    assert proof["raw_result_id"] and db.query(MarketIntradayBar).count() == (0 if empty else 1)
+    assert proof["absent_slot_evidence"] == "NO_QUALIFYING_SIP_AGGREGATE_REPORTED"
+    trend = read_us_historical_intraday_trend(db, symbol="AAPL", trade_date=day, session_scope="all", evaluated_at=NOW)
+    assert trend["research_usable"] is (not empty)
+    assert trend["facts_usable"] and not trend["is_live"] and not trend["decision_usable"]
+    earlier = platform.read_intraday_bars_for_trade_date(symbol="AAPL", trade_date=day,
+        completed_scope="all", now=NOW - timedelta(minutes=1))
+    assert earlier.projection["coverage"]["coverage_status"] == "missing"
+    assert earlier.projection["coverage"]["sessions"]["after_hours"]["unverified_slot_count"] == 240
+
+
+@pytest.mark.parametrize("day", ["2026-09-07", "2026-09-08", "2026-09-06"])
 def test_invalid_or_incomplete_session_is_rejected_before_io(day):
     with pytest.raises(ValueError):
         completed_intraday_window(day, now=NOW)
+
+
+@pytest.mark.parametrize("day,expected_regular,expected_post", [("2026-01-02", 390, 240), ("2026-11-27", 210, 240)])
+def test_completed_cache_has_no_provider_horizon_and_counts_disjoint_sessions(day, expected_regular, expected_post):
+    from app.us_market.historical_intraday import session_intraday_coverage
+    start, end = completed_intraday_window(day, now=datetime(2027, 1, 1, tzinfo=timezone.utc), session_scope="all")
+    times = [start + timedelta(minutes=i) for i in range(int((end - start).total_seconds() // 60))]
+    for scope, count in (("all", 330 + expected_regular + expected_post), ("extended", 330 + expected_post)):
+        result = session_intraday_coverage(times, trade_date=start.date(), session_scope=scope)
+        assert result["point_count"] == result["expected_point_count"] == count
+        assert result["coverage_status"] == "complete"
+        assert result["sessions"]["after_hours"]["observed_slot_count"] == expected_post
 
 
 def test_early_close_and_gap_identity():
@@ -121,19 +182,20 @@ def test_explicit_refresh_route_preserves_completed_date_and_bounds(monkeypatch)
 
     monkeypatch.setattr(us_market, "refresh_us_intraday_bars", refresh)
     result = us_market.refresh_us_intraday_bars_api(
-        "AAPL", require_live=False, max_provider_calls=1,
+        "AAPL", require_live=False, max_provider_calls=3,
         trade_date=date(2026, 9, 4), session_scope="regular", db=object(),
     )
     assert result["requested_trade_date"] == "2026-09-04"
     assert calls[0]["trade_date"] == date(2026, 9, 4)
     assert calls[0]["session_scope"] == "regular"
-    assert calls[0]["max_provider_calls"] == 1
+    assert calls[0]["max_provider_calls"] == 3
     parameters = {
         item["name"]: item["schema"] for item in app.openapi()["paths"][
             "/api/us-market/intraday/{symbol}/refresh"
         ]["post"]["parameters"]
     }
     assert {"type": "string", "format": "date"} in parameters["trade_date"]["anyOf"]
-    assert parameters["max_provider_calls"]["maximum"] == 2
-    assert parameters["max_provider_calls"]["minimum"] == 1
-    assert parameters["session_scope"]["pattern"] == "^regular$"
+    call_budget = next(schema for schema in parameters["max_provider_calls"]["anyOf"] if schema["type"] == "integer")
+    assert call_budget["minimum"] == 1
+    assert "maximum" not in call_budget
+    assert parameters["session_scope"]["pattern"] == "^(regular|extended|all)$"

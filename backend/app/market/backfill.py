@@ -28,6 +28,7 @@ from app.market.trading_calendar import (
 )
 from app.market.taiwan_rules import expected_daily_price_date
 from app.http_client import get as http_get, post as http_post
+from app.observability.provider_http import retry_after_seconds
 from app.sources.defaults import (
     TPEX_DAILY_QUOTES_SOURCE_NAME,
     TWSE_DAILY_TRADING_SOURCE_NAME,
@@ -510,6 +511,28 @@ def repair_twse_monthly_session(db, symbol, trade_date, *, timeout_seconds):
     return row, 1
 
 
+def native_quantity_window(db, *, instrument, job_type, target, request_json):
+    """Identify a public official missing-only stock backfill by its native request."""
+    if (instrument.instrument_type.value not in {"stock", "etf"} or target != instrument.symbol
+            or job_type != f"market.{instrument.venue.lower()}_daily_price_backfill"):
+        return None
+    try:
+        request = json.loads(request_json or "{}")
+        if (not isinstance(request, dict) or request.get("stock_id") != target
+                or request.get("missing_only") is not True or request.get("skip_existing_months") is not False
+                or request.get("repair_dates")):
+            return None
+        if (source_id := request.get("source_id")) is not None:
+            source = db.get(SourceRegistry, source_id) if type(source_id) is int else None
+            expected = TWSE_DAILY_TRADING_SOURCE_NAME if instrument.venue == "TWSE" else TPEX_DAILY_QUOTES_SOURCE_NAME
+            if source is None or source.source_name != expected:
+                return None
+        lower, upper = (date.fromisoformat(request[key]) for key in ("start_date", "end_date"))
+        return (lower, upper) if lower <= upper else None
+    except (ValueError, TypeError, KeyError):
+        return None
+
+
 def _validate_repair_dates(repair_dates, *, start_date, end_date, skip_existing_months, missing_only=False):
     """Retain legacy single-month scope; range mode accepts bounded exact groups."""
     if missing_only:
@@ -925,6 +948,8 @@ def backfill_twse_stock_day(
                     "fetch_log_id": fetch_log_id,
                     "raw_result_id": raw_result_id,
                     "http_status_code": response.status_code,
+                    **({"retry_after_seconds": retry_after_seconds(response.headers.get("Retry-After"))}
+                       if not response.ok and response.headers.get("Retry-After") else {}),
                     "data_quality_status": quality_status,
                     "data_quality_message": quality_message,
                     "row_count": row_count,
@@ -1026,6 +1051,69 @@ def backfill_twse_stock_day(
     }
 
 
+def _retryable_daily_transport(reasons):
+    transient = {"HTTP_408", "HTTP_429", "HTTP_500", "HTTP_502", "HTTP_503", "HTTP_504",
+                 "PROVIDER_TRANSPORT_CONNECTIONERROR", "PROVIDER_TRANSPORT_TIMEOUT",
+                 "PROVIDER_TRANSPORT_READTIMEOUT", "PROVIDER_TRANSPORT_CONNECTTIMEOUT"}
+    return bool(transient.intersection(reasons))
+
+
+def _resume_tpex_transport_dates(db, stock_id, state, *, timeout_seconds):
+    """After visiting all months, revisit only unresolved transient dates in the same ledger."""
+    due = []
+    now = utc_now().timestamp()
+    for index, row in enumerate(state.results):
+        latest = {receipt["repair_dates"][0]: receipt for receipt in row["daily_receipts"]}
+        for day in row["remaining_dates"]:
+            receipt = latest.get(day) or {}
+            if receipt.get("retry_at") is not None:
+                due.append((receipt["retry_at"], index, day))
+            elif (receipt.get("status") == "error" and not receipt.get("raw_result_ids")
+                  and "PROVIDER_ERROR_PROVIDERHTTPERROR" in (receipt.get("limitations") or [])
+                  and not receipt.get("rechecked_by_missing_only_owner")):
+                # Previous releases lost the HTTP cause. Let the canonical
+                # missing-only owner check storage first, then classify this
+                # historical GET once with the current transport diagnostics.
+                due.append((0, index, day))
+    last = state.results[-1]
+    last.pop("provider_retry_at", None)
+    if not due:
+        return
+    earliest, index, day = min(due)
+    if earliest <= now:
+        row = state.results[index]
+        target = date.fromisoformat(day)
+        # The missing-only owner rereads the exact date before IO. Another
+        # owner might have qualified it since the failed request.
+        followup = backfill_tpex_trading_stock(db, stock_id, target, target, missing_only=True,
+            repair_dates=(target,), timeout_seconds=timeout_seconds, sleep_seconds=0)
+        update = followup["months"][0]
+        for receipt in row["daily_receipts"]:
+            if receipt.get("repair_dates") == [day]:
+                receipt["rechecked_by_missing_only_owner"] = True
+        row["daily_receipts"].extend(update["daily_receipts"])
+        row["raw_result_ids"].extend(update["raw_result_ids"])
+        row["remaining_dates"] = sorted((set(row["remaining_dates"]) - {day}) | set(update["remaining_dates"]))
+        row["blocked"] = [item for item in row["blocked"] if item["trade_date"] != day] + update["blocked"]
+        for count in ("inserted_count", "parsed_count"):
+            row[count] += update[count]
+            state.state["deltas"][index]["total_" + count] += update[count]
+            state.totals["total_" + count] += update[count]
+        row["external_call_count"] += update.get("external_call_count", 0)
+        row["canonical_qualified"] = not row["remaining_dates"] and not row["blocked"]
+        if row["canonical_qualified"]:
+            row.update(status="success", next_action="COMPLETE")
+        due.remove((earliest, index, day))
+        if day in row["remaining_dates"] and update["daily_receipts"]:
+            next_at = update["daily_receipts"][-1].get("retry_at")
+            if next_at is not None:
+                due.append((next_at, index, day))
+    if due:
+        last["provider_retry_at"] = min(due)[0]
+    db.rollback()
+    state.checkpoint()
+
+
 def backfill_tpex_trading_stock(
     db: Session,
     stock_id: str,
@@ -1037,7 +1125,7 @@ def backfill_tpex_trading_stock(
     *, checkpoint=None, resume_state: dict | None = None, timeout_seconds: float = 30,
     repair_dates: tuple[date, ...] | None = None,
     missing_only: bool = False, max_fetch_months: int = MAX_MISSING_ONLY_FETCH_MONTHS,
-    before_month=None, after_month=None,
+    before_month=None, after_month=None, recover_transport_failures: bool = False,
 ) -> dict:
     if end_date < start_date:
         raise ValueError("end_date must be greater than or equal to start_date.")
@@ -1117,9 +1205,14 @@ def backfill_tpex_trading_stock(
             if not admitted:
                 break
             timeout = min(timeout_seconds, admitted) if type(admitted) in (int, float) else timeout_seconds
-            daily = refresh_taiwan_official_daily(db, stock_id=stock_id, trade_date=day,
-                timeout_seconds=max(1, int(timeout)), repair_missing=True, max_external_calls=1,
-                acquisition=TaiwanOfficialDailyAcquisitionExecutor() if force_refresh else None)
+            try:
+                daily = refresh_taiwan_official_daily(db, stock_id=stock_id, trade_date=day,
+                    timeout_seconds=max(1, int(timeout)), repair_missing=True, max_external_calls=1,
+                    acquisition=TaiwanOfficialDailyAcquisitionExecutor() if force_refresh else None)
+            except Exception:
+                db.rollback()
+                state.checkpoint(retry_current_scope=True)
+                raise
             receipt = {"month": month_label, "repair_dates": [day.isoformat()],
                 "status": "success" if daily.postcondition_satisfied and (
                     not force_refresh or daily.persistence.observations_written + daily.persistence.observations_unchanged > 0
@@ -1130,6 +1223,11 @@ def backfill_tpex_trading_stock(
                 "inserted_count": daily.persistence.observations_written,
                 "limitations": list(daily.limitations),
                 "source_exhausted": "DATED_REPORT_NO_QUALIFIED_TARGET" in daily.acquisition.limitations}
+            if receipt["status"] == "error" and _retryable_daily_transport(receipt["limitations"]):
+                from app.config import settings
+                delay = max([settings.scheduler_market_daily_repair_base_backoff_seconds] + [
+                    health.retry_after_seconds or 0 for health in daily.result.provider_health])
+                receipt["retry_at"] = (utc_now() + timedelta(seconds=delay)).timestamp()
             row["daily_receipts"].append(receipt)
             row["raw_result_ids"].extend(receipt["raw_result_ids"])
             row["repair_dates"].append(day.isoformat())
@@ -1170,9 +1268,11 @@ def backfill_tpex_trading_stock(
             if fetched_this_dispatch >= max_fetch_months:
                 break
 
-        if index < len(state.items) - 1 and sleep_seconds > 0:
+        if index < len(state.items) - 1 and sleep_seconds > 0 and (not missing_only or row["external_call_count"]):
             time.sleep(sleep_seconds)
 
+    if recover_transport_failures and checkpoint and missing_only and state.completed == len(state.items):
+        _resume_tpex_transport_dates(db, stock_id, state, timeout_seconds=timeout_seconds)
     overall_status = "success"
     if state.completed < len(state.items) or any(not row.get("canonical_qualified") for row in month_results):
         overall_status = "partial"

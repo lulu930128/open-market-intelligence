@@ -3,9 +3,13 @@
 Coverage means all API pages observed at a recorded knowledge time, not a
 guarantee that a vendor will never publish a late correction. Reads never IO.
 """
+from collections import defaultdict
+from dataclasses import dataclass
 from datetime import date, datetime, timezone
+from decimal import Decimal, InvalidOperation
 import json
 import math
+from sqlalchemy import DateTime, bindparam, func, text
 
 from app.db.models import MarketDatasetCoverageCheckpoint, RawFetchResult, SourceRegistry
 from app.research.trade_proposal import content_hash
@@ -20,8 +24,11 @@ def read_coverage(db, *, symbol, start, end, cutoff):
         MarketDatasetCoverageCheckpoint.dataset_id == US_CORPORATE_ACTION_DATASET,
         MarketDatasetCoverageCheckpoint.scope_key == f"US:{symbol}",
         MarketDatasetCoverageCheckpoint.expected_trade_date >= end,
-        MarketDatasetCoverageCheckpoint.checked_at <= cutoff).order_by(
-            MarketDatasetCoverageCheckpoint.checked_at.desc()).limit(20).all()
+        MarketDatasetCoverageCheckpoint.checked_at <= cutoff,
+        func.json_extract(MarketDatasetCoverageCheckpoint.detail_json, "$.version") == VERSION,
+        func.json_extract(MarketDatasetCoverageCheckpoint.detail_json, "$.from_date") <= str(start),
+        func.json_extract(MarketDatasetCoverageCheckpoint.detail_json, "$.pages_complete") == 1,
+    ).order_by(MarketDatasetCoverageCheckpoint.checked_at.desc(), MarketDatasetCoverageCheckpoint.id.desc())
     for row in rows:
         detail = json.loads(row.detail_json)
         if (detail.get("version") == VERSION and detail["from_date"] <= str(start)
@@ -30,13 +37,135 @@ def read_coverage(db, *, symbol, start, end, cutoff):
     return {"status": "unknown", "reason_codes": ["CORPORATE_ACTION_INTERVAL_PROOF_MISSING"], "events": []}
 
 
-def persist_coverage(db, *, symbols, start, end, receipts, events):
+def read_action_interval(db, *, symbol, start, end, cutoff, limit=20):
+    """Project the exact provider process-date interval and its coverage proof."""
+    if start > end or not 1 <= limit <= 200:
+        raise ValueError("US_CORPORATE_ACTION_INTERVAL_INVALID")
+    proof = read_coverage(db, symbol=symbol, start=start, end=end, cutoff=cutoff)
+    complete = proof["status"] == "complete"
+    dated = [event for event in proof["events"] if event.get("process_date")]
+    unknown_dates = len(proof["events"]) - len(dated)
+    events = sorted((event for event in dated if str(start) <= event["process_date"] <= str(end)),
+                    key=lambda event: (event["process_date"], str(event.get("id", ""))), reverse=True)
+    usable = complete and not unknown_dates
+    return {"schema_version": "us.corporate.actions.v1", "market": "US",
+            "symbol": symbol, "provider": proof.get("provider"), "coverage_start": str(start),
+            "coverage_end": str(end), "status": "complete" if usable else "partial" if complete else "unknown",
+            "coverage_status": "complete" if usable else "partial" if complete else "unknown",
+            "source_scope": "provider_process_date_interval", "as_of": proof.get("fetched_at"),
+            "empty_result_is_valid": usable and not events, "facts_usable": usable, "decision_usable": False,
+            "total_count": len(events) if usable else None, "result_count": len(events[:limit]),
+            "actions": events[:limit], "checkpoint_id": proof.get("checkpoint_id"),
+            "raw_result_ids": proof.get("raw_result_ids", []), "undated_event_count": unknown_dates,
+            "warnings": [*proof.get("limitations", []), *proof.get("reason_codes", [])]}
+
+
+def market_interval_proofs(db, *, symbols, start, end, cutoff, observed_since=None):
+    """Latest complete process-date proof for each member, as known at cutoff."""
+    fields = MarketDatasetCoverageCheckpoint
+    query = db.query(fields.scope_key, fields.detail_json).filter(
+        fields.dataset_id == US_CORPORATE_ACTION_DATASET, fields.status == "complete",
+        fields.expected_trade_date >= end, fields.checked_at <= cutoff,
+        func.json_extract(fields.detail_json, "$.version") == VERSION,
+        func.json_extract(fields.detail_json, "$.from_date") <= start.isoformat(),
+        func.json_extract(fields.detail_json, "$.pages_complete") == 1)
+    if observed_since is not None:
+        query = query.filter(fields.checked_at >= observed_since)
+    members = set(symbols)
+    proofs = {}
+    for key, detail in query.order_by(fields.checked_at.desc(), fields.id.desc()).yield_per(256):
+        symbol = key.removeprefix("US:")
+        if symbol in members and symbol not in proofs:
+            proofs[symbol] = json.loads(detail)
+    return proofs
+
+
+@dataclass(frozen=True)
+class AnnouncedAction:
+    event: dict
+    checkpoint_id: int
+    fetched_at: datetime
+    raw_result_ids: list[int]
+    first_seen_at: datetime
+
+
+def announced_actions(db, *, start, end, cutoff, symbol=None) -> tuple[AnnouncedAction, ...]:
+    """Select positive announcements by ex-date from the last covering process-date proof."""
+    return action_snapshot(db, start=start, end=end, cutoff=cutoff, symbol=symbol)[0]
+
+
+def action_snapshot(db, *, start, end, cutoff, symbol=None, proof_start=None):
+    """Return effective actions and optional comparison-interval receipts at one knowledge cutoff."""
+    rows = db.execute(text("""
+        WITH proofs AS (
+            SELECT id, scope_key, checked_at, detail_json, expected_trade_date AS until_day,
+                   json_extract(detail_json, '$.from_date') AS from_day
+            FROM market_dataset_coverage_checkpoint
+            WHERE dataset_id = :dataset AND status = 'complete' AND checked_at <= :cutoff
+              AND json_extract(detail_json, '$.version') = :version
+              AND json_extract(detail_json, '$.pages_complete') = 1
+        ), matching AS (
+            SELECT p.id, p.scope_key, p.checked_at, json_extract(p.detail_json, '$.raw_result_ids') AS raw_ids,
+                   e.value, json_extract(e.value,'$.process_date') AS process_day,
+                   min(p.checked_at) OVER (PARTITION BY json_extract(e.value,'$.id')) AS first_seen
+            FROM proofs AS p JOIN json_each(p.detail_json, '$.events') AS e
+            WHERE coalesce(json_extract(e.value, '$.ex_date'), json_extract(e.value, '$.effective_date')) BETWEEN :start AND :end
+              AND json_extract(e.value, '$.process_date') BETWEEN p.from_day AND p.until_day
+              AND (:symbol IS NULL OR :symbol IN (json_extract(e.value,'$.symbol'),
+                     json_extract(e.value,'$.old_symbol'), json_extract(e.value,'$.new_symbol')))
+        )
+        SELECT m.id AS id, m.checked_at AS checked_at, m.raw_ids, m.value, m.first_seen, m.scope_key FROM matching AS m
+        WHERE NOT EXISTS (
+            SELECT 1 FROM proofs AS n WHERE n.scope_key = m.scope_key
+              AND (n.checked_at, n.id) > (m.checked_at, m.id)
+              AND m.process_day BETWEEN n.from_day AND n.until_day
+        )
+        UNION ALL
+        SELECT id, checked_at, json_extract(detail_json, '$.raw_result_ids'), NULL, NULL, scope_key
+        FROM proofs WHERE :proof_start IS NOT NULL AND from_day <= :proof_start AND until_day >= :end
+        ORDER BY checked_at DESC, id DESC
+    """).bindparams(bindparam("cutoff", type_=DateTime())), {"dataset": US_CORPORATE_ACTION_DATASET, "version": VERSION, "symbol": symbol,
+           "start": start.isoformat(), "end": end.isoformat(), "proof_start": proof_start.isoformat() if proof_start else None,
+           "cutoff": cutoff.astimezone(timezone.utc).replace(tzinfo=None)})
+    events = {}
+    interval = {}
+    for checkpoint, stamp, raw_ids, record, first_seen, scope_key in rows:
+        if record is None:
+            key = scope_key.removeprefix("US:")
+            if key not in interval:
+                interval[key] = json.loads(raw_ids)
+            continue
+        event = json.loads(record)
+        if event.get("id") and (event.get("symbol") or event.get("requested_symbol")):
+            if not event.get("symbol"):
+                event["symbol"] = event["requested_symbol"]
+            events.setdefault(event["id"], AnnouncedAction(
+                event=event, checkpoint_id=checkpoint, fetched_at=datetime.fromisoformat(stamp).replace(tzinfo=timezone.utc),
+                raw_result_ids=json.loads(raw_ids), first_seen_at=datetime.fromisoformat(first_seen).replace(tzinfo=timezone.utc),
+            ))
+    return tuple(events.values()), interval
+
+
+def split_price_factor(event):
+    try:
+        old, new = Decimal(str(event["old_rate"])), Decimal(str(event["new_rate"]))
+        if not old.is_finite() or not new.is_finite() or old <= 0 or new <= 0:
+            raise ValueError("invalid split rates")
+        return old / new
+    except (KeyError, InvalidOperation) as exc:
+        raise ValueError("invalid split rates") from exc
+
+
+def persist_coverage(db, *, symbols, start, end, receipts, events, scope="enabled_us_watchlist", pages_complete=True):
     """Explicit transaction; append a range checkpoint only after the last page."""
     if not receipts or db.new or db.dirty or db.deleted:
         raise ValueError("CORPORATE_ACTION_COVERAGE_REQUIRES_CLEAN_SESSION_AND_RECEIPTS")
     checked = max(r.fetched_at for r in receipts)
     db.rollback()
     with db.begin():
+        connection = db.connection()
+        if connection.dialect.name == "sqlite" and not connection.connection.driver_connection.in_transaction:
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
         source = db.query(SourceRegistry).filter(SourceRegistry.source_name == "alpaca.corporate_actions").first()
         if source is None:
             source = SourceRegistry(source_name="alpaca.corporate_actions", source_type="api", category="market_data",
@@ -47,7 +176,7 @@ def persist_coverage(db, *, symbols, start, end, receipts, events):
         raw_ids = []
         for receipt in receipts:
             raw = db.query(RawFetchResult).filter(RawFetchResult.source_id == source.id,
-                RawFetchResult.content_hash == receipt.content_hash,
+                RawFetchResult.content_hash == receipt.content_hash, RawFetchResult.url == receipt.url,
                 RawFetchResult.fetched_at == receipt.fetched_at.astimezone(timezone.utc)).first()
             if raw is None:
                 raw = RawFetchResult(source_id=source.id, fetched_at=receipt.fetched_at, url=receipt.url,
@@ -56,27 +185,34 @@ def persist_coverage(db, *, symbols, start, end, receipts, events):
                 db.add(raw)
                 db.flush()
             raw_ids.append(raw.id)
-        for symbol in symbols:
-            selected = {str(e.get("id") or content_hash(e)): e for e in events if e["requested_symbol"] == symbol}
+        if not pages_complete:
+            return raw_ids
+        by_symbol = defaultdict(dict)
+        for event in events:
+            by_symbol[event["requested_symbol"]][str(event.get("id") or content_hash(event))] = event
+        fields = MarketDatasetCoverageCheckpoint
+        existing = set(db.query(fields.scope_key, fields.universe_hash).filter(
+            fields.dataset_id == US_CORPORATE_ACTION_DATASET, fields.expected_trade_date == end,
+            fields.checked_at == checked))
+        inserts = []
+        for symbol in dict.fromkeys(symbols):
             detail = {"version": VERSION, "symbol": symbol, "provider": "alpaca",
                 "from_date": str(start), "to_date": str(end), "query_date_basis": "process_date",
                 "pages_complete": True, "page_count": len(receipts), "raw_result_ids": raw_ids,
-                "fetched_at": checked.isoformat(), "events": list(selected.values()),
+                "fetched_at": checked.isoformat(), "events": list(by_symbol[symbol].values()),
                 "reason_codes": [], "limitations": LIMITATIONS}
             digest = content_hash(detail)
-            existing = db.query(MarketDatasetCoverageCheckpoint.id).filter(
-                MarketDatasetCoverageCheckpoint.dataset_id == US_CORPORATE_ACTION_DATASET,
-                MarketDatasetCoverageCheckpoint.scope_key == f"US:{symbol}",
-                MarketDatasetCoverageCheckpoint.universe_hash == digest).first()
-            if existing:
+            if (f"US:{symbol}", digest) in existing:
                 continue
-            db.add(MarketDatasetCoverageCheckpoint(checkpoint_version=VERSION,
+            inserts.append(dict(checkpoint_version=VERSION,
                 dataset_id=US_CORPORATE_ACTION_DATASET, market="US", scope_kind="instrument_history",
                 scope_key=f"US:{symbol}", expected_trade_date=end, latest_data_date=end,
-                universe_source="enabled_us_watchlist", universe_hash=digest, universe_count=1,
+                universe_source=scope, universe_hash=digest, universe_count=1,
                 current_count=1, partial_count=0, stale_count=0, missing_count=0, status="complete",
                 repair_status="complete", repair_provider="alpaca", attempted_count=1, succeeded_count=1,
                 detail_json=json.dumps(detail, sort_keys=True), checked_at=checked))
+        if inserts:
+            db.execute(fields.__table__.insert(), inserts)
     return raw_ids
 
 
@@ -112,9 +248,8 @@ def analysis_prices(points, coverage, *, basis):
             continue
         try:
             if kind in {"forward_splits", "reverse_splits"}:
-                old, new = float(event["old_rate"]), float(event["new_rate"])
-                factor = old / new
-                volume_factor = new / old
+                split_factor = split_price_factor(event)
+                factor, volume_factor = float(split_factor), float(1 / split_factor)
             elif kind == "cash_dividends":
                 prior = max((d for d in raw_by_date if d < day), default=None)
                 if prior is None:

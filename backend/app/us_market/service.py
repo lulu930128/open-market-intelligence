@@ -30,6 +30,7 @@ from app.db.models import (
     utc_now,
 )
 from app.db.session import SessionLocal
+from app.db.write_coordination import run_with_sqlite_write_retry
 from app.observability.provider_http import translate_provider_http_errors
 from app.us_market.chart_projection import (
     aggregate_daily_rows as _aggregate_us_daily_rows,
@@ -81,6 +82,7 @@ from app.us_market.providers.fred import fetch_fred_series_observations_payload
 from app.us_market.providers.sec import (
     fetch_sec_company_tickers_exchange_payload,
     fetch_sec_companyfacts_payload,
+    fetch_sec_filing_instance,
     fetch_sec_submissions_payload,
 )
 from app.us_market.providers.yahoo import fetch_yahoo_chart_payload
@@ -135,13 +137,16 @@ from app.us_market.sources import (
     parse_fred_series_observations,
     parse_sec_companyfacts,
     parse_sec_company_tickers_exchange,
+    sec_ticker_for_listing,
     parse_yahoo_daily_prices,
     parse_yahoo_intraday_prices,
     parse_yahoo_symbol_record,
 )
 from app.us_market.source_health import build_us_source_health, snapshot_us_source_health
 from app.us_market.sec_fundamentals.freshness import evaluate_sec_filing_freshness
+from app.us_market.sec_fundamentals.filing_instance import parse_filing_instance
 from app.us_market.sec_fundamentals.submissions import (
+    RELEVANT_SEC_FORMS,
     SEC_SUBMISSIONS_CACHE,
     parse_sec_submissions,
     submissions_cache_path_for_session,
@@ -909,15 +914,20 @@ def sync_us_symbol_master(
     include_sec_company_data: bool = True,
     deactivate_missing: bool = False,
 ) -> dict:
+    from app.us_market.trading_calendar import US_MARKET_TIMEZONE, previous_us_trading_day
+    directory_evidence = {}
     records = fetch_symbol_directories(
         include_sec_company_data=include_sec_company_data,
         sec_user_agent=_require_sec_user_agent() if include_sec_company_data else settings.us_sec_user_agent,
         timeout_seconds=settings.us_market_http_timeout_seconds,
+        **({"directory_evidence": directory_evidence, "minimum_directory_date": previous_us_trading_day(datetime.now(US_MARKET_TIMEZONE).date(), include_value=False)}
+           if deactivate_missing else {}),
     )
     return upsert_us_symbol_records(
         db=db,
         records=records,
         deactivate_missing=deactivate_missing,
+        **({"directory_evidence": directory_evidence} if directory_evidence else {}),
     )
 
 
@@ -930,15 +940,16 @@ def sync_us_sec_company_data(db: Session) -> dict:
     sec_mapping = parse_sec_company_tickers_exchange(payload)
 
     updated_count = 0
-    missing_count = 0
-
-    for symbol, item in sec_mapping.items():
-        stock = db.query(USStockMaster).filter(USStockMaster.symbol == symbol).first()
-        if stock is None:
-            missing_count += 1
+    matched_tickers = set()
+    master = db.query(USStockMaster).filter(or_(
+        USStockMaster.symbol.in_(sec_mapping), USStockMaster.symbol.like("%._"),
+    ))
+    for stock in master:
+        ticker = sec_ticker_for_listing(stock, sec_mapping)
+        if ticker is None:
             continue
-
-        if _apply_sec_company_data(stock, item):
+        matched_tickers.add(ticker)
+        if _apply_sec_company_data(stock, sec_mapping[ticker]):
             updated_count += 1
 
     db.commit()
@@ -949,7 +960,7 @@ def sync_us_sec_company_data(db: Session) -> dict:
         "created_count": 0,
         "updated_count": updated_count,
         "deactivated_count": 0,
-        "missing_count": missing_count,
+        "missing_count": len(sec_mapping) - len(matched_tickers),
         "message": "US stock master SEC CIK data synced from SEC company tickers.",
     }
 
@@ -967,7 +978,7 @@ def _ensure_us_stock_cik(db: Session, *, symbol: str) -> USStockMaster:
         timeout_seconds=settings.us_market_http_timeout_seconds,
     )
     sec_mapping = parse_sec_company_tickers_exchange(payload)
-    sec_item = sec_mapping.get(stock.symbol)
+    sec_item = sec_mapping.get(sec_ticker_for_listing(stock, sec_mapping))
     if sec_item is None or not _clean_setting(sec_item.get("cik")):
         raise USMarketConfigurationError(
             f"US symbol='{stock.symbol}' has no SEC CIK in SEC company ticker data."
@@ -3151,6 +3162,7 @@ def _market_truth_compat_intraday_payload(
         ("regular_points", "regular"),
         ("pre_market_points", "pre_market"),
         ("after_hours_points", "after_hours"),
+        ("close_boundary_events", "after_hours"),
     )
     for field, session in partitions:
         for point in series.get(field) or []:
@@ -3159,6 +3171,9 @@ def _market_truth_compat_intraday_payload(
                 {
                     "time": point["start_at"],
                     "session": session,
+                    "provider": point.get("provider"),
+                    "source": point.get("source"),
+                    "observation_id": point.get("observation_id"),
                     "price": float(point["close_price"]),
                     "volume": int(float(volume)) if volume is not None else None,
                     "volume_status": point.get("volume_status"),
@@ -3194,6 +3209,15 @@ def _market_truth_compat_intraday_payload(
         series=series,
         observation=intraday_observation,
     )
+    if scoped := series.get("scoped_observation"):
+        resolved_health = {**component["resolved_health"], "selected_event_at": scoped["event_at"],
+                           "selected_provider": scoped["selected_provider"], "selected_source": scoped["selected_source"],
+                           "selection_reason": scoped["selection_reason"], "research_usable": scoped["research_usable"]}
+        bar_source_status = _truth_source_status(component={**component, "resolved_health": resolved_health,
+            "limitations": series.get("limitations") or []}, market_phase=market_phase, series=series, observation=scoped)
+    sources = sorted({p["source"] for p in selected_points if p.get("source")})
+    if series.get("scoped_observation"):
+        bar_source_status["contributing_sources"] = sources
     headline_reference = next(
         (
             item
@@ -3327,11 +3351,8 @@ def _market_truth_compat_intraday_payload(
             market_phase=market_phase,
         ),
     }
-    source = (
-        component.get("resolved_health", {}).get("selected_source")
-        or component.get("resolved_health", {}).get("selected_provider")
-        or "us_market_truth"
-    )
+    source = ("multiple_sources" if len(sources) > 1 else bar_source_status.get("source")
+              or bar_source_status.get("provider") or "us_market_truth")
     payload = aggregate_intraday_payload(
         {
             "stock_id": symbol,
@@ -3344,6 +3365,7 @@ def _market_truth_compat_intraday_payload(
         },
         interval=interval,
         session_scope=session_scope,
+        evaluated_at=bundle.snapshot.evaluated_at,
     )
     payload.update(
         {
@@ -3352,11 +3374,12 @@ def _market_truth_compat_intraday_payload(
             "session_scope": session_scope,
             "regular_point_count": len(series.get("regular_points") or []),
             "extended_point_count": len(series.get("pre_market_points") or [])
-            + len(series.get("after_hours_points") or []),
+            + len(series.get("after_hours_points") or []) + len(series.get("close_boundary_events") or []),
             "has_extended_hours": bool(
-                series.get("pre_market_points") or series.get("after_hours_points")
+                series.get("pre_market_points") or series.get("after_hours_points") or series.get("close_boundary_events")
             ),
             "session_coverage": {
+                **(series.get("requested_session_coverage") or {}),
                 "trade_date": series.get("trade_date"),
                 "expected_trade_date": series.get("expected_trade_date"),
                 "latest_available_trade_date": series.get("latest_available_trade_date"),
@@ -3365,9 +3388,9 @@ def _market_truth_compat_intraday_payload(
                 "selection_reason": series.get("selection_reason"),
                 "regular_point_count": len(series.get("regular_points") or []),
                 "extended_point_count": len(series.get("pre_market_points") or [])
-                + len(series.get("after_hours_points") or []),
+                + len(series.get("after_hours_points") or []) + len(series.get("close_boundary_events") or []),
                 "has_extended_hours": bool(
-                    series.get("pre_market_points") or series.get("after_hours_points")
+                    series.get("pre_market_points") or series.get("after_hours_points") or series.get("close_boundary_events")
                 ),
                 "requested_scope": session_scope,
                 "requested_point_count": int(payload.get("point_count") or 0),
@@ -3392,10 +3415,10 @@ def _market_truth_compat_intraday_payload(
             "quote_snapshot": quote_snapshot,
             "volume_unit": "shares" if instrument.get("instrument_type") != "index" else None,
             "volume_semantics": "interval_trade_volume",
-            "volume_status": "observed" if any(point.get("volume") is not None for point in points) else "not_provided",
+            "volume_status": payload.get("volume_status") or "not_provided",
             "volume_coverage": {
-                "point_count": len(points),
-                "observed_count": sum(point.get("volume") is not None for point in points),
+                "point_count": len(selected_points),
+                "observed_count": sum(point.get("volume") is not None for point in selected_points),
             },
             "volume_pace": None,
             "capability_expectation": _build_us_capability_expectations(
@@ -3445,10 +3468,10 @@ def _market_truth_compat_intraday_payload(
         coverage = series.get("regular_session_coverage") or {}
         # Transport the canonical completed-session result; do not infer
         # completeness from a continuous returned prefix or market phase.
-        payload["session_coverage"].update(coverage)
-        if session_scope != "regular":
+        if session_scope == "regular":
+            payload["session_coverage"].update(coverage)
+        else:
             payload["session_coverage"]["regular_coverage_status"] = coverage.get("coverage_status")
-            payload["session_coverage"]["coverage_status"] = "partial" if selected_points else "missing"
         payload["requested_trade_date"] = series.get("trade_date")
         payload["is_historical"] = True
         payload["is_partial"] = payload["session_coverage"].get("coverage_status") != "complete"
@@ -3511,10 +3534,14 @@ def get_us_intraday_trend(
             raise ValueError(requested_scope.reason_code)
         if requested_scope.scope is USIntradayRequestedScope.COMPLETED_HISTORY:
             from app.us_market.market_truth import read_us_historical_intraday_trend
-            return read_us_historical_intraday_trend(
+            historical = read_us_historical_intraday_trend(
                 db, symbol=normalized_symbol, trade_date=trade_date,
                 evaluated_at=requested_at, session_scope=session_scope, interval=interval,
             )
+            historical["snapshot_revision"] = _us_intraday_snapshot_revision(historical)
+            historical["snapshot_point_count"] = historical["point_count"]
+            historical["latest_bar_time"] = (historical.get("latest_point") or {}).get("time")
+            return _project_us_intraday_revision_response(historical, since_revision=since_revision)
     if db is None:
         return _get_us_intraday_trend_legacy(
             symbol=normalized_symbol,
@@ -3583,7 +3610,7 @@ def refresh_us_quote_snapshot(
     *,
     symbol: str,
     require_live: bool = False,
-    max_provider_calls: int = 2,
+    max_provider_calls: int | None = None,
 ) -> dict:
     requested_at = datetime.now(timezone.utc)
     refreshed = USIntradayMarketPlatform(db).refresh_quote(
@@ -3614,7 +3641,7 @@ def refresh_us_intraday_bars(
     *,
     symbol: str,
     require_live: bool = False,
-    max_provider_calls: int = 2,
+    max_provider_calls: int | None = None,
     trade_date: date | str | None = None,
     session_scope: str = "regular",
 ) -> dict:
@@ -3658,6 +3685,10 @@ def refresh_us_sec_companyfacts(
     *,
     symbol: str,
 ) -> dict:
+    caller_transaction = db.in_transaction() and (
+        bool(db.new or db.dirty or db.deleted) or db.get_bind().dialect.name != "sqlite"
+        or db.connection().connection.driver_connection.in_transaction
+    )
     normalized_symbol = normalize_us_symbol(symbol)
     cik = _resolve_cik_for_symbol(db, normalized_symbol)
     submissions_payload, submissions_source_url = fetch_sec_submissions_payload(
@@ -3669,6 +3700,21 @@ def refresh_us_sec_companyfacts(
         submissions_payload,
         source_url=submissions_source_url,
     )
+    from app.us_market.classification_sync import USSicSyncRequest, sync_us_sic_classification
+    from sqlalchemy.exc import SQLAlchemyError
+
+    classification = {"status": "skipped", "reason": "SUBMISSIONS_SIC_UNAVAILABLE"}
+    if submissions_payload.get("sic"):
+        try:
+            sic_result = sync_us_sic_classification(
+                db, request=USSicSyncRequest(symbols=[normalized_symbol]),
+                submissions_by_symbol={normalized_symbol: (submissions_payload, submissions_source_url)},
+            )
+            classification = sic_result.model_dump(mode="json")
+        except (SQLAlchemyError, ValueError) as exc:
+            db.rollback()
+            logger.warning("SEC SIC side result unavailable for %s (%s)", normalized_symbol, type(exc).__name__)
+            classification = {"status": "unavailable", "reason": type(exc).__name__}
     submissions_cache_persisted = SEC_SUBMISSIONS_CACHE.put(
         submissions_snapshot,
         cache_path=submissions_cache_path_for_session(
@@ -3677,6 +3723,15 @@ def refresh_us_sec_companyfacts(
         ),
     )
     latest_remote_filing = submissions_snapshot.latest_relevant_filing
+    relevant = [filing for filing in submissions_snapshot.filings
+                if filing.form in RELEVANT_SEC_FORMS and filing.is_xbrl is not False
+                and filing.report_date and filing.filing_date]
+    periods = sorted({filing.report_date for filing in relevant}, reverse=True)
+    requested_periods = set(periods[:financials_service.MAX_FINANCIAL_PERIODS])
+    required = {f.accession_number: f for f in relevant if f.report_date in requested_periods}
+    existing = {accession for (accession,) in db.query(USSecCompanyFact.accession_number).filter(
+        USSecCompanyFact.cik == cik, USSecCompanyFact.accession_number.in_(required)
+    ).distinct()} if required else set()
     prior_local_filing = fundamentals_store.latest_us_sec_filing_fact(
         db,
         symbol=normalized_symbol,
@@ -3685,6 +3740,7 @@ def refresh_us_sec_companyfacts(
         prior_local_filing is not None
         and latest_remote_filing is not None
         and prior_local_filing.accession_number == latest_remote_filing.accession_number
+        and existing == required.keys()
     ):
         freshness = evaluate_sec_filing_freshness(
             local_accession_number=prior_local_filing.accession_number,
@@ -3703,23 +3759,55 @@ def refresh_us_sec_companyfacts(
             "updated_count": 0,
             "submissions_fetched_count": len(submissions_snapshot.filings),
             "submissions_cache_persisted": submissions_cache_persisted,
+            "sic_classification": classification,
             "prior_local_accession_number": prior_local_filing.accession_number,
             "latest_local_accession_number": prior_local_filing.accession_number,
             "latest_remote_accession_number": latest_remote_filing.accession_number,
             "freshness": freshness.to_dict(),
             "message": "US SEC company facts already match the latest EDGAR filing.",
         }
-    payload, source_url = fetch_sec_companyfacts_payload(
-        cik=cik,
-        sec_user_agent=_require_sec_user_agent(),
-        timeout_seconds=settings.us_market_http_timeout_seconds,
-    )
-    records = parse_sec_companyfacts(
-        payload,
-        symbol=normalized_symbol,
-        source_url=source_url,
-    )
-    result = upsert_us_sec_fact_records(db, records)
+    options = dict(sec_user_agent=_require_sec_user_agent(), timeout_seconds=settings.us_market_http_timeout_seconds)
+    result = {"inserted_count": 0, "updated_count": 0}
+    fetched_count = 0
+    archives = []
+    def persist(records):
+        nonlocal fetched_count
+        if not records:
+            return
+        if caller_transaction:
+            counts = upsert_us_sec_fact_records(db, records)
+        else:
+            counts = run_with_sqlite_write_retry(db, lambda: upsert_us_sec_fact_records(db, records),
+                reset_session_before_attempt=True, reserve_writer=True)
+        for key in result:
+            result[key] += counts[key]
+        fetched_count += len(records)
+
+    if not prior_local_filing or not latest_remote_filing or latest_remote_filing.accession_number not in existing:
+        try:
+            payload, source_url = fetch_sec_companyfacts_payload(cik=cik, **options)
+        except requests.HTTPError as exc:
+            if exc.response is None or exc.response.status_code != 404 or not required:
+                raise
+        else:
+            records = parse_sec_companyfacts(payload, symbol=normalized_symbol, source_url=source_url)
+            persist(records)
+            existing.update(record.accession_number for record in records)
+    for accession, filing in required.items():
+        if accession in existing:
+            continue
+        try:
+            body, url = fetch_sec_filing_instance(cik, filing, **options)
+            records, receipt = parse_filing_instance(body, cik=cik, symbol=normalized_symbol, filing=filing,
+                source_url=url, entity_name=submissions_payload.get("name"))
+        except (USMarketDataFetchError, requests.RequestException) as exc:
+            archives.append({"accession": accession, "status": "unavailable", "reason": str(exc)})
+            if getattr(getattr(exc, "response", None), "status_code", None) in {403, 429}:
+                break
+            continue
+        persist(records)
+        existing.add(accession)
+        archives.append({**receipt, "status": "persisted"})
     latest_local_filing = fundamentals_store.latest_us_sec_filing_fact(
         db,
         symbol=normalized_symbol,
@@ -3740,14 +3828,17 @@ def refresh_us_sec_companyfacts(
     )
 
     return {
-        "status": "success" if freshness.status == "current" else "partial",
+        "status": "success" if freshness.status == "current" and required.keys() <= existing else "partial",
         "symbol": normalized_symbol,
         "cik": cik,
-        "fetched_count": len(records),
+        "fetched_count": fetched_count,
+        "filing_archives": archives,
+        "missing_accessions": sorted(required.keys() - existing),
         "inserted_count": result["inserted_count"],
         "updated_count": result["updated_count"],
         "submissions_fetched_count": len(submissions_snapshot.filings),
         "submissions_cache_persisted": submissions_cache_persisted,
+        "sic_classification": classification,
         "prior_local_accession_number": (
             prior_local_filing.accession_number if prior_local_filing else None
         ),
@@ -3976,6 +4067,8 @@ def refresh_us_short_volume_from_finra(
         "inserted_count": result["inserted_count"],
         "updated_count": result["updated_count"],
         "message": "US short volume refreshed from FINRA daily short sale volume.",
+        "raw_payload_hash": records[0].raw_payload_hash,
+        "source_url": source_url,
         "reconciled_symbol_count": result["reconciled_symbol_count"],
     }
 
@@ -4165,6 +4258,10 @@ def _apply_us_intraday_previous_close_reference(
 
         if _us_reference_trade_date(reference) != expected_reference_date:
             rejected_reference_date = _us_reference_trade_date(reference)
+            supplied_date = _us_reference_trade_date(result)
+            if (rejected_reference_date is None and _valid_number(result.get("previous_close"))
+                    and supplied_date != expected_reference_date):
+                rejected_reference_date = supplied_date
             intraday_reference = _us_previous_regular_intraday_close_reference(
                 symbol=symbol,
                 expected_trade_date=expected_reference_date,
@@ -4189,10 +4286,10 @@ def _apply_us_intraday_previous_close_reference(
                     }
                 )
                 warnings = list(result.get("warnings") or [])
-                warnings.append(
-                    "Previous close is unavailable for expected completed US session "
-                    f"{expected_reference_date.isoformat()}; an older cached reference was rejected."
-                )
+                warning = f"Previous close is unavailable for expected completed US session {expected_reference_date.isoformat()}."
+                if rejected_reference_date is not None:
+                    warning += f" Cached reference for {rejected_reference_date.isoformat()} was rejected."
+                warnings.append(warning)
                 result["warnings"] = warnings
 
     if reference is None:
@@ -4497,9 +4594,13 @@ def refresh_us_watchlist_resources(
     adjusted: bool = False,
     sleep_seconds: float = 12.0,
     progress_callback: ProgressCallback | None = None,
+    checkpoint=None,
+    resume_state: dict | None = None,
+    symbols_filter: list[str] | None = None,
 ) -> dict:
     return watchlist_workflows.refresh_us_watchlist_resources(
         db,
+        **({"symbols_filter": symbols_filter} if symbols_filter is not None else {}),
         dependencies=_us_watchlist_workflow_dependencies(),
         group_id=group_id,
         include_children=include_children,
@@ -4512,6 +4613,8 @@ def refresh_us_watchlist_resources(
         adjusted=adjusted,
         sleep_seconds=sleep_seconds,
         progress_callback=progress_callback,
+        checkpoint=checkpoint,
+        resume_state=resume_state,
     )
 
 def update_us_watchlist_item(

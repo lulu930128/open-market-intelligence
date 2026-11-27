@@ -211,6 +211,10 @@ class USOhlcChartRead(BaseModel):
 
 class USIntradayTrendPointRead(BaseModel):
     time: str
+    contributing_sources: list[str] | None = None
+    provider: str | None = None
+    source: str | None = None
+    observation_id: str | None = None
     session: str = "regular"
     price: float
     volume: int | None = None
@@ -237,6 +241,9 @@ class USIntradayTrendPointRead(BaseModel):
 
 
 class USIntradaySourceStatusRead(BaseModel):
+    contributing_sources: list[str] = Field(default_factory=list)
+    facts_usable: bool | None = None
+    research_usable: bool | None = None
     requested_trade_date: str | None = None
     is_historical: bool = False
     is_partial: bool | None = None
@@ -380,7 +387,22 @@ class USIntradayCurrentObservationRead(BaseModel):
     decision_usable: bool = False
 
 
+class USIntradaySessionSlotsRead(BaseModel):
+    expected_point_count: int
+    elapsed_slot_count: int | None = None
+    pending_slot_count: int | None = None
+    observed_slot_count: int
+    unverified_slot_count: int | None = None
+    source_absent_slot_count: int | None = None
+    unfinalized_count: int | None = None
+    coverage_status: str | None = None
+
+
 class USIntradaySessionCoverageRead(BaseModel):
+    sessions: dict[str, USIntradaySessionSlotsRead] = Field(default_factory=dict)
+    source_absent_slot_count: int | None = None
+    absent_slot_evidence: str | None = None
+    raw_result_id: int | None = None
     coverage_status: str | None = None
     regular_coverage_status: str | None = None
     expected_point_count: int | None = None
@@ -407,6 +429,8 @@ class USIntradaySessionCoverageRead(BaseModel):
 
 
 class USIntradayTrendRead(BaseModel):
+    facts_usable: bool | None = None
+    research_usable: bool | None = None
     session_summary: USSessionSummaryRead | None = None
     requested_trade_date: str | None = None
     is_historical: bool = False
@@ -550,6 +574,9 @@ class USSecFactRefreshResultRead(BaseModel):
     updated_count: int
     submissions_fetched_count: int = 0
     submissions_cache_persisted: bool = False
+    sic_classification: dict | None = None
+    filing_archives: list[dict] = Field(default_factory=list)
+    missing_accessions: list[str] = Field(default_factory=list)
     prior_local_accession_number: str | None = None
     latest_local_accession_number: str | None = None
     latest_remote_accession_number: str | None = None

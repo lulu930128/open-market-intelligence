@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 from app.crypto_market.auto_refresh import reload_crypto_auto_refresh
 from app.crypto_market.ws_runtime import reload_crypto_realtime_collectors
 from app.db.session import get_db
+from app.db.write_coordination import SqliteWriteBusyError
 from app.settings.refresh_execution import (
     get_refresh_execution_settings,
     update_refresh_execution_settings,
@@ -37,6 +38,23 @@ from app.research.observation_screening import TaiwanObservationSettings, read_s
 
 
 from app.us_market.observation_scoring import USObservationSettings
+from app.research import fixed_roster
+
+
+@router.get("/observation-screening/fixed-stocks")
+def get_fixed_stocks(db: Session = Depends(get_db)):
+    return fixed_roster.project(db, fixed_roster.roster_on(fixed_roster.read_timeline(db)))
+
+
+@router.put("/observation-screening/fixed-stocks")
+def put_fixed_stocks(payload: fixed_roster.RosterUpdate, db: Session = Depends(get_db)):
+    try:
+        return fixed_roster.save_roster(db, payload)
+    except ValueError as exc:
+        raise HTTPException(409 if str(exc) == "FIXED_ROSTER_REVISION_CONFLICT" else 422, detail=str(exc)) from exc
+    except SqliteWriteBusyError as exc:
+        logger.warning("Fixed roster write busy: %s", exc)
+        raise HTTPException(503, detail="FIXED_ROSTER_WRITE_BUSY") from exc
 
 
 @router.get("/observation-screening")

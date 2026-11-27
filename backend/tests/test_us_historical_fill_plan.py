@@ -85,11 +85,32 @@ def test_continuation_preserves_and_binds_historical_window():
             target=canonical["target"], scope_type="us_stock", market_data_params=wrong)
 
 
-@pytest.mark.parametrize("day", ["2026-09-07", "2026-09-08", "2026-01-02"])
+@pytest.mark.parametrize("day", ["2026-09-07", "2026-09-08"])
 def test_ineligible_historical_window_is_explicitly_unfillable(day):
     _, _, _, plan = build_case(day=day)
     assert plan["action_count"] == 0
     assert plan["unfillable_actions"][0]["reason"].startswith("US_INTRADAY_")
+
+
+def test_older_completed_session_can_request_provider_history():
+    _, _, _, plan = build_case(day="2026-01-02")
+    assert plan["action_count"] == 1
+
+
+def test_all_session_sparse_proof_requires_matching_receipt_and_scope():
+    coverage = {"trade_date": "2026-09-04", "requested_scope": "all", "coverage_status": "complete",
+                "sessions": {"pre_market": {}, "regular": {}, "after_hours": {}}, "point_count": 584,
+                "missing_slot_count": 376, "source_absent_slot_count": 376, "gap_count": 20,
+                "raw_result_id": 123, "absent_slot_evidence": "NO_QUALIFYING_SIP_AGGREGATE_REPORTED",
+                "duplicate_count": 0, "non_monotonic_count": 0, "off_grid_count": 0}
+    payload = {"requested_trade_date": "2026-09-04", "session_scope": "all", "is_partial": False,
+               "session_coverage": coverage}
+    def state():
+        return contract._historical_intraday_fill_state(scope_type="us_stock", capability_id="intraday.bars",
+                                                       value=payload, now=NOW)
+    assert state()["satisfied"] is True
+    coverage["raw_result_id"] = None
+    assert state()["satisfied"] is False and state()["refresh_possible_now"] is True
 
 
 def test_complete_supplemental_and_current_closed_keep_existing_satisfaction():

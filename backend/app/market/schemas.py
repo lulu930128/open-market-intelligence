@@ -439,6 +439,7 @@ class MarketDailyChartRead(BaseModel):
 
     volume: int | None = None
     trade_value: int | None = None
+    trade_value_unit: str | None = None
     transaction_count: int | None = None
     finalization: str | None = None
     release_status: str | None = None
@@ -1542,7 +1543,16 @@ class TaiwanAuctionHistoryRead(BaseModel):
     limitations: list[str] = Field(default_factory=list)
 
 
+class TaiwanPublishedSessionLimitsRead(BaseModel):
+    trade_date: date
+    lower: float
+    upper: float
+    source: str
+    raw_receipt_id: str
+
+
 class TaiwanStockQuoteDepthRead(BaseModel):
+    session_price_limits: TaiwanPublishedSessionLimitsRead | None = None
     cumulative_trade_value: float | None = None
     cumulative_trade_value_evidence: dict[str, Any] | None = None
     change_reference: TaiwanChangeReferenceRead = Field(default_factory=TaiwanChangeReferenceRead)

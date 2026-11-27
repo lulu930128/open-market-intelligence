@@ -11,6 +11,7 @@ import re
 from datetime import date, datetime
 from enum import Enum
 from typing import Annotated, Literal
+from urllib.parse import unquote_plus, urlsplit
 
 from pydantic import Field, field_validator, model_validator
 
@@ -95,7 +96,9 @@ class BarSeriesResolutionMode(str, Enum):
     """
 
     SINGLE_CANDIDATE = "single_candidate"
+    LATEST_STALE_CANDIDATE = "latest_stale_candidate"
     COMPOSE_BY_TIMESTAMP = "compose_by_timestamp"
+    COMPOSE_OBSERVED_BY_TIMESTAMP = "compose_observed_by_timestamp"
 
 
 class BarCoverageRequirement(CanonicalModel):
@@ -104,6 +107,7 @@ class BarCoverageRequirement(CanonicalModel):
     contract_version: str = "omi.market.bar_coverage_requirement.v1"
     minimum_bar_count: int = Field(ge=1, le=5000)
     allow_partial_fallback: bool = False
+    allow_verified_absent_slots: bool = False
 
 
 class BarCapabilityRequest(CanonicalModel):
@@ -501,6 +505,9 @@ class AcquisitionSummary(CanonicalModel):
         return self
 
 
+RAW_FETCH_RECEIPT_MAX_URL_LENGTH = 2048
+
+
 class RawFetchReceiptV1(CanonicalModel):
     """Bounded provider receipt handed to the transaction owner unchanged."""
 
@@ -510,7 +517,7 @@ class RawFetchReceiptV1(CanonicalModel):
     resource_id: str = Field(min_length=1, max_length=128)
     fetched_at: datetime
     method: str = Field(min_length=1, max_length=20)
-    url: str | None = Field(default=None, max_length=2048)
+    url: str | None = None
     status_code: int | None = Field(default=None, ge=100, le=599)
     content_type: str | None = Field(default=None, max_length=120)
     content_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
@@ -518,6 +525,22 @@ class RawFetchReceiptV1(CanonicalModel):
     parser_version: str = Field(min_length=1, max_length=64)
     provider_timeframe: ProviderTimeframe | None = None
     error_message: str | None = Field(default=None, max_length=2048)
+
+    @model_validator(mode="after")
+    def _validate_receipt_url(self) -> RawFetchReceiptV1:
+        if not self.url or len(self.url) <= RAW_FETCH_RECEIPT_MAX_URL_LENGTH:
+            return self
+        # Successful multi-symbol reads must retain the exact request (including
+        # pagination). Bound the rest of the receipt as for single-item reads.
+        fields = [item[len("symbols="):] for item in urlsplit(self.url).query.split("&")
+                  if item.startswith("symbols=")]
+        if self.method == "GET" and self.status_code == 200 and len(fields) == 1:
+            symbols = unquote_plus(fields[0]).split(",")
+            if (len(self.url) - len(fields[0]) <= RAW_FETCH_RECEIPT_MAX_URL_LENGTH
+                    and len(symbols) > 1
+                    and all(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.$-]{0,31}", symbol) for symbol in symbols)):
+                return self
+        raise ValueError("receipt URL exceeds the single-request metadata limit")
 
     @field_validator("fetched_at")
     @classmethod

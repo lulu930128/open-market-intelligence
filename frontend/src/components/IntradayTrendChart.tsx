@@ -39,6 +39,7 @@ type Props = {
   refreshMode?: "data" | "cache_poll";
   updatedAt?: string | null;
   priceLimitEnabled?: boolean;
+  sessionLimits?: { lower: number; upper: number } | null;
   totalVolume?: number | null;
   sessionStats?: IntradaySessionStats | null;
   sessionSummary?: ChartSessionSummary | null;
@@ -235,14 +236,6 @@ function roundToStep(value: number, step: number, mode: "floor" | "ceil" | "roun
   return Math.round(scaled) * step;
 }
 
-function floorToTaiwanPriceStep(value: number) {
-  return roundToStep(value, getTaiwanPriceStep(value), "floor");
-}
-
-function ceilToTaiwanPriceStep(value: number) {
-  return roundToStep(value, getTaiwanPriceStep(value), "ceil");
-}
-
 function getNiceAxisInterval(range: number, referencePrice: number) {
   const baseStep = getTaiwanPriceStep(referencePrice);
   const rawStep = Math.max(range / 5, baseStep);
@@ -298,14 +291,12 @@ function getPriceScale(
   prices: number[],
   previousClose: number | null,
   showLimitRange: boolean,
-  priceLimitEnabled: boolean
+  limits?: { lower: number; upper: number } | null
 ) {
   const referencePrice = previousClose ?? prices[prices.length - 1] ?? 1;
-  const hardMax = priceLimitEnabled && previousClose !== null ? previousClose * 1.1 : null;
-  const hardMin = priceLimitEnabled && previousClose !== null ? previousClose * 0.9 : null;
-  const limitUp = hardMax === null ? null : floorToTaiwanPriceStep(hardMax);
-  const limitDown = hardMin === null ? null : ceilToTaiwanPriceStep(hardMin);
-  const limitTolerance = priceLimitEnabled ? getTaiwanPriceStep(referencePrice) * 0.51 : 0;
+  const limitUp = limits?.upper ?? null;
+  const limitDown = limits?.lower ?? null;
+  const limitTolerance = 0;
   const scaleValues = [...prices];
 
   if (previousClose !== null) scaleValues.push(previousClose);
@@ -374,8 +365,6 @@ function getPriceScale(
     interval,
     limitUp,
     limitDown,
-    hardMax,
-    hardMin,
     hitsLimitUp,
     hitsLimitDown,
   };
@@ -776,7 +765,8 @@ export default function IntradayTrendChart({
   refreshIntervalMs,
   refreshMode = "data",
   updatedAt,
-  priceLimitEnabled = true,
+  priceLimitEnabled = false,
+  sessionLimits,
   totalVolume,
   sessionStats,
   sessionSummary,
@@ -893,6 +883,8 @@ export default function IntradayTrendChart({
       currentObservation?.price_semantics === "latest_completed_session"
         ? t("stockDetail.intraday.latestCompletedPrice")
         : t("stockDetail.intraday.currentPrice");
+    const verifiedEmpty = data.length === 0 && snapshotPhase === "ready" &&
+      snapshotReasonCodes.includes("TW_CHART_VERIFIED_NO_TRADE");
     const snapshotWarming = snapshotPhase === "warming";
     return (
       <div
@@ -905,7 +897,9 @@ export default function IntradayTrendChart({
         <StateSurface
           eyebrow={quoteAvailable ? `${quoteLabel} ${formatPrice(currentObservation.value)}` : undefined}
           title={
-            quoteAvailable && snapshotWarming
+            verifiedEmpty
+              ? t("stockDetail.intraday.verifiedNoTrade")
+              : quoteAvailable && snapshotWarming
               ? t("stockDetail.intraday.historyWarming")
               : t("stockDetail.intraday.insufficient")
           }
@@ -976,13 +970,12 @@ export default function IntradayTrendChart({
     priceValues,
     previousClose,
     showLimitRange && priceLimitEnabled,
-    priceLimitEnabled
+    priceLimitEnabled ? sessionLimits : null
   );
   const yMin = priceScale.min;
   const yMax = priceScale.max;
   const yRange = yMax - yMin || 1;
-  const limitTolerance =
-    previousClose === null || !priceLimitEnabled ? 0 : getTaiwanPriceStep(previousClose) * 0.51;
+  const limitTolerance = 0;
   const volumes = data
     .map((point) => point.volume)
     .filter(validNumber);

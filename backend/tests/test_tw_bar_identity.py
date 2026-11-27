@@ -95,3 +95,13 @@ def test_state_only_change_updates_state_digest_and_composite_revision() -> None
     assert pending.lineage_digest == matched.lineage_digest
     assert pending.state_digest != matched.state_digest
     assert pending.series_revision != matched.series_revision
+
+
+def test_already_serialized_state_keeps_identity():
+    bar = _bar(provider="fugle", source="fugle-1m", content_hash="sample")
+    arguments = dict(instrument=INSTRUMENT, requested_interval="1m", base_interval="1m",
+                     bars=(bar,), coverage=observed_trade_coverage((bar,), trading_policy_version="v1"),
+                     aggregation_version=None)
+    state = {"evidence": [{"price": "12.50", "date": "2026-11-24", "missing": None}]}
+    assert build_taiwan_bar_series_identity(**arguments, json_state=state) == build_taiwan_bar_series_identity(
+        **arguments, state=state)

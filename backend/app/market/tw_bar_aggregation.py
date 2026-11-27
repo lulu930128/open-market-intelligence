@@ -121,11 +121,39 @@ def _opening_no_trade_proof(bars, observations, *, instrument, trade_date, as_of
                 or at is None or _local(at).date() != trade_date
                 or not session_start <= at <= as_of
                 or lineage.received_at is None or not at <= lineage.received_at <= as_of
-                or not at <= lineage.fetched_at <= as_of
-                or not lineage.raw_receipt_id or not lineage.content_hash
-                or quantity is None or quantity.unit is not QuantityUnit.SHARE):
+                or lineage.fetched_at is None or not at <= lineage.fetched_at <= as_of
+                or not lineage.raw_receipt_id or not lineage.content_hash):
             continue
-        zero = (quantity.value == 0 and quote.last_trade_price is None
+        # A receipt may have a valid opening even if its latest trade or total
+        # is ahead of the receipt clock. Corroborate that independent opening
+        # with the actual bar, and never infer any later empty bucket from it.
+        witness = None
+        if (quantity is None and quote.trade_state is TradeObservationState.UNKNOWN
+                        and quote.first_trade_at == lineage.event_at == at
+                        and quote.open_price is not None and quote.last_trade_price is None
+                        and lineage.provider == "fugle_marketdata"
+                        and lineage.source == "fugle_intraday_quote"):
+            witness = next((bar for bar in bars if bar.instrument == instrument and bar.interval == "1m"
+                and bar.start_at == at.replace(second=0, microsecond=0)
+                and bar.end_at == bar.start_at + timedelta(minutes=1)
+                and bar.open_price == quote.open_price and bar.volume_status == "observed"
+                and bar.volume and bar.volume.unit is QuantityUnit.SHARE and bar.volume.value > 0
+                and bar.finalization in {BarFinalization.FINAL, BarFinalization.CORRECTED}
+                and bar.lineage.raw_receipt_id and bar.lineage.content_hash
+                and bar.lineage.received_at and bar.end_at <= bar.lineage.received_at <= as_of
+                and bar.lineage.fetched_at and bar.end_at <= bar.lineage.fetched_at <= as_of), None)
+        if witness is None and (quantity is None or quantity.unit is not QuantityUnit.SHARE):
+            continue
+        # Historical MIS snapshots retain the normalized quantity and original lot
+        # unit. Other lanes need the provider's explicit regular-session scope.
+        regular_total = quote.cumulative_scope == "regular_board_lot" or (
+            quote.cumulative_scope is None and lineage.provider == "twse_mis"
+            and lineage.source == "twse_mis_quote_depth" and quantity.original_unit is QuantityUnit.BOARD_LOT
+            and quantity.original_value is not None and quantity.scale == 1000
+            and quantity.value == quantity.original_value * quantity.scale)
+        if not regular_total and witness is None:
+            continue
+        zero = (quantity is not None and quantity.value == 0 and quote.last_trade_price is None
                 and quote.open_price is None
                 and quote.trade_state in {TradeObservationState.AWAITING_FIRST_TRADE,
                                           TradeObservationState.INDICATIVE_OBSERVED})
@@ -134,13 +162,17 @@ def _opening_no_trade_proof(bars, observations, *, instrument, trade_date, as_of
                  and quote.last_trade_quantity.unit is QuantityUnit.SHARE
                  and quote.last_trade_quantity.value == quantity.value > 0
                  and lineage.event_at is not None and lineage.event_at <= at)
-        opened = (quote.first_trade_at if quote.open_price is not None and quantity.value > 0
-                  and quote.cumulative_scope == "regular_board_lot" else None)
+        opened = (quote.first_trade_at if witness is not None or (quote.open_price is not None
+                  and quantity.value > 0 and quote.cumulative_scope == "regular_board_lot") else None)
         if opened is not None and not (session_start <= opened <= at and _local(opened).date() == trade_date):
             opened = None
         if not (zero or first or opened):
             continue
         end = _local(opened or (lineage.event_at if first else at)).replace(second=0, microsecond=0)
+        if zero and not bars and end.time() >= TAIWAN_CLOSING_AUCTION_TIME:
+            # A single zero cannot settle an entirely empty regular session.
+            # The independent exchange-report reconciliation owns that proof.
+            continue
         if any(bar.start_at < end for bar in bars):
             continue  # Contradictory actual bars cannot be excused by zero totals.
         if any(other.instrument == instrument and other.trade_date == trade_date
@@ -148,10 +180,75 @@ def _opening_no_trade_proof(bars, observations, *, instrument, trade_date, as_of
                and other.lineage.event_at is not None and other.lineage.event_at < end
                for other in observations):
             continue
-        proofs.append((end, lineage.raw_receipt_id,
+        refs = (lineage.raw_receipt_id, witness.lineage.raw_receipt_id) if witness else (lineage.raw_receipt_id,)
+        proofs.append((end, refs,
                        "provider_opening_execution_time" if opened else
                        "first_execution_equals_session_cumulative" if first else "session_cumulative_quantity_zero"))
     return max(proofs, default=None)
+
+
+def _unchanged_cumulative_buckets(bars, observations, *, instrument, trade_date, as_of):
+    """Only consecutive, independently timed session totals can bound an empty minute."""
+    if instrument is None or as_of is None:
+        return {}, set()
+    start, _ = _session_bounds(trade_date)
+    observed = {_local(bar.start_at) for bar in bars}
+    streams = {}
+    proofs = {}
+    contradicted = set()
+    minute = timedelta(minutes=1)
+    for quote in observations:
+        if quote.instrument != instrument or quote.trade_date != trade_date:
+            continue
+        lineage = quote.lineage
+        streams.setdefault((lineage.provider, lineage.source), []).append(quote)
+    for stream in streams.values():
+        previous = first = None
+        for quote in sorted(stream, key=lambda q: q.lineage.received_at or start):
+            at, line = quote.cumulative_event_at, quote.lineage
+            qty = quote.cumulative_quantity
+            if (quote.cumulative_scope != "regular_board_lot" or at is None
+                    or _local(at).date() != trade_date or not start <= at <= as_of
+                    or line.received_at is None or not at <= line.received_at <= as_of
+                    or not at <= line.fetched_at <= as_of or not line.raw_receipt_id
+                    or not line.content_hash or qty is None or qty.unit is not QuantityUnit.SHARE
+                    or quote.state.value not in {"available", "partial"}
+                    or quote.trade_state is not TradeObservationState.TRADE_OBSERVED
+                    or qty.value <= 0):
+                previous = first = None
+                continue
+            if previous is not None:
+                prev = previous.cumulative_event_at
+                # Each intervening minute needs a source observation. Do not
+                # bridge reconnects, clock reversals, or repeated cached totals.
+                if (at > prev and at.replace(second=0,microsecond=0) <= prev.replace(second=0,microsecond=0) + minute
+                        and qty.value == previous.cumulative_quantity.value
+                        and line.raw_receipt_id != previous.lineage.raw_receipt_id):
+                    lower = first.cumulative_event_at
+                    bucket = lower.replace(second=0, microsecond=0)
+                    if bucket < lower:
+                        bucket += minute
+                    if not any(lower <= stamp < at for stamp in observed):
+                        while bucket + minute <= at:
+                            proofs[bucket] = ((first.lineage.raw_receipt_id, line.raw_receipt_id),
+                                              "UNCHANGED_REGULAR_SESSION_CUMULATIVE",
+                                              "adjacent_session_cumulative_observations")
+                            bucket += minute
+                else:
+                    if at <= prev or qty.value != previous.cumulative_quantity.value:
+                        lower, upper = sorted((prev, at))
+                        bucket = lower.replace(second=0, microsecond=0)
+                        while bucket < upper:
+                            # Differing totals in an interval without known trade
+                            # cannot corroborate an alternative plateau.
+                            if not any(lower.replace(second=0, microsecond=0) <= t <= upper for t in observed):
+                                contradicted.add(bucket)
+                            bucket += minute
+                    first = quote
+            else:
+                first = quote
+            previous = quote
+    return {bucket: proof for bucket, proof in proofs.items() if bucket not in contradicted}, contradicted
 
 
 def continuous_session_coverage(
@@ -163,6 +260,7 @@ def continuous_session_coverage(
     as_of: datetime | None = None,
     instrument: InstrumentKey | None = None,
     opening_quote_evidence: tuple[QuoteObservation, ...] = (),
+    reconciled_empty_minutes: dict | None = None,
 ) -> tuple[BarBucketCoverage, ...]:
     """Build conservative coverage for a proven continuous-matching policy.
 
@@ -182,6 +280,8 @@ def continuous_session_coverage(
     result: list[BarBucketCoverage] = []
     opening_proof = _opening_no_trade_proof(bars, opening_quote_evidence,
         instrument=instrument, trade_date=trade_date, as_of=as_of)
+    unchanged, contradicted = _unchanged_cumulative_buckets(bars, opening_quote_evidence, instrument=instrument,
+        trade_date=trade_date, as_of=as_of)
     cursor = session_start
     coverage_end = session_end
     if as_of is not None:
@@ -236,11 +336,28 @@ def continuous_session_coverage(
                     coverage_algorithm_version="tw.bar.coverage.v2",
                 )
             )
+        elif reconciled_empty_minutes and cursor in reconciled_empty_minutes and cursor not in contradicted:
+            result.append(BarBucketCoverage(
+                bucket_start=cursor, bucket_end=end, status=BarBucketCoverageStatus.VERIFIED_NO_TRADE,
+                expected_by_trading_policy=True, evidence_refs=reconciled_empty_minutes[cursor],
+                reason_code="REGULAR_SESSION_CUMULATIVE_RECONCILED",
+                qualification_method="independent_session_volume_reconciliation",
+                verified_by="taiwan_bar_coverage_evaluator", trading_policy_version=trading_policy_version,
+                coverage_algorithm_version="tw.bar.coverage.v3",
+            ))
+        elif cursor in unchanged:
+            result.append(BarBucketCoverage(
+                bucket_start=cursor, bucket_end=end, status=BarBucketCoverageStatus.VERIFIED_NO_TRADE,
+                expected_by_trading_policy=True, evidence_refs=unchanged[cursor][0],
+                reason_code=unchanged[cursor][1], qualification_method=unchanged[cursor][2],
+                verified_by="taiwan_bar_coverage_evaluator", trading_policy_version=trading_policy_version,
+                coverage_algorithm_version="tw.bar.coverage.v4",
+            ))
         elif opening_proof is not None and end <= opening_proof[0]:
             result.append(BarBucketCoverage(
                 bucket_start=cursor, bucket_end=end,
                 status=BarBucketCoverageStatus.VERIFIED_NO_TRADE,
-                expected_by_trading_policy=True, evidence_refs=(opening_proof[1],),
+                expected_by_trading_policy=True, evidence_refs=opening_proof[1],
                 reason_code="OPENING_PREFIX_VERIFIED_NO_TRADE",
                 qualification_method=opening_proof[2], verified_by="taiwan_bar_coverage_evaluator",
                 trading_policy_version=trading_policy_version,
@@ -664,6 +781,10 @@ def aggregate_intraday_1m(
 
     derived_bars: list[BarObservation] = []
     derived_coverage: list[TaiwanDerivedBucketCoverage] = []
+    coverage_groups = defaultdict(list)
+    for component in bucket_coverage:
+        start = _bucket_start(_local(component.bucket_start), minutes=minutes)
+        coverage_groups[start].append(component)
     for trade_date in sorted(dates):
         session_start, session_end = _session_bounds(trade_date)
         cursor = session_start
@@ -674,7 +795,7 @@ def aggregate_intraday_1m(
             summary = _coverage_summary(
                 cursor,
                 end,
-                bucket_coverage,
+                coverage_groups.get(cursor, ()),
                 len(items),
                 nominal_end=nominal_end,
             )

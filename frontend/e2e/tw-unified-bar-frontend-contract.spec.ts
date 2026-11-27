@@ -2,6 +2,11 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { expect, test } from "@playwright/test";
+import {
+  setMarketCalendarStatusSnapshot,
+  taiwanPresentationDate,
+  type MarketCalendarMarketStatus,
+} from "@/lib/marketCalendarStatus";
 
 import {
   aggregateIntradayPoints,
@@ -63,7 +68,7 @@ test("Today presentation cache is bounded and never owns dataset repair", () => 
   expect(source).toContain("TODAY_PRESENTATION_CACHE_MAX_SYMBOLS = 10");
   expect(source).toContain("todayPresentationCacheRef");
   expect(source).toContain("setTodayState(cachedTodayState)");
-  expect(source).toContain('getMarketCalendarStatusSnapshot("tw")');
+  expect(source).toContain("subscribeTaiwanPresentationDate");
   expect(source).toContain("entry.state.tradeDate === expectedTradeDate");
   expect(source).not.toContain("repair_recommended");
   expect(source).not.toContain("minimum_bar_count");
@@ -108,6 +113,14 @@ test("Today presentation cache rejects warming and short snapshots", () => {
       trend: [point, { ...point, time: "2026-09-03T09:01:00+08:00" }],
     })
   ).toBe(true);
+});
+
+test("A same-day ready snapshot with verified empty trading is cacheable", () => {
+  const state = { tradeDate: "2026-11-24", snapshotPhase: "ready" as const, trend: [] };
+  expect(isTodayPresentationCacheEligible(state)).toBe(false);
+  expect(isTodayPresentationCacheEligible({
+    ...state, snapshotReasonCodes: ["TW_CHART_VERIFIED_NO_TRADE"],
+  })).toBe(true);
 });
 
 test("Today window requests recover when the canonical snapshot change is ambiguous", () => {
@@ -325,4 +338,19 @@ test("Taiwan technical report retries after the quote timestamp stops advancing"
   expect(source).toContain("window.clearTimeout");
   expect(source).not.toContain("todayUpdatedAt");
   expect(source).not.toContain("setReport(null)");
+});
+
+
+test("Today invalidates at the calendar transition and rejects a late previous-day authority", () => {
+  const status = (day: string, checked: string, transition: string) => ({
+    market: "tw", checked_at: checked, presentation_session: { trade_date: day, next_transition_at: transition },
+  } as MarketCalendarMarketStatus);
+  const prior = status("2026-11-20", "2026-11-23T07:59:00+08:00", "2026-11-23T08:00:00+08:00");
+  const next = status("2026-11-23", "2026-11-23T08:00:00+08:00", "2026-11-23T08:30:00+08:00");
+  setMarketCalendarStatusSnapshot("tw", prior);
+  expect(taiwanPresentationDate(Date.parse(prior.checked_at))).toBe("2026-11-20");
+  expect(taiwanPresentationDate(Date.parse(next.checked_at))).toBeNull();
+  setMarketCalendarStatusSnapshot("tw", next);
+  setMarketCalendarStatusSnapshot("tw", prior);
+  expect(taiwanPresentationDate(Date.parse(next.checked_at))).toBe("2026-11-23");
 });

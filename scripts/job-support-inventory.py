@@ -8,6 +8,30 @@ import json
 from pathlib import Path
 
 
+def _local_task_choices(function):
+    """Map task loads to both branches of a single unconditional local assignment."""
+    scope = []
+    pending = list(function.body)
+    while pending:
+        node = pending.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            continue
+        scope.append(node)
+        pending.extend(ast.iter_child_nodes(node))
+    stores = [n for n in scope if isinstance(n, ast.Name)
+              and n.id == "task" and isinstance(n.ctx, (ast.Store, ast.Del))]
+    if len(stores) != 1:
+        return {}
+    for stmt in function.body:
+        if (isinstance(stmt, ast.Assign) and stmt.targets == stores
+                and isinstance(stmt.value, ast.IfExp)
+                and all(isinstance(n, ast.Name) for n in (stmt.value.body, stmt.value.orelse))):
+            return {n: (stmt.value.body, stmt.value.orelse) for n in scope
+                    if isinstance(n, ast.Name) and n.id == "task"
+                    and isinstance(n.ctx, ast.Load) and n.lineno > stmt.end_lineno}
+    return {}
+
+
 def inventory(root: Path):
     modules = {}
     for path in sorted((root / "backend/app").rglob("*.py")):
@@ -40,6 +64,9 @@ def inventory(root: Path):
     for module, (path, tree, _, functions) in modules.items():
         if module == "app.jobs.service":
             continue  # Generic forwarding is the inventory sink, not an entry.
+        local_choices = {}
+        if module == "app.jobs.backfill_tasks" and "admit_taiwan_quantity_repair" in functions:
+            local_choices = _local_task_choices(functions["admit_taiwan_quantity_repair"])
         for node in ast.walk(tree):
             candidates = []
             if isinstance(node, ast.Call):
@@ -50,11 +77,13 @@ def inventory(root: Path):
             elif module == "app.routers.jobs" and isinstance(node, ast.Return) and isinstance(node.value, ast.Tuple):
                 candidates = node.value.elts[:1]
             for candidate in candidates:
-                name = resolve(module, candidate)
-                if name and locate(name):
+                choices = local_choices.get(candidate, (candidate,))
+                names = [resolve(module, choice) for choice in choices]
+                if all(name and locate(name) for name in names):
                     job_types = [ast.unparse(kw.value) for kw in node.keywords if kw.arg == "job_type"] if isinstance(node, ast.Call) else []
-                    submissions.setdefault(name, []).append({"path": path.relative_to(root).as_posix(), "line": node.lineno,
-                                                           "job_type_expression": job_types})
+                    for name in names:
+                        submissions.setdefault(name, []).append({"path": path.relative_to(root).as_posix(), "line": node.lineno,
+                                                               "job_type_expression": job_types})
                 else:
                     unresolved.append({"module": module, "line": node.lineno, "expression": ast.unparse(candidate)})
 
@@ -95,7 +124,7 @@ def inventory(root: Path):
         identity = tuple(name.rsplit(".", 1))
         boundary = periods.get(identity) or bounded_owners.get(identity)
         if boundary == "us_eod_symbols":
-            boundary += "_US_only_TW_venue_BLOCKED"
+            boundary += "_or_tw_eod_coverage_committed"
         if identity == outcome:
             boundary = "canonical_outcome_evaluation_commit_or_rollback"
         if name == "app.jobs.backfill_tasks.run_taiwan_broker_branch_market_refresh_job":

@@ -18,7 +18,7 @@ def quote(symbol='00981A', minute=2, *, volume=0, state=TradeObservationState.IN
         'event_at':event,'received_at':event+timedelta(seconds=1),'fetched_at':event+timedelta(seconds=1),
         'raw_receipt_id':'raw_fetch_result:42','observation_id':'taiwan_stock_quote_snapshot:42'})
     return QuoteObservation(instrument=instrument,lineage=lineage,trade_date=DAY,trade_state=state,
-        cumulative_quantity=Quantity(value=Decimal(volume),unit=QuantityUnit.SHARE))
+        cumulative_scope="regular_board_lot", cumulative_quantity=Quantity(value=Decimal(volume),unit=QuantityUnit.SHARE))
 
 
 def coverage(evidence, *, symbol='00981A', minutes=(2,4)):
@@ -37,12 +37,13 @@ def test_proven_zero_cumulative_prefix_and_actual_interior_hole(symbol):
 
 
 @pytest.mark.parametrize('case',['no_evidence','wrong_symbol','wrong_date','positive_volume_enum',
-    'unknown_volume','future_receipt','missing_lineage','earlier_actual','partial_minute'])
+    'unknown_volume','unknown_scope','odd_lot','future_receipt','missing_lineage','earlier_actual','partial_minute'])
 def test_unknown_and_contradictory_prefix_remains_missing(case):
     q=quote();minutes=(2,4)
     if case=='wrong_symbol':q=quote('00631L')
     if case=='wrong_date':q=q.model_copy(update={'trade_date':date(2026,8,31)})
     if case=='positive_volume_enum':q=quote(volume=1000,state=TradeObservationState.AWAITING_FIRST_TRADE)
+    if case in {'unknown_scope','odd_lot'}:q=q.model_copy(update={'cumulative_scope':None if case=='unknown_scope' else 'odd_lot'})
     if case=='unknown_volume':q=q.model_copy(update={'cumulative_quantity':None})
     if case=='future_receipt':q=q.model_copy(update={'lineage':q.lineage.model_copy(update={'fetched_at':NOW+timedelta(seconds=1)})})
     if case=='missing_lineage':q=q.model_copy(update={'lineage':q.lineage.model_copy(update={'raw_receipt_id':None})})
@@ -277,3 +278,249 @@ def test_real_persisted_fugle_open_time_proves_only_qualified_prefix(case,symbol
             assert proof[0].first_trade_at.isoformat()==opened
             assert proof[0].cumulative_quantity.value==(volume or payload['total']['tradeVolume']*1000)
     finally:db.close();engine.dispose()
+
+
+def cumulative(minute, total=1000, **changes):
+    event = NOW.replace(minute=minute, second=0)
+    q = quote("2330", minute, volume=total, state=TradeObservationState.TRADE_OBSERVED)
+    return q.model_copy(update={"cumulative_scope": "regular_board_lot", "cumulative_event_at": event,
+        "lineage": q.lineage.model_copy(update={"raw_receipt_id": f"raw_fetch_result:{minute}",
+            "received_at": event, "fetched_at": event}), **changes})
+
+
+@pytest.mark.parametrize("case", ["unchanged", "increase", "reset", "disconnect", "wrong_scope",
+                                 "duplicate_receipt", "conflicting_trade", "limit_price_only"])
+def test_elapsed_interior_and_tail_require_independent_cumulative_evidence(case):
+    first, second = cumulative(2), cumulative(3)
+    minutes = (0,)
+    if case == "increase":
+        second = cumulative(3, 2000)
+    elif case == "reset":
+        second = cumulative(3, 100)
+    elif case == "disconnect":
+        second = cumulative(5)
+    elif case == "wrong_scope":
+        second = cumulative(3, cumulative_scope=None)
+    elif case == "duplicate_receipt":
+        second = second.model_copy(update={"lineage": second.lineage.model_copy(
+            update={"raw_receipt_id": first.lineage.raw_receipt_id})})
+    elif case == "conflicting_trade":
+        minutes = (0, 2)
+    elif case == "limit_price_only":
+        first = first.model_copy(update={"cumulative_event_at": None})
+    rows, actual = coverage([first, second], symbol="2330", minutes=minutes)
+    assert rows[2].status.value == ("verified_no_trade" if case == "unchanged" else
+                                    "observed_trade" if case == "conflicting_trade" else "missing_evidence")
+    assert len(actual) == len(minutes)
+    assert rows[-1].status.value == "missing_evidence"
+
+
+def test_verified_empty_prefix_requires_no_bar_acquisition():
+    from app.db.models import StockMaster
+    from app.market.tw_intraday_platform import refresh_taiwan_intraday_bars
+    from test_tw_bar_service import _db
+    db, engine = _db()
+    try:
+        seed_quote(db, "2330")
+        cutoff = NOW.replace(minute=2, second=0)
+        result = refresh_taiwan_intraday_bars(db, stock_id="2330", target_trade_date=DAY,
+            desired_coverage_end_at=cutoff, requested_at=NOW)
+        assert not result.resolved.bars and "TW_VERIFIED_NO_TRADE_COVERAGE" in result.limitations
+        assert result.requirement.bounds.max_external_calls == 0
+    finally:
+        db.close()
+        engine.dispose()
+
+
+@pytest.mark.parametrize("fault", [None, "volume", "symbol", "scope", "missing_print", "no_close", "day",
+    "confirmed_close", "confirmed_mismatch", "before_confirmation", "two_closes", "exchange_total", "wrong_exchange_total",
+    "partial_print", "partial_without_close_receipt", "partial_price_conflict", "partial_missing_positive",
+    "partial_excess_volume", "partial_zero_volume", "partial_close_conflict"])
+def test_independent_close_streams_conserve_volume_without_creating_a_bar(fault):
+    import json
+    from types import SimpleNamespace
+    from app.market.intraday_repository import _reconciled_session_gaps
+    start = NOW.replace(minute=0)
+    close = NOW.replace(hour=13, minute=30)
+    times = (start, start + timedelta(minutes=2), close)
+    left = [{"date": at.isoformat(), "open": 530, "high": 530, "low": 530, "close": 530, "volume": 1}
+            for at in times]
+    right = [{"交易日": "20260901", "交易時間": at.strftime("%H%M%S"), "開盤價": "530",
+              "最高價": "530", "最低價": "530", "收盤價": "530", "成交量": "1"} for at in times]
+    day = {"股票代號": "2330", "交易日": "20260901", "總成交量": "3", "分K": right}
+    fugle = {"symbol":"2330","type":"EQUITY","exchange":"TWSE","market":"TSE","date":"2026-09-01","timeframe":"1","data":left}
+    path = "https://api.fugle.tw/marketdata/v1.0/stock/intraday/candles/2330"
+    if fault == "volume":
+        day["總成交量"] = "4"
+    elif fault == "symbol":
+        day["股票代號"] = "3711"
+    elif fault == "scope":
+        path += "?type=oddlot"
+    elif fault == "missing_print":
+        right.pop(1)
+    elif fault in {"no_close", "exchange_total", "wrong_exchange_total"}:
+        right.pop()
+        left.pop()
+        day["總成交量"] = "2"
+    elif fault == "day":
+        fugle["date"] = "2026-08-31"
+    confirmation = close + timedelta(minutes=3)
+    if fault in {"confirmed_close", "confirmed_mismatch", "before_confirmation", "two_closes"}:
+        if fault == "two_closes":
+            right.append(dict(right[-1]))
+        right[-1]["交易時間"] = "133300"
+        if fault == "confirmed_mismatch":
+            right[-1]["收盤價"] = "531"
+    partial = (fault or "").startswith("partial_")
+    if partial:
+        left[1]["volume"] = 2
+        day["總成交量"] = "4"
+        if fault == "partial_price_conflict":
+            right[1]["開盤價"] = "529"
+        if fault == "partial_excess_volume":
+            right[1]["成交量"] = "3"
+        if fault == "partial_zero_volume":
+            right[1]["成交量"] = "0"
+        if fault == "partial_close_conflict":
+            right[-1]["成交量"] = "2"
+    receipts = (SimpleNamespace(id=1,url=path,raw_text=json.dumps(fugle)),
+                SimpleNamespace(id=2,url="https://shop.nstock.tw/api/v2/minute-stock-data/data?stock_id=2330",
+                                fetched_at=close if fault == "before_confirmation" else confirmation,
+                                raw_text=json.dumps({"data":[day]})))
+    bar = _bar(0).model_copy(update={**{k:Decimal(530) for k in ("open_price","high_price","low_price","close_price")},
+        "volume": Quantity(value=1000,unit=QuantityUnit.SHARE)})
+    proof = None
+    if fault in {"exchange_total", "wrong_exchange_total"}:
+        def proof(last, price, lots):
+            assert last == times[1] and price == Decimal(530) and lots == 2
+            return 3 if fault == "exchange_total" else None
+    stored = [bar]
+    if partial:
+        if fault != "partial_missing_positive":
+            stored.append(bar.model_copy(update={"start_at": times[1], "end_at": times[1] + timedelta(minutes=1),
+                                                 "volume": Quantity(value=2000, unit=QuantityUnit.SHARE)}))
+        def proof(last, price, lots):
+            assert (last, price, lots) == (close, 530, 4)
+            return None if fault == "partial_without_close_receipt" else 3
+    gaps = _reconciled_session_gaps(INSTRUMENT, start, close, receipts, stored, closing_total_proof=proof)
+    if fault and fault not in {"confirmed_close", "exchange_total", "partial_print"}:
+        assert not gaps
+    else:
+        assert start + timedelta(minutes=1) in gaps and close not in gaps
+        assert times[1] not in gaps  # Raw trading minute is still missing from storage.
+        if fault in {"exchange_total", "partial_print"}:
+            assert gaps[start + timedelta(minutes=1)] == ("raw_fetch_result:1", "raw_fetch_result:2", "raw_fetch_result:3")
+        rows = continuous_session_coverage((bar,), trade_date=DAY, trading_policy_version="fixture",
+            instrument=INSTRUMENT, as_of=close, reconciled_empty_minutes=gaps)
+        assert [r.status.value for r in rows[:3]] == ["observed_trade","verified_no_trade","missing_evidence"]
+
+
+@pytest.mark.parametrize("fault", ["none", "flat_z", "wrong_total", "wrong_last", "stale_cache", "early_receipt",
+                                   "wrong_venue", "other_symbol", "bad_batch", "fallback", "other_scope", "future_print"])
+def test_exchange_final_total_needs_same_regular_scope_and_confirmed_direct_trade(fault):
+    from app.market.intraday_repository import _verified_closing_total
+    close = NOW.replace(hour=13, minute=30)
+    confirmed = close + timedelta(minutes=3)
+    last = close - timedelta(minutes=6)
+    received = confirmed - timedelta(seconds=1) if fault == "early_receipt" else confirmed
+    row = dict(code="2073" if fault == "other_symbol" else INSTRUMENT.symbol,
+               market="TPEX" if fault == "wrong_venue" else INSTRUMENT.venue, trade_date=close.date().isoformat(),
+               market_session="closing_auction", has_actual_trade=True, price_semantics="actual_trade",
+               price_source="session_cache" if fault == "stale_cache" else "z" if fault == "flat_z" else "trade.z",
+               cumulative_volume_lots=10 if fault == "wrong_total" else 9, current_price=25.2,
+               snapshot_as_of=close.isoformat(), price_as_of=(last + timedelta(seconds=65 if fault == "wrong_last" else 55)).isoformat(),
+               observation_received_at=received.isoformat())
+    if fault == "future_print":
+        last = close
+        row["price_as_of"] = (close + timedelta(seconds=59)).isoformat()
+    batch = dict(phase="scan", receipt_at=received.isoformat(), response_status_code=429 if fault == "bad_batch" else 200,
+                 message_digest_sha256="1" * 64, response_digest_sha256="2" * 64)
+    payload = dict(scope="odd_lot" if fault == "other_scope" else "full_market_registered_stock_universe",
+                   acquisition_fallback=fault == "fallback", acquisition_diagnostics={"batches": [batch]})
+    assert _verified_closing_total(payload, row, INSTRUMENT, close, confirmed, confirmed + timedelta(seconds=1),
+                                   last, Decimal("25.2"), Decimal(9)) is (fault in {"none", "flat_z"})
+
+
+@pytest.mark.parametrize("fault", [None, "missing_tick", "wrong_total", "wrong_symbol", "wrong_day",
+                                  "late_raw", "future_bar", "changed_hash", "reset", "unhealthy"])
+def test_sparse_prefix_requires_two_matching_reports_and_every_positive_bar(fault):
+    import json
+    from hashlib import sha256
+    from types import SimpleNamespace
+    from app.market.intraday_repository import _verified_intraday_prefix
+    from app.market.providers.twse_mis import STOCK_INFO_URL
+    from app.market.providers.tw_intraday_bars import NSTOCK_MINUTE_URL
+
+    start = NOW.replace(minute=0)
+    end = NOW.replace(minute=5)
+    receipt = start.replace(minute=4)
+    def raw(identity, url, body):
+        text = json.dumps(body)
+        return SimpleNamespace(id=identity, raw_text=text, content_hash=sha256(text.encode()).hexdigest(),
+                               url=url, error_message=None, status_code=200, fetched_at=receipt)
+    bars, points = [], []
+    for minute in (0, 3):
+        b = _bar(minute)
+        b = b.model_copy(update={"lineage": b.lineage.model_copy(update={"raw_receipt_id": "raw_fetch_result:2",
+                     "fetched_at": end + timedelta(seconds=1) if fault=="future_bar" else receipt}),
+                     "volume": Quantity(value=Decimal(1000), unit=QuantityUnit.SHARE)})
+        bars.append(b)
+        points.append(dict(交易日=DAY.strftime("%Y%m%d"), 交易時間=b.start_at.strftime("%H%M%S"), 成交量=1,
+                           開盤價=str(b.open_price), 最高價=str(b.high_price), 最低價=str(b.low_price), 收盤價=str(b.close_price)))
+    last = bars[-1].start_at + timedelta(seconds=21)
+    row = dict(market="TWSE", code=INSTRUMENT.symbol, trade_date=DAY.isoformat(), market_session="regular",
+               has_actual_trade=True, price_source="z", price_semantics="actual_trade", cumulative_volume_lots=2,
+               current_price=str(bars[-1].close_price), previous_close=100, price_as_of=last.isoformat(),
+               observation_received_at=receipt.isoformat(), snapshot_as_of=last.isoformat())
+    batch = dict(phase="scan", receipt_at=receipt.isoformat(), response_status_code=429 if fault=="unhealthy" else 200,
+                 response_digest_sha256="a"*64, message_digest_sha256="b"*64)
+    if fault in {"wrong_total", "reset"}:
+        row["cumulative_volume_lots"] = 3 if fault=="wrong_total" else 0
+    exchange = raw(1, STOCK_INFO_URL, dict(scope="full_market_registered_stock_universe", market="TWSE",
+        trade_date=DAY.isoformat(), component_stock_rows=[row], acquisition_diagnostics={"batches":[batch]}))
+    vendor = raw(2, f"{NSTOCK_MINUTE_URL}?stock_id={INSTRUMENT.symbol}", {"data":[dict(
+        股票代號="0050" if fault=="wrong_symbol" else INSTRUMENT.symbol, 參考價=100, 分K=points,
+        交易日="20260902" if fault=="wrong_day" else DAY.strftime("%Y%m%d"))]})
+    if fault=="late_raw":
+        vendor.fetched_at = end + timedelta(seconds=1)
+    if fault=="changed_hash":
+        exchange.content_hash = "0"*64
+    if fault=="missing_tick":
+        bars.pop(0)
+    proofs = _verified_intraday_prefix(INSTRUMENT, start, end, bars, exchange, vendor)
+    expected = {start+timedelta(minutes=i): ("raw_fetch_result:1","raw_fetch_result:2") for i in (1,2)}
+    assert proofs == ({} if fault else expected)
+
+
+@pytest.mark.parametrize("later_volume,reference,expected", [(4, 100, True), (2, 100, False),
+                                                           (1, 100, False), (None, 100, False), (4, 99, False)])
+def test_prefix_locates_contemporaneous_exchange_receipt_after_later_trade(monkeypatch, later_volume, reference, expected):
+    from types import SimpleNamespace
+    from app.market import intraday_repository as repo
+    from app.market.tw_intraday_capabilities import NSTOCK_INTRADAY_SOURCE
+    from app.market import tw_current_market_repository as current
+
+    received = NOW.replace(minute=4)
+    later = NOW.replace(hour=13, minute=30)
+    vendor = SimpleNamespace(content_hash="v")
+    exchange = SimpleNamespace(content_hash="e")
+    source = _bar(0)
+    source = source.model_copy(update={"lineage": source.lineage.model_copy(update={
+        "source": NSTOCK_INTRADAY_SOURCE, "raw_receipt_id": "raw_fetch_result:2",
+        "content_hash": vendor.content_hash, "fetched_at": received})})
+    receipt = dict(source="twse_mis_live_breadth", raw_receipt_id="raw_fetch_result:1", content_hash="e")
+    old = dict(lineage=receipt, price_as_of=received-timedelta(minutes=1), previous_close=100, cumulative_volume_lots=2)
+    new = dict(old, price_as_of=later, previous_close=reference, cumulative_volume_lots=later_volume)
+    calls = []
+    def locate(_db, *, requested_at, **kwargs):
+        calls.append(requested_at)
+        return {INSTRUMENT.symbol: old if requested_at == received else new}
+    monkeypatch.setattr(current, "read_breadth_price_states", locate)
+    proof = {NOW.replace(minute=2): ("raw_fetch_result:1", "raw_fetch_result:2")}
+    monkeypatch.setattr(repo, "_verified_intraday_prefix",
+                        lambda *args: proof if args[-2:] == (exchange, vendor) else {})
+    db = SimpleNamespace(get=lambda model, key: {1: exchange, 2: vendor}[key])
+    result = repo.TaiwanIntradayBarRepository(db)._reconciled_intraday_prefix(
+        INSTRUMENT, NOW.replace(minute=0), later, later, (source,))
+    assert calls == [later, received]
+    assert result == (proof if expected else {})

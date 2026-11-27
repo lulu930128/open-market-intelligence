@@ -356,13 +356,15 @@ def _project_hot_groups_for_dashboard(
                 "mean_change_pct": group.get("mean_return_pct"),
                 "median_change_pct": group.get("median_return_pct"),
                 "dispersion_pct": group.get("return_dispersion_pct"),
-                "as_of": event_time,
+                "as_of": (group.get("lineage") or {}).get("latest_event_time") or event_time,
                 "lane": group.get("lane", snapshot.get("lane", "actual")),
                 "price_semantics": group.get("price_semantics", snapshot.get("price_semantics")),
                 "provisional": bool(group.get("provisional")) or session_phase in {"preopen", "closing_auction"},
                 "observation_freshness": group.get("observation_freshness"),
                 **{key: group.get(key) for key in (
                     "observation_received_freshness", "last_trade_recency", "breadth_usable",
+                    "indicative_event_freshness", "reconfirmed_indicative_count",
+                    "oldest_ranked_receipt_at", "latest_ranked_receipt_at",
                     "observation_coverage_count", "observation_coverage_ratio",
                     "directional_coverage_count", "directional_coverage_ratio",
                     "directional_unavailable_count", "valid_no_trade_count", "coverage_reason_counts",
@@ -1272,25 +1274,32 @@ def _dashboard_intraday_chart(
         history.get("volume_semantics")
         or "latest_trade_date_interval_bar_sum"
     )
+    coverage = history.get("series_coverage") or {}
+    if str(coverage.get("trade_date")) != str(trade_date):
+        coverage = {}
+    verified_empty = (coverage.get("expected_bucket_count", 0) > 0
+                      and coverage.get("missing_bucket_count") == 0
+                      and coverage.get("snapshot_bar_count") == 0)
+    cache_matches = str(history.get("cache_trade_date")) == str(trade_date)
     chart = {
         "source": source,
         "interval": str(history.get("effective_interval") or "1m"),
         "trade_date": trade_date,
         "session_relation": "current_session" if presentation["is_current_trading_day"] else "previous_session",
         "presentation_state": presentation["state"],
-        "status": str((history.get("series_coverage") or {}).get("status") or "partial") if session_points else "missing",
+        "status": str(coverage.get("status") or "partial") if session_points else "verified_no_trade" if verified_empty else "missing",
         "last_available_session_date": last_available,
         "previous_session": {"trade_date": previous_date, "points": [point for day, point in dated_points if day == previous_date][-bars:]} if previous_date else None,
         "point_count": len(session_points),
-        "cache_status": str(history.get("cache_status") or "persisted_miss"),
-        "cache_hit": bool(history.get("cache_hit")),
+        "cache_status": str(history.get("cache_status") or "persisted_miss") if cache_matches else "persisted_miss",
+        "cache_hit": cache_matches and bool(history.get("cache_hit")),
         "volume_unit": str(history.get("canonical_volume_unit") or "shares"),
         "volume_semantics": volume_semantics,
-        "series_coverage": history.get("series_coverage"),
+        "series_coverage": coverage or None,
         "coverage_scope": "resolver_series_before_display_slice",
-        "cache_trade_date": history.get("cache_trade_date"),
-        "cache_latest_time": history.get("cache_latest_time"),
-        "resolved_health": history.get("resolved_health"),
+        "cache_trade_date": trade_date if cache_matches else None,
+        "cache_latest_time": history.get("cache_latest_time") if cache_matches else None,
+        "resolved_health": {"status": coverage.get("status"), "series_revision": coverage.get("snapshot_revision")} if coverage else None,
         "limitations": history.get("limitations") or [],
         "points": session_points,
     }
@@ -1428,12 +1437,12 @@ def build_tw_stock_research(
             from app.market.technical_evidence import build_tw_stock_technical_evidence
             from app.market.technical_read_contract import TechnicalReadError, json_bytes
             from app.market.tw_corporate_events import get_taiwan_stock_event_history
-            interval = {"daily": "1d", "weekly": "1w", "monthly": "1mo"}.get(timeframe)
+            interval = {"today": "1m", "daily": "1d", "weekly": "1w", "monthly": "1mo"}.get(timeframe)
             if interval is None:
-                raise ValueError("technical projection supports daily, weekly, monthly; today retains the workspace report contract.")
+                raise ValueError("Unsupported Taiwan technical timeframe.")
             scope = {"intervals": [interval], **(technical_scope or {})}
             if not scope.get("cursor"):
-                scope.setdefault("include_partial", False)
+                scope.setdefault("include_partial", timeframe == "today")
             history = get_taiwan_stock_event_history(normalized, market=stock.market, years=10,
                 max_results=200, event_types={"ex_dividend"})
             evidence = build_tw_stock_technical_evidence(db=db, stock_id=normalized,
@@ -1443,7 +1452,7 @@ def build_tw_stock_research(
                 "status": "missing", "stock_id": normalized, "decision_usable": False,
                 "missing": evidence.get("missing") or [], "timeframes": {},
             })
-            snapshot = technical.get("timeframes", {}).get(timeframe, {})
+            snapshot = technical.get("timeframes", {}).get(interval if timeframe == "today" else timeframe, {})
             result = TaiwanTechnicalResearchRead(stock_id=normalized, timeframe=timeframe,
                 max_bytes=max_response_bytes, technical=technical,
                 technical_summary={**(snapshot.get("completed") or {}),

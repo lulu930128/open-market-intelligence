@@ -283,6 +283,9 @@ class TaiwanPublicQuoteTransaction:
             and _stored_as_utc(row.fetched_at) > incoming["fetched_at"]
         ):
             return True, "PUBLIC_QUOTE_RECEIPT_TIME_REGRESSION_REJECTED"
+        if (receipt.provider == "fugle_marketdata" and observation.first_trade_at is not None
+                and row.last_price is not None and observation.last_trade_price is None):
+            return True, "PUBLIC_QUOTE_ACTUAL_TRADE_REGRESSION_REJECTED"
         existing_volume = row.total_volume_lots
         incoming_volume = incoming["total_volume_lots"]
         existing_amount = None

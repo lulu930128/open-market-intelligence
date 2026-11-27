@@ -33,6 +33,7 @@ from app.market.tw_current_market_capabilities import (
     TW_CURRENT_BREADTH_CAPABILITY_ID,
     TW_CURRENT_BREADTH_DATASET_ID,
     TW_CURRENT_BREADTH_DESCRIPTORS,
+    TW_CURRENT_BREADTH_WINDOW_SECONDS,
     TW_CURRENT_INDEX_CAPABILITY_ID,
     TW_CURRENT_INDEX_DATASET_ID,
     TW_CURRENT_INDEX_DESCRIPTORS,
@@ -48,6 +49,7 @@ from app.market_data.contracts import (
     AuthorityClass,
     BarFinalization,
     CanonicalModel,
+    IndexPreviousCloseReference,
     Market,
     MarketSession,
 )
@@ -74,6 +76,7 @@ class TaiwanIndexPreviousCloseSeed(CanonicalModel):
     event_trade_date: date
     reference_trade_date: date
     previous_close: Decimal = Field(gt=0)
+    reference: IndexPreviousCloseReference | None = None
     provider: str = Field(min_length=1, max_length=64)
     source: str = Field(min_length=1, max_length=128)
     basis: Literal[
@@ -188,7 +191,9 @@ def build_taiwan_current_requirement(
             max_provider_attempts=2 if acquiring else 0,
             max_external_calls=max_external_calls if acquiring else 0,
             max_subscriptions=0,
-            timeout_seconds=40 if acquiring else 30,
+            timeout_seconds=(TW_CURRENT_BREADTH_WINDOW_SECONDS
+                             if acquiring and dataset_id == TW_CURRENT_BREADTH_DATASET_ID
+                             else 40 if acquiring else 30),
             max_candidates=len(TW_CURRENT_INDEX_DESCRIPTORS) if dataset_id == TW_CURRENT_INDEX_DATASET_ID else 3,
             max_rows=10,
         ),
@@ -212,7 +217,7 @@ def read_taiwan_current_index(
         acquiring=False,
         require_trade_value=require_trade_value,
     )
-    return MarketDataGateway().resolve_market_index(
+    result = MarketDataGateway().resolve_market_index(
         requirement,
         reader=TaiwanCurrentMarketRepository(db),
         # Current-session resilience may prefer a fresher, higher-priority
@@ -220,6 +225,22 @@ def read_taiwan_current_index(
         # default (official-first) selection contract.
         official_first=False,
     )
+    observed = result.resolved.market_index
+    if (require_trade_value or observed is None or observed.previous_close_reference is not None
+            or observed.provider_reported_previous_close is None):
+        return result
+    prior_date = previous_taiwan_trading_day(observed.trade_date, include_value=False)
+    prior = read_taiwan_official_index(db, index_id=index_id, trade_date=prior_date,
+                                      requested_at=now).resolved.market_index
+    if (prior is None or prior.trade_date != prior_date or not prior.official or prior.provisional
+            or prior.close_value != observed.provider_reported_previous_close
+            or not prior.lineage.raw_receipt_id or not prior.lineage.content_hash):
+        return result
+    reference = IndexPreviousCloseReference(index_id=index_id, reference_trade_date=prior_date,
+        observation_trade_date=prior.trade_date, value=prior.close_value,
+        basis="official_corroboration", lineage=prior.lineage)
+    verified = observed.model_copy(update={"previous_close_reference": reference})
+    return result.model_copy(update={"resolved": result.resolved.model_copy(update={"market_index": verified})})
 
 
 _INDEX_AUTHORITY_ORDER = {
@@ -466,6 +487,10 @@ def read_taiwan_index_previous_close_seed(
             event_trade_date=event_trade_date,
             reference_trade_date=reference_trade_date,
             previous_close=official.close_value,
+            reference=(IndexPreviousCloseReference(index_id=normalized_index_id,
+                reference_trade_date=reference_trade_date, observation_trade_date=official.trade_date,
+                value=official.close_value, basis="official_completed_session", lineage=official.lineage)
+                if official.lineage.raw_receipt_id and official.lineage.content_hash else None),
             provider=official.lineage.provider,
             source=official.lineage.source,
             basis="official_completed_session",
@@ -505,8 +530,12 @@ def read_taiwan_index_previous_close_seed(
         return TaiwanIndexPreviousCloseSeed(
             index_id=normalized_index_id,
             event_trade_date=event_trade_date,
-            reference_trade_date=event_trade_date,
+            reference_trade_date=reference_trade_date,
             previous_close=previous_close,
+            reference=(IndexPreviousCloseReference(index_id=normalized_index_id,
+                reference_trade_date=reference_trade_date, observation_trade_date=observation.trade_date,
+                value=previous_close, basis="same_session_non_fugle", lineage=observation.lineage)
+                if observation.lineage.raw_receipt_id and observation.lineage.content_hash else None),
             provider=observation.lineage.provider,
             source=observation.lineage.source,
             basis="same_session_non_fugle",
@@ -630,6 +659,7 @@ def project_taiwan_current_index(result: MarketDataResultV1) -> dict[str, object
             "limitations": limitations,
         }
     previous_close = observation.close_value - observation.price_change
+    reference = observation.previous_close_reference
     return {
         "status": observation.state.value,
         "index_id": observation.index_id,
@@ -638,6 +668,14 @@ def project_taiwan_current_index(result: MarketDataResultV1) -> dict[str, object
         "close": float(observation.close_value),
         "change": float(observation.price_change),
         "previous_close": float(previous_close) if previous_close > 0 else None,
+        "previous_close_trade_date": reference.reference_trade_date if reference else None,
+        "previous_close_source": reference.lineage.source if reference else None,
+        "previous_close_provider": reference.lineage.provider if reference else None,
+        "previous_close_authority": reference.lineage.authority.value if reference else None,
+        "previous_close_finalization": ("final" if reference.basis != "same_session_non_fugle"
+                                        else "provisional") if reference else None,
+        "provider_reported_previous_close": observation.provider_reported_previous_close,
+        "previous_close_reference": reference.model_dump(mode="json") if reference else None,
         "as_of": observation.lineage.event_at,
         "trade_date": observation.trade_date,
         "session": observation.session.value,

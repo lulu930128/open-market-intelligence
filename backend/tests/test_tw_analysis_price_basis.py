@@ -108,7 +108,7 @@ def test_midweek_daily_adjustment_precedes_aggregation_and_new_week_anchor(raw_t
     ([cash(value="101")],"INVALID_ADJUSTMENT_REFERENCE"),
     ([cash(value=True)],"EVENT_ADJUSTMENT_INPUTS_MISSING"),
     ([cash(),cash(value="2")],"CONFLICTING_EVENT_FACTORS"),
-    ([cash(event_type="capital_reduction")],"UNSUPPORTED_PRICE_BASIS_EVENT"),
+    ([cash(event_type="capital_reduction")],"EVENT_ADJUSTMENT_INPUTS_MISSING"),
     ([cash(adjustment_inputs={"preclose":"101","reference_price":"90"})],"OFFICIAL_PRECLOSE_CONFLICT"),
 ])
 def test_unresolved_never_claims_adjusted_prices(raw_template,events,reason):
@@ -145,13 +145,20 @@ def test_empty_archive_coverage_receipt_must_be_visible(monkeypatch,raw_template
     future = cutoff + timedelta(minutes=1)
     value = {**history(),"sources":{"history":{"fetched_at":future,"coverage_fetched_at":future}}}
     monkeypatch.setattr(corporate,"get_taiwan_stock_event_history",lambda *a,**k: deepcopy(value))
-    monkeypatch.setattr(corporate,"read_taiwan_instrument_event_evidence",lambda **k:{"events":[]})
+    windows = []
+    monkeypatch.setattr(corporate,"read_taiwan_instrument_event_evidence",lambda **k:{"events":[], "windows":windows})
     bars = (bar(raw_template,date(2026,7,22)),bar(raw_template,date(2026,7,23)))
     def read(at):
         hist = corporate.taiwan_analysis_event_history(instrument=raw_template.instrument,start=date(2026,7,22),
             anchor=date(2026,7,24),available_at=at)
         return corporate.adjust_taiwan_daily_analysis_prices(bars,history=hist,anchor=date(2026,7,24))[1]
     assert read(cutoff)["status"] == "partial"
+    dividend_only = read(future+timedelta(seconds=1))
+    assert dividend_only["status"] == dividend_only["coverage_status"] == "partial"
+    assert dividend_only["unresolved"] == [{"reason": "PRICE_BASIS_EVENT_COVERAGE_MISSING",
+                                           "event_types": ["capital_reduction", "price_basis_change"]}]
+    windows.append({"complete": True, "start_date": date(2026,7,22), "end_date": date(2026,7,24),
+                    "event_types": ["capital_reduction", "price_basis_change"]})
     assert read(future+timedelta(seconds=1))["adjustment_status"] == "not_required"
 
 

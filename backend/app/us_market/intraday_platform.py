@@ -16,10 +16,12 @@ from app.market_data.contracts import (
     MarketSession,
     ResolvedEvidenceStatus,
 )
+from app.market.exchange_calendar_cache import exchange_calendar_read_scope
 from app.market_data.gateway import MarketDataGateway
 from app.market_data.integration_contracts import (
     BarCapabilityRequest,
     BarCoverageRequirement,
+    BarSeriesResolutionMode,
     CompletedBarFreshness,
     CompletedBarSessionWindow,
     DataRequirementV2,
@@ -57,7 +59,7 @@ from app.us_market.historical_intraday import (
     completed_intraday_window,
     requested_us_intraday_scope,
     USIntradayRequestedScope,
-    regular_intraday_coverage,
+    session_intraday_coverage,
 )
 
 
@@ -365,8 +367,8 @@ class USIntradayMarketPlatform:
         if (start_at is None) is not (end_at is None):
             raise ValueError("start_at and end_at must be provided together")
         if start_at is None or end_at is None:
-            if history_days is None or history_days < 1 or history_days > US_INTRADAY_CACHE_HISTORY_DAYS:
-                raise ValueError("history_days exceeds the bounded US intraday cache horizon")
+            if history_days is None or history_days < 1:
+                raise ValueError("history_days must be positive")
             start_at = now - timedelta(days=history_days)
             end_at = now + timedelta(minutes=1)
         elif (
@@ -382,12 +384,17 @@ class USIntradayMarketPlatform:
             request=BarCapabilityRequest(
                 capability_id="intraday.bars",
                 interval="1m",
+                series_resolution=(
+                    BarSeriesResolutionMode.SINGLE_CANDIDATE if completed_only
+                    else BarSeriesResolutionMode.LATEST_STALE_CANDIDATE
+                ),
                 start_at=start_at.astimezone(timezone.utc),
                 end_at=end_at.astimezone(timezone.utc),
                 max_bars=bars,
                 completed_only=completed_only,
                 acquisition_window="dated" if completed_only else "relative",
-                coverage=(BarCoverageRequirement(minimum_bar_count=int((end_at - start_at).total_seconds() // 60)) if completed_only else None),
+                coverage=(BarCoverageRequirement(minimum_bar_count=int((end_at - start_at).total_seconds() // 60),
+                                                 allow_verified_absent_slots=True) if completed_only else None),
                 price_basis="raw",
             ),
             purpose=profile.purpose if allow_acquisition else DataPurpose.VIEWER,
@@ -400,7 +407,7 @@ class USIntradayMarketPlatform:
                     if allow_acquisition
                     else profile.consumer_stale_after_seconds
                 ),
-                basis=FreshnessBasis.EVENT_TIME,
+                basis=FreshnessBasis.COMPLETED_SESSION_DATE if completed_only and not allow_acquisition else FreshnessBasis.EVENT_TIME,
                 evidence_target=EvidenceTarget.LATEST_AVAILABLE if completed_only else profile.evidence_target,
                 completed_bar=(_completed_minute_freshness(now)
                                if allow_acquisition and not completed_only
@@ -470,9 +477,10 @@ class USIntradayMarketPlatform:
         result = self._gateway.resolve_quote(requirement, reader=self._quote_reader)
         return self._platform_result(identity=identity, result=result, projection=project_resolved_us_quote(result.resolved), profile=profile)
 
-    def refresh_quote(self, *, symbol: str, now: datetime | None = None, require_live: bool = False, max_provider_calls: int = 2, profile: USIntradayOperationProfile = US_RECURRING_INTRADAY_PROFILE) -> USIntradayPlatformResult:
-        if max_provider_calls < 1 or max_provider_calls > 2:
-            raise ValueError("max_provider_calls must be between 1 and 2")
+    def refresh_quote(self, *, symbol: str, now: datetime | None = None, require_live: bool = False, max_provider_calls: int | None = None, profile: USIntradayOperationProfile = US_RECURRING_INTRADAY_PROFILE) -> USIntradayPlatformResult:
+        if max_provider_calls is not None and max_provider_calls < 1:
+            raise ValueError("max_provider_calls must be positive")
+        max_provider_calls = min(max_provider_calls or len(self._quote_descriptors), len(self._quote_descriptors))
         requested_at = now or datetime.now(timezone.utc)
         self._validate_now(requested_at)
         identity = resolve_us_instrument_identity(self._db, symbol)
@@ -519,6 +527,7 @@ class USIntradayMarketPlatform:
         )
         return latest.astimezone(US_EASTERN).date() if latest is not None else None
 
+    @exchange_calendar_read_scope()
     def read_intraday_bars_for_trade_date(
         self,
         *,
@@ -528,6 +537,7 @@ class USIntradayMarketPlatform:
         now: datetime | None = None,
         profile: USIntradayOperationProfile = US_RECURRING_INTRADAY_PROFILE,
         completed_regular: bool = False,
+        completed_scope: str | None = None,
     ) -> USIntradayPlatformResult:
         """Read one cache-only US trade date with extended-hours headroom."""
 
@@ -541,8 +551,10 @@ class USIntradayMarketPlatform:
             tzinfo=US_EASTERN,
         )
         if completed_regular:
+            completed_scope = "regular"
+        if completed_scope is not None:
             local_start, local_end = completed_intraday_window(
-                trade_date, now=requested_at, session_scope="regular",
+                trade_date, now=requested_at, session_scope=completed_scope,
             )
             bars = max(bars, int((local_end - local_start).total_seconds() // 60))
         requirement = self._bar_requirement(
@@ -556,32 +568,60 @@ class USIntradayMarketPlatform:
             profile=profile,
             start_at=local_start.astimezone(timezone.utc),
             end_at=local_end.astimezone(timezone.utc),
-            completed_only=completed_regular,
+            completed_only=completed_scope is not None,
         )
         # Repository ranges are inclusive; the session end is exclusive.
         requirement = requirement.model_copy(update={"request": requirement.request.model_copy(
             update={"end_at": requirement.request.end_at - timedelta(microseconds=1)},
         )})
-        if completed_regular:
+        if completed_scope is not None:
             requirement = requirement.model_copy(update={"request": requirement.request.model_copy(
                 update={"coverage": requirement.request.coverage.model_copy(
                     update={"allow_partial_fallback": True},
                 )},
             )})
         result = self._gateway.resolve_bars(requirement, reader=self._bar_reader)
-        if completed_regular and not result.resolved.bars:
+        if completed_scope is not None and not result.resolved.bars:
             # No finalized source is eligible. Keep provisional factual evidence
             # visible without promoting it to completed-session quality.
-            requirement = requirement.model_copy(update={"request": requirement.request.model_copy(
-                update={"completed_only": False, "coverage": None},
-            )})
+            requirement = requirement.model_copy(update={
+                "request": requirement.request.model_copy(update={"completed_only": False, "coverage": None}),
+                "freshness": requirement.freshness.model_copy(update={"basis": FreshnessBasis.EVENT_TIME}),
+            })
             result = self._gateway.resolve_bars(requirement, reader=self._bar_reader)
-        return self._platform_result(
-            identity=identity,
-            result=result,
-            projection=project_resolved_us_bars(result.resolved, max_bars=bars),
-            profile=profile,
-        )
+        projection = project_resolved_us_bars(result.resolved, max_bars=bars)
+        if completed_scope is not None:
+            resolved = result.resolved
+            coverage = session_intraday_coverage([bar.start_at for bar in resolved.bars],
+                trade_date=trade_date, session_scope=completed_scope, unfinalized_times=[
+                    bar.start_at for bar in resolved.bars if bar.finalization not in {BarFinalization.FINAL, BarFinalization.CORRECTED}])
+            if coverage["missing_slot_count"] and not any(
+                    coverage[key] for key in ("off_grid_count", "duplicate_count", "non_monotonic_count")):
+                receipt_id = self._bar_reader.completed_minute_receipt(
+                    symbol=identity.instrument.symbol, bars=resolved.bars, start=local_start, end=local_end,
+                    cutoff=requested_at)
+                if receipt_id is not None:
+                    for row in coverage["sessions"].values():
+                        row.update(source_absent_slot_count=row["unverified_slot_count"], unverified_slot_count=0,
+                                   coverage_status="partial" if row["unfinalized_count"] else "complete")
+                    all_final = all(row["coverage_status"] == "complete" for row in coverage["sessions"].values())
+                    coverage.update(coverage_status="complete" if all_final else "partial", source_absent_slot_count=coverage["missing_slot_count"],
+                                    absent_slot_evidence="NO_QUALIFYING_SIP_AGGREGATE_REPORTED", raw_result_id=receipt_id)
+            projection["coverage"] = coverage
+        return self._platform_result(identity=identity, result=result, projection=projection, profile=profile)
+
+    def read_observed_chart_series(self, read: USIntradayPlatformResult):
+        """Resolve all cache-visible minute timestamps within the same dated viewer request."""
+        previous = read.result
+        requirement = previous.requirement
+        if requirement.realtime_policy is not RealtimePolicy.CACHE_ONLY or requirement.request.completed_only:
+            raise ValueError("US_OBSERVED_CHART_REQUIRES_CURRENT_CACHE")
+        request = requirement.request.model_copy(update={
+            "series_resolution": BarSeriesResolutionMode.COMPOSE_OBSERVED_BY_TIMESTAMP,
+        })
+        resolved = self._gateway.resolve_bars(requirement.model_copy(update={"request": request}),
+                                              reader=self._bar_reader).resolved
+        return resolved
 
     def read_volume_sessions(
         self,
@@ -604,9 +644,70 @@ class USIntradayMarketPlatform:
             max_sessions=max_sessions,
         )
 
-    def refresh_intraday_bars(self, *, symbol: str, bars: int = 500, now: datetime | None = None, require_live: bool = False, max_provider_calls: int = 2, profile: USIntradayOperationProfile = US_RECURRING_INTRADAY_PROFILE, trade_date: date | str | None = None, session_scope: str = "regular", excluded_providers: tuple[str, ...] = (), before_acquire: Callable[[ProviderResourceRouteV2], None] | None = None) -> USIntradayPlatformResult:
-        if max_provider_calls < 1 or max_provider_calls > 2:
-            raise ValueError("max_provider_calls must be between 1 and 2")
+    @exchange_calendar_read_scope()
+    def refresh_released_minutes(self, *, symbols, start, stop, now, fetcher=None):
+        """Materialize one released SIP range for the actual equity demand set."""
+        from functools import partial
+        from time import monotonic
+        from app.db.models import USStockMaster
+        from app.us_market.daily_market_state import us_stock_identity
+        from app.us_market.history_acquisition import daily_symbol_batches, history_pages
+        from app.us_market.history_platform import _plan, read_cached_history_page
+        from app.us_market.market_data.descriptors import ALPACA_BATCH_MINUTE_DESCRIPTOR
+
+        day = start.astimezone(US_EASTERN).date()
+        listed = {stock.symbol: stock for stock in self._db.query(
+            USStockMaster.symbol, USStockMaster.exchange, USStockMaster.is_etf, USStockMaster.is_active
+        ).filter(USStockMaster.symbol.in_(symbols))}
+        active = {s: stock for s, stock in listed.items() if stock.is_active and stock.exchange}
+        excluded = {s: ("US_LISTING_NOT_IN_MASTER" if s not in listed else
+                        "US_LISTING_INACTIVE" if not listed[s].is_active else "US_LISTING_VENUE_UNKNOWN")
+                    for s in sorted(set(symbols).difference(active))}
+        ordered = [s for s in dict.fromkeys(symbols) if s in active]
+        instruments = {s: us_stock_identity(active[s], s) for s in ordered}
+        requirements = {s: self._bar_requirement(identity, now=now, bars=int((stop-start).total_seconds() // 60),
+            history_days=None, allow_acquisition=True, require_live=False, max_provider_calls=1,
+            start_at=start, end_at=stop) for s, identity in instruments.items()}
+        cached = partial(read_cached_history_page, self._db, knowledge_day=start)
+        returned = set()
+        raw_ids = []
+        calls = bars = writes = provider_ms = 0
+        writer_seconds = 0.
+        parse_seconds = 0.
+        cached_pages = 0
+        timings = {"sqlite_writer_admission_seconds": 0., "sqlite_commit_seconds": 0.}
+        began = monotonic()
+        for group in daily_symbol_batches(ordered, day=day, max_symbols=ALPACA_BATCH_MINUTE_DESCRIPTOR.max_symbols_per_call,
+                                         minute_window=(start, stop - timedelta(microseconds=1))):
+            requirement, plan = _plan(ALPACA_BATCH_MINUTE_DESCRIPTOR, symbols=group, start=day, end=day, now=now,
+                                      scope="scheduler_equity_demand")
+            for page in history_pages(requirement, plan, instruments={s: instruments[s].instrument for s in group},
+                                      minute_window=(start, stop), read_cached_page=cached, fetcher=fetcher):
+                acquisition = page.acquisition
+                calls += acquisition.summary.external_calls
+                cached_pages += int(acquisition.summary.external_calls == 0)
+                provider_ms += acquisition.summary.elapsed_ms or 0
+                parse_seconds += page.parse_seconds
+                write_start = monotonic()
+                persisted = self._bar_transaction.persist_minute_page({s: requirements[s] for s in group}, acquisition,
+                                                                      timings=timings)
+                writer_seconds += monotonic() - write_start
+                raw_ids.extend(persisted.raw_result_ids)
+                writes += persisted.observations_written
+                returned.update(b.instrument.symbol for b in acquisition.observations)
+                bars += len(acquisition.observations)
+        return {"start": start.isoformat(), "end_exclusive": stop.isoformat(), "eligible": len(ordered),
+                "excluded": list(excluded), "excluded_reasons": excluded, "returned": len(returned), "bars": bars,
+                "observations_written": writes, "external_calls": calls, "raw_result_ids": raw_ids,
+                "provider_ms": provider_ms, "parse_seconds": round(parse_seconds, 3), "cached_pages": cached_pages,
+                **{key: round(value, 3) for key, value in timings.items()}, "write_seconds": round(writer_seconds, 3),
+                "duration_seconds": round(monotonic() - began, 3)}
+
+    @exchange_calendar_read_scope()
+    def refresh_intraday_bars(self, *, symbol: str, bars: int = 500, now: datetime | None = None, require_live: bool = False, max_provider_calls: int | None = None, profile: USIntradayOperationProfile = US_RECURRING_INTRADAY_PROFILE, trade_date: date | str | None = None, session_scope: str = "regular", excluded_providers: tuple[str, ...] = (), before_acquire: Callable[[ProviderResourceRouteV2], None] | None = None) -> USIntradayPlatformResult:
+        if max_provider_calls is not None and max_provider_calls < 1:
+            raise ValueError("max_provider_calls must be positive")
+        max_provider_calls = min(max_provider_calls or len(self._bar_descriptors), len(self._bar_descriptors))
         requested_at = now or datetime.now(timezone.utc)
         self._validate_now(requested_at)
         historical_range = {}
@@ -644,10 +745,15 @@ class USIntradayMarketPlatform:
             profile=profile,
             **historical_range,
         )
+        descriptors = self._bar_descriptors
+        if is_historical and session_scope in {"extended", "all"}:
+            # SIP supplies a complete aggregate-response receipt for sparse sessions.
+            descriptors = tuple(item.model_copy(update={"priority": 1}) if item.provider_key == "alpaca"
+                                else item for item in descriptors)
         result = self._gateway.resolve_bars(
             requirement,
             reader=self._bar_reader,
-            descriptors=self._bar_descriptors,
+            descriptors=descriptors,
             acquisition_port=self._acquisition,
             transaction_port=self._bar_transaction,
             acquisition_requirement=acquisition_requirement,
@@ -662,10 +768,11 @@ class USIntradayMarketPlatform:
             # Gateway records its own persisted receipt cutoff even when strict
             # full-session selection rejects useful partial observations.
             completed_at = result.resolution_at or requested_at
-            reread = self.read_intraday_bars_for_trade_date(symbol=symbol, trade_date=start.date(), bars=1000, now=completed_at, completed_regular=session_scope == "regular")
-            selected_bars = tuple(bar for bar in reread.result.resolved.bars if start <= bar.start_at < end)
+            reread = self.read_intraday_bars_for_trade_date(symbol=symbol, trade_date=start.date(), bars=1000, now=completed_at, completed_scope=session_scope)
+            selected_bars = tuple(bar for bar in reread.result.resolved.bars if start <= bar.start_at < end
+                                  and (session_scope != "extended" or us_session_for_timestamp(bar.start_at) != MarketSession.CONTINUOUS))
             projection = project_resolved_us_bars(reread.result.resolved.model_copy(update={"bars": selected_bars}), max_bars=bars)
-            coverage = regular_intraday_coverage([bar.start_at for bar in selected_bars], trade_date=start.date())
+            coverage = reread.projection["coverage"]
             projection.update(
                 requested_trade_date=start.date().isoformat(), session_scope=session_scope,
                 coverage=coverage, is_partial=coverage["coverage_status"] != "complete",
@@ -674,9 +781,8 @@ class USIntradayMarketPlatform:
         platform_result = self._platform_result(identity=identity, result=result, projection=projection, profile=profile)
         if is_historical:
             complete = (
-                session_scope == "regular"
-                and coverage["coverage_status"] == "complete"
-                and reread.result.resolved.health.facts_usable
+                coverage["coverage_status"] == "complete"
+                and (reread.result.resolved.health.facts_usable or (not selected_bars and coverage.get("raw_result_id")))
                 and all(
                     bar.finalization in {BarFinalization.FINAL, BarFinalization.CORRECTED}
                     for bar in selected_bars

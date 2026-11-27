@@ -64,11 +64,12 @@ def reread_stub(monkeypatch, *, ready=False, count=0, trade_date=None):
 
 def test_two_connections_race_share_one_job_and_dispatch(env, monkeypatch):
     barrier = Barrier(2)
-    original = subject.jobs.create_job_record
-    def create(*args, **kwargs):
+    original = subject._reread
+    def read(*args, **kwargs):
+        result = original(*args, **kwargs)
         barrier.wait(timeout=10)
-        return original(*args, **kwargs)
-    monkeypatch.setattr(subject.jobs, "create_job_record", create)
+        return result
+    monkeypatch.setattr(subject, "_reread", read)
     def call(consumer):
         with env.factory() as db:
             job, created = subject.enqueue_consumer_demand(db, stock_id="2330", requested_at=NOW, consumer=consumer)
@@ -217,7 +218,7 @@ def test_same_job_three_heartbeat_attempts_and_cooldown(env, monkeypatch):
         assert same.id == job_id and not created
         assert db.query(JobRun).count() == 1
     assert len(acquired) == len(env.dispatches) == 3
-    assert len(reads) == 12  # admission, each worker pre/post read, and heartbeat revalidation
+    assert len(reads) == 8  # admission, three canonical pre/post reads, terminal reuse check
     assert all(call["bypass_snapshot_cache"] for call in reads)
 
 
@@ -350,6 +351,7 @@ def test_canonical_ai_dispatch_respects_budget_without_outer_job(env, monkeypatc
     with env.factory() as db:
         runs, _ = agentic_execution.execute_tool_plan(db=db, plan=plan, budget={"max_calls": 1, "max_external_fetches": 1, "max_total_seconds": 7}, can_external_fetch=True)
         assert runs[0]["operation_status"] == "pending"
+        assert runs[0]["result_summary"]["external_call_count"] == 0
         job = db.get(JobRun, runs[0]["job"]["job_id"])
         request = subject.consumer_request(job)
         assert request["max_external_calls"] == 1
@@ -524,15 +526,17 @@ def test_two_connections_cannot_dispatch_same_retry(env, monkeypatch):
 
 def test_fast_terminal_race_revalidates_evidence(env, monkeypatch):
     reread_stub(monkeypatch, ready=True, count=50)
-    original = subject.jobs.create_job_record
-    def create(db, job_type, **kwargs):
+    original = subject._reread
+    def read(db, request, now):
+        evidence = original(db, request, now)
         with env.factory() as other:
-            winner = original(other, job_type, **kwargs)
+            winner = subject.jobs.create_job_record(other, subject.JOB_TYPE, target=subject._target(request),
+                                                     request=request, progress_total=request["max_attempts"])
             winner.status = "success"
             winner.result_json = json.dumps({"status": "success"})
             other.commit()
-        return original(db, job_type, **kwargs)
-    monkeypatch.setattr(subject.jobs, "create_job_record", create)
+        return evidence
+    monkeypatch.setattr(subject, "_reread", read)
     with env.factory() as db:
         job, created = enqueue(db)
         assert not created and job.status == "success"
@@ -726,3 +730,85 @@ def test_expired_status_is_read_only_and_has_no_next_dispatch(env, monkeypatch):
         assert result["retryable"] is False
         assert job.status == "queued"
     assert len(env.dispatches) == 1
+
+
+def test_admission_and_terminal_write_survive_real_wal_snapshot_conflict(env, monkeypatch):
+    import sqlite3
+    from sqlalchemy.exc import OperationalError
+
+    with env.engine.connect() as conn:
+        assert conn.exec_driver_sql("PRAGMA journal_mode=WAL").scalar().lower() == "wal"
+    reread_stub(monkeypatch, ready=True, count=1)
+    original = subject._reread
+    failures = []
+    def generate_snapshot_conflict(db):
+        conn = db.connection()
+        if not conn.connection.driver_connection.in_transaction:
+            conn.exec_driver_sql("BEGIN")
+        conn.exec_driver_sql("SELECT stock_name FROM stock_master WHERE stock_id='2330'").scalar()
+        with env.engine.begin() as writer:
+            writer.exec_driver_sql("UPDATE stock_master SET stock_name=stock_name||'x' WHERE stock_id='2330'")
+        with pytest.raises(OperationalError) as raised:
+            conn.exec_driver_sql("UPDATE stock_master SET stock_name='uncommitted' WHERE stock_id='2330'")
+        failures.append(raised.value.orig.sqlite_errorcode)
+    def reread(db, req, now):
+        result = original(db, req, now)
+        generate_snapshot_conflict(db)
+        return result
+    monkeypatch.setattr(subject, "_reread", reread)
+    original_finish = subject._finish
+    def finish(db, *args, **kwargs):
+        generate_snapshot_conflict(db)
+        return original_finish(db, *args, **kwargs)
+    monkeypatch.setattr(subject, "_finish", finish)
+    with env.factory() as db:
+        job, created = enqueue(db)
+        assert created and job.status == "success" and not env.dispatches
+        same, created = enqueue(db)
+        assert not created and same.id == job.id
+        assert db.query(JobRun).count() == 1
+    with env.factory() as verification:
+        assert len(failures) == 3 and set(failures) == {sqlite3.SQLITE_BUSY_SNAPSHOT}
+        assert verification.query(StockMaster).filter_by(stock_id="2330").one().stock_name == "2330xxx"
+
+
+@pytest.mark.parametrize("already_terminal", [False, True])
+def test_dispatcher_reconciles_only_attested_terminal_failure_without_provider_replay(env, monkeypatch, already_terminal):
+    from app.jobs.cooperative import JobStopToken, current_job_stop
+    from app.db.write_coordination import SqliteWriteBusyError
+
+    reread_stub(monkeypatch)
+    with env.factory() as db:
+        job, _ = enqueue(db)
+        job_id = job.id
+    with monkeypatch.context() as m:
+        def unavailable(*args):
+            raise SqliteWriteBusyError("busy")
+        m.setattr(subject, "_commit_episode_update", unavailable)
+        # A failed read is a normal worker exception, not an executor cancellation.
+        def failed_read(*args):
+            raise RuntimeError("read interrupted")
+        m.setattr(subject, "_reread", failed_read)
+        token = current_job_stop.set(JobStopToken(job_id=job_id, task_identity=(subject.__name__, "run_consumer_demand")))
+        try:
+            with pytest.raises(SqliteWriteBusyError):
+                subject.run_consumer_demand(job_id)
+        finally:
+            current_job_stop.reset(token)
+    assert job_id in subject.jobs.deferred_worker_failure_ids()
+    with env.factory() as db:
+        assert db.get(JobRun, job_id).status == "running"
+        if already_terminal:
+            subject.jobs.fail_job(db, job_id, error_message="owner resolved", result={"owned": True})
+        assert subject.dispatch_due_materializations(db, requested_at=NOW) == 0
+        db.expire_all()
+        job = db.get(JobRun, job_id)
+        assert job.status == "error" and job.ended_at
+        result = json.loads(job.result_json)
+        if already_terminal:
+            assert result == {"owned": True} and job.error_message == "owner resolved"
+        else:
+            assert result["last_failure"]["stage"] == "pre_reread" and result["external_call_count"] == 0
+        assert job_id not in subject.jobs.deferred_worker_failure_ids()
+        assert subject.dispatch_due_materializations(db, requested_at=NOW) == 0
+        assert db.query(JobRun).count() == 1 and env.dispatches == [job_id]

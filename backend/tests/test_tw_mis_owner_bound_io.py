@@ -4,8 +4,37 @@ from datetime import datetime, timezone
 from threading import Event
 from types import SimpleNamespace
 import socket
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
+
+
+def test_scan_waits_for_ordinary_slot_then_starts_its_own_transport(offline):
+    occupied, waiting, release = Event(), Event(), Event()
+    class Diagnostics(dict):
+        def __setitem__(self, key, value):
+            super().__setitem__(key, value)
+            if key == "slot_owner":
+                waiting.set()
+    def index(**kwargs):
+        occupied.set()
+        assert release.wait(3)
+        return "index"
+    diag = Diagnostics()
+    with ThreadPoolExecutor(max_workers=2) as callers:
+        active = callers.submit(io.bounded_fetch, index, 3, exchange="tse")
+        assert occupied.wait(1)
+        scan = callers.submit(io.bounded_fetch, lambda **kw: "requested batch", 1,
+                              exchange="tse", scan_remaining=3, admission_evidence=diag)
+        try:
+            assert waiting.wait(1)
+            assert io.bounded_fetch(lambda **kw: "otc", 1, exchange="otc") == "otc"
+        finally:
+            release.set()
+        assert scan.result(2) == "requested batch"
+        assert active.result(2) == "index"
+    assert diag["slot_owner"].endswith("index") and not diag["slot_prior_wait_expired"]
+    assert diag["slot_wait_seconds"] > 0
 
 from app import runtime_admission
 from app.market.providers import twse_mis_breadth_evidence as io

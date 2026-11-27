@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from datetime import date, datetime, time, timezone
+from datetime import date, datetime, time, timedelta, timezone
+from hashlib import sha256
 import logging
 from typing import Any
+from urllib.parse import urlencode
 
 from sqlalchemy.orm import Session
 
 from app.db.models import (
+    RawFetchResult,
     SourceRegistry,
     StockMaster,
     TaiwanEtfInavSnapshot,
@@ -17,6 +20,15 @@ from app.db.models import (
     TaiwanEtfProfile,
 )
 from app.market.providers.tw_etf import (
+    ETF_DUAL_URLS,
+    ETF_PRODUCT_URLS,
+    EtfReferenceReceipt,
+    EtfTurnoverReferences,
+    EtfTradingUnitDateMismatch,
+    TaiwanEtfProviderError,
+    fetch_etf_reference,
+    parse_etf_listings,
+    parse_etf_trading_units,
     MOPS_ETF_NAV_URL,
     TWSE_ETF_PROFILE_URL,
     TaiwanEtfNavRecord,
@@ -37,7 +49,9 @@ from app.market.providers.tw_etf_registry import (
     TaiwanEtfProviderRegistry,
 )
 from app.market.trading_calendar import (
+    TAIWAN_TZ,
     is_taiwan_trading_day,
+    latest_completed_taiwan_session_date,
     latest_released_trading_day,
     next_taiwan_trading_day,
     previous_taiwan_trading_day,
@@ -72,6 +86,203 @@ class TaiwanEtfNotFoundError(Exception):
 
 class TaiwanEtfNotApplicableError(Exception):
     pass
+
+
+def _reference_name(venue, kind):
+    return f"{venue} official ETF {kind}"
+
+
+def _reference_rows(db, venue, kind, *, day, cutoff=None):
+    query = (db.query(RawFetchResult).join(SourceRegistry)
+             .filter(SourceRegistry.source_name == _reference_name(venue, kind),
+                     RawFetchResult.parser_version == f"etf_{kind}.v1", RawFetchResult.status_code == 200))
+    if kind == "products" and day is not None:
+        start = datetime.combine(day, time.min, tzinfo=TAIWAN_TZ).astimezone(timezone.utc)
+        query = query.filter(RawFetchResult.fetched_at >= start, RawFetchResult.fetched_at < start + timedelta(days=1))
+    elif kind != "products":
+        params = urlencode({"date": day.strftime("%Y%m%d" if venue == "TWSE" else "%Y/%m/%d"), "response": "json"})
+        query = query.filter(RawFetchResult.url == f"{ETF_DUAL_URLS[venue]}?{params}")
+    if cutoff is not None:
+        query = query.filter(RawFetchResult.fetched_at <= _as_utc(cutoff))
+    return query.order_by(RawFetchResult.fetched_at.desc(), RawFetchResult.id.desc())
+
+
+def _stored_reference(db, venue, kind, *, day, cutoff=None):
+    return _reference_rows(db, venue, kind, day=day, cutoff=cutoff).first()
+
+
+def _qualified_unit_report(db, venue, day, *, cutoff=None):
+    for raw in _reference_rows(db, venue, "trading_units", day=day, cutoff=cutoff).yield_per(1):
+        if not raw.raw_text or sha256(raw.raw_text.encode()).hexdigest() != raw.content_hash:
+            break
+        try:
+            return raw, parse_etf_trading_units(raw.raw_text, day)
+        except EtfTradingUnitDateMismatch:
+            continue
+        except (TaiwanEtfProviderError, TypeError, KeyError, ValueError):
+            logger.warning("Unqualified ETF trading units for %s %s raw=%s", venue, day, raw.id)
+            break
+    return None, None
+
+
+def read_etf_trading_unit_report(db, venue, day, *, cutoff=None):
+    return _qualified_unit_report(db, venue, day, cutoff=cutoff)[1]
+
+
+def read_etf_trading_units(db, venue, day, *, cutoff=None):
+    return read_etf_trading_unit_report(db, venue, day, cutoff=cutoff) or {}
+
+
+def read_etf_turnover_references(db, venue, day, *, cutoff=None, listing_cache=None):
+    cutoff = cutoff or taiwan_now()
+    units = read_etf_trading_units(db, venue, day, cutoff=cutoff)
+    cache = listing_cache if listing_cache is not None else {}
+    if venue not in cache:
+        raw = _stored_reference(db, venue, "products", day=None, cutoff=cutoff)
+        listings = {}
+        if raw and raw.raw_text and sha256(raw.raw_text.encode()).hexdigest() == raw.content_hash:
+            try:
+                listings = parse_etf_listings(venue, raw.raw_text)
+            except (TaiwanEtfProviderError, TypeError, KeyError, ValueError):
+                logger.warning("Unqualified ETF listing reference for %s raw=%s", venue, raw.id)
+        cache[venue] = listings
+    return EtfTurnoverReferences(units, cache[venue], day)
+
+
+def _persist_etf_reference(db, venue, kind, day, receipt, url):
+    name = _reference_name(venue, kind)
+    source = db.query(SourceRegistry).filter_by(source_name=name).one_or_none()
+    if source is None:
+        source = SourceRegistry(source_name=name, source_type="api", category="etf_profile",
+                                endpoint_url=url, parser_type="etf_reference.v1", reliability_level="official")
+        db.add(source)
+        db.flush()
+    if not source.enabled:
+        raise ValueError("ETF_REFERENCE_SOURCE_DISABLED")
+    digest = sha256(receipt.raw_text.encode()).hexdigest()
+    raw = (_reference_rows(db, venue, kind, day=day, cutoff=receipt.fetched_at)
+           .filter(RawFetchResult.content_hash == digest, RawFetchResult.url == receipt.url).first())
+    if raw is None or raw.raw_text != receipt.raw_text:
+        raw = RawFetchResult(source_id=source.id, fetched_at=receipt.fetched_at, url=receipt.url,
+            method=receipt.method, status_code=200, content_type="application/json", content_hash=digest,
+            raw_text=receipt.raw_text, parser_version=f"etf_{kind}.v1")
+        db.add(raw)
+        db.flush()
+    return raw.id
+
+
+def refresh_etf_trading_units(db, venue, day, *, timeout_seconds):
+    from app.db.write_coordination import run_with_sqlite_write_retry
+    name = _reference_name(venue, "trading_units")
+    if db.query(SourceRegistry.id).filter_by(source_name=name, enabled=False).first():
+        raise ValueError("ETF_REFERENCE_SOURCE_DISABLED")
+    db.rollback()
+    receipt = fetch_etf_reference(venue, "trading_units", day, timeout_seconds=timeout_seconds)
+    try:
+        units = parse_etf_trading_units(receipt.raw_text, day)
+        error = None
+    except (TaiwanEtfProviderError, TypeError, KeyError, ValueError) as exc:
+        units, error = {}, str(exc) if isinstance(exc, TaiwanEtfProviderError) else type(exc).__name__
+    def persist():
+        rid = _persist_etf_reference(db, venue, "trading_units", day, receipt, ETF_DUAL_URLS[venue])
+        db.commit()
+        return rid
+    rid = run_with_sqlite_write_retry(db, persist, reset_session_before_attempt=True, reserve_writer=True)
+    return {"external_call_count": 1, "raw_result_id": rid, "raw_result_ids": [rid], "fetch_status": "success",
+            "parse_status": "error" if error else "success", "error_message": error,
+            "trading_unit_symbols": sorted(units)}
+
+
+def refresh_etf_listing_catalog(db: Session, *, expected_date: date, fetch=fetch_etf_reference):
+    """Refresh the venue's listing identities and independently dated currency reference."""
+    from app.db.write_coordination import run_with_sqlite_write_retry
+    results = {}
+    session_day = min(expected_date, latest_completed_taiwan_session_date())
+    if not is_taiwan_trading_day(session_day):
+        session_day = previous_taiwan_trading_day(session_day, include_value=False)
+    for venue in ETF_PRODUCT_URLS:
+        observation_day = taiwan_now().date()
+        try:
+            disabled = db.query(SourceRegistry.id).filter(SourceRegistry.enabled.is_(False),
+                SourceRegistry.source_name.in_([_reference_name(venue, k) for k in ("products", "trading_units")])).first()
+            if disabled:
+                raise ValueError("ETF_REFERENCE_SOURCE_DISABLED")
+            stored = _stored_reference(db, venue, "products", day=observation_day)
+            unit_raw, units = _qualified_unit_report(db, venue, session_day)
+            def verified(raw, parser, *args):
+                if raw and raw.raw_text and sha256(raw.raw_text.encode()).hexdigest() == raw.content_hash:
+                    try:
+                        parsed = parser(raw.raw_text, *args)
+                    except (TaiwanEtfProviderError, TypeError, KeyError, ValueError):
+                        logger.warning("Unusable ETF reference for %s raw=%s", venue, raw.id)
+                    else:
+                        return EtfReferenceReceipt(raw.url, raw.method, raw.raw_text, _as_utc(raw.fetched_at)), parsed
+                return None, None
+            products, listings = verified(stored, lambda body: parse_etf_listings(venue, body))
+            dual = (EtfReferenceReceipt(unit_raw.url, unit_raw.method, unit_raw.raw_text, _as_utc(unit_raw.fetched_at))
+                    if unit_raw is not None else None)
+            reused = products is not None and dual is not None
+            db.rollback()
+            if products is None:
+                products = fetch(venue, "products", expected_date)
+                listings = parse_etf_listings(venue, products.raw_text)
+            unit_issue = None
+            if dual is None:
+                try:
+                    dual = fetch(venue, "trading_units", session_day)
+                    units = parse_etf_trading_units(dual.raw_text, session_day)
+                except Exception as exc:
+                    unit_issue = str(exc) if isinstance(exc, TaiwanEtfProviderError) else type(exc).__name__
+                    logger.warning("ETF trading units unavailable for %s %s: %s", venue, session_day, unit_issue)
+            if units and any(symbol not in listings for symbol in units):
+                unit_issue = "ETF_DUAL_LISTING_IDENTITY_CONFLICT"
+
+            def persist():
+                ids = []
+                for kind, day, receipt, url in (
+                        ("products", observation_day, products, ETF_PRODUCT_URLS[venue]),
+                        ("trading_units", session_day, dual, ETF_DUAL_URLS[venue])):
+                    if receipt is not None:
+                        ids.append(_persist_etf_reference(db, venue, kind, day, receipt, url))
+                stocks = {s.stock_id: s for s in db.query(StockMaster).filter(StockMaster.stock_id.in_(listings))}
+                profiles = {p.stock_id: p for p in db.query(TaiwanEtfProfile).filter(TaiwanEtfProfile.stock_id.in_(listings))}
+                conflicts = []
+                for code, item in listings.items():
+                    stock = stocks.get(code)
+                    profile = profiles.get(code)
+                    stock_venue = str(stock.market or "").strip().upper() if stock else ""
+                    stock_type = normalize_taiwan_instrument_type(stock.instrument_type) if stock else "unknown"
+                    if (stock_venue not in (venue, "UNKNOWN", "") or stock_type not in ("etf", "unknown")
+                            or (profile and (str(profile.market).strip().upper() != venue
+                                             or profile.listed_date not in (None, item.listed)))):
+                        conflicts.append(code)
+                        continue
+                    if stock is None:
+                        stock = StockMaster(stock_id=code)
+                        db.add(stock)
+                    if stock_venue != venue:
+                        stock.market = venue
+                    if stock_type != "etf":
+                        stock.instrument_type = "etf"
+                    stock.is_active = item.listed <= taiwan_now().date()
+                    stock.stock_name = stock.stock_name or item.name
+                    if profile is None:
+                        profile = TaiwanEtfProfile(stock_id=code, market=venue, source=_reference_name(venue, "products"),
+                            source_url=products.url, fetched_at=products.fetched_at)
+                        db.add(profile)
+                    profile.listed_date = item.listed
+                    profile.fund_short_name = profile.fund_short_name or item.name
+                    profile.issuer_name = profile.issuer_name or item.issuer
+                db.commit()
+                return dict(status="partial" if conflicts or unit_issue else "skipped_current" if reused else "success",
+                            trading_unit_issue=unit_issue, raw_result_ids=ids,
+                            received=len(listings), registered=len(listings)-len(conflicts), conflicts=conflicts)
+            results[venue] = run_with_sqlite_write_retry(db, persist, reset_session_before_attempt=True, reserve_writer=True)
+        except Exception as exc:
+            db.rollback()
+            logger.warning("ETF listing refresh failed for %s: %s", venue, exc)
+            results[venue] = dict(status="error", reason=type(exc).__name__, detail=str(exc))
+    return results
 
 
 def _get_etf_master(db: Session, stock_id: str) -> StockMaster:
@@ -797,7 +1008,9 @@ def _upsert_profile(
         "issued_units",
         "custodian",
     ):
-        setattr(profile, field, getattr(record, field))
+        value = getattr(record, field)
+        if field != "listed_date" or value is not None:
+            setattr(profile, field, value)
     profile.market = stock.market
     profile.source = "twse_openapi"
     profile.source_url = TWSE_ETF_PROFILE_URL

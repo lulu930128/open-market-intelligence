@@ -54,11 +54,12 @@ class BackfillProgress:
         if notify:
             self.checkpoint()
 
-    def checkpoint(self):
+    def checkpoint(self, *, retry_current_scope: bool = False):
         """Also usable after rollback, without advancing the failed item."""
         validate_period_state(self.state)
         if self.callback is not None:
             self.callback(dict(safe_point="period_transaction_complete", owner=self.owner,
+                               **({"retry_current_scope": True} if retry_current_scope else {}),
                                state=deepcopy(self.state), current=self.completed,
                                total=len(self.items)))
 
