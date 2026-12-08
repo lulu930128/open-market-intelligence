@@ -1,8 +1,8 @@
 """Single default worker and the real durable JobService; no provider IO."""
 import json
 import time
-from datetime import timedelta
-from threading import Event
+from datetime import datetime, timedelta, timezone
+from threading import Barrier, Event
 
 import pytest
 from sqlalchemy.orm import Session
@@ -12,6 +12,35 @@ from app.jobs import eod_coverage, resumption, service
 from app.jobs import taiwan_historical_input_repair as historical
 from r1d_test_support import isolated_job_lifecycle, offline_asyncio  # noqa: F401
 from test_job_cooperative_quiescence import database, wait_idle, snapshot, DAY  # noqa: F401
+
+
+def test_fixed_program_priority_preserves_paused_identity_and_independent_lane(monkeypatch):
+    from app.jobs import backfill_tasks, tw_program_nomination
+
+    def paused(task, args, lane):
+        return {**resumption.describe(task, args, lane), "previous_status": "queued",
+                "previous_result": None, "checkpoint": {"safe_point": "not_started"}}
+
+    jobs = {i: paused(tw_program_nomination.run_analysis,
+                      ({"creation_id": str(i), "evidence_hash": "same"},), "research") for i in (1, 2)}
+    jobs[3] = paused(backfill_tasks.run_market_daily_metrics_job, (DAY, DAY, ["institutional_trade"], 1, False, 0.0, True), "default")
+    monkeypatch.setattr(service, "_paused_tasks", jobs)
+    service.prioritize_attached_analysis(1, "1", "different")
+    service.prioritize_attached_analysis(2, "2", "same")
+    attempts = []
+
+    def submit(task, job_id, *args, **kwargs):
+        attempts.append(job_id)
+        if kwargs["execution_lane"] == "research":
+            raise service.JobExecutionCapacityFull("MARKET_MATERIALIZATION_QUEUE_FULL")
+
+    monkeypatch.setattr(service, "submit_job_task", submit)
+    service._resume_ready_tasks()
+    assert attempts == [2, 3] and set(jobs) == {1, 2}
+    attempts.clear()
+    monkeypatch.setattr(service, "submit_job_task", lambda task, job_id, *args, **kw: attempts.append(job_id))
+    service._resume_ready_tasks()
+    assert attempts == [2, 1] and not jobs
 
 
 def test_date_scoped_tw_admission_keeps_current_and_historical_obligations(database, monkeypatch):
@@ -330,3 +359,135 @@ def test_completion_before_deferred_pause_commit_keeps_rearm_wakeup(database, mo
         wait_idle(timeout=10)
     assert visited == ids
     assert not service._paused_tasks
+
+@pytest.mark.parametrize("workers", [1, 2])
+def test_recovery_serves_fixed_inputs_before_fifo_without_starving_general(database, monkeypatch, workers):
+    monkeypatch.setattr(service.settings, "job_worker_max_concurrency", workers)
+    arrivals, release, first_batch = [], Event(), Event()
+
+    def step(db, job_id):
+        arrivals.append(job_id)
+        if len(arrivals) >= workers:
+            first_batch.set()
+        assert release.wait(10)
+        return {"status": "partial"}
+
+    monkeypatch.setattr(historical, "repair_taiwan_historical_input_job_step", step)
+    ids = []
+    with Session(database) as db:
+        for scope in (None, "screening_daily", "fixed_monthly_report", "fixed_postclose"):
+            job = service.create_job(db, job_type=historical.JOB_TYPE, target=str(len(ids)),
+                                     request={"repair_scope": scope})
+            ids.append(job.id)
+            service._persist_job_pause(job.id, historical.run_taiwan_historical_input_repair_job,
+                                       (), "default", {"safe_point": "not_started"})
+        service._paused_tasks.clear()
+        db.expire_all()
+        assert all("fixed_research_input" not in json.loads(db.get(JobRun, i).result_json)[resumption.RESUME_KEY]
+                   for i in ids)
+        obligations = service.read_paused_job_obligations(db)
+        assert [i for i, item in obligations.items() if item.get("fixed_research_input")] == ids[2:]
+    try:
+        assert service.resume_job_obligations(obligations) == len(ids)
+        assert first_batch.wait(5)
+        initial = set(arrivals)
+    finally:
+        release.set()
+        wait_idle(10)
+    assert initial == ({ids[2]} if workers == 1 else {ids[0], ids[2]})
+    assert sorted(arrivals) == ids
+    if workers == 1:
+        assert arrivals[:2] == [ids[2], ids[0]]
+
+
+def test_only_one_active_general_repair_offers_slot_to_fixed_work(database, monkeypatch):
+    monkeypatch.setattr(service.settings, "job_worker_max_concurrency", 2)
+    ready, inspect, inspected = Barrier(3), Event(), Barrier(3)
+    yields, seen = [], []
+
+    def step(db, job_id):
+        seen.append(job_id)
+        if job_id in general:
+            ready.wait(10)
+            assert inspect.wait(10)
+            yields.append(service.history_capacity_requested())
+            inspected.wait(10)
+        return {"status": "partial"}
+
+    monkeypatch.setattr(historical, "repair_taiwan_historical_input_job_step", step)
+    general = []
+    with Session(database) as db:
+        for idx in range(2):
+            job = service.create_job(db, job_type=historical.JOB_TYPE, target=str(idx), request={})
+            general.append(job.id)
+            service.submit_job_task(historical.run_taiwan_historical_input_repair_job, job.id)
+        ready.wait(10)
+        fixed, _ = service.enqueue_job(db, job_type=historical.JOB_TYPE, target="waiting",
+                                       request={"repair_scope": "fixed_postclose"},
+                                       task=historical.run_taiwan_historical_input_repair_job)
+        assert fixed.status == "paused"
+        inspect.set()
+        inspected.wait(10)
+    wait_idle(10)
+    assert sorted(yields) == [False, True]
+    assert set(seen[:2]) == set(general) and seen[2:] == [fixed.id]
+
+
+def test_fixed_priority_respects_durable_provider_cooldown(database, monkeypatch):
+    visited = []
+    monkeypatch.setattr(historical, "repair_taiwan_historical_input_job_step",
+                        lambda db, jid: visited.append(jid) or {"status": "partial"})
+    with Session(database) as db:
+        fixed = service.create_job(db, job_type=historical.JOB_TYPE, target="fixed",
+                                   request={"repair_scope": "fixed_postclose"})
+        fixed.result_json = json.dumps({"next_action": "WAIT_RETRY",
+                                        "next_retry_at": (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()})
+        db.commit()
+        ordinary = service.create_job(db, job_type=historical.JOB_TYPE, target="ordinary", request={})
+        for job in (fixed, ordinary):
+            service._persist_job_pause(job.id, historical.run_taiwan_historical_input_repair_job,
+                                       (), "default", {"safe_point": "not_started"})
+        service._paused_tasks.clear()
+        db.expire_all()
+        ids = (fixed.id, ordinary.id)
+        assert service.recover_paused_jobs(db) == 2
+    wait_idle(10)
+    assert visited == [ids[1]] and set(service._paused_tasks) == {ids[0]}
+    assert snapshot(database, ids[0])["status"] == "paused"
+
+
+@pytest.mark.parametrize(("scopes", "initial_positions"), [
+    (["fixed_postclose"] * 3 + ["screening_daily"], {0, 1, 2, 3}),
+    (["screening_daily"] * 4 + ["fixed_postclose"] * 2, {0, 1, 4, 5}),
+])
+def test_mixed_recovery_refills_all_free_workers_in_one_pass(database, monkeypatch, scopes, initial_positions):
+    monkeypatch.setattr(service.settings, "job_worker_max_concurrency", 4)
+    seen, full, release = [], Event(), Event()
+
+    def step(db, job_id):
+        seen.append(job_id)
+        if len(seen) == 4:
+            full.set()
+        assert release.wait(10)
+        return {"status": "partial"}
+
+    monkeypatch.setattr(historical, "repair_taiwan_historical_input_job_step", step)
+    with Session(database) as db:
+        for index, scope in enumerate(scopes):
+            job = service.create_job(db, job_type=historical.JOB_TYPE, target=str(index),
+                                     request={"repair_scope": scope})
+            service._persist_job_pause(job.id, historical.run_taiwan_historical_input_repair_job,
+                                       (), "default", {"safe_point": "not_started"})
+        service._paused_tasks.clear()
+        db.expire_all()
+        obligations = service.read_paused_job_obligations(db)
+    try:
+        service.resume_job_obligations(obligations)
+        filled_without_waiting_for_completion = full.wait(2)
+        first_batch = set(seen)
+    finally:
+        release.set()
+        wait_idle(10)
+    assert filled_without_waiting_for_completion
+    assert first_batch == {list(obligations)[index] for index in initial_positions}
+    assert sorted(seen) == sorted(obligations)

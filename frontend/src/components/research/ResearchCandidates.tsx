@@ -26,6 +26,16 @@ const PROPOSAL_MISMATCH = "後端回傳的提案與所選提案不符，已停�
 const PAGE_SIZE = 20;
 const sideLabels = { long: "做多", short: "做空", neutral: "方向未明" };
 const stockKey = ({ market, symbol }: StockProposalGroup) => `${market}:${symbol}`;
+const emptyResearch = {
+  no_saved_research: "尚無已保存的研究情境。",
+  no_matching_scenarios: "已有保存研究，目前的篩選條件沒有匹配情境。",
+  data_blocked: "盤後研究所需資料待補，目前沒有可顯示的情境。",
+  research_state_unknown: "缺少可核對的紀錄時間，無法確認這個查詢時點的研究狀態。",
+};
+function emptyGroupMessage(group: StockProposalGroup) {
+  const reason = group.empty_reason;
+  return reason && Object.hasOwn(emptyResearch, reason) ? emptyResearch[reason] : "目前沒有可顯示的研究情境，原因未提供。";
+}
 const origins: Record<string, string> = { USER_NOMINATION: "人工提名", AI_NOMINATION: "AI 提名", PROGRAM_NOMINATION: "程式提名", OMI_SCREEN: "盤後自動" };
 const states: Record<string, string> = { WAITING_PRICE: "等待價格", WAITING_CONFIRMATION: "等待確認",
   DATA_UNKNOWN: "資料未知", DATA_BLOCKED: "資料阻擋", WAITING_RESEARCH: "等待研究",
@@ -66,11 +76,11 @@ function NumberValue({ value, digits = 2 }: { value: unknown; digits?: number })
     ? <span title={String(value)}>{new Intl.NumberFormat("zh-TW", { maximumFractionDigits: digits }).format(numeric)}</span>
     : <span className={styles.muted}>未提供</span>;
 }
-function Status({ value }: { value: string }) {
+function Status({ value, label }: { value: string; label?: string }) {
   const tone = ["DATA_BLOCKED", "INVALIDATED"].includes(value) ? "danger"
     : ["DATA_UNKNOWN", "WAITING_RESEARCH"].includes(value) ? "warning"
     : ["WAITING_PRICE", "WAITING_CONFIRMATION", "REVIEWABLE"].includes(value) ? "info" : "neutral";
-  return <span className={styles.badge} data-tone={tone} title={value}>{states[value] ?? value}</span>;
+  return <span className={styles.badge} data-tone={tone} title={value}>{label ?? states[value] ?? value}</span>;
 }
 function errorText(error: unknown) {
   if (isDeleted(error)) return "此提案已刪除，請從清單選擇其他提案。";
@@ -100,12 +110,19 @@ function StockHeading({ group }: { group: StockProposalGroup }) {
   return <>
     <span className={styles.candidateHeading}><strong>{group.market === "US" ? group.symbol : group.stock_name ?? "名稱未提供"}</strong>
       {group.market !== "US" && <span>{group.symbol}</span>}</span>
-    <span className={styles.candidateMeta}>{group.scenarios.length} 個情境 · {directions.join("／")}</span>
+    <span className={styles.candidateMeta}>{group.scenarios.length ? `${group.scenarios.length} 個情境 · ${directions.join("／")}` : emptyGroupMessage(group)}</span>
   </>;
 }
 
 function ScenarioSummary({ item }: { item: ProposalSummary }) {
   const signal = item.screening;
+  const summary = item.research_summary;
+  if (summary && summary.revision_id === item.revision_id && signal) return <>
+    <span className={styles.candidateMeta}>{summary.why}</span>
+    <strong>{summary.position}</strong>
+    <span className={styles.candidateMeta}>{summary.quote.label ?? "缺成交資料"}</span>
+    <span className={styles.candidateFooter}>{item.direction === "long" ? "多方" : item.direction === "short" ? "空方" : "方向未定"} · {summary.basis_date} · v{item.revision}{item.status === "scheduled" && " · 尚未生效"}</span>
+  </>;
   return <>
     {signal?.event_subtype && <span className={styles.candidateMeta}>{item.direction === "long" ? "上拉觀察" : "蓄勢觀察"}</span>}
     <span className={styles.candidateMeta}>{originLabel(item.workflow_origin ?? undefined)} · v{item.revision}</span>
@@ -118,8 +135,8 @@ function ScenarioSummary({ item }: { item: ProposalSummary }) {
   </>;
 }
 
-export default function ResearchCandidates({ initialMarket, initialSelected, initialCutoff }: {
-  initialMarket: ResearchMarket; initialSelected: string | null; initialCutoff: string;
+export default function ResearchCandidates({ initialMarket, initialSelected, initialRevision, initialCutoff }: {
+  initialMarket: ResearchMarket; initialRevision?: string; initialSelected: string | null; initialCutoff: string;
 }) {
   const [market, setMarket] = useState<ResearchMarket>(initialMarket);
   const [stocks, setStocks] = useState("");
@@ -130,7 +147,8 @@ export default function ResearchCandidates({ initialMarket, initialSelected, ini
   const [horizon, setHorizon] = useState<10 | 15 | 20 | 40>(20);
   const [riskBudget, setRiskBudget] = useState("10000");
   const [lotSize, setLotSize] = useState<1 | 1000>(1000);
-  const [list, setList] = useState<StockProposalGroupList | null>(null);
+  const [pageResult, setList] = useState<{ key: string; value: StockProposalGroupList } | null>(null);
+  const [settledReload, setSettledReload] = useState<number | null>(null);
   const [listError, setListError] = useState("");
   const [result, setResult] = useState<NominationResult | null>(null);
   const [submitError, setSubmitError] = useState("");
@@ -142,30 +160,41 @@ export default function ResearchCandidates({ initialMarket, initialSelected, ini
   const [side, setSide] = useState<CandidateDirection>("");
   const [strategyEvent, setStrategyEvent] = useState<StrategyEventValue>("");
   const [eventSubtypeSupported, setEventSubtypeSupported] = useState<boolean | null>(null);
-  const [latestEvents, setLatestEvents] = useState(true);
+  const [latestCandidates, setLatestCandidates] = useState(true);
+  const [latestFixed, setLatestFixed] = useState(false);
   const [page, setPage] = useState(0);
   const [reload, setReload] = useState(0);
   const pageAsOf = useRef<string | null>(null);
   const strategyFilter = candidateStrategyFilter(strategyEvent, market);
+  const fixedView = market === "TW" && strategyEvent === "fixed";
+  const latestEvents = fixedView ? latestFixed : latestCandidates;
   const filterDirection = strategyFilter?.direction ?? side;
+  const queryKey = JSON.stringify([market, origin, strategyEvent, side, latestEvents, page]);
+  const list = pageResult?.key === queryKey ? pageResult.value : null;
   function clearSelection() { setSelectedStockKey(null); setSelectedCreationId(null); setOpenedCreationId(null); }
-  function resetCandidateList() { pageAsOf.current = null; setList(null); setListError(""); clearSelection(); setPage(0); }
+  function resetCandidateList(keepStock = false) {
+    pageAsOf.current = null; setList(null); setListError(""); setOpenedCreationId(null); setSelectedCreationId(null);
+    if (!keepStock) { setSelectedStockKey(null); setPage(0); }
+  }
   function openProposal(id: string) { clearSelection(); setOpenedCreationId(id); }
-  function selectScenario(group: StockProposalGroup, id: string) {
+  function selectScenario(group: StockProposalGroup, id: string | null) {
     setOpenedCreationId(null); setSelectedStockKey(stockKey(group)); setSelectedCreationId(id);
   }
-  const reloadList = useCallback(() => { pageAsOf.current = null; setList(null); setListError(""); setReload(n => n + 1); }, []);
+  const reloadList = useCallback(() => { pageAsOf.current = null; setListError(""); setReload(n => n + 1); }, []);
   useEffect(() => {
     const controller = new AbortController();
     fetchJson<StockProposalGroupList>(API, { view: "stock_grouped_summary", limit: PAGE_SIZE, offset: page * PAGE_SIZE, market, latest_events: latestEvents,
       ...(pageAsOf.current ? { as_of: pageAsOf.current } : {}),
+      ...(fixedView ? { watchlist: "fixed" } : {}),
       ...(origin ? { origin } : {}), ...(side && !strategyFilter?.direction ? { direction: side } : {}),
       ...(strategyFilter ? { [strategyFilter.query[0]]: strategyFilter.query[1] } : {}) }, { signal: controller.signal })
       .then(value => {
         if (controller.signal.aborted) return;
         if (value.projection !== GROUPED_PROJECTION || !Array.isArray(value.items)
-          || value.items.some(group => !Array.isArray(group.scenarios) || !group.scenarios.length)) throw new Error(GROUPED_UNAVAILABLE);
-        if (value.items.some(group => group.market !== market
+          || (value.watchlist === "fixed") !== fixedView
+          || value.items.some(group => !Array.isArray(group.scenarios)
+            || (!group.scenarios.length && !fixedView))) throw new Error(GROUPED_UNAVAILABLE);
+        if (value.items.some(group => group.market !== market || !group.symbol
           || group.scenarios.some(item => item.market !== market || item.symbol !== group.symbol))) throw new Error(MARKET_MISMATCH);
         if (market === "TW") setEventSubtypeSupported(value.event_subtype_filter_supported === true);
         if (strategyFilter?.query[0] === "event_subtype" && value.event_subtype_filter_supported !== true) {
@@ -175,21 +204,26 @@ export default function ResearchCandidates({ initialMarket, initialSelected, ini
         }
         pageAsOf.current = value.as_of;
         if (!value.items.length && page > 0) { setPage(page - 1); return; }
-        setList(value); setListError("");
+        setList({ key: queryKey, value }); setListError("");
       })
       .catch(error => {
         if (controller.signal.aborted) return;
-        setList(null); setListError(error instanceof ApiError && error.status === 422 ? GROUPED_UNAVAILABLE : errorText(error));
-      });
+        setListError(error instanceof ApiError && error.status === 422 ? GROUPED_UNAVAILABLE : errorText(error));
+      }).finally(() => { if (!controller.signal.aborted) setSettledReload(reload); });
     return () => controller.abort();
-  }, [page, reload, market, origin, side, strategyFilter, latestEvents]);
+  }, [queryKey, page, reload, market, origin, side, strategyFilter, latestEvents, fixedView]);
   const visible = list?.items ?? [];
-  const selectedGroup = openedCreationId
+  const selectedGroup = fixedView && selectedStockKey ? visible.find(group => stockKey(group) === selectedStockKey) : openedCreationId
     ? visible.find(group => group.scenarios.some(item => item.creation_id === openedCreationId))
     : visible.find(group => stockKey(group) === selectedStockKey) ?? visible[0];
   const selectedScenario = selectedGroup?.scenarios.find(item => item.creation_id === selectedCreationId)
     ?? selectedGroup?.scenarios[0];
-  const selectedId = list ? openedCreationId ?? selectedScenario?.creation_id : null;
+  const selectedId = (!fixedView || selectedGroup) ? openedCreationId ?? selectedScenario?.creation_id : null;
+  const selectedRow = selectedGroup?.scenarios.find(item => item.creation_id === selectedId);
+  const snapshotSummary = selectedRow?.research_summary;
+  const listSummary = selectedRow && selectedRow.status !== "scheduled" && snapshotSummary
+    && snapshotSummary.revision_id === selectedRow.revision_id
+    && (!snapshotSummary.creation_id || snapshotSummary.creation_id === selectedId) ? snapshotSummary : null;
   async function nominate(event: FormEvent<HTMLFormElement>) {
     event.preventDefault(); setSubmitError(""); setResult(null);
     const ids = stocks.trim().split(/[\s,，]+/).filter(Boolean);
@@ -211,7 +245,6 @@ export default function ResearchCandidates({ initialMarket, initialSelected, ini
     <header className={styles.header}><div><Link href="/" prefetch={false}>返回 OMI 工作台</Link><h1>股票研究候選</h1>
       <p>比較盤後篩選與手動提名的研究方案，追蹤條件與資料限制。</p></div>
       <button type="button" disabled={busy} onClick={reloadList}>重新讀取清單</button></header>
-    {market === "TW" && <FixedPostclose open={openProposal} />}
     <section className={`${styles.panel} ${styles.nominationPanel}`} aria-label="指定股票研究">
       <details><summary>指定股票研究<span className={styles.summaryHint}>手動提名 1～5 檔</span></summary>
       <p className={styles.muted}>目前市場：{market === "US" ? "美股 · 僅限啟用中的觀察名單，日期使用紐約交易日" : "台股"}</p>
@@ -242,15 +275,15 @@ export default function ResearchCandidates({ initialMarket, initialSelected, ini
     </section>
     <ObservationSettings key={market} market={market} />
     {market === "US" && <USObservationScan onCompleted={reloadList} />}
-    <div className={styles.workspace}>
-      <section className={styles.panel} aria-labelledby="list-title"><h2 id="list-title">已保存候選</h2>
+    <div className={styles.workspace} data-selected={!!selectedId}>
+      <section className={styles.panel} aria-labelledby="list-title"><h2 id="list-title">研究候選</h2>
         <div className={styles.candidateFilters}><label>市場<select disabled={busy} value={market} onChange={e => { setMarket(e.target.value as ResearchMarket); setHorizon(e.target.value === "TW" ? 20 : 10); resetCandidateList(); setResult(null); setSubmitError(""); }}>
           <option value="TW">台股</option><option value="US">美股</option></select></label>
-          <label>來源<select disabled={busy} value={origin} onChange={e => { setOrigin(e.target.value); resetCandidateList(); }}>
+          <label>來源<select disabled={busy} value={origin} onChange={e => { setOrigin(e.target.value); resetCandidateList(fixedView); }}>
           <option value="">全部來源</option>{Object.entries(origins).map(([key, label]) => <option key={key} value={key}>{label}</option>)}</select></label>
           {market === "TW" && <label className={styles.strategyFilter}>策略／事件<select disabled={busy} value={strategyEvent}
             onChange={e => { setStrategyEvent(e.target.value as StrategyEventValue); setSide(""); resetCandidateList(); }}>
-            <option value="">全部候選</option>{strategyEventGroups.map(group => <optgroup key={group.label} label={group.label}>
+            <option value="">全部候選</option><option value="fixed">我的自選股</option>{strategyEventGroups.map(group => <optgroup key={group.label} label={group.label}>
               {group.options.map(option => <option key={option.query[1]} value={option.query[1]}
                 disabled={option.query[0] === "event_subtype" && eventSubtypeSupported !== true}>{option.label}</option>)}
             </optgroup>)}</select></label>}
@@ -258,17 +291,23 @@ export default function ResearchCandidates({ initialMarket, initialSelected, ini
         {market === "TW" && eventSubtypeSupported === false && <p className={styles.muted}>特殊事件篩選目前不可用。</p>}
         <details><summary>進階篩選{filterDirection && ` · 方向：${filterDirection === "long" ? "做多" : filterDirection === "short" ? "做空" : "方向未明"}`}</summary>
           <div className={styles.toolbar}><label>篩選方向<select disabled={busy || !!strategyFilter?.direction} value={filterDirection}
-            onChange={e => { setSide(e.target.value as CandidateDirection); resetCandidateList(); }}>
+            onChange={e => { setSide(e.target.value as CandidateDirection); resetCandidateList(fixedView); }}>
             <option value="">全部方向</option><option value="long">做多</option><option value="short">做空</option><option value="neutral">方向未明</option></select></label></div>
           {market === "TW" && <p className={styles.muted}>切換策略／事件會重設進階方向。指定做多、做空或方向未定時，方向由所選分類決定。</p>}
         </details>
-        {listError ? <p role="alert" className={styles.error}>{listError}</p> : !list ? <p role="status">讀取候選中…</p> : <>
+        {settledReload !== reload && list && <p role="status">更新中，保留上次清單。</p>}
+        {listError && <p role="alert" className={styles.error}>{listError}{list && "，顯示上次清單。"}</p>}
+        {!list ? (!listError && <p role="status">讀取候選中…</p>) : <>
           <label className={styles.check}><input type="checkbox" checked={latestEvents} disabled={busy}
-            onChange={event => { setLatestEvents(event.target.checked); resetCandidateList(); }} />同一事件只顯示最新觀察</label>
-          {market === "TW" && <p className={styles.muted}>不同種類是各自有條件的假設，可能出現相反方向；同一檔股票共用曝險，不能當成分散持倉。取消勾選可查歷次觀察。</p>}
+            onChange={event => { (fixedView ? setLatestFixed : setLatestCandidates)(event.target.checked); resetCandidateList(fixedView); }} />同一事件只顯示最新觀察</label>
           <p className={styles.muted}>清單讀取：{time(list.as_of)}（台北）</p>
-          {list.right_preparation_supported && latestEvents && <p className={styles.muted}>右側盤後預備只列最近完成交易日的未採納研究，依有效區間距離排序；採納者保留。取消「同一事件只顯示最新觀察」可查凍結歷史。資料尚未到齊時可能暫無當日候選。</p>}
-          {!visible.length ? <p>沒有符合條件的已保存提案。</p> : <ul className={styles.candidateList} aria-label="已保存研究候選">
+          {(market === "TW" || (list.right_preparation_supported && latestEvents)) && <details>
+            <summary>清單範圍與歷史查詢</summary>
+            {market === "TW" && <p className={styles.muted}>不同種類是各自有條件的假設，可能出現相反方向；同一檔股票共用曝險，不能當成分散持倉。取消勾選可查歷次觀察。</p>}
+            {!fixedView && list.right_preparation_supported && latestEvents && <p className={styles.muted}>右側盤後預備只列最近完成交易日的未採納研究，依有效區間距離排序；採納者保留。取消「同一事件只顯示最新觀察」可查凍結歷史。資料尚未到齊時可能暫無當日候選。</p>}
+          </details>}
+          {!visible.length && fixedView ? <p>目前沒有啟用的自選股。可在下方「自選股名單管理與盤後研究診斷」加入或啟用股票。</p> : !visible.length ? <p>沒有符合條件的已保存提案。
+            {(market === "TW" || (list.right_preparation_supported && latestEvents)) && <span className={styles.muted}> 可展開「清單範圍與歷史查詢」確認顯示範圍。</span>}</p> : <ul className={styles.candidateList} aria-label="已保存研究候選">
             {visible.map(group => {
               const first = group.scenarios[0];
               const multiple = group.scenarios.length > 1;
@@ -276,8 +315,8 @@ export default function ResearchCandidates({ initialMarket, initialSelected, ini
               return <li key={stockKey(group)} className={styles.stockCard}>
                 <button type="button" disabled={busy} className={styles.candidate}
                   aria-pressed={active}
-                  onClick={() => selectScenario(group, active && selectedId ? selectedId : first.creation_id)}>
-                  <StockHeading group={group} />{!multiple && <ScenarioSummary item={first} />}
+                  onClick={() => { if (!active) selectScenario(group, first?.creation_id ?? null); }}>
+                  <StockHeading group={group} />{!multiple && first && <ScenarioSummary item={first} />}
                 </button>
                 {multiple && active && <ul className={styles.scenarioList} aria-label={`${group.symbol} 研究情境`}>
                   {group.scenarios.map(item => <li key={item.creation_id}>
@@ -294,30 +333,66 @@ export default function ResearchCandidates({ initialMarket, initialSelected, ini
             <span>第 {page + 1} 頁</span><button type="button" disabled={busy || !list.has_more} onClick={() => { setList(null); clearSelection(); setPage(n => n + 1); }}>下一頁</button></div>
         </>}
       </section>
-      {selectedId ? <ProposalDetail key={`${market}:${selectedId}`} id={selectedId} market={market}
-        onOpen={id => { setOrigin("PROGRAM_NOMINATION"); setStrategyEvent(""); setSide(""); openProposal(id); setPage(0); reloadList(); }}
+      {selectedId ? <ProposalDetail refresh={reload} listSummary={listSummary}
+        linkedRevision={selectedId === initialSelected ? initialRevision : undefined} key={`${market}:${selectedId}`} id={selectedId} market={market} expectedSymbol={selectedGroup?.symbol}
+        onOpen={id => {
+          if (fixedView && selectedGroup) { setSelectedStockKey(stockKey(selectedGroup)); setOpenedCreationId(id); return; }
+          setOrigin("PROGRAM_NOMINATION"); setStrategyEvent(""); setSide(""); openProposal(id); setPage(0); reloadList();
+        }}
         onBusyChange={setBusy} onSaved={() => {
           if (selectedGroup) selectScenario(selectedGroup, selectedId);
           else clearSelection();
           reloadList();
         }}
         onPromoted={() => { pageAsOf.current = null; setReload(n => n + 1); }}
-        onDeleted={() => { setOpenedCreationId(null); setSelectedCreationId(null); reloadList(); }} />
-        : <section className={styles.panel}><h2>研究內容</h2><p>選取已保存提案，查看價位、證據、歷史與監控。</p></section>}
+        onDeleted={() => { setList(null); setOpenedCreationId(null); setSelectedCreationId(null); reloadList(); }} />
+        : <section className={styles.panel}><h2>{selectedGroup ? `${selectedGroup.stock_name ?? ""} ${selectedGroup.symbol}`.trim() : "研究內容"}</h2>
+          <p>{selectedGroup && !selectedGroup.scenarios.length ? emptyGroupMessage(selectedGroup) : "選取已保存提案，查看價位、證據、歷史與監控。"}</p>
+          {selectedGroup && !selectedGroup.scenarios.length && selectedGroup.fixed_basis && <p className={styles.muted}>
+            盤後研究日 {selectedGroup.fixed_basis}{selectedGroup.fixed_status === "NO_SETUP" && " · 無合格方案"}
+          </p>}</section>}
     </div>
+    {market === "TW" && <FixedPostclose onRosterSaved={() => { if (fixedView) { resetCandidateList(); reloadList(); } }}
+      open={id => { if (fixedView) { setStrategyEvent(""); resetCandidateList(); } openProposal(id); }} />}
   </main>;
 }
 
-function ProposalDetail({ id, market, onSaved, onPromoted, onDeleted, onBusyChange, onOpen }: {
-  id: string; market: ResearchMarket; onSaved: () => void; onPromoted: () => void; onDeleted: () => void;
+function ProgressSummary({ summary, source }: {
+  summary: NonNullable<ResearchMonitor["research_summary"]>; source: "list" | "monitor";
+}) {
+  // Older responses have no scope. Keep their warnings visible.
+  const current = summary.issues?.filter(i => i.scope === "current").map(i => i.message) ?? summary.limitations;
+  const background = summary.issues?.filter(i => i.scope !== "current") ?? [];
+  return <div data-summary-source={source} data-revision={summary.revision_id} data-checked-at={summary.checked_at}>
+    <h3>{summary.position}</h3>
+    <p><strong>下一步</strong>{summary.next_condition}</p>
+    <p><strong>最近成交</strong>{summary.quote.label ?? "無可核對成交"} {summary.quote.source_label || (summary.quote.source ? "來源見下方詳情" : "")}</p>
+    {!!summary.price_map?.zones.length && <p><strong>{summary.price_map.scope === "frozen_nomination"
+      ? "提案保存價區（非最新重算）" : "目前已核定的基準日價區"}</strong>{summary.price_map.zones.join(" · ")}</p>}
+    {current.map(limit => <p key={limit} className={styles.caveat}>{limit}</p>)}
+    <small>台北時間 · 讀取 {time(summary.checked_at)} · 日線基準 {summary.basis_date} · 僅供研究</small>
+    <details><summary>入選原因、原基準與來源</summary>
+      <p>{summary.why}</p>
+      {summary.quote.source && <p>成交來源 {summary.quote.source}</p>}
+      {background.map(issue => <p key={issue.code}>{issue.message}</p>)}
+    </details>
+  </div>;
+}
+
+function ProposalDetail({ refresh, listSummary, linkedRevision, id, market, expectedSymbol, onSaved, onPromoted, onDeleted, onBusyChange, onOpen }: {
+  refresh: number; linkedRevision?: string;
+  listSummary?: ResearchMonitor["research_summary"];
+  id: string; market: ResearchMarket; expectedSymbol?: string; onSaved: () => void; onPromoted: () => void; onDeleted: () => void;
   onBusyChange: (busy: boolean) => void; onOpen: (id: string) => void;
 }) {
   const [read, setRead] = useState<ProposalRead | null>(null);
   const [history, setHistory] = useState<RevisionList | null>(null);
   const [error, setError] = useState("");
   const [historyError, setHistoryError] = useState("");
-  const [monitor, setMonitor] = useState<ResearchMonitor | null>(null);
-  const [monitorError, setMonitorError] = useState("");
+  const [programWarnings, setProgramWarnings] = useState<string[]>([]);
+  const [received, setMonitor] = useState<ResearchMonitor | null>(null);
+  const [analysisOpen, setAnalysisOpen] = useState(false);
+  const [fetchError, setMonitorError] = useState("");
   const [monitorBusy, setMonitorBusy] = useState(false);
   const [poll, setPoll] = useState(false);
   const [monitorTick, setMonitorTick] = useState(0);
@@ -331,57 +406,83 @@ function ProposalDetail({ id, market, onSaved, onPromoted, onDeleted, onBusyChan
   const [deleting, setDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState("");
   const deleteInFlight = useRef(false);
+  const lastEffective = useRef<string | null>(null);
+  const [deleted, setDeleted] = useState("");
+  const [verifiedRefresh, setVerifiedRefresh] = useState<number | null>(null);
   function reloadDetail() {
+    setAnalysisOpen(false); setProgramWarnings([]); setDeleted("");
     setRead(null); setHistory(null); setMonitor(null); setError(""); setHistoryError("");
     setPromotion(null); setPromotionError(""); setReload(n => n + 1);
     setConfirmDelete(false); setDeleteError("");
   }
   useEffect(() => {
     const controller = new AbortController();
-    Promise.allSettled([
-      fetchJson<ProposalRead>(`${API}/${id}`, undefined, { signal: controller.signal }),
-      fetchJson<RevisionList>(`${API}/${id}/revisions`, undefined, { signal: controller.signal }),
-    ]).then(([current, revisions]) => {
-      if (controller.signal.aborted) return;
-      const deleted = [current, revisions].find(result => result.status === "rejected"
-        && isDeleted(result.reason));
-      if (deleted?.status === "rejected") {
-        setRead(null); setHistory(null); setError(errorText(deleted.reason)); return;
-      }
-      if ((current.status === "fulfilled" && current.value.proposal.market !== market)
-          || (revisions.status === "fulfilled" && revisions.value.revisions.some(item => item.proposal.market !== market))) {
-        setRead(null); setHistory(null); setError(MARKET_MISMATCH); return;
-      }
-      if ((current.status === "fulfilled" && current.value.proposal.creation_id !== id)
-          || (revisions.status === "fulfilled" && revisions.value.revisions.some(item => item.proposal.creation_id !== id))) {
-        setRead(null); setHistory(null); setError(PROPOSAL_MISMATCH); return;
-      }
-      if (revisions.status === "fulfilled" && revisions.value.revisions.length) {
-        setRead(revisions.value.revisions[revisions.value.revisions.length - 1]);
-      } else if (current.status === "fulfilled") setRead(current.value); else setError(errorText(current.reason));
-      if (revisions.status === "fulfilled") setHistory(revisions.value); else setHistoryError(errorText(revisions.reason));
-    });
+    const reject = (failure: unknown) => {
+      if (!controller.signal.aborted) setError(errorText(failure));
+    };
+    fetchJson<ProposalRead>(`${API}/${id}`, undefined, { signal: controller.signal })
+      .then(value => { if (!controller.signal.aborted) {
+        if (lastEffective.current && lastEffective.current !== value.proposal.revision_id) {
+          setConfirmDelete(false); setEditing(false); setAnalysisOpen(false); setProgramWarnings([]);
+          setPromotion(null); setPromotionError(""); setCopyMessage("");
+        }
+        lastEffective.current = value.proposal.revision_id;
+        setRead(value); setError(""); setVerifiedRefresh(refresh);
+      } }, reject);
+    fetchJson<RevisionList>(`${API}/${id}/revisions`, undefined, { signal: controller.signal })
+      .then(value => { if (!controller.signal.aborted) { setHistory(value); setHistoryError(""); } }, failure => {
+        if (controller.signal.aborted) return;
+        if (isDeleted(failure)) setDeleted(errorText(failure));
+        else setHistoryError(errorText(failure));
+      });
     return () => controller.abort();
-  }, [id, market, reload]);
+  }, [id, reload, refresh]);
+  const identityRows = [...(read ? [read] : []), ...(history?.revisions ?? [])];
+  const symbol = expectedSymbol ?? read?.proposal.symbol;
+  const identityError = identityRows.some(item => item.proposal.market !== market) ? MARKET_MISMATCH
+    : identityRows.some(item => item.proposal.creation_id !== id || (symbol && item.proposal.symbol !== symbol))
+      ? PROPOSAL_MISMATCH : "";
   const revision = read?.status === "scheduled" ? undefined : read?.proposal.revision_id;
+  const canMonitor = !deleted && !identityError && !error && (read ? !!revision : !!listSummary);
+  const mismatch = received && revision && (received.creation_id !== id || received.revision_id !== revision
+    || (received.research_summary && (received.research_summary.revision_id !== revision
+      || (received.research_summary.creation_id && received.research_summary.creation_id !== id))));
+  const monitor = revision && !mismatch ? received : null;
+  const monitorError = mismatch ? "提案版本已變更，請重新讀取提案。" : fetchError;
   useEffect(() => {
-    if (!revision) return;
+    if (!canMonitor) return;
     const controller = new AbortController(); let timer: ReturnType<typeof setTimeout> | undefined;
     const load = async () => {
       setMonitorBusy(true); setMonitorError("");
       try {
         const value = await fetchJson<ResearchMonitor>(`${API}/${id}/monitor`, undefined, { signal: controller.signal });
+        if (!controller.signal.aborted) setMonitor(value);
+      } catch (failure) {
         if (!controller.signal.aborted) {
-          if (value.revision_id !== revision) { setMonitor(null); setMonitorError("提案版本已變更，請重新讀取提案。"); }
-          else setMonitor(value);
+          setMonitor(null);
+          if (isDeleted(failure)) setDeleted(errorText(failure));
+          else setMonitorError(errorText(failure));
         }
-      } catch (failure) { if (!controller.signal.aborted) { setMonitor(null); setMonitorError(errorText(failure)); } }
+      }
       finally { if (!controller.signal.aborted) { setMonitorBusy(false); if (poll) timer = setTimeout(load, 15000); } }
     };
     void load(); return () => { controller.abort(); if (timer) clearTimeout(timer); };
-  }, [id, revision, poll, monitorTick]);
-  if (error) return <section className={styles.panel}><p role="alert" className={styles.error}>{error}</p><button onClick={reloadDetail}>重試</button></section>;
-  if (!read) return <section className={styles.panel}><p role="status">讀取提案與歷史中…</p></section>;
+  }, [id, canMonitor, poll, monitorTick, reload, refresh]);
+  const scheduled = history?.revisions.filter(item => item.status === "scheduled" && item.proposal.revision_id !== revision);
+  const pendingVersions = scheduled?.length ? <details><summary>尚未生效的版本（{scheduled.length}）</summary>
+    {scheduled.map(item => <p key={item.proposal.revision_id}>第 {item.proposal.revision} 版 · 預計 {time(item.proposal.effective_at)} 生效</p>)}
+  </details> : null;
+  if (deleted || error || identityError) return <section className={styles.panel}>
+    <p role="alert" className={styles.error}>{deleted || identityError || error}</p>
+    {!deleted && !identityError && pendingVersions}
+    <button onClick={reloadDetail}>重試</button></section>;
+  if (!read) return <section className={styles.panel} data-creation={id} data-symbol={expectedSymbol}>
+    <p role="status">讀取提案中…</p>
+    {market === "TW" && listSummary && <section aria-label="研究進度" className={styles.progress}>
+      <small>{expectedSymbol} 清單快照，正在核對目前有效版。</small>
+      <ProgressSummary summary={listSummary} source="list" />
+    </section>}
+  </section>;
   const p = read.proposal; const source = snapshot(read); const zone = source.selected_zones?.[0];
   async function copy() {
     try { await navigator.clipboard.writeText(JSON.stringify({ proposal: read, monitor }, null, 2)); setCopyMessage("已複製 Backend 研究資料，可貼到 ChatGPT。"); }
@@ -428,14 +529,42 @@ function ProposalDetail({ id, market, onSaved, onPromoted, onDeleted, onBusyChan
       deleteInFlight.current = false; setDeleting(false); onBusyChange(false);
     }
   }
-  if (p.contract_version === "research.observation.v1") return <section className={styles.panel} aria-labelledby="detail-title">
-    <h2 id="detail-title">{p.market === "US" ? p.symbol : `${stockName(read)} ${p.symbol}`} · {p.strategy.screening ? "分類觀察" : "技術觀察合格"}</h2>
-    <p>{p.strategy.direction === 1 ? "多方" : p.strategy.direction === -1 ? "空方" : "方向未明"}觀察 · 日線基準 {p.evidence.as_of_trade_date} · {originLabel(read.workflow_origin)}</p>
-    <p>{p.strategy.screening?.reversal_evidence ? "左側價格研究與當日證據已保存；各價格方案供研究，正式試單資格另行檢查。" : `${p.strategy.screening ? "篩選事件已保存。" : "技術評分達標，交易結構待確認。"}此觀察未設定進場、停損、目標或股數。`}</p>
-    <p className={styles.muted}>{read.workflow_origin === "AI_NOMINATION"
-      ? "已移至 AI 提名，不受自動到期清理。"
-      : p.strategy.screening ? "各日觀察保留當時證據。未形成交易方案時持續保留，可手動移除。" : "詳細分析駁回後，於下一個交易日開盤自動移除；移至 AI 提名即可保留。"}</p>
-    {p.strategy.screening ? <ScreeningEvidence signal={p.strategy.screening} /> : <><dl className={styles.metrics}><Field label="技術分數"><NumberValue value={source.observation?.signed_score} /></Field>
+  const listed = revision && listSummary?.revision_id === revision ? listSummary : null;
+  const live = monitor?.research_summary;
+  const monitored = live && (!listed || !(Date.parse(listed.checked_at) > Date.parse(live.checked_at))) ? live : null;
+  const summary = monitored ?? listed;
+  const cited = history?.revisions.find(row => row.proposal.revision_id === linkedRevision);
+  const reference = linkedRevision && (linkedRevision === p.revision_id
+    ? <small>派報引用第 {p.revision} 版，與目前研究相同。行情依本次讀取時間更新。</small>
+    : <section aria-label="派報引用版本"><h3>派報引用與目前版本不同</h3>
+      {cited ? <><p>派報引用第 {cited.proposal.revision} 版 · {cited.proposal.evidence.as_of_trade_date}。以下操作僅適用目前第 {p.revision} 版。</p>
+        {cited.proposal.strategy.screening && <ScreeningEvidence signal={cited.proposal.strategy.screening} />}
+        <details><summary>引用版本完整證據</summary><pre>{JSON.stringify(cited, null, 2)}</pre></details></>
+        : <p>{historyError || (history ? "無法查到引用版本" : "正在讀取引用版本")}。下方為目前版本。</p>}</section>);
+  if (p.contract_version === "research.observation.v1") return <section data-creation={id} data-symbol={p.symbol} className={styles.panel} aria-labelledby="detail-title">
+    {verifiedRefresh !== refresh && <p role="status">更新中，正在核對有效版。</p>}
+    {reference}
+    {pendingVersions}
+    {[...new Set([...(source.research_warnings ?? []), ...programWarnings])].map(warning =>
+      <p key={warning} className={styles.caveat}><strong>{warning}</strong></p>)}
+    <div className={styles.detailHeading}><div>
+      <h2 id="detail-title">{p.market === "US" ? p.symbol : stockName(read)} {p.market !== "US" && <span className={styles.symbol}>{p.symbol}</span>}</h2>
+      <div className={styles.identityMeta}>
+        <span className={styles.direction} data-direction={p.strategy.direction}>{p.strategy.direction === 1 ? "多方" : p.strategy.direction === -1 ? "空方" : "方向未明"}觀察</span>
+        <span className={styles.badge}>{p.strategy.screening ? "分類觀察" : "技術觀察合格"}</span>
+        <span>日線基準 {p.evidence.as_of_trade_date}</span><span>{originLabel(read.workflow_origin)}</span>
+      </div>
+    </div></div>
+    {p.market !== "US" && <section aria-label="研究進度" className={styles.progress}>
+      {summary ? <>
+        {!monitored && <small>目前顯示同版本清單快照，時間依下方讀取紀錄。{monitorBusy ? "正在核對最新監看。" : live ? "清單讀取時間較新。" : "尚無本次監看結果。"}</small>}
+        <ProgressSummary summary={summary} source={monitored ? "monitor" : "list"} />
+      </> : <p role="status">{read.status === "scheduled" ? "此版本尚未生效" : monitorBusy ? "核對行情與研究條件中…" : "尚無可讀的監看結果"}</p>}
+      {monitorError && <p role="alert">{monitorError}</p>}
+      {(mismatch || (listSummary && revision !== listSummary.revision_id)) && <button onClick={reloadDetail}>重新讀取有效版</button>}
+      <button disabled={monitorBusy || read.status === "scheduled"} onClick={() => setMonitorTick(n => n + 1)}>重讀監看</button>
+    </section>}
+    {p.strategy.screening ? <details><summary>基準日條件、量價證據與原始價位圖</summary><ScreeningEvidence signal={p.strategy.screening} /></details> : <><dl className={styles.metrics}><Field label="技術分數"><NumberValue value={source.observation?.signed_score} /></Field>
       <Field label="合格門檻"><NumberValue value={source.observation?.minimum_score} /></Field>
       <Field label="證據截止時間">{time(p.evidence.cutoff)}</Field></dl>
     <div className={styles.tableScroll}><table><thead><tr><th>週期</th><th>技術因子</th><th>訊號</th><th>權重</th><th>加權貢獻</th></tr></thead>
@@ -443,9 +572,9 @@ function ProposalDetail({ id, market, onSaved, onPromoted, onDeleted, onBusyChan
         <td>{item.timeframe === "daily" ? "日線" : "週線"}</td><td>{factorNames[item.factor] ?? item.factor}</td>
         <td><NumberValue value={item.value} /></td><td><NumberValue value={item.weight} /></td><td><NumberValue value={item.contribution} /></td>
       </tr>)}</tbody></table></div></>}
-    <h3>詳細進出場分析</h3>
+    <details open={analysisOpen} onToggle={event => setAnalysisOpen(event.currentTarget.open)}><summary>進出場分析結果</summary>
     <p className={styles.muted}>Price Map 與進出場分析另行處理，完成的交易結構列入「程式提名」；尚未形成結構時保留這筆觀察。新交易日與新參數會形成新的評估紀錄。</p>
-    <ProgramAnalysis id={id} revision={p.revision_id} onOpen={onOpen} historical={read.program_analysis_supported !== true} />
+    {analysisOpen && <ProgramAnalysis id={id} revision={p.revision_id} onOpen={onOpen} onWarnings={setProgramWarnings} historical={read.program_analysis_supported !== true} />}</details>
     {p.strategy.screening?.reversal_evidence && <section aria-label="當前左側觀察反應">
       <h3>最新完成日反應</h3><button disabled={monitorBusy} onClick={() => setMonitorTick(n => n + 1)}>讀取左側反應</button>
       {monitorError && <p role="alert">{monitorError}</p>}
@@ -455,15 +584,29 @@ function ProposalDetail({ id, market, onSaved, onPromoted, onDeleted, onBusyChan
     {Object.entries(source.price_maps ?? {}).map(([frame, map]) => <div key={frame}><strong>{frame === "daily" ? "日線" : "週線"}</strong>
       <dl className={styles.metrics}>{map.payload.zones?.map((zone, index) => <Field key={`${zone.tier_label}-${index}`} label={zone.tier_label}>
         <NumberValue value={zone.lower_bound} /> ～ <NumberValue value={zone.upper_bound} /></Field>)}</dl></div>)}
+    {read.workflow_origin !== "AI_NOMINATION" && !p.strategy.screening &&
+      <p className={styles.muted}>詳細分析駁回後，於下一個交易日開盤自動移除；移至 AI 提名即可保留。</p>}
     <div className={styles.actions}><button onClick={() => void copy()}>複製研究資料給 AI</button>
       <button disabled={deleting} onClick={() => void move()}>{read.workflow_origin === "AI_NOMINATION" ? "移回盤後自動" : "移至 AI 提名"}</button>
       <button disabled={deleting} onClick={() => setConfirmDelete(true)}>刪除觀察</button></div>
     {copyMessage && <p role="status">{copyMessage}</p>}{deleteError && <p role="alert">{deleteError}</p>}
     {confirmDelete && <div><p>確定將此觀察從清單移除？</p><button disabled={deleting} onClick={() => void remove()}>確認刪除</button>
       <button disabled={deleting} onClick={() => setConfirmDelete(false)}>取消</button></div>}
+    {(read.workflow_origin === "AI_NOMINATION" || p.strategy.screening) && <details><summary>觀察保存方式</summary>
+      <p className={styles.muted}>{read.workflow_origin === "AI_NOMINATION"
+        ? "已移至 AI 提名，不受自動到期清理。"
+        : "各日觀察保留當時證據。未形成交易方案時持續保留，可手動移除。"}</p>
+    </details>}
+    <a href={`/research?market=${p.market ?? "TW"}&proposal_id=${encodeURIComponent(id)}`}>此觀察連結</a>
+    <details><summary>監看來源、時效與版本</summary>
+      {summary?.quote.source && <p>行情來源代碼 {summary.quote.source}</p>}
+      <pre>{JSON.stringify(monitored ? monitor : { monitor, list_snapshot: summary }, null, 2)}</pre></details>
     <details><summary>完整證據與設定版本</summary><pre>{JSON.stringify(source, null, 2)}</pre></details>
   </section>;
-  return <section className={styles.panel} aria-labelledby="detail-title">
+  return <section data-creation={id} data-symbol={p.symbol} className={styles.panel} aria-labelledby="detail-title">
+    {reference}
+    {pendingVersions}
+    {source.research_warnings?.map(warning => <p key={warning} className={styles.caveat}><strong>{warning}</strong></p>)}
     <div className={styles.detailHeading}><div><h2 id="detail-title">{stockName(read)} {p.market !== "US" && <span className={styles.symbol}>{p.symbol}</span>}</h2>
       <div className={styles.identityMeta}><span className={styles.direction} data-direction={p.strategy.direction}>{p.strategy.direction === 1 ? "做多" : "做空"}</span>
         <Status value={read.status} /><span>第 {p.revision} 版 · {originLabel(read.workflow_origin ?? source.request?.nomination_origin)}</span></div></div>
@@ -472,6 +615,13 @@ function ProposalDetail({ id, market, onSaved, onPromoted, onDeleted, onBusyChan
       <button disabled={deleting || editing || confirmDelete} onClick={() => void move()}>{read.workflow_origin === "AI_NOMINATION" ? "移回盤後自動" : "移至 AI 提名"}</button>
       <button disabled={deleting || editing || promoting || Boolean(deleteError)} className={styles.deleteButton} onClick={() => setConfirmDelete(true)}>刪除提案</button></div>
     </div>
+    {p.market === "TW" && summary && <section aria-label="研究進度" className={styles.progress}>
+      <small>原入選情境 · {monitored ? "本次監看" : "同版本清單快照"}。方案資格另列。</small>
+      {monitor && <p>方案狀態 <Status value={monitor.status}
+        label={monitor.reason_codes?.includes("VALID_FROM_NOT_REACHED") ? "尚未到生效日" : undefined} /> {monitor.valid_from_date} ～ {monitor.valid_until_date}</p>}
+      {monitorError && <p role="alert">{monitorError}</p>}
+      <ProgressSummary summary={summary} source={monitored ? "monitor" : "list"} />
+    </section>}
     {confirmDelete && <div className={styles.deleteConfirmation} role="group" aria-label="確認刪除提案">
       <p>刪除「{stockName(read)}」這筆提案？已採用的條件候選不會一併取消。</p>
       <div className={styles.toolbar}><button disabled={deleting || Boolean(deleteError)} className={styles.deleteButton} onClick={() => void remove()}>{deleting ? "刪除中…" : "確認刪除"}</button>
@@ -543,6 +693,7 @@ function ProposalDetail({ id, market, onSaved, onPromoted, onDeleted, onBusyChan
     </div>}
     </section>
     <section className={styles.monitor} aria-labelledby="monitor-title"><div className={styles.toolbar}><h3 id="monitor-title">當前研究監控</h3>
+      {(mismatch || (listSummary && revision !== listSummary.revision_id)) && <button onClick={reloadDetail}>重新讀取有效版</button>}
       <button disabled={monitorBusy || read.status === "scheduled"} onClick={() => setMonitorTick(n => n + 1)}>{monitorBusy ? "讀取中…" : "讀取監控"}</button>
       <label className={styles.check}><input type="checkbox" checked={poll} onChange={e => setPoll(e.target.checked)} />每 15 秒讀取</label></div>
       {monitorError && <p role="alert" className={styles.error}>{monitorError}</p>}

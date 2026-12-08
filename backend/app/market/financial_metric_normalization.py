@@ -95,6 +95,7 @@ class DerivedFinancialMetric:
     issue_codes: tuple[str, ...]
     known_at: datetime | None
     rounding_tolerance: Decimal = Decimal("0")
+    calculation_method: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -567,15 +568,18 @@ def derive_single_quarter_eps(
                         extra_action_ids.extend(item.action_ids)
                         extra_known_at.append(item.known_at)
 
+        calculation_method = None
         if issues:
             value = None
             status: ResultStatus = "blocked"
         elif use_direct_value:
             value = current.normalized_value
             status = "ready"
+            calculation_method = "reported_quarter"
         elif previous is not None:
             value = current.normalized_value - previous.normalized_value
             status = "ready"
+            calculation_method = "annual_minus_nine_months" if current.fiscal_quarter == 4 else "ytd_minus_previous_ytd"
         elif use_prior_discrete_sum:
             value = current.normalized_value - sum(
                 (
@@ -586,6 +590,9 @@ def derive_single_quarter_eps(
                 Decimal("0"),
             )
             status = "ready"
+            calculation_method = (
+                "annual_minus_prior_quarters" if current.fiscal_quarter == 4 else "ytd_minus_prior_quarters"
+            )
         else:
             value = None
             status = "blocked"
@@ -593,6 +600,7 @@ def derive_single_quarter_eps(
 
         result = DerivedFinancialMetric(
                 metric_code="single_quarter_basic_eps",
+                calculation_method=calculation_method,
                 stock_id=current.stock_id,
                 fiscal_year=current.fiscal_year,
                 fiscal_quarter=current.fiscal_quarter,

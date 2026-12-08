@@ -105,9 +105,11 @@ class AiRefreshStatusTests(unittest.TestCase):
         self.assertEqual(result["result_summary"]["fetched_count"], 7)
         resume = result["resume"]["arguments"]
         self.assertEqual(resume["realtime_policy"], "cache_only")
-        self.assertFalse(resume["allow_external_fetch"])
-        self.assertFalse(resume["allow_llm"])
-        self.assertFalse(resume["allow_write"])
+        from app.ai.schemas import AiAskRequest
+
+        self.assertFalse(resume["refresh_if_missing"])
+        request = AiAskRequest.model_validate(resume)
+        self.assertFalse(request.allow_external_fetch or request.allow_llm or request.allow_write)
 
     def test_failure_returns_stable_error_without_raw_provider_message(self) -> None:
         job = job_service.create_job(

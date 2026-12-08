@@ -323,6 +323,28 @@ def _install_fake_components(monkeypatch, components) -> None:
     )
 
 
+def test_latest_completed_session_during_open_uses_dated_close_and_matching_prior(monkeypatch):
+    quote, intraday, daily = _fake_components()
+    completed = _bar(
+        observation_id="daily-0831", interval="1d", start_at=datetime(2026, 8, 31, 13, 30, tzinfo=UTC),
+        end_at=datetime(2026, 8, 31, 20, tzinfo=UTC), close="200",
+    )
+    _install_fake_components(monkeypatch, (quote, intraday, daily.model_copy(update={"bars": (*daily.bars, completed)})))
+    def read(completed_only):
+        return read_us_market_truth_snapshot(object(), symbol="AAPL", evaluated_at=EVALUATED_AT,
+                                             latest_completed_session=completed_only)
+    current = read(False)
+    assert current.headline_observation.trade_date == date(2026, 9, 1)
+    close = read(True)
+    assert close.headline_observation.kind is USObservationKind.CLOSE
+    assert close.headline_observation.trade_date == date(2026, 8, 31)
+    assert close.headline_observation.price == Decimal("200")
+    metric = next(item for item in close.change_metrics if item.purpose is USComparisonPurpose.HEADLINE_CHANGE)
+    assert metric.absolute_change == Decimal("2")
+    _install_fake_components(monkeypatch, (quote, intraday, daily))
+    assert read(True).headline_observation is None
+
+
 def test_snapshot_is_deterministic_and_rejects_undated_hint(monkeypatch) -> None:
     quote, intraday, daily = _fake_components(include_regular_close=False)
     sessions: list[object] = []

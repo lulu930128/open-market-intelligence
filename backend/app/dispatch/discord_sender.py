@@ -177,7 +177,7 @@ def validate_rich_payload(*, content: str = "", embeds: list[dict] | None = None
                 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}", attachment.filename)
                 or ".." in attachment.filename or attachment.filename in names):
             reject()
-        if not isinstance(attachment.content_type, str) or attachment.content_type not in {"image/png", "text/plain; charset=utf-8", "application/json; charset=utf-8"}:
+        if not isinstance(attachment.content_type, str) or attachment.content_type not in {"image/png", "text/plain; charset=utf-8", "text/csv; charset=utf-8", "application/json; charset=utf-8"}:
             reject()
         if not isinstance(attachment.data, bytes) or not 0 < len(attachment.data) <= MAX_ATTACHMENT_BYTES:
             reject()
@@ -264,6 +264,23 @@ def send_discord_rich_report(webhook_url: str | None, *, content: str = "",
             response = connection.getresponse()
             status = response.status
             report_event("transport_response", status_code=status)
+            message_id = None
+            confirmed_files = []
+            if status == 200:
+                # wait=true returns the created message. Never persist the body,
+                # channel, webhook URL or exception text.
+                try:
+                    message = json.loads(response.read())
+                    value = message.get("id")
+                    expected = {a.filename for a in attachments or ()}
+                    for item in message.get("attachments") or ():
+                        if (isinstance(item, dict) and item.get("filename") in expected
+                                and str(item.get("id", "")).isdecimal() and isinstance(item.get("size"), int)):
+                            confirmed_files.append({k: item[k] for k in ("filename", "id", "size")})
+                    if isinstance(value, str) and value.isdecimal():
+                        message_id = value
+                except (AttributeError, TypeError, ValueError, OSError, http.client.HTTPException):
+                    pass  # HTTP acceptance remains known even without a message ID.
             response.close()
         if not 200 <= status < 300:
             failure = DiscordDeliveryError("HTTP failure", total_chunks=1, status_code=status,
@@ -280,4 +297,9 @@ def send_discord_rich_report(webhook_url: str | None, *, content: str = "",
                      status_code=failure.status_code, outcome=failure.outcome)
         raise failure
     report_event("transport_sent", status_code=status, outcome="sent")
-    return {"status": "sent", "sent_chunks": 1, "total_chunks": 1}
+    result = {"status": "sent", "sent_chunks": 1, "total_chunks": 1}
+    if message_id:
+        result.update(message_id=message_id, http_status=status)
+        if confirmed_files:
+            result["confirmed_attachments"] = confirmed_files
+    return result

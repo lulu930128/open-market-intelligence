@@ -4380,14 +4380,41 @@ class TaiwanFinancialBasisAssessment(Base):
     )
 
 
+class PortfolioReceipt(Base):
+    """One committed operation and its outcome. Revision is local to this database."""
+
+    __tablename__ = "portfolio_receipt"
+    observation_accepted: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
+    before_json: Mapped[str] = mapped_column(Text, default="{}", server_default="{}")
+    __table_args__ = (Index("ix_portfolio_receipt_scope", "market", "account_ref", "revision"),)
+
+    revision: Mapped[int] = mapped_column(Integer, primary_key=True)
+    operation_id: Mapped[str] = mapped_column(String(180), unique=True)
+    kind: Mapped[str] = mapped_column(String(32))
+    market: Mapped[str] = mapped_column(String(10))
+    account_ref: Mapped[str] = mapped_column(String(128))
+    recorded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    evidence_json: Mapped[str] = mapped_column(Text)
+    result_json: Mapped[str] = mapped_column(Text)
+
+
 class PortfolioHolding(Base):
     __tablename__ = "portfolio_holding"
 
+    account_ref: Mapped[str] = mapped_column(String(128), default="unbound", server_default="unbound")
+    position_type: Mapped[str] = mapped_column(String(32), default="cash", server_default="legacy_unclassified")
+    side: Mapped[str] = mapped_column(String(12), default="long", server_default="long")
+    quantity_unit: Mapped[str] = mapped_column(String(16), default="SHARES", server_default="SHARES")
+    revision: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    reconciliation_status: Mapped[str] = mapped_column(String(40), default="unconfirmed", server_default="unconfirmed")
+    observed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    evidence_json: Mapped[str] = mapped_column(Text, default="{}", server_default="{}")
+
     __table_args__ = (
         UniqueConstraint(
-            "market",
-            "symbol",
-            name="uq_portfolio_holding_market_symbol",
+            "account_ref", "market", "symbol", "position_type", "side",
+            name="uq_portfolio_position",
         ),
         Index("ix_portfolio_holding_market_symbol", "market", "symbol"),
     )

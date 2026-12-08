@@ -99,6 +99,11 @@ def _validate_request(payload: AiAskRequest) -> None:
 
     if not isinstance(payload.market_data_params, dict):
         raise ValueError("market_data_params must be an object.")
+    for key in ("account_ref", "position_type"):
+        if key in payload.market_data_params:
+            value = payload.market_data_params[key]
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"market_data_params.{key} must be a nonempty string.")
     if not isinstance(payload.selection, dict):
         raise ValueError("selection must be an object.")
     if not isinstance(payload.continuation, dict):
@@ -144,6 +149,16 @@ def _validate_request(payload: AiAskRequest) -> None:
             "continuation.plan_action_ids must contain non-empty strings."
         )
     plan_id = payload.continuation.get("plan_id")
+    if payload.continuation:
+        if not plan_id or not plan_action_ids or not selected_action_ids:
+            raise ValueError(
+                "Continuation requires plan_id, the full ordered plan_action_ids, "
+                "and nonempty selected_action_ids."
+            )
+        if len(set(selected_action_ids)) != len(selected_action_ids) or len(set(plan_action_ids)) != len(plan_action_ids):
+            raise ValueError("Continuation action ids must be unique in each list.")
+        if not set(selected_action_ids).issubset(plan_action_ids):
+            raise ValueError("Continuation selected_action_ids must be a subset of plan_action_ids.")
     if plan_id is not None and (
         not isinstance(plan_id, str)
         or not plan_id.startswith("plan_")

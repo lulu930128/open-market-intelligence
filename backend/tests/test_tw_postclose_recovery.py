@@ -51,7 +51,7 @@ def test_scheduled_rollover_uses_capacity_and_resumes_with_deadline(
     second = func(session_factory=sessions, builder=build, clock=lambda: NOW, **kwargs["kwargs"])
     assert second["published"] == min(expected_first, 60 - expected_first)
     assert len(calls) == len(set(calls))
-    assert first["repair_inspected"] <= producer.REPAIR_ADMISSION_LIMIT
+    assert first["repair_inspected"] == 0  # All newly produced maps were ready.
 
 
 def test_existing_history_repair_continues_before_its_stale_snapshot_is_built(sessions, monkeypatch):

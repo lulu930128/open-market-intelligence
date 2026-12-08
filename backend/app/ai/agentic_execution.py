@@ -78,6 +78,7 @@ def _background_job_request(tool_name: str, args: dict[str, Any]) -> dict[str, A
         args.get("stock_id")
         or args.get("symbol")
         or args.get("index_id")
+        or args.get("series_id")
         or args.get("group_id")
         or ""
     ).strip().upper()
@@ -97,6 +98,7 @@ def _background_job_request(tool_name: str, args: dict[str, Any]) -> dict[str, A
             "to": args.get("to_date") or args.get("end_date") or (args.get("trade_date") if tool_name == "tw.refresh_daily_price" else None),
         },
         "include_today": args.get("include_today"),
+        **({"observations": args.get("observations")} if tool_name == "us.refresh_macro_series" else {}),
         **({"market_data_params": {
             "trade_date": args.get("trade_date"),
             "intraday_interval": args.get("requested_interval"),
@@ -783,6 +785,15 @@ def _execute_tool(
     if tool_name == "us.refresh_sec_facts":
         return us_market_service.refresh_us_sec_companyfacts(db=db, symbol=symbol)
 
+    if tool_name == "us.refresh_macro_series":
+        series_id = us_market_service.normalize_fred_series_id(args.get("series_id"))
+        observations = args.get("observations")
+        if type(observations) is not int or not 1 <= observations <= 240:
+            raise ValueError("FRED observations must be an integer between 1 and 240.")
+        if args.get("provider", "fred") != "fred" or args.get("symbol"):
+            raise ValueError("FRED refresh requires a series target and the FRED provider.")
+        return us_market_service.refresh_fred_macro_series(db, series_id=series_id, latest_limit=observations)
+
     if tool_name == "us.refresh_insider_transactions":
         return us_market_service.refresh_us_sec_insider_transactions(
             db=db,
@@ -1104,6 +1115,7 @@ def execute_tool_plan(
     can_external_fetch: bool,
     us_daily_fill_symbol: str | None = None,
     tw_quantity_demand: tuple[str, dict] | None = None,
+    tw_volume_replay_selected: bool = False,
     tw_budget_usage: dict | None = None,
     fallback_to_cached: bool = True,
     progress_callback: progress_events.ProgressCallback | None = None,
@@ -1188,7 +1200,10 @@ def execute_tool_plan(
             )
             continue
 
-        if definition.external_fetch and external_fetches >= budget["max_external_fetches"]:
+        # A FRED observations response has no series title, frequency or unit.
+        # The registered refresh reads observations and metadata separately.
+        fetch_cost = 2 if tool_name == "us.refresh_macro_series" else 1
+        if definition.external_fetch and external_fetches + fetch_cost > budget["max_external_fetches"]:
             run = _empty_tool_run(
                 step=step,
                 definition=definition,
@@ -1213,6 +1228,51 @@ def execute_tool_plan(
                 "OMI tool budget reached max_total_seconds; remaining planned tools were skipped."
             )
             break
+
+        if tool_name == "market.index_summary_refresh":
+            from app.jobs.backfill_tasks import admit_taiwan_volume_replay
+
+            run = _empty_tool_run(step=step, definition=definition, status="blocked")
+            admission_started = perf_counter()
+            try:
+                if not can_external_fetch or not tw_volume_replay_selected:
+                    raise ValueError("TW_VOLUME_REPLAY_REQUIRES_SELECTED_REFRESH")
+                summary = admit_taiwan_volume_replay(
+                    db, replay=args.get("volume_baseline_replay"),
+                    current_day=args.get("volume_current_trade_date"),
+                    history=args.get("volume_history_acquisition"),
+                    external_budget=budget["max_external_fetches"] - external_fetches,
+                )
+                if summary.get("reserved_external_fetches"):
+                    external_fetches += summary["reserved_external_fetches"]
+                    run["external_fetch"] = True
+                jobs = summary["jobs"]
+                active = [job for job in jobs if job["status"] in job_service.ACTIVE_STATUSES]
+                if active:
+                    run.update(status="background_running", transport_status="background_running",
+                               request_status="background_in_progress", operation_status="pending",
+                               evidence_status="pending", job=active[0], background_completion_possible=True)
+                elif jobs:
+                    run.update(status="partial", transport_status="completed", operation_status="requires_readback",
+                               evidence_status="unverified", job=jobs[0])
+                elif not summary.get("admission_reason"):
+                    run.update(status="skipped", transport_status="skipped", operation_status="not_attempted",
+                               evidence_status="requires_readback")
+                run.update(error=summary.get("admission_reason"), result_summary=summary)
+            except ValueError as exc:
+                run["error"] = str(exc)
+            except (job_service.JobExecutionCapacityFull, job_service.JobAdmissionClosed) as exc:
+                run["error"] = type(exc).__name__
+            except OperationalError as exc:
+                db.rollback()
+                run.update(status="error", operation_status="failed",
+                           error=getattr(exc.orig, "sqlite_errorname", None) or type(exc.orig).__name__)
+            run["ended_at"] = agentic_common._now().isoformat()
+            run["duration_ms"] = round((perf_counter() - admission_started) * 1000, 3)
+            runs.append(run)
+            _emit_tool_progress(progress_callback, tool_name=tool_name, status=run["status"],
+                                reason=step.get("reason"), external_fetch=run["external_fetch"], writes_cache=True, error=run["error"])
+            continue
 
         if quantity_command:
             from time import monotonic
@@ -1408,7 +1468,7 @@ def execute_tool_plan(
             args = {**args, "max_external_calls": min(2, budget["max_external_fetches"] - external_fetches)}
             external_fetches += args["max_external_calls"]
         elif definition.external_fetch:
-            external_fetches += 1
+            external_fetches += fetch_cost
 
         _emit_tool_progress(
             progress_callback,

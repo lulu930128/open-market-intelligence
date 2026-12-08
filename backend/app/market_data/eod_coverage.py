@@ -695,6 +695,9 @@ def persist_eod_coverage(
             and snapshot.get("coverage", {}).get("universe_hash") == computation.universe_hash
             and all(previous_detail.get(key) == value for key, value in coverage_detail.items())):
         detail["us_sector_distribution"] = snapshot
+        for projection in ("us_eod_screening", "us_eod_volume_state"):
+            if projection in previous_detail:
+                detail[projection] = previous_detail[projection]
     for key in ("repair", "last_error", "last_provider_failure", "venue_route_states"):
         if key in previous_detail:
             if key == "venue_route_states" and computation.market == "TW" and (

@@ -1,4 +1,5 @@
 import json
+from app.connectors.http_bundle_connector import TPEX_INSTITUTIONAL_SHARES_URL
 
 from app.db.models import SourceRegistry
 from app.db.session import SessionLocal, init_db
@@ -119,6 +120,9 @@ DEFAULT_SOURCES = [
         "category": "institutional_trade",
         "endpoint_url": json.dumps(
             {
+                "daily_trade_shares": TPEX_INSTITUTIONAL_SHARES_URL.format(
+                    date="{latest_market_trade_date_roc_yyy_mm_dd}"
+                ),
                 "foreign_buy": (
                     "https://www.tpex.org.tw/www/zh-tw/insti/qfiiStat"
                     "?date={latest_market_trade_date_roc_yyy_mm_dd}"

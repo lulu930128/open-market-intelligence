@@ -10,7 +10,9 @@ from datetime import datetime, timezone
 from typing import Any, Protocol
 
 from app.market.providers import twse_mis
-from app.market.providers.twse_mis_breadth_evidence import AcquisitionInFlight, bounded_fetch
+from app.market.providers.twse_mis_breadth_evidence import (
+    AcquisitionDeadlineExceeded, AcquisitionInFlight, bounded_fetch,
+)
 from app.market.providers.twse_mis_guard import (
     TWSE_MIS_PROVIDER_GUARD,
     TwseMisProviderGuard,
@@ -91,6 +93,8 @@ def _unique(values: tuple[str, ...]) -> tuple[str, ...]:
 def _default_fetch(
     route: ProviderResourceRouteV2,
     instrument: InstrumentKey,
+    *,
+    guard_after_wait: Callable | None = None,
 ) -> HttpResponseLike:
     if route.resource_id != TWSE_MIS_QUOTE_RESOURCE_ID:
         raise ValueError(f"unsupported public quote resource: {route.resource_id}")
@@ -100,7 +104,8 @@ def _default_fetch(
             timeout_seconds=seconds)
     # Share the existing venue slot with breadth/depth. A socket timeout is
     # not a wall deadline; timed-out IO remains owned until actual completion.
-    return bounded_fetch(fetch, seconds, interactive=True,
+    return bounded_fetch(fetch, seconds, interactive=True, scan_remaining=seconds,
+        admission_evidence={}, guard_after_wait=guard_after_wait or TWSE_MIS_PROVIDER_GUARD.snapshot,
         exchange=exchange_code_for_venue(instrument.venue))
 
 
@@ -157,10 +162,10 @@ class TaiwanPublicQuoteAcquisitionExecutor:
         route: ProviderResourceRouteV2,
         instrument: InstrumentKey,
     ) -> HttpResponseLike:
-        return self._fetchers.get(route.resource_id, _default_fetch)(
-            route,
-            instrument,
-        )
+        fetch = self._fetchers.get(route.resource_id)
+        if fetch is None:
+            return _default_fetch(route, instrument, guard_after_wait=self._provider_guard.snapshot)
+        return fetch(route, instrument)
 
     def _failure_receipt(
         self,
@@ -226,17 +231,19 @@ class TaiwanPublicQuoteAcquisitionExecutor:
             raise RuntimeError("TWSE MIS guard allowed a request without an attempt token")
         try:
             response = self._fetch(route, instrument)
-        except AcquisitionInFlight as exc:
-            # Admission refusal performs no IO and is not provider failure.
+        except (AcquisitionInFlight, AcquisitionDeadlineExceeded) as exc:
+            # Caller wait expiry leaves the transport owned; it provides no HTTP outcome.
             self._provider_guard.cancel_attempt(attempt)
             sampled_at = self._clock()
+            started = isinstance(exc, AcquisitionDeadlineExceeded)
             return _QuoteRouteOutcome(
                 receipt=self._failure_receipt(route, instrument, fetched_at=sampled_at, error=exc),
                 observation=None,
                 health=_health(route, checked_at=sampled_at, connection=ConnectionStatus.UNKNOWN,
                     operational=OperationalStatus.UNAVAILABLE, freshness=EvidenceFreshness.MISSING,
                     detail_code=str(exc)),
-                limitations=("PROVIDER_REQUEST_NOT_ADMITTED", str(exc)), external_calls=0,
+                limitations=(str(exc),) if started else ("PROVIDER_REQUEST_NOT_ADMITTED", str(exc)),
+                external_calls=int(started),
             )
         except Exception as exc:
             failed_at = self._clock()

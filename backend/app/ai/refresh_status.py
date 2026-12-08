@@ -134,7 +134,8 @@ def taiwan_intraday_resume(
             "output": "evidence_only",
             "analysis_horizon": "intraday",
             "realtime_policy": "cache_only",
-            "allow_llm": False, "allow_write": False, "allow_external_fetch": False,
+            "mode": "data_only",
+            "refresh_if_missing": False,
             "market_data_params": {
                 "trade_date": trade_date, "include_intraday": True,
                 "intraday_interval": requested_interval,
@@ -167,13 +168,17 @@ def read_refresh_status(
                 quantity_range = {"from": window[0].isoformat(), "to": window[1].isoformat()}
         except ValueError:
             pass
-    if str(job.job_type) != AI_REFRESH_JOB_TYPE and demand is None and quantity_range is None:
+    serialized = job_service.serialize_job(job, include_payload=True)
+    request = serialized.get("request") or {}
+    volume_job = (job.job_type == "market.index_summary_refresh" and
+                  (job.target == "all" or str(job.target or "").startswith(("tw_volume_baseline:", "tw_volume_history:", "tw_volume_current:")))
+                  and isinstance(request, dict) and request.get("scope") == "tw_market_indices")
+    if str(job.job_type) != AI_REFRESH_JOB_TYPE and demand is None and quantity_range is None and not volume_job:
         # Deliberately hide whether a non-AI job id exists.
         raise AiRefreshJobNotFoundError(
             f"AI refresh job id={job_id} not found."
         )
 
-    serialized = job_service.serialize_job(job, include_payload=True)
     request = (
         serialized.get("request")
         if isinstance(serialized.get("request"), dict)
@@ -192,6 +197,13 @@ def read_refresh_status(
     capabilities = _requested_capabilities(request)
     target_id = str(serialized.get("target") or "").strip() or None
     target_type = _target_type(operation)
+    if volume_job:
+        operation = "market.index_summary_refresh"
+        capabilities = ["market.volume_state"]
+        target_id = "TW"
+        target_type = "market"
+        if job.status == "paused":
+            public_status = "queued"
     if demand is not None:
         operation = "tw.refresh_intraday_bars"
         capabilities = ["intraday.bars"]
@@ -206,6 +218,7 @@ def read_refresh_status(
     target = {
         **({"type": target_type} if target_type else {}),
         **({"id": target_id} if target_id else {}),
+        **({"market": "TW"} if volume_job else {}),
     }
     evidence_rebuild_required = public_status in {"completed", "partial"}
     resume = None
@@ -220,12 +233,15 @@ def read_refresh_status(
                 "selection": {"include": capabilities},
                 "output": "evidence_only",
                 "realtime_policy": "cache_only",
-                "allow_llm": False,
-                "allow_write": False,
-                "allow_external_fetch": False,
+                "mode": "data_only",
+                "refresh_if_missing": False,
             },
         }
-        if demand is not None:
+        if volume_job and result.get("comparison_checked_at") and result.get("comparison_minute"):
+            readback_key = "volume_history_readback" if result.get("historical_acquisition") else "volume_replay_readback"
+            resume["arguments"]["market_data_params"] = {readback_key: {
+                "checked_at": result["comparison_checked_at"], "comparison_minute": result["comparison_minute"]}}
+        elif demand is not None:
             # A coalesced job can serve callers requesting different intervals.
             # Its stored interval=1m describes acquisition, not any caller's read.
             resume = None
@@ -294,6 +310,12 @@ def read_refresh_status(
             summary["remaining_date_count"] = len(result["remaining_dates"])
             summary["remaining_date_count_basis"] = "original_job_receipt"
             summary["remaining_date_count_as_of"] = serialized.get("ended_at") or serialized.get("updated_at")
+    elif volume_job:
+        summary = {key: result[key] for key in ("verified_keys", "minute_state_rows", "index_count",
+            "requested_dates", "remaining_dates", "qualified_date_count", "comparison_checked_at", "comparison_minute",
+            "external_call_count", "volume_postcondition", "attempted_dates", "historical_acquisition",
+            "comparison_trade_date", "raw_result_ids", "date_limitations", "admission_reason",
+            "attempt_external_call_count", "next_retry_at", "retryable_venues") if key in result}
     elif demand is not None:
         summary = {key: result[key] for key in ("attempt_count", "external_call_count", "external_call_budget_used",
                    "bars_written_count", "reread_count", "current_session_bar_count") if type(result.get(key)) is int}

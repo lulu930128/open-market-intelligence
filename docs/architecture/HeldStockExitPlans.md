@@ -1,5 +1,7 @@
 # 既有持股 Exit Plan
 
+2026-12-04 起，新持倉規劃可用 [trade-plans](../exec-plans/active/broker-owned-trade-lifecycle-20261204/Consumer.md) 的 position_id，沿同一實體庫存與 sender。下列舊 Exit Plan 的單腿限制不適用新 Entry。舊日別 claim 於有確證終態或 NOT_SENT 時可於同日用新嘗試身分續處理餘量。UNKNOWN 不釋放。確認全平關閉舊計畫。
+
 Exit Plan 是使用者明確授權、固定股數與限價的 execution 計畫。它不從研究建議建立持股，也不產生虛構 entry／fill。成本為 `USER_ASSERTED_NOT_A_FILL`；實際委託與成交沿用原 `ExecutionRuntime`、Journal、reducer 與 `KgiSessionOwner`。
 
 ## 所有權與授權

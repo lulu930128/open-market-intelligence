@@ -142,7 +142,11 @@ Progress 列出 prefilter passed / excluded / not evaluated、實際 technical a
 
 已完成 assessment 的 checkpoint 投影保留決策原因、缺口、設定與來源 revision、完整 assessment hash，將重複 `input_quality.day_states` 改為明示未含明細的數量。Journal frozen payload 不變；尚未保存成功的完整 assessment 不壓縮、不丟棄。
 
-日線 observation 的歷史需求使用原 historical repair owner 的 `screening_daily` scope：由原 technical gateway 的日線輸入範圍規劃，經原 durable Job request、月游標與 range writer 消費；不因週線未 ready 阻擋日線觀測。真正 Mid-Swing 的週線需求維持原契約，Price Map／setup／RR／eligibility 仍由各原 owner 驗證。
+日線 observation 以 `screening_daily` 向既有歷史補件 Job 請求啟用方法所需的資料。獨立日線 Price Map 使用 `price_map_daily`，固定盤後研究另讀完整週、月期間。各需求記錄 symbol、venue、basis、模式、參數與方法。每次重讀另存實際依賴指紋、方法種子、可知時間與缺項。來源取得、canonical 讀回、Map 發布與研究結論各有自己的收據。
+
+補件 Job 每次從同一需求重新計畫，可包含新發現的事件前收與有官方來源的年度資料。日曆缺當年度時走現行交易所日曆 refresh，已結束年度走歷史初始化。Scheduler 將已評估的補件收據 token 保存在原 checkpoint。新的有效依賴可再次觸發評估。同一張收據在重啟後仍可去重。
+
+Observation 依實際讀取保留日線 seed、前次事件、形態引用的 Map 與觸發後延長的蓄勢歷史。歷史重建保留原 basis，PIT 另固定原 evidence cutoff。取得時間較晚的資料可用於當前重建。凍結後的研究在相同模式下重讀，相關輸入變更時由原 Journal 保存後繼結果。
 
 Journal 寫入由原 caller transaction owner 在計算結束後取得 SQLite `BEGIN IMMEDIATE`，在同一短交易重驗來源與 deterministic identity 再 append；失敗整筆 rollback。Program 的寫入中斷可由原 recovery owner 以同一 frozen evidence、原 Job linkage 續作，不花掉 substantive no-setup／data-quality 的重試額度。最新 AI_NOMINATION head 不因 program 重算改回 PROGRAM_NOMINATION。Journal immutable market／symbol 的 head 查詢由 migration `20261117_0104` expression index 支援；讀取路徑不建立 schema。
 

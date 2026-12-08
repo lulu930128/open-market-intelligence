@@ -106,8 +106,10 @@ blocks subsequent IO until completion instead of accumulating background workers
                 admission_evidence["slot_owner"] = getattr(previous, "transport_owner", None)
                 admission_evidence["slot_prior_wait_expired"] = getattr(previous, "caller_wait_expired", False)
                 admission_evidence["slot_wait_seconds"] = now - entered
-            if scan_deadline is None or now >= scan_deadline or (
-                occupied and getattr(previous, "caller_wait_expired", False)
+            if scan_deadline is not None and now >= scan_deadline:
+                raise AcquisitionInFlight("TWSE_MIS_SLOT_WAIT_BUDGET_EXHAUSTED")
+            if scan_deadline is None or (
+                not interactive and occupied and getattr(previous, "caller_wait_expired", False)
             ):
                 raise AcquisitionInFlight("TWSE_MIS_PREVIOUS_TRANSPORT_IN_FLIGHT" if occupied
                                           else "TWSE_MIS_INTERACTIVE_HANDOFF")

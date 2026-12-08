@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from app.us_market.session_summary import USSessionSummaryRead
 from app.us_market.market_truth_contracts import USRegularSessionCoverage
 from app.us_market.corporate_event_schemas import USCorporateActionCoverageRead
+from app.watchlists.schemas import WatchlistGroupRadarRead, WatchlistRadarItemRead
 
 
 class USStockMasterRead(BaseModel):
@@ -971,6 +972,17 @@ class USWatchlistItemRead(BaseModel):
     updated_at: datetime
 
 
+class USWatchlistRadarItemRead(WatchlistRadarItemRead):
+    volume_unit: str | None = None
+    volume_source: str | None = None
+    volume_trade_date: date | None = None
+    volume_semantics: str | None = None
+
+
+class USWatchlistGroupRadarRead(WatchlistGroupRadarRead):
+    results: list[USWatchlistRadarItemRead]
+
+
 class USWatchlistRankingItemRead(BaseModel):
     rank: int
     symbol: str
@@ -984,6 +996,7 @@ class USWatchlistRankingItemRead(BaseModel):
     volume_trade_date: date | None = None
     volume_semantics: str | None = None
     volume_unit: str | None = None
+    volume_source: str | None = None
     previous_close_trade_date: date | None = None
     previous_close_status: str = "missing"
     time: str | None = None

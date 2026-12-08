@@ -15,37 +15,36 @@ from app.jobs import scheduler
 
 NOW = datetime(2026, 10, 2, 16, tzinfo=ZoneInfo("Asia/Taipei"))
 DAY = NOW.date()
-START = date(2026, 3, 17)  # Deliberately not an independently calculated lookback.
-
-
-def chart(status="complete", count=124):
-    return {"coverage_status": status, "available_bar_count": count,
-            "expected_minimum_bar_count": 90, "from_date": START, "to_date": DAY}
-
-
-def test_preparation_only_orchestrates_final_selection(monkeypatch):
-    selection = SimpleNamespace(model=SimpleNamespace(
-        stock_radar=[{"stock_id": str(i)} for i in range(12)],
-        evidence_axes={"daily_sample_cap": DAY.isoformat()}), local_now=NOW)
-    selector = Mock(return_value=selection)
-    readiness = Mock(return_value={"status": "partial", "unresolved": ["1"]})
-    monkeypatch.setattr(history, "build_report_selection", selector)
-    monkeypatch.setattr(history, "prepare_taiwan_technical_inputs", readiness)
-    db = Mock()
-    result = history.prepare_discord_market_report_history(db, "postclose", NOW, "replay")
-    readiness.assert_called_once_with(db, stock_ids=[str(i) for i in range(8)], to_date=DAY, bars=90)
-    selector.assert_called_once()
-    assert result["selection"] is selection and result["unresolved"] == ["1"]
-    db.query.assert_not_called()
-
-
-def test_empty_selection_is_noop(monkeypatch):
-    selection = SimpleNamespace(model=SimpleNamespace(stock_radar=[], evidence_axes={}), local_now=NOW)
-    monkeypatch.setattr(history, "build_report_selection", Mock(return_value=selection))
-    readiness = Mock()
-    monkeypatch.setattr(history, "prepare_taiwan_technical_inputs", readiness)
-    assert history.prepare_discord_market_report_history(Mock(), "postclose", NOW)["status"] == "ready"
-    readiness.assert_not_called()
+@pytest.mark.parametrize("mode", ["live", "replay"])
+def test_prepare_uses_final_evidence_clock_and_phase_requirements(monkeypatch, mode):
+    class Clock(datetime):
+        @classmethod
+        def now(cls, zone):
+            return NOW.replace(minute=4).astimezone(zone)
+    monkeypatch.setattr(history, "datetime", Clock)
+    repair = Mock(return_value=(["6199"], {"quotes": ["6199"]}))
+    monkeypatch.setattr(history, "_repair", repair)
+    sections = {key: {"status": "selected"} for key in ("index.TAIEX", "index.TPEX", "breadth")}
+    sections["daily_rankings"] = {"status": "daily_sample"}
+    research = dict(journal_read="ok", groups=[], fixed=[], missing_quotes=[])
+    model = SimpleNamespace(breadth={"status": "ready"}, phase_selection=dict(sections=sections, research_summary=research))
+    def freeze(db, *, local_now, **kw):
+        assert repair.call_count == int(mode == "live")
+        return SimpleNamespace(model=model, local_now=local_now)
+    monkeypatch.setattr(history, "finalize_report", freeze)
+    result = history.prepare_discord_market_report_history(Mock(), "postclose",
+        NOW.astimezone(ZoneInfo("UTC")), mode)
+    assert result["selection"].local_now == (NOW if mode == "replay" else NOW.replace(minute=4))
+    assert result["status"] == "ready" and result["journal_count"] == 0
+    assert result["repaired"] == ([] if mode == "replay" else ["6199"])
+    model.breadth["status"] = "partial"
+    partial = history.prepare_discord_market_report_history(Mock(), "postclose", NOW, "replay")
+    assert partial["status"] == "partial" and partial["partial_sections"] == ["breadth"]
+    sections["daily_rankings"]["status"] = "historical_reference"
+    sections["breadth"]["status"] = "unavailable"
+    assert history._missing_sections("preopen", model.phase_selection, research) == []
+    assert "research_not_read" in history._missing_sections("preopen", model.phase_selection, {})
+    assert "groups" in history._missing_sections("intraday", model.phase_selection, research)
 
 
 def test_readonly_uses_same_helper_and_frozen_selection_without_reselection(monkeypatch):
@@ -57,6 +56,7 @@ def test_readonly_uses_same_helper_and_frozen_selection_without_reselection(monk
         monkeypatch.setattr(report.templates, "build_market_overview_preview", preview)
         selector = Mock(wraps=report.build_report_selection)
         monkeypatch.setattr(report, "build_report_selection", selector)
+        monkeypatch.setattr(report, "finalize_report", selector)
         monkeypatch.setattr(report, "read_stock_analysis_facts", lambda *a, **kw: ({}, {}))
         monkeypatch.setattr(report, "build_tw_stock_price_map", lambda **kw: {})
         model, _, _ = report.build_readonly_presentation(db, phase="postclose", local_now=NOW, evidence_time_mode="replay")
@@ -77,6 +77,11 @@ def test_readonly_uses_same_helper_and_frozen_selection_without_reselection(monk
 @pytest.mark.parametrize("fails", [False, True])
 def test_scheduler_prepares_first_and_failure_still_sends(monkeypatch, caplog, fails):
     events = []
+    def fallback(db, *, local_now, preparation, **kw):
+        assert preparation["status"] == "failed" and preparation["reason"] == "RuntimeError"
+        assert preparation["scheduled_for"] and preparation["evidence_cutoff"] == local_now.isoformat()
+        return SimpleNamespace(local_now=local_now)
+    monkeypatch.setattr(report, "finalize_report", fallback)
     selection = object()
     def prepare(*args, **kwargs):
         events.append("prepare")
@@ -86,6 +91,8 @@ def test_scheduler_prepares_first_and_failure_still_sends(monkeypatch, caplog, f
                     unresolved=["1459"], selection=selection)
     def send(*args, **kwargs):
         events.append("send")
+        if fails:
+            assert kwargs["now"] == kwargs["selection"].local_now
         assert (kwargs.get("selection") is selection) is (not fails)
         return {"status": "sent", "sent_chunks": 1}
     monkeypatch.setattr(history, "prepare_discord_market_report_history", prepare)
@@ -150,3 +157,15 @@ def test_cli_prepare_only_never_sends(monkeypatch):
     monkeypatch.setattr(sys, "argv", ["report", "--prepare-only", "--evidence-time-mode", "replay", "--now", NOW.isoformat()])
     assert cli["main"]() == 2
     sender.assert_not_called()
+
+
+def test_failed_preparation_cannot_silently_move_to_next_trading_date(monkeypatch):
+    ticks = iter((NOW, NOW.replace(day=3)))
+    monkeypatch.setattr(scheduler, "datetime", SimpleNamespace(now=lambda zone: next(ticks)))
+    monkeypatch.setattr(scheduler, "SessionLocal", MagicMock())
+    monkeypatch.setattr(history, "prepare_discord_market_report_history", Mock(side_effect=RuntimeError("failed")))
+    send = Mock()
+    monkeypatch.setattr(report, "run_discord_market_report", send)
+    with pytest.raises(RuntimeError, match="REPORT_DATE_CHANGED"):
+        scheduler.send_discord_market_report("postclose")
+    send.assert_not_called()

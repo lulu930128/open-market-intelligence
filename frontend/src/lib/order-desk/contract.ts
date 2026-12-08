@@ -33,7 +33,7 @@ export type Strategy = {
   broker_native_protection: "NOT_SUPPORTED"; source_snapshot: Source & { digest: string };
   consent_policy: string; price_input: string; strategy_error: string | null;
   entry_filled: number; exit_filled: number; entry_remaining: number | null;
-  effective_position: number; protected_quantity: number; reserved_exit_quantity: number;
+  effective_position: number | null; protected_quantity: number | null; reserved_exit_quantity: number;
   target_position: number | null; unresolved_exit_claims: string[]; reconcile_required: boolean;
   fill_history_complete: boolean; entry: Order; exits: Order[];
 };
@@ -96,7 +96,8 @@ export function readDeskSnapshot(value: unknown): DeskSnapshot {
   const isStrategy = (item: unknown): boolean => record(item)
     && texts(item, ["strategy_id", "review_id", "review_digest", "state", "consent_policy", "price_input"])
     && integer(item.strategy_revision) && isOrder(item.entry) && array(item.exits, isOrder)
-    && ["entry_filled", "exit_filled", "effective_position", "protected_quantity", "reserved_exit_quantity"].every(key => integer(item[key]))
+    && ["effective_position", "protected_quantity"].every(key => item[key] === null || integer(item[key]))
+    && ["entry_filled", "exit_filled", "reserved_exit_quantity"].every(key => integer(item[key]))
     && (item.entry_remaining === null || integer(item.entry_remaining)) && (item.target_position === null || integer(item.target_position))
     && typeof item.reconcile_required === "boolean" && typeof item.fill_history_complete === "boolean"
     && array(item.unresolved_exit_claims, claim => typeof claim === "string") && nullableText(item.strategy_error)

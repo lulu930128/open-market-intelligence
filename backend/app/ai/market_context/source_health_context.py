@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import Counter
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
@@ -11,6 +12,7 @@ from app.ai.market_payload_contract import bounded_int_param, payload_level, slo
 from app.db.models import SourceHealthSnapshot
 from app.observability.provider_health import (
     ERROR_STATUSES,
+    SOURCE_HEALTH_PROBLEM_STATUSES as PROBLEM_STATUSES,
     list_provider_events,
     source_health_provider_generation_map,
     source_health_scope_generation_map,
@@ -21,14 +23,7 @@ from app.observability.status_taxonomy import summarize_status_dimensions
 
 SOURCE_HEALTH_CURRENT_TTL = timedelta(hours=1)
 SOURCE_HEALTH_EXPIRED_TTL = timedelta(hours=24)
-PROBLEM_STATUSES = {
-    "missing",
-    "empty",
-    "stale",
-    "delayed",
-    "disabled",
-    *ERROR_STATUSES,
-}
+
 
 
 def _json_value(value: Any) -> Any:
@@ -290,90 +285,13 @@ def read_unified_source_health_context(
         base_query = base_query.filter(
             func.lower(snapshot.provider) == requested_provider
         )
-    total_status_count_rows = (
-        base_query.order_by(None)
-        .with_entities(snapshot.status, func.count())
-        .group_by(snapshot.status)
-        .all()
-    )
-    total_market_count_rows = (
-        base_query.order_by(None)
-        .with_entities(snapshot.market, func.count())
-        .group_by(snapshot.market)
-        .all()
-    )
-    total_status_counts = {
-        str(status or "unknown"): int(count or 0)
-        for status, count in total_status_count_rows
-    }
-    total_market_counts = {
-        str(market or "unknown"): int(count or 0)
-        for market, count in total_market_count_rows
-    }
-    total_entry_count = sum(total_status_counts.values())
-    total_problem_count = sum(
-        count
-        for status, count in total_status_counts.items()
-        if status in PROBLEM_STATUSES
-    )
-    query = base_query
-    if requested_statuses:
-        query = query.filter(func.lower(snapshot.status).in_(requested_statuses))
-    if problems_only or not include_healthy:
-        query = query.filter(func.lower(snapshot.status).in_(PROBLEM_STATUSES))
-    matched_status_count_rows = (
-        query.order_by(None)
-        .with_entities(snapshot.status, func.count())
-        .group_by(snapshot.status)
-        .all()
-    )
-    matched_market_count_rows = (
-        query.order_by(None)
-        .with_entities(snapshot.market, func.count())
-        .group_by(snapshot.market)
-        .all()
-    )
-    matched_status_counts = {
-        str(status or "unknown"): int(count or 0)
-        for status, count in matched_status_count_rows
-    }
-    matched_market_counts = {
-        str(market or "unknown"): int(count or 0)
-        for market, count in matched_market_count_rows
-    }
-    matched_entry_count = sum(matched_status_counts.values())
-    matched_problem_count = sum(
-        count
-        for status, count in matched_status_counts.items()
-        if status in PROBLEM_STATUSES
-    )
-    checked_at_range = query.order_by(None).with_entities(
-        func.min(snapshot.checked_at),
-        func.max(snapshot.checked_at),
-    ).one()
-    oldest_checked_at, latest_checked_at = checked_at_range
-    current_threshold = generated_at - SOURCE_HEALTH_CURRENT_TTL
-    expired_threshold = generated_at - SOURCE_HEALTH_EXPIRED_TTL
-    current_snapshot_count = query.filter(
-        snapshot.checked_at >= current_threshold
-    ).count()
-    expired_snapshot_count = query.filter(
-        snapshot.checked_at < expired_threshold
-    ).count()
-    stale_snapshot_count = max(
-        matched_entry_count
-        - current_snapshot_count
-        - expired_snapshot_count,
-        0,
-    )
-    rows = (
-        query.order_by(
-            snapshot.market.asc(),
-            snapshot.resource.asc(),
-            snapshot.target.asc(),
-        )
-        .all()
-    )
+    rows = base_query.order_by(
+        snapshot.market.asc(), snapshot.resource.asc(), snapshot.target.asc()
+    ).all()
+    total_status_counts = dict(Counter(str(row.status or "unknown").lower() for row in rows))
+    total_market_counts = dict(Counter(str(row.market or "unknown") for row in rows))
+    total_entry_count = len(rows)
+    total_problem_count = sum(n for status, n in total_status_counts.items() if status in PROBLEM_STATUSES)
     recent_events = list_provider_events(
         db,
         market=requested_market,
@@ -440,9 +358,19 @@ def read_unified_source_health_context(
         for row, entry in zip(rows, classified_entries, strict=True)
         if entry.get("is_operational") is True
     ]
-    returnable_entries = (
-        classified_entries if include_historical else operational_entries
-    )
+    def matches_filters(entry: dict[str, Any]) -> bool:
+        status = str(entry.get("status") or "unknown").lower()
+        return (not requested_statuses or status in requested_statuses) and (
+            include_healthy or status in PROBLEM_STATUSES
+        )
+
+    matched_entries = [entry for entry in classified_entries if matches_filters(entry)]
+    matched_entry_count = len(matched_entries)
+    matched_status_counts = dict(Counter(str(e.get("status") or "unknown") for e in matched_entries))
+    matched_market_counts = dict(Counter(str(e.get("market") or "unknown") for e in matched_entries))
+    matched_problem_count = sum(n for status, n in matched_status_counts.items() if status in PROBLEM_STATUSES)
+    returnable_entries = [entry for entry in matched_entries if include_historical or entry.get("is_operational")]
+    age_counts = Counter(entry["row_snapshot_freshness"]["status"] for entry in classified_entries)
     entries = returnable_entries[:row_limit]
 
     returned_status_counts: dict[str, int] = {}
@@ -555,6 +483,7 @@ def read_unified_source_health_context(
     freshness = {
         "status": aggregate_status,
         "is_current": aggregate_status == "current",
+        "scope": "operational",
         "is_complete": len(returnable_entries) == len(entries),
         "oldest_checked_at": _json_value(oldest_operational_checked_at),
         "newest_checked_at": _json_value(latest_operational_checked_at),
@@ -562,9 +491,9 @@ def read_unified_source_health_context(
         "newest_age_seconds": newest_freshness.get("age_seconds"),
         "mixed_snapshot_ages": age_bucket_count > 1,
         # Legacy raw-age buckets remain additive compatibility fields.
-        "current_entry_count": current_snapshot_count,
-        "stale_entry_count": stale_snapshot_count,
-        "expired_entry_count": expired_snapshot_count,
+        "current_entry_count": age_counts["current"],
+        "stale_entry_count": age_counts["stale"],
+        "expired_entry_count": age_counts["expired"],
         "operational_current_entry_count": operational_current_count,
         "operational_stale_entry_count": operational_stale_count,
         "operational_expired_age_count": operational_expired_age_count,
@@ -582,10 +511,13 @@ def read_unified_source_health_context(
         "current_ttl_seconds": int(SOURCE_HEALTH_CURRENT_TTL.total_seconds()),
         "expired_ttl_seconds": int(SOURCE_HEALTH_EXPIRED_TTL.total_seconds()),
     }
-    missing = [] if entries else ["source_health_snapshot"]
+    snapshot_present = bool(operational_entries or (include_historical and historical_entries))
+    missing = [] if snapshot_present else ["source_health_snapshot"]
     warnings: list[str] = []
-    if not entries:
-        warnings.append("No persisted source-health snapshots match the requested filters.")
+    if not snapshot_present:
+        warnings.append("No persisted source-health snapshot in the requested scope.")
+    if snapshot_present and not operational_entries:
+        warnings.append("Historical audit rows are available. Current operational health is unknown.")
     if operational_problem_count:
         warnings.append(
             "Unified source health contains "
@@ -613,18 +545,18 @@ def read_unified_source_health_context(
         "label": f"{requested_market.upper()} source health" if requested_market else "All market source health",
         "market": requested_market or "all",
     }
-    status = (
+    snapshot_status = (
         "missing"
-        if not entries
+        if not snapshot_present
         else str(freshness["status"])
         if freshness["status"] in {"stale", "expired"}
         else "partial"
-        if operational_problem_count or freshness["status"] == "mixed"
+        if not operational_entries or freshness["status"] == "mixed"
         else "ready"
     )
     slots = {
         "health_entries": slot_envelope(
-            status=status,
+            status="partial" if snapshot_status == "ready" and operational_problem_count else snapshot_status,
             capability="unified_source_health_snapshots",
             payload_ref="data.entries",
             payload_level=level,
@@ -639,7 +571,7 @@ def read_unified_source_health_context(
             next_fill="Use the dedicated bounded provider-events endpoint when event-level diagnostics are required.",
         ),
         "data_quality": slot_envelope(
-            status=status,
+            status=snapshot_status,
             capability="health_snapshot_coverage",
             payload_ref="data.summary",
             payload_level=level,
@@ -654,6 +586,7 @@ def read_unified_source_health_context(
         "as_of": _json_value(latest_operational_checked_at),
         "scope": {"target": target},
         "data": {
+            "as_of": _json_value(latest_operational_checked_at),
             "filters": {
                 "market": requested_market,
                 "resource": requested_resource,
@@ -671,6 +604,7 @@ def read_unified_source_health_context(
                 "entry_count": matched_entry_count,
                 "total_entry_count": total_entry_count,
                 "matched_entry_count": matched_entry_count,
+                "returnable_entry_count": len(returnable_entries),
                 "returned_entry_count": len(entries),
                 "problem_count": matched_problem_count,
                 "total_problem_count": total_problem_count,

@@ -139,8 +139,9 @@ def build_tw_sector_benchmark(
     stock_id: str,
     trade_dates: list[date],
     requested_at: datetime | None = None,
+    comparison_horizons: tuple[int, ...] | None = None,
 ) -> dict[str, Any]:
-    """Build a bounded equal-weight sector index from canonical daily bars."""
+    """Build the full sector curve, or its proven relative-return endpoints."""
 
     stock = (
         db.query(StockMaster.industry, StockMaster.category)
@@ -184,14 +185,41 @@ def build_tw_sector_benchmark(
 
     selected_dates = sorted(dict.fromkeys(trade_dates))[-61:]
     repository = TaiwanOfficialDailyBarRepository(db, available_at=requested_at)
-    snapshots = repository.load_market_universe_history(
-        trade_dates=tuple(selected_dates), symbols=tuple(members),
-        max_rows=min(20_000, max(5_000, len(members) * 4)),
-    ) if selected_dates else {}
+    def read_days(days, symbols):
+        return repository.load_market_universe_history(
+            trade_dates=tuple(days), symbols=tuple(symbols),
+            max_rows=min(20_000, max(5_000, len(members) * 4)),
+        ) if days else {}
+
+    output_dates = selected_dates
+    observed_trade_dates = None
+    if comparison_horizons and stock_id in members and selected_dates:
+        # One eligible member on each date proves the sector has a benchmark
+        # point there. A missing witness proves nothing about its peers.
+        witness = read_days(selected_dates, (stock_id,))
+        if all(witness[day].bars for day in selected_dates):
+            observed_trade_dates = selected_dates
+            output_dates = sorted({selected_dates[0], selected_dates[-1], *(
+                selected_dates[-horizon - 1] for horizon in comparison_horizons
+                if 0 < horizon < len(selected_dates)
+            )})
+    snapshots = read_days(output_dates, members)
     bases: dict[str, float] = {}
+    if observed_trade_dates is not None:
+        # Rebase every constituent to its own first eligible close, including
+        # listings or price gaps at the beginning of the comparison window.
+        bases = {bar.instrument.symbol: float(bar.close_price)
+                 for bar in snapshots[selected_dates[0]].bars}
+        late_members = {bar.instrument.symbol for snapshot in snapshots.values()
+                        for bar in snapshot.bars} - bases.keys()
+        if late_members:
+            later = read_days(selected_dates[1:], sorted(late_members))
+            for day in selected_dates[1:]:
+                for bar in later[day].bars:
+                    bases.setdefault(bar.instrument.symbol, float(bar.close_price))
     points: list[dict[str, Any]] = []
     coverage: list[dict[str, Any]] = []
-    for trade_date in selected_dates:
+    for trade_date in output_dates:
         snapshot = snapshots[trade_date]
         normalized_values: list[float] = []
         for bar in snapshot.bars:
@@ -217,7 +245,7 @@ def build_tw_sector_benchmark(
         )
     latest_coverage = coverage[-1] if coverage else None
     return {
-        "status": "ready" if len(points) > 60 else "partial",
+        "status": "ready" if len(observed_trade_dates or points) > 60 else "partial",
         "identity": identity,
         "points": points,
         "member_count": len(members),
@@ -228,4 +256,5 @@ def build_tw_sector_benchmark(
         "method": "equal_weighted_rebased_canonical_daily_close",
         "source": "TaiwanOfficialDailyBarRepository",
         "coverage": latest_coverage,
+        **({"observed_trade_dates": observed_trade_dates} if observed_trade_dates is not None else {}),
     }

@@ -16,6 +16,9 @@ SCREENING_POLICY = "tw.screening.three_families.v1"
 QUALITY_POLICY = "tw.screening.three_families.v2"
 DIRECTION_POLICY = "tw.screening.research_directions.v3"
 QUALITY_POLICIES = (QUALITY_POLICY, DIRECTION_POLICY)
+# Fixed research retains the user's cash-market selection limits as context.
+FIXED_SELECTION_LIMITS = frozenset({"SHORT_PRICE_CAP", "LIQUIDITY_BELOW_MINIMUM"})
+SHORT_PRICE_ADVISORY = "金額過大不宜作空"
 RESEARCH_CATEGORIES = {
     ("reversal", 1): "LEFT_LONG", ("reversal", -1): "LEFT_SHORT",
     ("trend", 1): "RIGHT_LONG", ("trend", -1): "RIGHT_SHORT",
@@ -242,6 +245,29 @@ class PriceResearch(ScreeningInput):
     scenarios: tuple[PriceResearchScenario, ...] = ()
     reason_codes: tuple[str, ...] = ()
     limitations: tuple[str, ...] = ("PRICE_RESEARCH_IS_NOT_TRADE_ELIGIBILITY", "NET_COSTS_AND_KGI_FEASIBILITY_UNKNOWN", "NO_AUTOMATIC_STOP_WIDENING")
+
+
+def observation_map_demand(state, price_status, reasons):
+    """Only a live research question with an input gap needs a new publication."""
+    if state in {"invalidated", "expired"}:
+        return "not_required_closed"
+    if price_status == "available":
+        return "frozen_available"
+    if price_status != "data_unknown":
+        return "not_requested"
+    strategy_only = {"CONSOLIDATION_DIRECTION_UNCONFIRMED"} | {
+        f"{side}_{reason}" for side in ("LEFT", "RIGHT", "CONSOLIDATION")
+        for reason in ("TRUE_STRUCTURE_ZONE_MISSING", "VALID_STRUCTURAL_STOP_UNKNOWN", "SECOND_STRUCTURE_UNKNOWN")
+    }
+    blockers = set(reasons) - strategy_only
+    if not blockers and reasons:
+        return "strategy_condition_unresolved"
+    if blockers and all(code.startswith(("SNAPSHOT_", "PRICE_MAP_")) or code.endswith("_PRICE_MAP_UNKNOWN")
+                        for code in blockers):
+        return "publication_required"
+    # A map alone cannot requalify daily bars, technical inputs, source times
+    # or corporate actions. Unknown reason codes also require owner review.
+    return "input_unresolved"
 
 
 class RightPreparationSettings(ScreeningInput):

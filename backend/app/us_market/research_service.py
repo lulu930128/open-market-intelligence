@@ -111,6 +111,46 @@ def _coverage_gate(db: Session, *, expected_trade_date, now: datetime) -> dict[s
     return gate
 
 
+def _advanced_daily_evidence(requested, points, *, usable, relative, basis, lineage, reason):
+    """Use the existing completed-bar research algorithms with US inputs and lineage."""
+    from app.market.technical_evidence import (build_anchored_vwap, build_breakout_evidence,
+        build_swing_evidence, calculate_canonical_indicator_points)
+    from app.market.technical_parameters import get_technical_analysis_parameters
+    output = {}
+    for capability in requested:
+        method = capability.removeprefix("technical.")
+        if method not in {"breakout", "anchored_vwap", "relative_strength"}:
+            continue
+        evidence = {"status": "missing", "warnings": [reason or "US_COMPLETED_ADJUSTED_DAILY_INPUT_UNAVAILABLE"]}
+        if usable:
+            if method == "relative_strength" and relative and relative["status"] == "available":
+                evidence = {"status": "ready", "method": relative["method"], "benchmark": relative["benchmark_symbol"],
+                    "aligned_trade_date_count": relative["period_sessions"] + 1,
+                    "horizons": {"20d": {"from_date": relative["from_date"], "to_date": relative["to_date"],
+                        "excess_return_pct": relative["value"], "status": "ready"}},
+                    "source_refs": [lineage, {"symbol": relative["benchmark_symbol"],
+                        "provider": relative["benchmark_provider"], "action_checkpoint_id": relative["benchmark_checkpoint_id"]}]}
+            elif method == "relative_strength":
+                evidence["warnings"] = ["US_MATCHED_BENCHMARK_WINDOW_OR_ACTION_PROOF_MISSING"]
+            elif method == "breakout":
+                parameters = get_technical_analysis_parameters()
+                indicator_points = calculate_canonical_indicator_points(points, parameters=parameters, interval="1d",
+                    method_ids=frozenset({"volume_ma", "pvo", "support_resistance"}))
+                evidence = build_breakout_evidence(points, indicator_points, parameters=parameters,
+                    corporate_action_contract={"coverage_status": "complete", "suppression_dates": []})
+            elif method == "anchored_vwap":
+                swings = build_swing_evidence(points)
+                evidence = build_anchored_vwap(points, swings)
+                pivots = swings.get("pivots") or []
+                if pivots and any(point.get("volume") is None for point in points[pivots[-1]["pivot_index"]:]):
+                    evidence.update(status="partial", value=None, warnings=["US_ANCHORED_VOLUME_INCOMPLETE"])
+        output[method] = {**evidence, "kind": f"us_technical_{method}", "schema_version": f"us.technical.{method}.v1",
+            "as_of": basis.isoformat() if usable else None,
+            "price_basis": "corporate_action_adjusted_as_of_session" if usable else "unqualified",
+            "source_refs": evidence.get("source_refs") or [lineage]}
+    return output
+
+
 def build_us_market_research(
     db: Session,
     *,
@@ -121,6 +161,7 @@ def build_us_market_research(
     include_daily_ohlcv: bool = True,
     timeframe: str = "daily",
     to_date: date | None = None,
+    advanced_capabilities: set[str] | None = None,
 ) -> dict[str, Any]:
     """Build bounded research from cache only; never fetch or persist provider data."""
 
@@ -289,6 +330,14 @@ def build_us_market_research(
         corporate_action_coverage="adjustment_unresolved" if adjustment_reasons else corporate_action_evidence.status,
         lineage=lineage,
     )
+    advanced = {}
+    if advanced_capabilities:
+        usable = bool(technical_profile.price_basis == "corporate_action_adjusted_as_of_session"
+                      and daily_ohlcv.get("research_usable") is True
+                      and daily_ohlcv.get("is_current") is True and daily_ohlcv.get("coverage_postcondition_satisfied")
+                      and not request_reason and resolved_bars)
+        advanced = _advanced_daily_evidence(advanced_capabilities, resolved_bars, usable=usable,
+            relative=relative_strength, basis=expected_trade_date, lineage=lineage, reason=request_reason)
     if to_date is not None:
         indicators["requested_trade_date"] = to_date.isoformat()
         indicators["temporal_semantics"] = "historical_completed_session"
@@ -331,6 +380,7 @@ def build_us_market_research(
         "requested_trade_date": to_date.isoformat() if to_date is not None else None,
         "daily_ohlcv": daily_ohlcv if include_daily_ohlcv else {},
         "technical_indicators": indicators,
+        "technical_advanced": advanced,
         "technical_structure": structure,
         "corporate_action_coverage": corporate_action_evidence.model_dump(mode="json"),
         "market_coverage": coverage_gate,

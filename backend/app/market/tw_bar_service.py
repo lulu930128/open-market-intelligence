@@ -8,7 +8,7 @@ from bisect import bisect_left, bisect_right
 from copy import deepcopy
 from contextlib import contextmanager
 from contextvars import ContextVar
-from functools import wraps
+from functools import cache, wraps
 from inspect import signature
 from decimal import Decimal
 from collections import OrderedDict
@@ -21,6 +21,31 @@ from sqlalchemy.orm import Session
 
 
 _request_bar_reads: ContextVar[dict | None] = ContextVar("tw_request_bar_reads", default=None)
+
+
+def analysis_basis_for_window(basis, first: date | None):
+    """Return the certified view actually applied to every bar used by the caller."""
+    suffix = (basis or {}).get("qualified_suffix")
+    if first is not None and suffix and first >= date.fromisoformat(suffix["required_from"]):
+        return suffix
+    return basis
+
+
+def _basis_suffix_start(basis, first):
+    # These bounds only select a candidate. The event owner must independently
+    # certify it against the original anchor, cutoff and raw daily observations.
+    starts = [date.fromisoformat(item["effective_date"]) for item in basis.get("unresolved", ())
+              if item.get("effective_date")]
+    families = basis.get("family_coverage") or {}
+    gaps = [gap for family in families.values() for gap in family.get("gaps", ())]
+    if not families:
+        gaps.extend(basis.get("coverage_gaps", ()))
+    starts.extend(date.fromisoformat(item["to_date"]) for item in basis.get("unresolved", ())
+                  if not item.get("effective_date") and item.get("to_date"))
+    # Rebasing uses events in (first price date, anchor]. A gap through day D
+    # therefore still permits a price observed on D to start the new window.
+    starts.extend(date.fromisoformat(gap["to_date"]) for gap in gaps)
+    return max(starts, default=first)
 
 
 @contextmanager
@@ -93,9 +118,16 @@ def reuse_taiwan_technical_calculation(calculate):
             reads[key] = calculate(self, bars, *args, **{**kwargs, "response_limit": None})
         # Downstream projections may mutate dictionaries inside frozen models.
         result = reads[key]
-        if response_limit is not None:
+        if response_limit is not None and response_limit < len(result.points):
             points = result.points[-response_limit:]
-            result = result.model_copy(update={"points": points, "response_point_count": len(points)})
+            availability = result.availability
+            scopes = dict(availability.scopes)
+            scopes["display"] = scopes["display"].model_copy(update={
+                "from_time": str(points[0]["time"]), "to_time": str(points[-1]["time"]), "bar_count": len(points)})
+            availability = availability.model_copy(update={"scopes": scopes})
+            quality = {**result.input_quality, "availability": availability.model_dump(mode="json")}
+            result = result.model_copy(update={"points": points, "response_point_count": len(points),
+                                               "availability": availability, "input_quality": quality})
         # These two fields are calculation-owned plain Python data. Pydantic's
         # Python serializer detaches their containers while preserving dates,
         # tuples and numerics. Keep typed nested models on the normal copy path.
@@ -305,6 +337,10 @@ def _trading_dates(start: date, end: date) -> tuple[date, ...]:
             values.append(cursor)
         cursor += timedelta(days=1)
     return tuple(values)
+
+
+def _period_start(day: date, interval: str) -> date:
+    return day - timedelta(days=day.weekday()) if interval == "1w" else day.replace(day=1)
 
 
 def _default_start(requested_interval: str, requested_at: datetime) -> datetime:
@@ -1160,6 +1196,25 @@ class TaiwanBarService:
             start=bars[0].start_at.astimezone(TAIWAN_TZ).date(), anchor=anchor, available_at=requested_at)
             if bars else {})
         adjusted, basis = adjust_taiwan_daily_analysis_prices(bars, history=history, anchor=anchor)
+        if bars and basis["status"] != "ready":
+            dates = [bar.start_at.astimezone(TAIWAN_TZ).date() for bar in bars]
+            index = bisect_left(dates, _basis_suffix_start(basis, dates[0]))
+            if 0 < index < len(bars):
+                suffix_history = taiwan_analysis_event_history(instrument=bars[0].instrument,
+                    start=dates[index], anchor=anchor, available_at=requested_at)
+                suffix_bars, suffix = adjust_taiwan_daily_analysis_prices(
+                    bars[index:], history=suffix_history, anchor=anchor)
+                if suffix["status"] == "ready":
+                    # Rebase daily OHLC before aggregating weeks/months. Never
+                    # apply a verified tail factor to the unresolved prefix.
+                    adjusted = (*adjusted[:index], *suffix_bars)
+                    basis["qualified_suffix"] = suffix
+                    if suffix["adjustment_applied"]:
+                        basis.update(price_basis="mixed_input", adjustment_applied=True,
+                                     adjustment_status="partially_applied")
+                    for field in ("revision", "dependency_fingerprint"):
+                        if field in basis and field in suffix:
+                            basis[field] = hashlib.sha256((basis[field] + suffix[field]).encode("ascii")).hexdigest()
         if reads is not None:
             reads[key] = (bars, adjusted, deepcopy(basis))
         return adjusted, basis
@@ -1555,29 +1610,34 @@ class TaiwanBarService:
             limitations=tuple(dict.fromkeys((*limitations, *history_limitations))),
         )
 
-    def _completed_daily_inputs(self, repository, requirement: DataRequirementV2):
+    def _completed_daily_inputs(self, repository, requirement: DataRequirementV2, *, prefix=None):
         """Share exact completed-day evidence only inside the existing read scope."""
         reads = _request_bar_reads.get()
         key = ("completed_daily_inputs", id(self._db), repository._price_only_research,
-               repository._allow_early_regular, requirement.model_dump_json())
+               repository._allow_early_regular, requirement.model_dump_json(), prefix.model_dump_json() if prefix else None)
         if reads is not None and key in reads:
             return reads[key]
-        with repository.completed_daily_candidate_read_scope():
-            result = MarketDataGateway().resolve_bars(
-                requirement, reader=TaiwanCompletedDailyCandidateReader(repository),
-            )
-            if not isinstance(result.resolved, ResolvedBarSeries):
-                raise RuntimeError("Taiwan daily gateway returned non-Bar payload")
-            base_bars = result.resolved.bars
-            day_states = repository.resolve_daily_days(
-                instrument=requirement.target.instrument,
-                start_date=requirement.request.start_at.astimezone(TAIWAN_TZ).date(),
-                end_date=requirement.request.end_at.astimezone(TAIWAN_TZ).date(),
-                resolved_bars=base_bars,
-                # Preserve the exact candidate bound for the one-shot handoff.
-                # A successful candidate read is complete: overflow raises.
-                max_rows=requirement.bounds.max_rows,
-            )
+        base_bars, day_states, limitations = [], [], []
+        for window in (prefix, requirement) if prefix else (requirement,):
+            with repository.completed_daily_candidate_read_scope():
+                result = MarketDataGateway().resolve_bars(
+                    window, reader=TaiwanCompletedDailyCandidateReader(repository),
+                )
+                if not isinstance(result.resolved, ResolvedBarSeries):
+                    raise RuntimeError("Taiwan daily gateway returned non-Bar payload")
+                base_bars.extend(result.resolved.bars)
+                limitations.extend(result.limitations)
+                day_states.extend(repository.resolve_daily_days(
+                    instrument=window.target.instrument,
+                    start_date=window.request.start_at.astimezone(TAIWAN_TZ).date(),
+                    end_date=window.request.end_at.astimezone(TAIWAN_TZ).date(),
+                    resolved_bars=result.resolved.bars,
+                    max_rows=window.bounds.max_rows,
+                ))
+        # Carry-forward and event-reference bars need the continuous raw evidence
+        # across a page boundary, including its preceding canonical close.
+        if prefix:
+            result = result.model_copy(update={"limitations": tuple(dict.fromkeys(limitations))})
         base_bars, day_states = repository.complete_no_trade_bars(
             resolved_bars=base_bars, day_states=day_states,
         )
@@ -1605,18 +1665,21 @@ class TaiwanBarService:
     ) -> TaiwanBarSeriesRead:
         now = _aware_taipei(requested_at or datetime.now(TAIWAN_TZ))
         requested_to = _aware_taipei(to_time or now)
+        daily_end = (requested_to - timedelta(microseconds=1)).date()
         anchor = None
         if price_view == "analysis":
             from app.market.taiwan_rules import expected_daily_research_date
-            upper_day = (requested_to - timedelta(microseconds=1)).date()
-            anchor = analysis_anchor or min(upper_day, expected_daily_research_date(now=now))
-            if anchor > min(upper_day, now.date()):
+            anchor = analysis_anchor or min(daily_end, expected_daily_research_date(now=now))
+            if anchor > min(daily_end, now.date()):
                 raise ValueError("Analysis anchor exceeds event-date bound")
+            daily_end = anchor
         instrument = resolve_taiwan_instrument(self._db, instrument_id)
         reads = _request_bar_reads.get()
         repository = TaiwanOfficialDailyBarRepository(
             self._db,
-            receipt_replays=reads.setdefault(("receipt_replays", id(self._db), now), {}) if reads is not None else None,
+            # The replay key binds the immutable raw ID, digest, parser, source and symbol.
+            # Each reader still selects its own visible revisions and checks release eligibility.
+            receipt_replays=reads.setdefault(("receipt_replays", self._db.get_bind()), {}) if reads is not None else None,
             request_reads=reads,
             available_at=now, price_only_research=price_view == "analysis",
             allow_early_regular=(include_partial or allow_early_regular) and requested_interval == "1d",
@@ -1646,16 +1709,32 @@ class TaiwanBarService:
                 31,
             ),
         )
+        # The same profile receipt must bound the component read and the
+        # aggregated period's missing-session count, including historical PIT.
+        @cache
+        def verified_listing():
+            from app.market.tw_company_profile import read_taiwan_company_profile
+            profile = read_taiwan_company_profile(self._db, instrument.symbol)
+            if not profile or not profile.lineage_complete or profile.market != instrument.venue or not profile.listed_date:
+                return None
+            fetched = profile.fetched_at
+            if fetched is None:
+                return None
+            fetched = fetched if fetched.tzinfo else fetched.replace(tzinfo=timezone.utc)
+            return profile if fetched <= now else None
+
+        prefix = None
+        listing_limitations = []
         if from_time is not None:
             requested_from = _aware_taipei(from_time)
         else:
-            horizon_key = ("observed_daily_horizon", id(self._db), instrument, now, requested_to.date(),
+            horizon_key = ("observed_daily_horizon", id(self._db), instrument, now, daily_end,
                            base_row_limit, repository._allow_early_regular)
             if reads is not None and horizon_key in reads:
                 latest_start = reads[horizon_key]
             else:
                 latest_start = repository.latest_candidate_start_date(
-                    instrument=instrument, end_date=requested_to.date(), max_rows=base_row_limit,
+                    instrument=instrument, end_date=daily_end, max_rows=base_row_limit,
                     include_observed_history=True,
                 )
                 if reads is not None:
@@ -1663,20 +1742,46 @@ class TaiwanBarService:
             requested_from = (
                 datetime.combine(latest_start, time.min, tzinfo=TAIWAN_TZ)
                 if latest_start is not None
-                else requested_to - timedelta(days=lookback_days)
+                else min(requested_to, datetime.combine(daily_end + timedelta(days=1), time.min, TAIWAN_TZ))
+                     - timedelta(days=lookback_days)
             )
+            if latest_start is not None and requested_interval in {"1w", "1mo"}:
+                first = _period_start(latest_start, requested_interval)
+                if first < latest_start:
+                    listing = verified_listing()
+                    if listing and first < listing.listed_date <= latest_start:
+                        first = listing.listed_date
+                        listing_limitations.append(
+                            f"TW_COMPONENT_EXPECTATION_FROM_VERIFIED_LISTING:{first}:raw_fetch_result:{listing.raw_result_id}")
+                extra_days = (latest_start - first).days
+                requested_from = datetime.combine(first, time.min, TAIWAN_TZ)
+                if base_row_limit + extra_days <= 5000:
+                    base_row_limit += extra_days
+                elif extra_days:
+                    # The repository accepts at most 5000 observations per read.
+                    # Preserve that entire horizon and read only its first period's prefix.
+                    prefix = build_taiwan_daily_cache_requirement(
+                        instrument=instrument, from_date=first, to_date=latest_start - timedelta(days=1),
+                        requested_at=now, max_rows=extra_days, minimum_authority=AuthorityClass.DERIVED,
+                    )
         if requested_to <= requested_from:
             raise ValueError("to_time must be after from_time")
         requirement = build_taiwan_daily_cache_requirement(
             instrument=instrument,
-            from_date=requested_from.date(),
-            to_date=requested_to.date(),
+            from_date=latest_start if prefix else requested_from.date(),
+            # A valid explicit window may lie wholly after the requested
+            # analysis anchor. The bounded query can inspect one day; the
+            # existing anchor predicate then yields the correct empty series.
+            to_date=max(requested_from.date(), daily_end),
             requested_at=now,
             max_rows=base_row_limit,
             minimum_authority=AuthorityClass.DERIVED,
             purpose=DataPurpose.RESEARCH if (include_partial or allow_early_regular) and requested_interval == "1d" else DataPurpose.VIEWER,
         )
-        result, completed_bars, day_states, metadata = self._completed_daily_inputs(repository, requirement)
+        if prefix:
+            result, completed_bars, day_states, metadata = self._completed_daily_inputs(repository, requirement, prefix=prefix)
+        else:
+            result, completed_bars, day_states, metadata = self._completed_daily_inputs(repository, requirement)
         base_bars = list(completed_bars)
         from app.market.tw_daily_day_state import TaiwanDailyState
         from app.market.taiwan_rules import expected_daily_price_date
@@ -1715,7 +1820,8 @@ class TaiwanBarService:
                     reconciliation_status=TaiwanReconciliationStatus(
                         state.get("reconciliation_status") or "pending"
                     ),
-                    persisted=item.lineage.materialization_version != "tw.daily.zero_trade_carry.v1",
+                    persisted=not (item.lineage.authority is AuthorityClass.DERIVED and item.derivation_kind in {
+                        "official_zero_trade_carry_forward", "official_zero_trade_event_reference"}),
                     source_interval="1d",
                     technical_eligible=(
                         state.get("release_status") != "regular_research"
@@ -1828,10 +1934,8 @@ class TaiwanBarService:
             # The raw reader over-reads daily components to find N periods.
             # Only periods actually returned can require a rebasing event.
             if pairs and requested_interval != "1d":
-                def period_start(bar):
-                    day = bar.start_at.astimezone(TAIWAN_TZ).date()
-                    return day - timedelta(days=day.weekday()) if requested_interval == "1w" else day.replace(day=1)
-                lower = sorted({period_start(bar) for bar, _ in pairs})[-limit:][0]
+                lower = sorted({_period_start(bar.start_at.astimezone(TAIWAN_TZ).date(), requested_interval)
+                                for bar, _ in pairs})[-limit:][0]
                 pairs = [(bar, state) for bar, state in pairs if bar.start_at.astimezone(TAIWAN_TZ).date() >= lower]
                 requested_from = max(requested_from, datetime.combine(lower, time.min, TAIWAN_TZ))
             base_bars, base_states = [p[0] for p in pairs], [p[1] for p in pairs]
@@ -1861,17 +1965,9 @@ class TaiwanBarService:
             }
             period_technical_eligible = _period_technical_eligibility(paired)
             earliest_component_date = min(component_dates, default=None)
-            listing_profile = None
-            listing_profile_read = False
-
             def missing_period_components(item: BarObservation) -> int | None:
-                nonlocal listing_profile, listing_profile_read
                 first = item.start_at.astimezone(TAIWAN_TZ).date()
-                first = (
-                    first - timedelta(days=first.weekday())
-                    if requested_interval == "1w"
-                    else first.replace(day=1)
-                )
+                first = _period_start(first, requested_interval)
                 # end_at is the last observed daily component, not a claim that
                 # the current week/month has completed.
                 period_end = (
@@ -1881,29 +1977,25 @@ class TaiwanBarService:
                 )
                 last = min(period_end, current_date, completed_through,
                            anchor or requested_to.astimezone(TAIWAN_TZ).date())
+                if first > last:
+                    # The new period has provisional observations but no daily
+                    # component due for official release yet.
+                    return 0
                 if not all(has_taiwan_calendar_year(year) for year in range(first.year, last.year + 1)):
                     # Weekday fallback cannot prove historical holiday gaps.
                     return None
                 missing = set(_trading_dates(first, last)) - nontrading_dates - component_dates
                 if earliest_component_date is not None and any(day < earliest_component_date for day in missing):
-                    if not listing_profile_read:
-                        from app.market.tw_company_profile import read_taiwan_company_profile
-                        listing_profile = read_taiwan_company_profile(self._db,instrument.symbol)
-                        listing_profile_read = True
-                    profile = listing_profile
-                    fetched = profile.fetched_at if profile else None
-                    if fetched is not None:
-                        fetched = _aware_taipei(fetched if fetched.tzinfo else fetched.replace(tzinfo=timezone.utc))
-                    if (profile and profile.lineage_complete and fetched and fetched <= now
-                            and profile.listed_date and profile.listed_date <= earliest_component_date):
+                    listing = verified_listing()
+                    if listing and listing.listed_date <= earliest_component_date:
                         # A completed IPO month contains only the instrument's
                         # actual sessions. This never manufactures pre-IPO bars,
                         # excuses post-listing holes, or changes the full seed.
-                        excluded = {day for day in missing if day < profile.listed_date}
+                        excluded = {day for day in missing if day < listing.listed_date}
                         if excluded:
                             missing -= excluded
                             projection_limitations.append(
-                                f"TW_COMPONENT_EXPECTATION_FROM_VERIFIED_LISTING:{profile.listed_date}:raw_fetch_result:{profile.raw_result_id}")
+                                f"TW_COMPONENT_EXPECTATION_FROM_VERIFIED_LISTING:{listing.listed_date}:raw_fetch_result:{listing.raw_result_id}")
                 return len(missing)
 
             outward_states = tuple(
@@ -2006,6 +2098,7 @@ class TaiwanBarService:
                 dict.fromkeys(
                     (
                         *result.limitations,
+                        *listing_limitations,
                         *history.limitations,
                         *projection_limitations,
                         *(

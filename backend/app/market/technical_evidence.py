@@ -41,8 +41,11 @@ ADVANCED_ALGORITHM_VERSION = "tw.technical.advanced.v2"
 PRICE_BASIS = "raw_unadjusted"
 MAX_DAILY_BARS = 1800
 PROFILE_LOOKBACK = 60
-SWING_LOOKBACK = 252
+SWING_LOOKBACK = 260
 BREAKOUT_LIFECYCLE_BARS = 60
+PERIOD_SCORE_METHOD_IDS = frozenset({"ma", "ema_macd", "rsi", "atr_dmi_adx"})
+PERIOD_REPORT_METHOD_IDS = PERIOD_SCORE_METHOD_IDS | {"volume_ma", "roc", "mfi", "donchian_bollinger"}
+MAP_INDICATOR_METHOD_IDS = frozenset({"donchian_bollinger", "support_resistance"})
 
 
 def _number(value: Any) -> float | None:
@@ -277,7 +280,7 @@ def _obv(
 def indicator_method_catalog(
     parameters: TechnicalAnalysisParameters,
 ) -> dict[str, dict[str, Any]]:
-    return {
+    catalog = {
         "ma": {
             "input_dependency": "rolling_window", "requires_price_basis": True, "output_fields": ["ma"],
             "method": "simple_moving_average",
@@ -318,7 +321,7 @@ def indicator_method_catalog(
                 "atr_period": parameters.atr_period,
                 "adx_period": parameters.adx_period,
             },
-            "warmup_bars": parameters.adx_period * 2,
+            "warmup_bars": max(parameters.atr_period, parameters.adx_period * 2),
         },
         "roc": {
             "input_dependency": "rolling_window", "requires_price_basis": True, "output_fields": ["roc"],
@@ -444,6 +447,21 @@ def indicator_method_catalog(
             "warmup_bars": 2,
         },
     }
+    for name, method in catalog.items():
+        if name in {"volume_ma", "pvo"}:
+            fields = ("volume",)
+        elif name in {"ma", "ema_macd", "rsi", "roc"}:
+            fields = ("close",)
+        elif name == "obv":
+            fields = ("close", "volume")
+        elif name in {"vwap", "mfi", "cmf"}:
+            fields = ("high", "low", "close", "volume")
+        elif name == "support_resistance":
+            fields = ("high", "low")
+        else:
+            fields = ("high", "low", "close")
+        method["required_fields"] = list(fields)
+    return catalog
 
 
 def _indicator_parameter_contract(
@@ -750,7 +768,8 @@ def build_corporate_action_contract(
     analysis_end: date | None,
 ) -> dict[str, Any]:
     history = history or {}
-    analysis_basis = history.get("analysis_basis") or {}
+    from app.market.tw_bar_service import analysis_basis_for_window
+    analysis_basis = analysis_basis_for_window(history.get("analysis_basis"), analysis_start) or {}
     anchor = point_date(analysis_basis.get("anchor_trade_date")) or analysis_end
     cache_status = str(history.get("cache_status") or "missing")
     coverage_evidence_status = str(history.get("coverage_evidence_status") or cache_status)
@@ -923,6 +942,53 @@ def _apply_capability_corporate_contract(
     ):
         payload["status"] = "partial"
         payload["decision_usable"] = False
+
+
+def _qualify_map_capabilities(payloads, contracts, series, technical, *, allow_early_regular=False):
+    """Qualify the actual price and quantity windows used by the daily builders."""
+    from app.market.tw_technical_service import qualify_technical_window
+
+    if series.requested_interval != "1d":
+        return
+    methods = technical.availability.methods
+    for capability in ("swings", "fibonacci", "breakout", "volume_profile", "anchored_vwap"):
+        payload = payloads.get(capability)
+        if not payload:
+            continue
+        contract = contracts[capability]
+        fields = ("high", "low", "close")
+        if capability in {"breakout", "volume_profile", "anchored_vwap"}:
+            fields += ("volume",)
+        quality = qualify_technical_window(series, fields=fields,
+            first=point_date(contract.get("relevant_analysis_start")), allow_early_regular=allow_early_regular)
+        reasons = list(quality["reason_codes"])
+        if ((contract.get("analysis_basis") or {}).get("status") != "ready"
+                or contract["coverage_status"] != "complete"):
+            reasons.append("TW_ANALYSIS_PRICE_BASIS_UNRESOLVED")
+        if capability in {"anchored_vwap", "fibonacci"} and not (payloads.get("swings") or {}).get("research_usable"):
+            reasons.append("TW_CONFIRMED_SWING_ANCHOR_UNQUALIFIED")
+        if capability == "breakout":
+            for name in ("support_resistance", "pvo", "volume_ma"):
+                method = methods.get(name)
+                if method is None or not method.research_usable:
+                    reasons.extend(method.reason_codes if method else ("TW_TECHNICAL_METHOD_NOT_EVALUATED",))
+        payload["input_qualified"] = not reasons
+        if payload["status"] != "ready" and not (
+                capability == "volume_profile" and payload["status"] == "partial" and payload.get("poc") is not None):
+            reasons.append("TW_TECHNICAL_STRUCTURE_UNAVAILABLE")
+        payload.update(quality, research_usable=not reasons, reason_codes=list(dict.fromkeys(reasons)))
+        if reasons:
+            payload["decision_usable"] = False
+            if payload["status"] == "ready":
+                payload["status"] = "partial"
+
+
+def _map_indicator_research_usable(technical, snapshot, corporate):
+    methods = technical.availability.methods
+    verified_basis = (technical.availability.requested_price_view == "analysis"
+                      or corporate["coverage_status"] == "complete" and not corporate.get("affected_dates"))
+    return bool(verified_basis and snapshot.get("completed") and any(methods[name].research_usable
+        for name in MAP_INDICATOR_METHOD_IDS if name in methods))
 
 
 def _atr_values(points: list[dict[str, Any]], period: int = 14) -> list[float | None]:
@@ -1511,9 +1577,13 @@ def build_anchored_vwap(
     }
 
 
+_RELATIVE_STRENGTH_HORIZONS = (5, 20, 60)
+
+
 def _relative_strength_leg(
     stock_points: list[dict[str, Any]],
     benchmark_points: list[dict[str, Any]],
+    benchmark_observed_dates: list[date] | None = None,
 ) -> dict[str, Any]:
     stock_by_date = {
         parsed: _number(point.get("close"))
@@ -1526,16 +1596,12 @@ def _relative_strength_leg(
         if (parsed := point_date(point.get("time"))) is not None
     }
     stock_dates = sorted(value for value, close in stock_by_date.items() if close is not None)
-    benchmark_dates = sorted(
+    benchmark_dates = benchmark_observed_dates or sorted(
         value for value, close in benchmark_by_date.items() if close is not None
     )
-    aligned_dates = sorted(
-        value
-        for value in set(stock_by_date) & set(benchmark_by_date)
-        if stock_by_date[value] is not None and benchmark_by_date[value] is not None
-    )
+    aligned_dates = sorted(set(stock_dates).intersection(benchmark_dates))
     horizons: dict[str, Any] = {}
-    for bars in (5, 20, 60):
+    for bars in _RELATIVE_STRENGTH_HORIZONS:
         if len(aligned_dates) <= bars:
             horizons[f"{bars}d"] = {
                 "stock_return_pct": None,
@@ -1595,7 +1661,7 @@ def build_relative_strength(
 ) -> dict[str, Any]:
     market_leg = _relative_strength_leg(stock_points, benchmark_points)
     sector_leg = (
-        _relative_strength_leg(stock_points, sector_points)
+        _relative_strength_leg(stock_points, sector_points, (sector_metadata or {}).get("observed_trade_dates"))
         if sector_points
         else {
             "status": "not_available",
@@ -2009,11 +2075,26 @@ def _technical_points(series: Any, parameters: TechnicalAnalysisParameters, *, a
     return points, result
 
 
+def fixed_research_method_ids(parameters: TechnicalAnalysisParameters, interval: str) -> frozenset[str]:
+    """Applicable methods in the fixed consumer's existing implicit snapshot."""
+    return frozenset(name for name, method in indicator_method_catalog(parameters).items()
+                     if method.get("default_read", True) and interval in method.get("applicable_intervals", (interval,)))
+
+
 def daily_price_map_input_bars(parameters: TechnicalAnalysisParameters) -> int:
-    """Calculation seed shared by Price Map and its write-side preparation."""
+    """Bounded daily data used for levels, structures and their confirmations."""
+    catalog = indicator_method_catalog(parameters)
     return max(SWING_LOOKBACK, PROFILE_LOOKBACK,
-        max(int(method.get("warmup_bars") or 1) for method in indicator_method_catalog(parameters).values()),
-        parameters.support_resistance_period + BREAKOUT_LIFECYCLE_BARS) + 5
+        max(catalog[name]["warmup_bars"] for name in MAP_INDICATOR_METHOD_IDS | {"volume_ma", "pvo"}),
+        2 * parameters.support_resistance_period + BREAKOUT_LIFECYCLE_BARS) + 5
+
+
+def daily_research_seed_bars(parameters: TechnicalAnalysisParameters) -> int:
+    """One Wilder calculation horizon across research producers; warmup is method-specific."""
+    from app.market.technical_indicator_gateway import DAILY_INDICATOR_INPUT_BARS
+    catalog = indicator_method_catalog(parameters)
+    required = max(catalog[name]["warmup_bars"] for name in fixed_research_method_ids(parameters, "1d"))
+    return max(DAILY_INDICATOR_INPUT_BARS, required, daily_price_map_input_bars(parameters))
 
 
 def build_tw_stock_price_map_evidence(
@@ -2033,12 +2114,13 @@ def build_tw_stock_price_map_evidence(
     """
 
     parameters = parameters or get_technical_analysis_parameters()
-    methods = indicator_method_catalog(parameters)
+    methods = {name: method for name, method in indicator_method_catalog(parameters).items()
+               if name in MAP_INDICATOR_METHOD_IDS | {"pvo", "volume_ma"}}
     maximum_indicator_warmup = max(
         int(method.get("warmup_bars") or 1)
         for method in methods.values()
     )
-    price_map_bar_limit = daily_price_map_input_bars(parameters)
+    price_map_bar_limit = daily_research_seed_bars(parameters)
     daily, daily_lineage, daily_series = _daily_points(
         db,
         stock_id,
@@ -2060,7 +2142,8 @@ def build_tw_stock_price_map_evidence(
         }
     end_date = point_date(daily[-1].get("time"))
     corporate_event_history = {**(corporate_event_history or {}), "analysis_basis": daily_series.analysis_basis}
-    canonical_daily, daily_technical = _technical_points(daily_series, parameters, allow_early_regular=True)
+    canonical_daily, daily_technical = _technical_points(daily_series, parameters, allow_early_regular=True,
+                                                        method_ids=frozenset(methods))
     daily_snapshot = _snapshot_for_timeframe(
         daily,
         timeframe="daily",
@@ -2078,15 +2161,9 @@ def build_tw_stock_price_map_evidence(
     daily_snapshot["corporate_action"] = _corporate_summary(
         daily_corporate_actions
     )
-    daily_snapshot["decision_usable"] = bool(
-        daily_corporate_actions.get("coverage_status") == "complete"
-        and daily_snapshot.get("completed")
-        and daily_technical.decision_usable
-    )
+    daily_snapshot["research_usable"] = _map_indicator_research_usable(daily_technical, daily_snapshot, daily_corporate_actions)
+    daily_snapshot["decision_usable"] = daily_snapshot["research_usable"] and daily_technical.decision_usable
     daily_snapshot["input_quality"] = daily_technical.input_quality
-    daily_snapshot["research_usable"] = bool(
-        daily_corporate_actions.get("coverage_status") == "complete"
-        and daily_snapshot.get("completed") and daily_technical.input_quality.get("research_usable"))
     daily_snapshot["warmup"] = daily_technical.warmup
 
     swing_daily = daily[-SWING_LOOKBACK:]
@@ -2098,7 +2175,7 @@ def build_tw_stock_price_map_evidence(
         corporate_event_history,
         daily,
         lookback_bars=(
-            parameters.support_resistance_period + BREAKOUT_LIFECYCLE_BARS
+            2 * parameters.support_resistance_period + BREAKOUT_LIFECYCLE_BARS
         ),
     )
     from app.market.tw_technical_service import TaiwanTechnicalService
@@ -2142,6 +2219,7 @@ def build_tw_stock_price_map_evidence(
             contract=contract,
             source_refs=indicator_source_refs,
         )
+    _qualify_map_capabilities(advanced, capability_contracts, daily_series, daily_technical, allow_early_regular=True)
 
     warnings = list(
         dict.fromkeys(
@@ -2158,6 +2236,7 @@ def build_tw_stock_price_map_evidence(
     status = (
         "partial"
         if missing
+        or any(advanced[name].get("input_qualified") is not True for name in capability_contracts)
         or any(
             contract.get("coverage_status") != "complete"
             for contract in [daily_corporate_actions, *capability_contracts.values()]
@@ -2219,9 +2298,9 @@ def build_tw_stock_price_map_evidence(
 
 def period_research_input_requirement(parameters: TechnicalAnalysisParameters) -> dict[str, int]:
     """One completed-period calculation window for research score and structure."""
-    required = max(int(method.get("warmup_bars") or 1)
-                   for method in indicator_method_catalog(parameters).values())
-    return {"required_bars": required, "read_limit": min(required + 5, 1000)}
+    catalog = indicator_method_catalog(parameters)
+    required = max(catalog[name]["warmup_bars"] for name in fixed_research_method_ids(parameters, "1w"))
+    return {"required_bars": required, "read_limit": required + 5}
 
 
 def build_tw_stock_period_price_map_evidence(
@@ -2229,38 +2308,40 @@ def build_tw_stock_period_price_map_evidence(
     corporate_event_history: Mapping[str, Any] | None = None,
     to_date: date | None = None,
     parameters: TechnicalAnalysisParameters | None = None,
+    requested_at: datetime | None = None,
 ) -> dict[str, Any]:
     """Completed weekly/monthly structure, calculated by the canonical owners."""
     if timeframe not in {"weekly", "monthly"}:
         raise ValueError("Period Price Map requires weekly or monthly")
     parameters = parameters or get_technical_analysis_parameters()
-    methods = indicator_method_catalog(parameters)
+    methods = {name: method for name, method in indicator_method_catalog(parameters).items()
+               if name in MAP_INDICATOR_METHOD_IDS}
     requirement = period_research_input_requirement(parameters)
-    required = requirement["required_bars"]
     series = TaiwanBarService(db).read_bars(
         instrument_id=stock_id, interval={"weekly": "1w", "monthly": "1mo"}[timeframe],
-        to_time=datetime.combine(to_date + timedelta(days=1), datetime.min.time(), TAIWAN_TZ) if to_date else None,
-        limit=requirement["read_limit"], include_partial=False,
+        to_time=datetime.combine(to_date, datetime.max.time(), TAIWAN_TZ) if to_date else None,
+        limit=requirement["read_limit"], include_partial=False, requested_at=requested_at,
         price_view="analysis", analysis_anchor=to_date,
     )
     points = _series_points(series)
-    calculated, technical = _technical_points(series, parameters)
+    calculated, technical = _technical_points(series, parameters, method_ids=MAP_INDICATOR_METHOD_IDS)
     last_component_date = series.bars[-1].end_at.astimezone(TAIWAN_TZ).date() if series.bars else None
     snapshot = _snapshot_for_timeframe(points, timeframe=timeframe, parameters=parameters,
         method_catalog=methods, latest_observation_date=last_component_date,
         calculated_points=calculated, allow_internal_calculation=False)
     completed_count = snapshot["completed_bars"]
-    completed_bars = series.bars[:completed_count]
+    completed_bars = series.bars[:completed_count][-max(method["warmup_bars"] for method in methods.values()):]
     corporate = build_corporate_action_contract({**(corporate_event_history or {}), "analysis_basis": series.analysis_basis},
         analysis_start=completed_bars[0].start_at.date() if completed_bars else None,
         analysis_end=completed_bars[-1].end_at.date() if completed_bars else None)
-    usable = bool(technical.decision_usable and completed_count >= required
-                  and snapshot["completed"] and corporate["coverage_status"] == "complete")
-    snapshot.update(decision_usable=usable, input_quality=technical.input_quality,
+    geometry_usable = _map_indicator_research_usable(technical, snapshot, corporate)
+    usable = bool(technical.decision_usable and geometry_usable)
+    snapshot.update(decision_usable=usable, research_usable=geometry_usable, input_quality=technical.input_quality,
                     corporate_action=_corporate_summary(corporate))
     indicators = {
         "kind": "tw_technical_indicator_snapshot", "status": "ready" if usable else "partial",
-        "decision_usable": usable, "timeframes": {timeframe: snapshot}, "corporate_action": corporate,
+        "decision_usable": usable, "research_usable": geometry_usable,
+        "timeframes": {timeframe: snapshot}, "corporate_action": corporate,
         "bar_series_revision": technical.bar_series_revision, "technical_revision": technical.technical_revision,
         "bar_series_fingerprint": technical.bar_series_fingerprint, "parameter_contract": _indicator_parameter_contract(parameters),
         "input_quality": technical.input_quality,
@@ -2362,6 +2443,7 @@ def build_tw_stock_technical_evidence(
     max_response_bytes: int = 65536,
     legacy_full: bool = False,
     knowledge_cutoff: datetime | None = None,
+    research_seed_windows: bool = False,
 ) -> dict[str, Any]:
     from app.market.technical_read_contract import resolve_scope
     from app.market.tw_technical_service import TaiwanTechnicalService
@@ -2431,6 +2513,7 @@ def build_tw_stock_technical_evidence(
     can_return_subset = (isinstance(read_deadline, (int, float)) and not advanced_requested
                          and scope.view == "snapshot" and not scope.expected_read_revision)
     interrupted = {}
+    calculation_limits = {}
 
     def deadline_failure(exc):
         if not can_return_subset or monotonic() < read_deadline:
@@ -2446,10 +2529,16 @@ def build_tw_stock_technical_evidence(
     def calculate_interval(interval):
         nonlocal selected_daily_lineage
         phase = {"1d": "daily_bars", "1w": "weekly_bars", "1mo": "monthly_bars"}.get(interval, "intraday_bars")
+        calculation_limit = scope.calculation_limit
+        if research_seed_windows and interval == "1d":
+            calculation_limit = daily_research_seed_bars(parameters)
+        elif research_seed_windows and interval in {"1w", "1mo"}:
+            calculation_limit = period_research_input_requirement(parameters)["read_limit"]
+        calculation_limits[interval] = calculation_limit
         with technical_read_phase(db, phase, interval=interval):
             if interval == "1d":
                 _, selected_daily_lineage, series = _daily_points(
-                    db, stock_id, to_date=to_date, limit=scope.calculation_limit,
+                    db, stock_id, to_date=to_date, limit=calculation_limit,
                     from_time=scope.calculation_from, to_time_override=to_time,
                     requested_at=requested_at, price_view=scope.price_view,
                     analysis_anchor=daily_anchor,
@@ -2460,7 +2549,7 @@ def build_tw_stock_technical_evidence(
                 series = bar_service.read_bars(
                     instrument_id=stock_id, interval=interval,
                     from_time=scope.calculation_from, to_time=to_time,
-                    limit=scope.calculation_limit,
+                    limit=calculation_limit,
                     include_partial=scope.include_partial,
                     requested_at=requested_at, price_view=scope.price_view, analysis_anchor=daily_anchor or anchor,
                 )
@@ -2669,7 +2758,7 @@ def build_tw_stock_technical_evidence(
         swing_daily = daily[-SWING_LOOKBACK:]
         swing_corporate_actions = _corporate_contract_for_points(corporate_event_history, swing_daily)
         breakout_corporate_actions = _corporate_contract_for_points(
-            corporate_event_history, daily, lookback_bars=parameters.support_resistance_period + BREAKOUT_LIFECYCLE_BARS,
+            corporate_event_history, daily, lookback_bars=2 * parameters.support_resistance_period + BREAKOUT_LIFECYCLE_BARS,
         )
     with technical_read_phase(db, "benchmark", active=include_relative):
         benchmark_points = _benchmark_points(db, to_date=to_date, requested_at=requested_at) if include_relative else []
@@ -2678,6 +2767,8 @@ def build_tw_stock_technical_evidence(
             db,
             stock_id=stock_id,
             requested_at=requested_at,
+            comparison_horizons=(_RELATIVE_STRENGTH_HORIZONS
+                                 if all(_number(point.get("close")) is not None for point in daily) else None),
             trade_dates=[
                 parsed
                 for point in daily
@@ -2755,6 +2846,7 @@ def build_tw_stock_technical_evidence(
                 contract=capability_contracts[capability_name],
                 source_refs=technical_source_refs,
             )
+        _qualify_map_capabilities(advanced_payloads, capability_contracts, daily_series, daily_technical)
 
         indicator_warnings = list(
             dict.fromkeys(
@@ -2885,6 +2977,11 @@ def build_tw_stock_technical_evidence(
                                    corporate_contracts=timeframe_corporate_actions,
                                    current_partials={key: value.get("current_partial") for key, value in timeframes.items()},
                                    max_response_bytes=max_response_bytes)
+            if research_seed_windows:
+                # The public detail reader takes a single read limit. This
+                # internal multi-period research receipt pins each actual one.
+                indicators["read_scope"]["calculation_read_limits"] = calculation_limits
+                indicators.pop("detail_read", None)
         if interrupted:
             for pending in interrupted["pending_intervals"]:
                 name = {"1d": "daily", "1w": "weekly", "1mo": "monthly"}.get(pending, pending)

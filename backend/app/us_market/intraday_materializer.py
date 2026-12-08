@@ -383,6 +383,7 @@ def reconcile_us_intraday_session(
     session_factory: Callable[[], Any] = SessionLocal,
     platform_factory: Callable[[Any], Any] = USIntradayMarketPlatform,
     publish: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    should_pause: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """Durably reserve bounded attempts, then acquire and canonical reread."""
     requested_at = now or datetime.now(timezone.utc)
@@ -439,6 +440,9 @@ def reconcile_us_intraday_session(
                             "status": "complete" if complete else "partial" if bars else "missing"}
 
                 for symbol in universe["symbols"]:
+                    if should_pause is not None and should_pause():
+                        result["reason"] = "scheduler_pause"
+                        break
                     item: dict[str, Any] = {"symbol": symbol, "trade_date": trade_date.isoformat(),
                                             "acquisition_attempted": False}
                     result["results"].append(item)
@@ -550,9 +554,12 @@ def reconcile_us_intraday_session(
                                     error_code=str(exc) if str(exc).startswith("US_EOD_") else None)
                         logger.warning("US EOD failed closed symbol=%s error=%s", symbol, exc)
                 result["succeeded_count"] = sum(item.get("postcondition_satisfied", False) for item in result["results"])
-                result["failed_count"] = result["requested_count"] - result["succeeded_count"]
+                result["failed_count"] = len(result["results"]) - result["succeeded_count"]
                 result["postconditions_by_symbol"] = {item["symbol"]: dict(item) for item in result["results"]}
-                result["status"] = "success" if result["results"] and not result["failed_count"] else "partial" if result["results"] else "skipped"
+                if result["results"]:
+                    result["status"] = "success" if result["succeeded_count"] == result["requested_count"] else "partial"
+                else:
+                    result["status"] = "skipped"
         finally:
             db.close()
         return _finish_run("intraday.bars", result, started_monotonic=started)

@@ -127,15 +127,22 @@ CAPABILITIES: tuple[dict[str, Any], ...] = (
         "notes": "Regular-session monthly settlements are official; basis, annualized basis, and curve shape are derived against same-date TAIEX close.",
     },
     {
-        "id": "us_options_flow_earnings",
+        "id": "us_options_flow",
         "market": "us",
         "status": "provider_not_connected",
         "provider": None,
         "cadence": None,
         "outward_target": "us_stock",
-        "payload_ref": "slots.options_flow,slots.earnings_events",
-        "blocking_reason": "No licensed options-flow/earnings provider and quota contract is configured.",
-        "next_fill": "Choose providers independently for options chain/flow and earnings calendar; do not infer one from the other.",
+        "payload_ref": "slots.options_flow",
+        "blocking_reason": "No US contract-level trade-flow acquisition, normalized store or flow reader is registered.",
+        "notes": "Alpaca indicative contract snapshots provide delayed trades and modified quotes. Snapshot access alone establishes neither full trade-flow coverage nor real-time OPRA entitlement.",
+        "next_fill": "Options flow needs a scoped trade feed, acquisition history and a verified coverage contract.",
+    },
+    {
+        "id": "us_earnings_calendar", "market": "us", "status": "connected_key_required_for_refresh",
+        "provider": "Alpha Vantage", "cadence": "provider_earnings_calendar",
+        "outward_target": "us_stock", "payload_ref": "evidence.data.events.upcoming",
+        "notes": "Published calendar dates do not establish an exact release time. Read events.upcoming for the selected symbol and window.",
     },
     {
         "id": "jp_tdnet_disclosures",
@@ -175,7 +182,7 @@ CAPABILITIES: tuple[dict[str, Any], ...] = (
 
 MARKET_SCOPE_TYPES: dict[str, frozenset[str]] = {
     "tw": frozenset({"stock", "market", "watchlist", "tw_index", "tw_futures"}),
-    "us": frozenset({"us_stock", "us_watchlist", "us_macro"}),
+    "us": frozenset({"market", "us_stock", "us_watchlist", "us_macro"}),
     "jp": frozenset({"jp_stock", "jp_index", "jp_watchlist"}),
     "kr": frozenset({"kr_stock", "kr_index", "kr_watchlist"}),
     "crypto": frozenset({"crypto_asset", "crypto_market"}),
@@ -186,6 +193,7 @@ MARKET_SCOPE_TYPES: dict[str, frozenset[str]] = {
 
 def _capability_registry_rows(
     resolutions: list[dict[str, Any]],
+    *, market: str | None = None,
 ) -> list[dict[str, Any]]:
     entries_by_capability: dict[str, list[dict[str, Any]]] = {}
     for entry in resolutions:
@@ -200,11 +208,14 @@ def _capability_registry_rows(
     rows: list[dict[str, Any]] = []
     for capability_id, entries in sorted(entries_by_capability.items()):
         spec = specs.get(capability_id)
+        public = spec.as_public_dict(target_market=market) if spec else {}
         rows.append(
             {
                 "id": capability_id,
-                "title": spec.title if spec else "",
-                "description": spec.description if spec else "",
+                "title": public.get("title", ""),
+                "description": public.get("description", ""),
+                **{key: public[key] for key in ("schema_version", "frequency", "unit_semantics", "event_time_basis")
+                   if key in public and market},
                 "scopes": sorted(
                     {
                         str(entry.get("scope_type"))
@@ -307,6 +318,11 @@ def read_capability_status(
         rows = [row for row in rows if row["id"].lower() == requested_id]
     if market_filter:
         rows = [row for row in rows if market_filter in (row.get("markets") or [str(row.get("market") or "").lower()])]
+        for row in rows:
+            if row.get("outward_targets"):
+                target = next((target for target in row["outward_targets"] if target.startswith(market_filter + "_")), None)
+                if target:
+                    row.update(market=market_filter, outward_target=target, outward_targets=[target])
     if status_filter:
         rows = [row for row in rows if str(row.get("status") or "").lower() == status_filter]
 
@@ -323,12 +339,14 @@ def read_capability_status(
             for row in resolutions
             if str(row.get("scope_type") or "").lower() == scope_filter
         ]
-    elif market_filter in MARKET_SCOPE_TYPES:
+    if market_filter in MARKET_SCOPE_TYPES:
         allowed_scopes = MARKET_SCOPE_TYPES[market_filter]
         resolutions = [
-            row
+            capability_contract.capability_resolution_for(scope_type=row["scope_type"],
+                capability_id=row["capability_id"], target_market=market_filter).as_public_dict()
             for row in resolutions
-            if str(row.get("scope_type") or "") in allowed_scopes
+            if row["scope_type"] in allowed_scopes and capability_contract.capability_supported_for_target(
+                row["capability_id"], scope_type=row["scope_type"], target_market=market_filter)
         ]
     if status_filter:
         resolutions = [
@@ -337,7 +355,7 @@ def read_capability_status(
             if str(row.get("implementation_status") or "").lower()
             == status_filter
         ]
-    registry_rows = _capability_registry_rows(resolutions)
+    registry_rows = _capability_registry_rows(resolutions, market=market_filter)
 
     status_counts: dict[str, int] = {}
     for row in rows:

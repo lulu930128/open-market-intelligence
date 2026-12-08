@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from types import SimpleNamespace as NS
+from types import MethodType, SimpleNamespace as NS
 import unittest
 from unittest.mock import Mock, patch
 
@@ -101,6 +101,7 @@ class NativeTests(unittest.TestCase):
             result = runtime._submit_engine(command())
             oid = result["broker_order_id"]
             self.session.event(self.session.broker.fill(oid, 3))
+            self.session.broker.deal_rows[-1]["MarketNo"] = "fixture-market-fill"
             result = runtime.query()
             self.assertEqual(result["status"], "AVAILABLE")
             self.assertEqual(runtime.status(command().execution_id)["filled_shares"], 3)
@@ -114,6 +115,99 @@ class NativeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "KGI_OWNER_LEASE_REQUIRED"):
             self.factory()
         self.sdk.login.assert_not_called()
+
+    def test_disconnect_during_account_binding_is_not_lost(self):
+        self.api.set_Account.side_effect = lambda account: self.session.disconnect_callback()
+        with self.assertRaisesRegex(ConnectionError, "KGI_CONNECT_FAILED"):
+            self.factory().prepare()
+        self.api.logout.assert_called_once_with()
+        self.sdk.login.assert_called_once()
+        self.assertEqual(self.session.broker.attempts, [])
+
+    def test_disconnect_during_journal_handoff_keeps_the_same_latch(self):
+        factory = self.factory()
+        binding = factory.prepare()
+        runtime = ExecutionRuntime(self.root / "journal.sqlite", account_id=ACCOUNT, trade_date=DAY,
+            session_factory=factory, clock=lambda: NOW, strategy_effects=False)
+        original_bind = runtime.session._on_binding
+
+        def interrupted(value):
+            self.assertIs(value.disconnect_latch, binding.disconnect_latch)
+            original_bind(value)
+            self.session.disconnect_callback()
+
+        with patch.object(runtime.session, "_on_binding", side_effect=interrupted):
+            with self.assertRaisesRegex(ConnectionError, "KGI_CONNECT_FAILED"):
+                runtime.start()
+        self.assertTrue(binding.disconnect_latch.is_set())
+        self.assertFalse(runtime.session.bound)
+        self.sdk.login.assert_called_once()
+        self.api.logout.assert_called_once_with()
+        self.assertEqual(self.session.query_count, 0)
+
+    def test_disconnect_before_owner_has_three_transport_proofs(self):
+        for phase in ("already_disconnected", "during_registration", "after_prepare"):
+            with self.subTest(phase=phase):
+                self.api.logout.reset_mock()
+                self.sdk.login.reset_mock()
+                factory = self.factory()
+                owner = KgiSessionOwner(factory, ACCOUNT, DAY, lambda *args: None)
+                raw = NS(FIsConnected=phase != "already_disconnected")
+
+                def register(callback):
+                    self.session.set_disconnect_cb(callback)
+                    if phase == "during_registration":
+                        callback()
+
+                with patch.object(self.api, "_ObjOrder", raw, create=True), \
+                        patch.object(self.api, "set_disconnect_cb", side_effect=register):
+                    if phase == "after_prepare":
+                        factory.prepare()
+                        self.session.disconnect_callback()
+                    with self.assertRaisesRegex(ConnectionError, "KGI_CONNECT_FAILED"):
+                        owner.start()
+                self.api.logout.assert_called_once_with()
+                self.sdk.login.assert_called_once()
+                self.assertFalse(owner.bound)
+                self.assertEqual(self.session.broker.attempts, [])
+
+    def test_sdk_cnt_association_is_durable_and_scoped_to_the_original_session(self):
+        factory = self.factory()
+        path = self.root / "lineage.sqlite"
+        order = self.api.Order
+        self.session.submit_mode = "reject"
+        create = order.create_order
+        pending = NS(task="NewOrder", status="Pending", order_id="", seqno="CNT-1", ts="100000",
+                     symbol="TEST", action="Buy", quantity=10, price=50, order_cond="CASH",
+                     time_in_force="ROD", odd_lot="Odd")
+
+        def pending_trade(impl, **args):
+            trade = create(**args)
+            trade.operations = [NS(task="NewOrder", status="Pending", nid=pending.seqno)]
+            # Installed main._set_Account assigns bound methods to a facade.
+            # Private maps live on the implementation, never on that facade.
+            impl._rid = {"SDK-Request-1": trade}
+            impl._cnt = {pending.seqno: "SDK-Request-1"}
+            self.session.event(pending)
+            return trade
+
+        def run():
+            return ExecutionRuntime(path, account_id=ACCOUNT, trade_date=DAY,
+                session_factory=factory, clock=lambda: NOW, strategy_effects=False)
+
+        with run() as runtime, patch.object(order, "create_order",
+                                             new=MethodType(pending_trade, self.session)):
+            submitted = runtime._submit_engine(command())
+            self.assertEqual((submitted["state"], submitted["broker_order_id"]), ("UNKNOWN", None))
+            self.assertTrue(runtime._strategy_idle.wait(2))
+            self.assertEqual(runtime.readback()["unallocated_order_events"][0]["execution_id"], submitted["execution_id"])
+        with run() as runtime:
+            self.session.event(pending)  # Same CNT in a different login, no exact Trade proof.
+            self.assertTrue(runtime._strategy_idle.wait(2))
+            events = runtime.readback()["unallocated_order_events"]
+            self.assertEqual([event["execution_id"] for event in events], [submitted["execution_id"], None])
+            self.assertEqual(runtime.status(submitted["execution_id"])["state"], "UNKNOWN")
+            self.assertEqual(runtime.external_orders(), [])
 
     def test_competing_native_entry_is_blocked_before_config_or_factory(self):
         with (patch.object(entry, "STATE", self.root), patch.object(entry, "NativeSessionFactory") as factory,
@@ -363,7 +457,8 @@ class NativeTests(unittest.TestCase):
         owner.start()
         try:
             from execution_runtime.contracts import BrokerKey
-            for call in (lambda: owner.submit(command()), owner.query,
+            self.assertEqual(owner.submit(command()).not_sent, "SESSION_DATE_EXPIRED")
+            for call in (owner.query,
                          lambda: owner.cancel(BrokerKey(ACCOUNT, DAY, "fixture-order"), command())):
                 with self.assertRaisesRegex(ValueError, "SESSION_DATE_EXPIRED"):
                     call()

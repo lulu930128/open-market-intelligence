@@ -137,6 +137,14 @@ def requests_us_daily_close(question: str) -> bool:
     return bool(_CLOSE_HINT_PATTERN.search(str(question or "")))
 
 
+def requests_latest_us_completed_session(question: str) -> bool:
+    return bool(re.search(
+        r"(?:(?:最新|最近)(?:一個|一个|一日)?(?:已完成|已收[盤盘])(?:的)?交易日|"
+        r"(?:latest|last|most recent)\s+completed\s+(?:trading\s+)?(?:session|day))",
+        question or "", re.IGNORECASE,
+    ))
+
+
 @dataclass(frozen=True)
 class USMarketDateRequest:
     trade_date: date | None

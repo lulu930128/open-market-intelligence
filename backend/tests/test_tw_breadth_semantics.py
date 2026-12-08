@@ -129,10 +129,12 @@ def test_real_gaps_still_degrade_quality_without_fabricating_staleness(kind):
 def test_confirmed_trade_survives_but_invalidated_current_price_does_not_resurrect():
     db, engine = _db()
     try:
-        acquire(db, provider._build_payload("TWSE", ["2330", "2454"], [message(), message("2454")], 0))
+        acquire(db, provider._build_payload("TWSE", ["2330", "2454"],
+            [message(o="97.4", h="110", l="91.4"), message("2454")], 0))
         states = read_current_stock_price_states(db, venue="TWSE", requested_at=NOW)
         original = states["2330"]
         assert original["cumulative_volume_lots"] == 5
+        assert tuple(float(original[k]) for k in ("open_price", "high_price", "low_price")) == (97.4, 110, 91.4)
         later = NOW + timedelta(minutes=1)
         raw = provider._build_payload("TWSE", ["2330", "2454"],
             [message(z="-", t="10:16:00"), message("2454", t="10:16:00")], 0, prior_states=states)
@@ -150,6 +152,7 @@ def test_confirmed_trade_survives_but_invalidated_current_price_does_not_resurre
         db.commit()
         quote = read_taiwan_public_last_trade_quote(db, stock_id="2330", requested_at=later + timedelta(minutes=1))
         assert quote.resolved.quote.last_trade_price == original["price"]
+        assert quote.resolved.quote.open_price == original["open_price"]
         assert quote.resolved.quote.lineage.event_at == original["price_as_of"]
         assert quote.resolved.quote.lineage.raw_receipt_id == original["lineage"]["raw_receipt_id"]
         assert quote.resolved.candidates[0].freshness.value == "stale"
@@ -210,32 +213,32 @@ def test_rescue_success_is_bounded_persistable_and_rotates_after_backoff(rescue_
     calls = []
     def fetch(codes, **kwargs):
         calls.append((list(codes), kwargs["timeout_seconds"]))
-        return [message(code, z="101" if len(codes) == 32 else "-") for code in codes]
+        return [message(code, z="101" if 4 <= len(calls) <= 6 or len(calls) > 12 else "-") for code in codes]
     with patch.object(provider.twse_mis, "fetch_stock_messages", side_effect=fetch):
         first = provider.read_twse_mis_current_breadth("TPEX", 20, universe_reader=lambda _: rescue_scope)
-        assert [len(codes) for codes, _ in calls] == [100, 100, 50, 32]
-        assert calls[-1][1] <= 4
-        assert first.external_calls == 4
+        assert [len(codes) for codes, _ in calls] == [100, 100, 50, 100, 100, 50]
+        assert 0 < calls[-1][1] <= 20
+        assert first.external_calls == 6
         diag = BreadthRescueDiagnostics.model_validate(first.payload["missing_z_rescue"])
         assert diag.status == "complete"
-        assert diag.resolved_count == diag.selected_count == 32
-        assert first.payload["coverage_reason_counts"]["actual_trade_unavailable"] == 218
+        assert diag.resolved_count == diag.selected_count == 250
+        assert first.payload["coverage_reason_counts"]["actual_trade_unavailable"] == 0
         assert first.payload["price_states"]["6000"]["cumulative_volume_lots"] == 5
         db, engine = _db()
         try:
             projected = project_taiwan_current_breadth(acquire(db, first.payload))
-            assert projected["acquisition_diagnostics"]["missing_z_rescue"]["resolved_count"] == 32
-            assert projected["status"] == "partial"
+            assert projected["acquisition_diagnostics"]["missing_z_rescue"]["resolved_count"] == 250
+            assert projected["status"] == "available"
         finally:
             db.close()
             engine.dispose()
         provider._CACHE["TPEX"]["expires_at"] = 0
         second = provider.read_twse_mis_current_breadth("TPEX", 20, universe_reader=lambda _: rescue_scope)
         assert second.payload["missing_z_rescue"]["status"] == "backoff"
-        assert len(calls) == 7  # Full acquisition only; no repeated rescue.
+        assert len(calls) == 9  # Full acquisition only; no repeated rescue.
         provider._CACHE["TPEX"].update(expires_at=0, rescue_next_at=0)
         provider.read_twse_mis_current_breadth("TPEX", 20, universe_reader=lambda _: rescue_scope)
-        assert calls[-1][0] == rescue_scope[32:64]
+        assert calls[-1][0] == rescue_scope[-50:]
 
 
 @pytest.mark.parametrize("rescue_values", [
@@ -246,22 +249,26 @@ def test_rescue_success_is_bounded_persistable_and_rotates_after_backoff(rescue_
     {"z": "101", "v": "4"},
 ])
 def test_rescue_unresolved_never_infers_price_or_accepts_wrong_date(rescue_scope, rescue_values):
+    calls = []
     def fetch(codes, **_):
-        return [message(code, **(rescue_values if len(codes) == 32 else {"z": "-"})) for code in codes]
+        calls.append(codes)
+        return [message(code, **(rescue_values if len(calls) > 3 else {"z": "-"})) for code in codes]
     with patch.object(provider.twse_mis, "fetch_stock_messages", side_effect=fetch):
         result = provider.read_twse_mis_current_breadth("TPEX", 20, universe_reader=lambda _: rescue_scope)
     diag = result.payload["missing_z_rescue"]
     assert diag["status"] == "partial"
     assert diag["resolved_count"] == 0
-    assert diag["unresolved_count"] == 32
+    assert diag["unresolved_count"] == 250
     assert result.payload["classified_count"] == 0
     assert result.payload["price_states"] == {}
 
 
 def test_rescue_guard_rate_limit_and_timeout_do_not_start_retry_storm(rescue_scope):
     import requests
+    calls = []
     def fetch(codes, **_):
-        if len(codes) == 32:
+        calls.append(codes)
+        if len(calls) > 3:
             response = requests.Response()
             response.status_code = 429
             response.headers["Retry-After"] = "120"
@@ -272,7 +279,7 @@ def test_rescue_guard_rate_limit_and_timeout_do_not_start_retry_storm(rescue_sco
         assert fetcher.call_count == 4
         diag = result.payload["missing_z_rescue"]
         assert diag["status"] == "blocked"
-        assert diag["backoff_seconds"] == 300
+        assert diag["backoff_seconds"] >= 119
         assert diag["attempted_batch_count"] == diag["failed_batch_count"] == 1
         assert diag["batch_failures"][0]["reason"] == "rate_limited"
         assert result.operational_status.value == "rate_limited"

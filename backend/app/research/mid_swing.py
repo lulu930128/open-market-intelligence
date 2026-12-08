@@ -36,10 +36,10 @@ MidSwingRisk = SwingRiskBudget
 
 
 def read_period_maps(db, request, inputs) -> dict:
-    """Two bounded cache-only reads; header dependencies retain repository ownership."""
+    """Read published weekly/monthly research evidence for the requested instruments and cutoff."""
     from app.market.price_map_snapshot_repository import (
         read_input_revisions, read_price_map_external_revision, read_price_map_snapshots,
-        snapshot_matches, snapshot_storage_available,
+        published_snapshot_matches, snapshot_storage_available,
     )
 
     ids = [item.stock_id for item in inputs]
@@ -56,10 +56,11 @@ def read_period_maps(db, request, inputs) -> dict:
             except (ValueError, TypeError):
                 payload = {}
             technical = by_id[stock_id].technical
-            matched = technical is not None and snapshot_matches(row,
+            matched = technical is not None and published_snapshot_matches(db, row,
+                payload=payload if isinstance(payload, dict) else {},
                 input_revision=generations.get(stock_id, 0),
                 parameter_revision=technical.parameter_contract.get("parameter_revision"),
-                corporate_revision=external, basis_date=request.as_of_trade_date)
+                corporate_revision=external, basis_date=request.as_of_trade_date, cutoff=request.requested_at)
             published = row.published_at
             if published is not None and published.tzinfo is None:
                 published = published.replace(tzinfo=timezone.utc)
@@ -100,9 +101,15 @@ def map_limitations(item, evidence, timeframe, basis_date, cutoff) -> list[str]:
     generated = payload.get("generated_at")
     try:
         generated = datetime.fromisoformat(str(generated).replace("Z", "+00:00"))
-        if generated.tzinfo is None or evidence.published_at is None:
+        if generated.tzinfo is None:
             raise ValueError
-        if max(generated, evidence.published_at) > cutoff:
+        if evidence.knowledge_cutoff is not None:
+            if (evidence.knowledge_cutoff != cutoff or evidence.computed_at != generated
+                    or generated < cutoff or evidence.published_at is not None):
+                reasons.append(prefix + "SOURCE_IDENTITY_MISMATCH")
+        elif evidence.published_at is None:
+            raise ValueError
+        elif max(generated, evidence.published_at) > cutoff:
             reasons.append(prefix + "SOURCE_AFTER_CUTOFF")
     except (TypeError, ValueError):
         reasons.append(prefix + "SOURCE_TIME_UNKNOWN")

@@ -1253,9 +1253,9 @@ def build_tw_intraday_screening_snapshot(
             **metrics_by_id[state.id],
             "intraday_range_pct": state.intraday_range_pct,
             "intraday_range_basis": "previous_close",
-            "event_time": state.event_time,
-            "snapshot_as_of": state.snapshot_as_of,
-            "price_as_of": state.price_as_of,
+            "event_time": _aware_taipei(state.event_time),
+            "snapshot_as_of": _aware_taipei(state.snapshot_as_of),
+            "price_as_of": _aware_taipei(state.price_as_of),
             "price_semantics": state.price_semantics,
             "price_source": state.price_source,
             "has_actual_trade": state.has_actual_trade,
@@ -1720,6 +1720,10 @@ def build_tw_intraday_group_snapshots(
             eligibility_by_id=eligibility_by_id,
             markets=industry_markets[sector_id],
         )
+        # Keep raw-code coverage without ranking an unidentified industry.
+        if identity["identity_status"] == "unmapped_raw_industry":
+            metrics["ranking_eligible"] = False
+            metrics["ranking_ineligibility_reasons"].append("UNMAPPED_INDUSTRY_CODE")
         metrics["sector_identity"] = identity
         exchange_groups.append(metrics)
 
@@ -2002,6 +2006,8 @@ def build_tw_intraday_group_snapshots(
         {"type": "table", "name": "taiwan_intraday_stock_state"},
         {"type": "table", "name": "stock_master"},
     ]
+    coverage["unmapped_industry_member_count"] = sum(g["member_count"] for g in exchange_groups
+        if "UNMAPPED_INDUSTRY_CODE" in g["ranking_ineligibility_reasons"])
     hot_groups = {
         "kind": "tw_hot_groups",
         "lane": lane,

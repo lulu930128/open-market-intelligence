@@ -372,151 +372,6 @@ def _normalize_portfolio_symbol(value: Any) -> str:
     return symbol
 
 
-def _tw_portfolio_records(frame: Any) -> tuple[list[dict[str, Any]], list[str]]:
-    rows = _frame_records(
-        frame,
-        required_columns={
-            "Symbol",
-            "NETQTY9",
-            "NETQTY0",
-            "NETQTY3",
-            "NETQTY4",
-            "AVG_PRICE0",
-            "AVG_PRICE3",
-        },
-    )
-    aggregated: dict[str, dict[str, Any]] = {}
-    short_symbols: set[str] = set()
-    missing_cost_symbols: set[str] = set()
-
-    for row in rows:
-        quantities: dict[str, float] = {}
-        for field in ("NETQTY9", "NETQTY0", "NETQTY3", "NETQTY4"):
-            parsed = _number(row.get(field))
-            if parsed is None and str(row.get(field) or "").strip():
-                raise RuntimeError(f"KGI Taiwan holding field {field} is malformed.")
-            quantities[field] = parsed or 0.0
-
-        if quantities["NETQTY4"] > 0:
-            raw_symbol = str(row.get("Symbol") or "").strip()
-            if raw_symbol:
-                short_symbols.add(_normalize_portfolio_symbol(raw_symbol))
-
-        # InventorySum(FType="B") reports NETQTY0 as the total cash position;
-        # NETQTY9 is the odd-lot component of that same position.  Adding both
-        # double-counts odd-lot-only holdings (for example 120/120 -> 240).
-        cash_quantity = max(
-            quantities["NETQTY0"],
-            quantities["NETQTY9"],
-            0,
-        )
-        margin_quantity = max(quantities["NETQTY3"], 0)
-        quantity = cash_quantity + margin_quantity
-        if quantity <= 0:
-            continue
-
-        symbol = _normalize_portfolio_symbol(row.get("Symbol"))
-        cash_price = _number(row.get("AVG_PRICE0"))
-        margin_price = _number(row.get("AVG_PRICE3"))
-        cost_known = not (
-            (cash_quantity > 0 and (cash_price is None or cash_price <= 0))
-            or (margin_quantity > 0 and (margin_price is None or margin_price <= 0))
-        )
-        row_cost = (
-            cash_quantity * (cash_price or 0)
-            + margin_quantity * (margin_price or 0)
-            if cost_known
-            else None
-        )
-        current = aggregated.setdefault(
-            symbol,
-            {
-                "symbol": symbol,
-                "symbol_name": str(row.get("SymbolName") or "").strip() or None,
-                "quantity": 0.0,
-                "cost_amount": 0.0,
-                "currency": (
-                    "TWD"
-                    if str(row.get("CURRENCY") or "TWD").strip().upper() == "NTD"
-                    else str(row.get("CURRENCY") or "TWD").strip().upper() or "TWD"
-                ),
-                "cost_known": True,
-            },
-        )
-        current["quantity"] += quantity
-        if row_cost is None:
-            current["cost_known"] = False
-            missing_cost_symbols.add(symbol)
-        else:
-            current["cost_amount"] += row_cost
-        if not current.get("symbol_name"):
-            current["symbol_name"] = str(row.get("SymbolName") or "").strip() or None
-
-    records: list[dict[str, Any]] = []
-    for symbol in sorted(aggregated):
-        item = aggregated[symbol]
-        records.append(
-            {
-                "symbol": item["symbol"],
-                "symbol_name": item["symbol_name"],
-                "quantity": item["quantity"],
-                "cost_amount": item["cost_amount"] if item["cost_known"] else None,
-                "currency": item["currency"],
-            }
-        )
-
-    warnings: list[str] = []
-    if short_symbols:
-        warnings.append(f"excluded_short_positions:{len(short_symbols)}")
-    if missing_cost_symbols:
-        warnings.append(f"missing_cost_basis:{len(missing_cost_symbols)}")
-    return records, warnings
-
-
-def _tw_portfolio_diagnostics(
-    frame: Any,
-    symbols: Any,
-) -> list[dict[str, Any]]:
-    requested = list(dict.fromkeys(
-        _normalize_portfolio_symbol(value)
-        for value in (symbols if isinstance(symbols, list) else [])
-    ))
-    if len(requested) > 5:
-        raise ValueError("KGI portfolio diagnostics support at most 5 symbols.")
-    if not requested:
-        return []
-    fields = (
-        "NETQTY9",
-        "NETQTY0",
-        "NETQTY3",
-        "NETQTY4",
-        "AVG_PRICE0",
-        "AVG_PRICE3",
-    )
-    rows = _frame_records(frame, required_columns={"Symbol", *fields})
-    diagnostics: list[dict[str, Any]] = []
-    for symbol in requested:
-        matching = [
-            row
-            for row in rows
-            if _normalize_portfolio_symbol(row.get("Symbol")) == symbol
-        ]
-        diagnostics.append(
-            {
-                "symbol": symbol,
-                "source_row_count": len(matching),
-                "source_rows": [
-                    {
-                        field: _number(row.get(field))
-                        for field in fields
-                    }
-                    for row in matching
-                ],
-            }
-        )
-    return diagnostics
-
-
 def _us_portfolio_records(frame: Any) -> tuple[list[dict[str, Any]], list[str]]:
     rows = _frame_records(frame, required_columns={"symbol", "Qty", "currency"})
     aggregated: dict[str, dict[str, Any]] = {}
@@ -595,47 +450,28 @@ def _select_account(api: Any, market: str) -> str:
 
 def _portfolio_get(message: dict[str, Any]) -> dict[str, Any]:
     market = str(message.get("market") or "").strip().lower()
-    if market not in {"tw", "us"}:
-        raise ValueError("KGI portfolio market must be tw or us.")
-
+    if market != "us":
+        raise ValueError("TW portfolio inventory is owned by Native.")
     api = _ensure_account_login()
     account = _select_account(api, market)
-    if market == "tw":
-        setter = getattr(api, "set_Account", None)
-        if not callable(setter):
-            raise RuntimeError("KGI Taiwan account initialization is unavailable.")
-        setter(account)
-        facade = getattr(api, "Account", None)
-        query = getattr(facade, "InventorySum", None)
-        if not callable(query):
-            raise RuntimeError("KGI Taiwan inventory query is unavailable.")
-        frame = query("B")
-        records, warnings = _tw_portfolio_records(frame)
-        diagnostics = _tw_portfolio_diagnostics(
-            frame,
-            message.get("diagnostic_symbols"),
-        )
-        source_api = "Account.InventorySum"
-    else:
-        setter = getattr(api, "set_SubAccount", None)
-        if not callable(setter):
-            raise RuntimeError("KGI US account initialization is unavailable.")
-        setter(account)
-        facade = getattr(api, "SubAccount", None)
-        query = getattr(facade, "StockPositionReport", None)
-        if not callable(query):
-            raise RuntimeError("KGI US position query is unavailable.")
-        records, warnings = _us_portfolio_records(query())
-        diagnostics = []
-        source_api = "SubAccount.StockPositionReport"
+    setter = getattr(api, "set_SubAccount", None)
+    if not callable(setter):
+        raise RuntimeError("KGI US account initialization is unavailable.")
+    setter(account)
+    facade = getattr(api, "SubAccount", None)
+    query = getattr(facade, "StockPositionReport", None)
+    if not callable(query):
+        raise RuntimeError("KGI US position query is unavailable.")
+    records, warnings = _us_portfolio_records(query())
+    diagnostics = []
+    source_api = "SubAccount.StockPositionReport"
 
     return {
         "market": market,
         "source": "kgi_superpy",
         "source_api": source_api,
         "holding_count": len(records),
-        # InventorySum / StockPositionReport stop on a quiet-period timeout.
-        # Neither qualified SDK version supplies a complete-report watermark.
+        # StockPositionReport has no qualified completeness watermark.
         "report_complete": False,
         "completeness_reason": "SDK_REPORT_COMPLETENESS_UNVERIFIED",
         "records": records,

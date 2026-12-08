@@ -193,7 +193,7 @@ def build_13f_holdings_parquet(
     try:
         connection.execute(sql)
         summary = connection.execute(
-            """
+            f"""
             SELECT
               count(*)::BIGINT,
               count(DISTINCT cusip)::BIGINT,
@@ -202,9 +202,8 @@ def build_13f_holdings_parquet(
               count(*) FILTER (
                 WHERE reported_value_raw IS NULL OR reported_value_unit IS NULL
               )::BIGINT
-            FROM read_parquet(?)
-            """,
-            [str(temporary.resolve())],
+            FROM read_parquet({output_sql})
+            """
         ).fetchone()
     finally:
         connection.close()

@@ -7,7 +7,7 @@ import type { PriceResearch } from "@/types/researchTrade";
 import { PriceResearchView } from "./LeftReversalEvidence";
 
 type Receipt = { id: number; status: string; error_message?: string | null; result?: {
-  status: string; reason_codes?: string[]; proposal_refs?: { creation_id: string }[];
+  status: string; research_warnings?: string[]; reason_codes?: string[]; proposal_refs?: { creation_id: string }[];
   price_research?: PriceResearch | null;
   price_map?: { status: string; currency: string; reference_price: number; basis_date: string;
     zones: { side: string; lower: number; upper: number; evidence_count: number }[] };
@@ -17,7 +17,9 @@ const labels: Record<string, string> = { queued: "等待分析", running: "分�
   nominated: "已完成，列入程式提名", rejected: "已駁回：進出場分析未達標",
   data_blocked: "分析所需資料尚未齊全", error: "分析失敗", success: "分析已結束" };
 
-export default function ProgramAnalysis({ id, revision, onOpen, historical = false }: { id: string; revision: string; onOpen: (id: string) => void; historical?: boolean }) {
+export default function ProgramAnalysis({ id, revision, onOpen, onWarnings, historical = false }: {
+  id: string; revision: string; onOpen: (id: string) => void; onWarnings: (warnings: string[]) => void; historical?: boolean;
+}) {
   const [receipt, setReceipt] = useState<Receipt | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -30,13 +32,13 @@ export default function ProgramAnalysis({ id, revision, onOpen, historical = fal
       try {
         const value = await fetchJson<Receipt | null>(endpoint, undefined, { signal: controller.signal });
         if (controller.signal.aborted) return;
-        setReceipt(value); setError("");
+        setReceipt(value); onWarnings(value?.result?.research_warnings ?? []); setError("");
         if (value && ["queued", "running", "paused"].includes(value.status)) timer = setTimeout(() => void read(), 5000);
       } catch (error) { if (!controller.signal.aborted) setError(error instanceof Error ? error.message : "無法讀取分析狀態"); }
     }
     void read();
     return () => { controller.abort(); clearTimeout(timer); };
-  }, [endpoint, refresh]);
+  }, [endpoint, refresh, onWarnings]);
   async function start() {
     setBusy(true); setError("");
     try {

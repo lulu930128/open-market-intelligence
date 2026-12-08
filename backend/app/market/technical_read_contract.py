@@ -128,6 +128,66 @@ def digest(value: Any) -> str:
     return hashlib.sha256(json_bytes(value)).hexdigest()
 
 
+class ResearchMethodRequirement(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    required_bars: int = Field(ge=1)
+    required_fields: tuple[str, ...]
+    seed_policy: str
+
+
+class ResearchIntervalRequirement(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    read_limit: int = Field(ge=1)
+    minimum_sessions: int = Field(ge=1)
+    algorithm_version: str
+    methods: dict[str, ResearchMethodRequirement]
+
+
+class TechnicalResearchRequirement(BaseModel):
+    """A resumable consumer identity. Acquisition attempts and observed inputs vary independently."""
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    version: Literal["tw.research.input.v1"] = "tw.research.input.v1"
+    symbol: str
+    venue: str
+    instrument_type: str
+    consumer: str
+    basis: date
+    analysis_anchor: date
+    mode: Literal["current_basis", "historical_reconstruction", "point_in_time"]
+    pit_cutoff: datetime | None = None
+    settings_revision: str | None = None
+    parameter_revision: str
+    methods: dict[str, tuple[str, ...]]
+    windows: dict[str, ResearchIntervalRequirement]
+
+    @model_validator(mode="after")
+    def fixed_knowledge(self):
+        if (self.mode == "point_in_time") != (self.pit_cutoff is not None):
+            raise ValueError("Only a point-in-time demand pins its knowledge cutoff")
+        if self.pit_cutoff is not None and self.pit_cutoff.utcoffset() is None:
+            raise ValueError("Point-in-time cutoff must include its time zone")
+        return self
+
+    @property
+    def identity(self):
+        return digest(self.model_dump(mode="json"))
+
+
+def technical_input_fingerprint(series, technical):
+    """Price/quantity, calendar, factor and qualification facts actually visible to the calculation."""
+    basis = series.analysis_basis or {}
+    return digest({
+        "algorithm": technical.algorithm_version,
+        "bars": technical.bar_series_fingerprint,
+        "availability": {k: v.model_dump(mode="json") for k, v in technical.availability.methods.items()},
+        "basis": basis.get("dependency_fingerprint") or basis.get("revision"),
+        "expected_sessions": series.expected_sessions,
+        "day_states": [(s.trade_date, s.state, s.market_open, s.expected_session, s.blockers)
+                       for s in series.day_states],
+        "bar_states": [(s.finalization, s.technical_eligible, s.gap_reason) for s in series.bar_states],
+    })
+
+
 def resolve_scope(raw: dict[str, Any] | None, *, instrument_id: str, now: datetime):
     raw = dict(raw or {})
     cursor = raw.pop("cursor", None)

@@ -32,6 +32,15 @@ class HttpClientTests(unittest.TestCase):
         if strict_flag is not None:
             self.assertEqual(context.verify_flags & strict_flag, 0)
 
+    def test_mops_cipher_compatibility_is_scoped_and_verified(self) -> None:
+        with http_client.new_session() as session:
+            adapter = session.get_adapter("https://mopsov.twse.com.tw/server-java/t164sb01")
+            context = adapter.poolmanager.connection_pool_kw["ssl_context"]
+            self.assertTrue(context.check_hostname)
+            self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+            self.assertIn("AES128-GCM-SHA256", {c["name"] for c in context.get_ciphers()})
+            self.assertIsNot(adapter, session.get_adapter("https://doc.twse.com.tw/"))
+
     def test_default_session_ignores_environment_proxy(self) -> None:
         observed_trust_env: list[bool] = []
 

@@ -37,6 +37,21 @@ def read_coverage(db, *, symbol, start, end, cutoff):
     return {"status": "unknown", "reason_codes": ["CORPORATE_ACTION_INTERVAL_PROOF_MISSING"], "events": []}
 
 
+def read_research_action_interval(db, *, symbol, end, cutoff, parameters=None):
+    from calendar import monthrange
+    from app.us_market.daily_market_state import expected_us_completed_daily_state
+    from app.us_market.history_platform import required_dates
+    parameters = parameters or {}
+    end = end or expected_us_completed_daily_state(now=cutoff).expected_trade_date
+    years = parameters.get("years")
+    if type(years) is int and 1 <= years <= 10:
+        year = end.year - years
+        start = end.replace(year=year, day=min(end.day, monthrange(year, end.month)[1]))
+    else:
+        start = min(required_dates(end, max(1, min(int(parameters.get("bars") or 90), 2000))))
+    return read_action_interval(db, symbol=symbol, start=start, end=end, cutoff=cutoff, limit=parameters.get("limit", 20))
+
+
 def read_action_interval(db, *, symbol, start, end, cutoff, limit=20):
     """Project the exact provider process-date interval and its coverage proof."""
     if start > end or not 1 <= limit <= 200:

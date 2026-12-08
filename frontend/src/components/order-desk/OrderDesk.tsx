@@ -73,12 +73,12 @@ function StrategyForm({ strategy, review, send, blocked }: { strategy?: Strategy
       <dl className={styles.metrics}>
         <div><dt>Entry 已成交</dt><dd data-testid="entry-filled">{strategy.entry_filled}</dd></div>
         <div><dt>Entry 剩餘</dt><dd data-testid="entry-remaining">{strategy.entry_remaining ?? "UNKNOWN"}</dd></div>
-        <div><dt>有效部位</dt><dd data-testid="effective-position">{strategy.effective_position}</dd></div>
+        <div><dt>有效部位</dt><dd data-testid="effective-position">{strategy.effective_position ?? "待對帳"}</dd></div>
         <div><dt>Exit 已成交</dt><dd data-testid="exit-filled">{strategy.exit_filled}</dd></div>
         <div><dt>退出保留量</dt><dd data-testid="reserved-exit">{strategy.reserved_exit_quantity}</dd></div>
         <div><dt>目標部位</dt><dd>{strategy.target_position ?? "尚未退出"}</dd></div>
       </dl>
-      <p className={styles.hint}>保護參考量 {strategy.protected_quantity} 股，來自實際 fills。這是策略 lineage，並非切分真實帳戶持股。</p>
+      <p className={styles.hint}>已驗證保護量 {strategy.protected_quantity ?? "未知"}。成交歷史與目前可管理股數分開顯示。</p>
       <p className={styles.notice}>reconcile_required={String(strategy.reconcile_required)} · fill_history_complete={String(strategy.fill_history_complete)}</p>
       {strategy.unresolved_exit_claims.length > 0 && <p role="alert">未解 Exit claims：{strategy.unresolved_exit_claims.join("、")}</p>}
       {strategy.strategy_error && <p role="alert">策略錯誤：{strategy.strategy_error}</p>}

@@ -50,6 +50,7 @@ class OfflineClient:
 
         asyncio.run(run())
         return SimpleNamespace(status_code=messages[0]["status"],
+                               headers=dict(messages[0]["headers"]),
                                body=json.loads(b"".join(item.get("body", b"") for item in messages[1:])))
 
     def post(self, url, body):
@@ -61,6 +62,7 @@ class OfflineClient:
 
 @pytest.fixture
 def api(engine, monkeypatch):
+    StockMaster.__table__.create(engine, checkfirst=True)
     state = {"now": DECISION, "readonly": False}
     monkeypatch.setattr(service, "utc_now", lambda: state["now"])
     app = FastAPI()
@@ -195,6 +197,109 @@ def test_research_candidate_list_latest_revision_pagination_and_read_only(api):
     assert_read_only(statements)
 
 
+def test_fixed_stock_groups_page_roster_before_heads_and_preserve_empty_status(api, engine):
+    from app.db.models import AppSetting, FixedResearchResult, FixedResearchSession
+    from app.market.trading_calendar import latest_completed_taiwan_session_date
+    from app.research import fixed_roster, trade_journal
+    from app.research.screening_contract import RightTrendEvidence, ScreeningSignal
+    from app.research.trade_proposal import ObservationStrategy
+
+    client, clock, statements = api
+    basis = latest_completed_taiwan_session_date(clock["now"])
+    members = ["2330", "2454", "3105", "2327", "8046"]
+    for model in (AppSetting, StockMaster, FixedResearchSession, FixedResearchResult):
+        model.__table__.create(engine, checkfirst=True)
+    with Session(engine) as db:
+        roster = fixed_roster.Roster(stocks=[{"stock_id": code, "enabled": code != "2454"} for code in members])
+        db.add(AppSetting(setting_key=fixed_roster.KEY, value_json=json.dumps({"changes": [
+            {"day": str(basis), "roster": roster.model_dump(mode="json")}]})))
+        db.add(StockMaster(stock_id="3105", stock_name="穩懋"))
+        db.add(FixedResearchSession(basis=basis, enabled_json="[]", policy_json="{}", roster_revision="r", policy_revision="p"))
+        db.flush()
+        for symbol, status in (("3105", "DATA_BLOCKED"), ("8046", "NO_SETUP")):
+            db.add(FixedResearchResult(basis=basis, stock_id=symbol, position=1, status=status,
+                summary_json=json.dumps({"cutoff": clock["now"].isoformat(), "reason_codes": ["fixture"]}),
+                result_json="{}"))
+        # Two separate earlier right events; the later revision of event-x supersedes its first state.
+        day = basis - timedelta(days=1)
+        for key, eid in (("old-x", "x"), ("last-x", "x"), ("only-y", "y")):
+            signal = ScreeningSignal(family="trend", research_category="RIGHT_LONG", direction=1,
+                settings_revision="frozen", event_id=eid, state="near_trigger", label=eid,
+                basis_date=day, anchor_start=day, anchor_end=day, rank_value=1, metrics={"entry_mode": "breakout"},
+                reason_codes=(), counter_evidence=(), right_trend=RightTrendEvidence(phase="NEAR_TRIGGER",
+                    proximity_status="valid", proximity_fraction=0.1, lower=90, upper=110, trigger=110,
+                    range_start=day, range_end=day, range_method="prior_window", fibonacci={"status": "data_unknown"}))
+            trade_journal.create_observation(db, symbol="2330", creation_id=key, now=clock["now"],
+                evidence=evidence().model_copy(update={"as_of_trade_date": day}),
+                strategy=ObservationStrategy(direction=1, screening=signal, thesis=key))
+            clock["now"] += timedelta(seconds=1)
+        # A newer basis wins even when an old near-trigger was recorded later.
+        trade_journal.create_observation(db, symbol="2330", creation_id="current-study",
+            now=clock["now"] - timedelta(seconds=2), evidence=evidence().model_copy(update={"as_of_trade_date": basis}),
+            strategy=ObservationStrategy(direction=0, thesis="Current research", screening=ScreeningSignal(
+                family="range", research_category="CONSOLIDATION_UNDECIDED", direction=0, settings_revision="frozen",
+                event_id="current", state="watching", label="current", basis_date=basis, anchor_start=basis,
+                anchor_end=basis, rank_value=0, metrics={}, reason_codes=(), counter_evidence=())))
+        db.commit()
+    create(api, symbol="2454")
+    create(api, symbol="9999")
+    clock["readonly"] = True
+    statements.clear()
+    params = {"view": "stock_grouped_summary", "watchlist": "fixed", "latest_events": "true"}
+    first = client.get(PREFIX, **params, limit=2).body
+    assert first["watchlist"] == "fixed" and first["has_more"]
+    matching, blocked = first["items"]
+    assert matching["symbol"] == "2330" and "empty_reason" not in matching
+    assert [s["creation_id"] for s in matching["scenarios"]] == ["current-study", "only-y", "last-x"]
+    assert (blocked["symbol"], blocked["stock_name"], blocked["empty_reason"]) == ("3105", "穩懋", "data_blocked")
+    assert (blocked["fixed_basis"], blocked["fixed_status"], blocked["fixed_reason_codes"]) == (str(basis), "DATA_BLOCKED", ["fixture"])
+    last = client.get(PREFIX, **params, offset=2, limit=2, as_of=first["as_of"]).body
+    assert not last["has_more"]
+    assert [(g["symbol"], g["empty_reason"]) for g in last["items"]] == [
+        ("2327", "no_saved_research"), ("8046", "no_matching_scenarios")]
+    filtered = client.get(PREFIX, **params, direction="short").body["items"]
+    assert [g["symbol"] for g in filtered] == ["2330", "3105", "2327", "8046"]
+    assert filtered[0]["empty_reason"] == "no_matching_scenarios"
+    initial = client.get(PREFIX, **params, as_of=DECISION.isoformat()).body["items"]
+    assert [item["creation_id"] for item in initial[0]["scenarios"]] == ["old-x"]
+    earlier = client.get(PREFIX, **params, as_of=(DECISION - timedelta(seconds=1)).isoformat()).body["items"]
+    assert earlier[1]["empty_reason"] == "no_saved_research" and "fixed_status" not in earlier[1]
+    assert client.get(PREFIX, **params, market="US").body["items"] == []
+    assert client.get(PREFIX, **params, offset=4).body["items"] == []
+    ordinary = client.get(PREFIX, view="stock_grouped_summary", latest_events="true").body
+    assert "watchlist" not in ordinary
+    assert {g["symbol"] for g in ordinary["items"]} == {"2330", "2454", "9999"}
+    assert [s["creation_id"] for g in ordinary["items"] if g["symbol"] == "2330" for s in g["scenarios"]] == ["current-study"]
+    assert client.get(PREFIX, view="summary", watchlist="fixed").status_code == 422
+    assert_read_only(statements)
+
+
+def test_pinned_fixed_groups_keep_unknown_cutoff_private_on_later_pages(api, engine):
+    from app.db.models import AppSetting, FixedResearchResult, FixedResearchSession
+    from app.market.trading_calendar import latest_completed_taiwan_session_date
+
+    client, clock, statements = api
+    basis = latest_completed_taiwan_session_date(clock["now"])
+    for model in (AppSetting, StockMaster, FixedResearchSession, FixedResearchResult):
+        model.__table__.create(engine, checkfirst=True)
+    with Session(engine) as db:
+        db.add(FixedResearchSession(basis=basis, enabled_json="[]", policy_json="{}", roster_revision="r", policy_revision="p"))
+        db.flush()
+        for symbol, cutoff in (("2327", None), ("2408", (clock["now"] + timedelta(days=1)).isoformat())):
+            db.add(FixedResearchResult(basis=basis, stock_id=symbol, position=1, status="DATA_BLOCKED",
+                summary_json=json.dumps({"cutoff": cutoff, "reason_codes": ["PRIVATE_LATER_OUTCOME"]}), result_json="{}"))
+        db.commit()
+    clock["readonly"] = True
+    statements.clear()
+    params = {"view": "stock_grouped_summary", "watchlist": "fixed"}
+    first = client.get(PREFIX, **params, limit=1).body
+    page = client.get(PREFIX, **params, offset=1, limit=2, as_of=first["as_of"]).body
+    assert [(row["symbol"], row["empty_reason"]) for row in page["items"]] == [
+        ("2327", "research_state_unknown"), ("2408", "no_saved_research")]
+    assert all(not {"fixed_basis", "fixed_status", "fixed_reason_codes"}.intersection(row) for row in page["items"])
+    assert_read_only(statements)
+
+
 def test_stock_grouped_summary_pages_full_groups_and_keeps_existing_views(api, engine, monkeypatch):
     from app.research import trade_journal as journal
     from app.research.screening_contract import ScreeningSignal
@@ -253,6 +358,8 @@ def test_stock_grouped_summary_pages_full_groups_and_keeps_existing_views(api, e
 
     def page(**params):
         response = client.get(PREFIX, view="stock_grouped_summary", **params)
+        timing = response.headers[b"server-timing"].decode()
+        assert all(f"{name};dur=" in timing for name in ("pre", "heads", "heads_cpu", "quotes", "maps", "frozen", "projection"))
         assert response.status_code == 200, response.body
         assert response.body["projection"] == prefix + "stock_grouped_summary.v1"
         assert response.body["evidence_included"] is response.body["execution_ready"] is False
@@ -267,7 +374,8 @@ def test_stock_grouped_summary_pages_full_groups_and_keeps_existing_views(api, e
     assert set(ids) == {"newer-neutral", "right-short", "left-long", "accumulation"} | {f"neutral-{n:02d}" for n in range(64)}
     assert decoded == []
     assert all("payload_json" not in sql for sql in statements)
-    assert len([sql for sql in statements if sql.lstrip().lower().startswith(("select", "with"))]) == 1
+    queries = [sql for sql in statements if sql.lstrip().lower().startswith(("select", "with"))]
+    assert len(queries) == 2 and "stock_master" in queries[1]  # one quote lookup for all 68 scenarios
 
     second = page(limit=1, offset=1, latest_events="true")
     third = page(limit=1, offset=2, latest_events="true")
@@ -284,7 +392,7 @@ def test_stock_grouped_summary_pages_full_groups_and_keeps_existing_views(api, e
     assert page(event_subtype="volume_anomaly")["items"] == []
     summary = client.get(PREFIX, view="summary", market="TW", limit=100, latest_events="true").body
     assert summary["projection"] == prefix + "summary.v1"
-    assert [item for item in summary["items"] if item["symbol"] == "TEST"] == scenarios
+    assert [item for item in summary["items"] if item["symbol"] == "TEST"] == [dict(row, research_summary=None) for row in scenarios]
     assert "proposal" in client.get(PREFIX, view="full").body["items"][0]
     assert client.get(f"{PREFIX}/ai", view="summary").body["projection"] == prefix + "summary.v1"
     assert client.get(f"{PREFIX}/ai", view="stock_grouped_summary").status_code == 422
@@ -323,7 +431,7 @@ def test_grouped_origin_filter_respects_frozen_fallback_and_workflow_override(ap
         params = dict(origin=origin, market="TW", latest_events="true")
         summary = client.get(PREFIX, view="summary", **params).body["items"]
         grouped = client.get(PREFIX, view="stock_grouped_summary", **params).body["items"]
-        assert grouped[0]["scenarios"] == summary
+        assert [dict(row, research_summary=None) for row in grouped[0]["scenarios"]] == summary
         assert [item["revision_id"] for item in summary] == [expected["revision_id"]]
 
 
@@ -348,7 +456,7 @@ def test_research_monitor_states_current_quote_rr_revision_and_read_only(api, en
     quote_at = clock["now"] - timedelta(seconds=1)
 
     def read_quote(db, *, stock_id, requested_at):
-        quote = SimpleNamespace(instrument=SimpleNamespace(symbol=stock_id, venue="TWSE"),
+        quote = SimpleNamespace(instrument=SimpleNamespace(symbol=stock_id, venue="TWSE", model_dump=lambda **_: {"symbol": stock_id, "venue": "TWSE"}),
             trade_date=active["day"], trade_state=active["trade"], last_trade_price=Decimal(active["price"]),
             lineage=SimpleNamespace(source="fixture_actual_trade", event_at=quote_at,
                 received_at=quote_at, fetched_at=quote_at, content_hash="quote-" + active["price"], observation_id="quote-v1"))
@@ -593,7 +701,7 @@ def seed_canonical(engine, *, late_first=False):
         created.add(table)
         for foreign_key in table.foreign_keys:
             create_table(foreign_key.column.table)
-        table.create(engine)
+        table.create(engine, checkfirst=True)
 
     for model in (SourceRegistry, RawFetchResult, StockMaster, MarketDailyPrice, MarketDailyPriceLineage, MarketDailyPriceRevision):
         create_table(model.__table__)

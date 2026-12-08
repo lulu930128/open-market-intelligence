@@ -291,8 +291,10 @@ class TaiwanMarketStateTests(unittest.TestCase):
         self.assertIsNone(baseline_5d["pace_ratio"])
         self.assertEqual(
             baseline_5d["backfill_status"],
-            "unavailable_no_trusted_historical_minute_provider",
+            "replay_evidence_unverified",
         )
+        self.assertEqual(len(state["baseline_diagnostics"]["sessions"]), 20)
+        self.assertEqual(state["baseline_diagnostics"]["replay_candidates"], [])
 
     def test_final_reconciliation_preserves_trade_value_owner_minute(self) -> None:
         trade_date = date(2026, 7, 22)

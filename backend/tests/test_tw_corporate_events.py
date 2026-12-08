@@ -5,6 +5,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 import json
+from threading import Event
 import unittest
 from unittest.mock import Mock, patch
 
@@ -1178,6 +1179,42 @@ class TaiwanCorporateEventRefreshTests(unittest.TestCase):
         self.assertEqual(kwargs["minute"], 25)
         self.assertEqual(kwargs["id"], "taiwan_corporate_event_refresh")
         self.assertIsNotNone(kwargs["next_run_time"])
+
+    def test_scheduler_pause_during_mops_redirect_leaves_cache_unpublished(self) -> None:
+        pause = Event()
+        db = Mock()
+        owner = SimpleNamespace(add_job=Mock(), restart_pause_requested=pause.is_set)
+
+        def redirect(*args, **kwargs):
+            pause.set()
+            return SimpleNamespace(
+                raise_for_status=lambda: None,
+                json=lambda: {"code": 200, "result": {"url": "https://example.test/mops"}},
+            )
+
+        with (
+            patch.object(scheduler.settings, "enable_tw_corporate_event_scheduler", True),
+            patch.object(scheduler, "SessionLocal", return_value=db),
+            patch.object(tw_corporate_events, "read_taiwan_corporate_event_cache", return_value={}),
+            patch.object(tw_corporate_events, "fetch_twse_ex_dividends", return_value=[]),
+            patch.object(tw_corporate_events, "fetch_tpex_ex_dividends", return_value=[]),
+            patch.object(tw_corporate_events, "_write_refresh") as publish,
+            patch.object(tw_corporate_events, "_record_event") as record,
+            patch.object(corporate_event_provider, "post", side_effect=redirect) as post,
+            patch.object(corporate_event_provider, "get") as get,
+            self.assertLogs(scheduler.logger, level="INFO") as logs,
+        ):
+            self.assertTrue(scheduler._add_taiwan_corporate_event_refresh_job(owner))
+            job = owner.add_job.call_args
+            job.args[0](**job.kwargs["kwargs"])
+
+        post.assert_called_once()
+        get.assert_not_called()
+        publish.assert_not_called()
+        record.assert_not_called()
+        db.rollback.assert_called_once()
+        db.close.assert_called_once()
+        self.assertTrue(any("yielded to the owned restart" in message for message in logs.output))
 
     def test_scheduler_registers_weekly_history_reconciliation(self) -> None:
         fake_scheduler = SimpleNamespace(add_job=Mock())

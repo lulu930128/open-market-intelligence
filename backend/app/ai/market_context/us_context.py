@@ -916,7 +916,8 @@ def read_us_stock_context(
     needs_corporate_actions = wants("corporate.actions")
     needs_short_volume = wants("market.short_volume")
     needs_chart = wants("daily.ohlcv")
-    needs_research = wants("technical.structure", "technical.indicators")
+    advanced_capabilities = requested_capability_set & {"technical.breakout", "technical.relative_strength", "technical.anchored_vwap"}
+    needs_research = wants("technical.structure", "technical.indicators") or bool(advanced_capabilities)
     daily_limit = _market_data_int(market_data_params, "daily_limit", 10, minimum=1, maximum=200)
     timeframe = _market_data_str(market_data_params, "timeframe", "daily") or "daily"
     bars = _market_data_int(market_data_params, "bars", 90, minimum=1, maximum=5000)
@@ -1040,11 +1041,14 @@ def read_us_stock_context(
             sec_warning = f"{sec_warning}; {contract_warning}" if sec_warning else contract_warning
     if not is_index and needs_insider:
         try:
+            from app.us_market.ownership_store import FORM4_MAX_PAGE_SIZE
+
+            requested_insider_limit = int(((market_data_params or {}).get("capability_limits") or {}).get("ownership.insider_transactions", 20))
             insider_transactions = (
                 dependencies.us_market_service.get_us_sec_insider_transactions(
                     db,
                     symbol=normalized_symbol,
-                    limit=20,
+                    limit=min(requested_insider_limit, FORM4_MAX_PAGE_SIZE),
                 )
             )
         except Exception as exc:
@@ -1056,7 +1060,10 @@ def read_us_stock_context(
                 symbol=normalized_symbol,
                 manager_limit=20,
             )
-            institutional_holdings = candidate if isinstance(candidate, dict) else None
+            if isinstance(candidate, dict):
+                from app.us_market.ownership_13f_analytics import recent_13f_reporting_window
+                quarter_limit = int(((market_data_params or {}).get("capability_limits") or {}).get("ownership.distribution", 4))
+                institutional_holdings = recent_13f_reporting_window(candidate, quarters=quarter_limit, observed_at=context_now)
         except Exception as exc:
             institutional_warning = f"US SEC Form 13F contract unavailable: {exc}"
 
@@ -1071,27 +1078,20 @@ def read_us_stock_context(
     )
     action_interval = None
     if needs_corporate_actions and not is_index:
-        from app.us_market.corporate_action_history import read_action_interval
-        from app.us_market.daily_market_state import expected_us_completed_daily_state
-        from app.us_market.history_platform import required_dates
-        basis = daily_trade_date_value or expected_us_completed_daily_state(now=context_now).expected_trade_date
+        from app.us_market.corporate_action_history import read_research_action_interval
         parameters = ((market_data_params or {}).get("capability_parameters") or {}).get("corporate.actions") or {}
         years = parameters.get("years")
-        if type(years) is int and 1 <= years <= 10:
-            import calendar
-            year = basis.year - years
-            start = basis.replace(year=year, day=min(basis.day, calendar.monthrange(year, basis.month)[1]))
-        else:
-            start = min(required_dates(basis, min(bars, 2000)))
-        action_interval = read_action_interval(db, symbol=normalized_symbol, start=start, end=basis, cutoff=context_now,
-                                              limit=parameters.get("limit", 20))
+        action_interval = read_research_action_interval(db, symbol=normalized_symbol, end=daily_trade_date_value,
+            cutoff=context_now, parameters={**parameters, "bars": bars})
     short_volume_rows = (
         []
         if is_index or not needs_short_volume
         else dependencies.us_market_service.list_us_short_volumes(
             db=db,
             symbol=normalized_symbol,
-            limit=10,
+            provider="finra",
+            to_date=requested_trade_date_value,
+            limit=int(((market_data_params or {}).get("capability_limits") or {}).get("market.short_volume", 20)) + 1,
         )
     )
     gaps = dependencies.scan_us_stock_gaps(
@@ -1100,12 +1100,15 @@ def read_us_stock_context(
         session_scope=session_scope,
         intraday_interval=_requested_intraday_interval(market_data_params, default="1m") or "1m",
         require_daily_close=_market_data_bool(market_data_params, "require_daily_close", False),
+        **({"corporate_action_interval": action_interval} if action_interval is not None else {}),
         now=context_now,
         **({"requested_trade_date": requested_trade_date} if requested_trade_date is not None else {}),
     )
     source_health = dependencies.us_market_service.build_us_source_health(
         db=db,
         symbol=normalized_symbol,
+        **({"quote_prices_only": True} if requested_capabilities and set(requested_capabilities) <= {
+            "target.identity", "quote.snapshot", "daily.ohlcv", "data.freshness"} else {}),
     )
     source_health = _project_source_health_for_instrument(
         source_health,
@@ -1117,6 +1120,8 @@ def read_us_stock_context(
     )
     warnings = list(gaps.get("warnings") or [])
     missing = list(gaps.get("missing") or [])
+    if action_interval and action_interval.get("facts_usable"):
+        missing = [item for item in missing if item != "us_corporate_action"]
     if is_index:
         warnings.append(
             "Yahoo index volume is not a tradable-instrument volume series; volume is returned as unavailable."
@@ -1230,6 +1235,7 @@ def read_us_stock_context(
                 bars=min(max(bars, 260), 500),
                 now=context_now,
                 include_market_coverage=not selection_bounded,
+                **({"advanced_capabilities": advanced_capabilities} if advanced_capabilities else {}),
                 **({"to_date": daily_trade_date_value} if daily_trade_date_value is not None else {}),
                 **({"timeframe": timeframe} if timeframe != "daily" else {}),
             )
@@ -1238,6 +1244,8 @@ def read_us_stock_context(
                 if isinstance(resolved_daily, dict) and resolved_daily:
                     resolved_market_data["daily_ohlcv"] = resolved_daily
                 indicators = research_candidate.get("technical_indicators")
+                if isinstance(research_candidate.get("technical_advanced"), dict):
+                    resolved_research["technical_advanced"] = research_candidate["technical_advanced"]
                 structure = research_candidate.get("technical_structure")
                 coverage = research_candidate.get("market_coverage")
                 if isinstance(indicators, dict):
@@ -1304,14 +1312,14 @@ def read_us_stock_context(
             source_refs,
             {"type": "table", "name": "us_sec_ownership_transaction"},
         )
+        for source_ref in (insider_transactions or {}).get("source_refs") or []:
+            if isinstance(source_ref, dict):
+                _append_source_ref_once(source_refs, source_ref)
     if not is_index and needs_institutional:
         _append_source_ref_once(
             source_refs,
             {"type": "table", "name": "us_sec_13f_symbol_quarter"},
         )
-        for source_ref in (insider_transactions or {}).get("source_refs") or []:
-            if isinstance(source_ref, dict):
-                _append_source_ref_once(source_refs, source_ref)
         for source_ref in (institutional_holdings or {}).get("source_refs") or []:
             if isinstance(source_ref, dict):
                 _append_source_ref_once(source_refs, source_ref)
@@ -1561,7 +1569,8 @@ def read_us_stock_context(
             "institutional_manager_rows": len(
                 (institutional_holdings or {}).get("managers") or []
             ),
-            "corporate_action_rows": len(corporate_actions),
+            "corporate_action_rows": (action_interval["total_count"] if action_interval and action_interval.get("facts_usable")
+                                      else len(corporate_actions)),
             "short_volume_rows": len(short_volume_rows),
             "chart_points": chart.get("point_count") if chart else 0,
             "timeframe": timeframe,
@@ -1634,11 +1643,47 @@ def read_us_stock_context(
     if company_profile is not None:
         envelope["data"]["compact"]["company_profile"] = company_profile
     envelope["data"]["compact"]["fundamentals"] = financials
+    if resolved_research.get("technical_advanced"):
+        envelope["data"]["technical_advanced"] = resolved_research["technical_advanced"]
+        envelope["data"]["compact"]["technical_advanced"] = resolved_research["technical_advanced"]
+    if needs_short_volume and not is_index:
+        from app.us_market.trading_calendar import US_MARKET_TIMEZONE, previous_us_trading_day
+        from datetime import time
+        local_now = context_now.astimezone(US_MARKET_TIMEZONE)
+        expected = previous_us_trading_day(local_now.date(), include_value=local_now.time() >= time(18))
+        if requested_trade_date_value:
+            expected = min(expected, requested_trade_date_value)
+        rows = envelope["data"]["short_volume"]
+        latest_day = rows[0]["trade_date"] if rows else None
+        state = "missing" if not latest_day else "current" if latest_day == expected.isoformat() else "stale"
+        freshness = {"status": state, "trade_date": latest_day, "expected_trade_date": expected.isoformat(),
+                     "as_of": rows[0].get("fetched_at") if rows else None, "source": "finra"}
+        for row in rows:
+            row.update(volume_unit="shares", coverage="FINRA consolidated off-exchange short-sale reporting facilities",
+                       freshness={**freshness, "status": state if row["trade_date"] == latest_day else "historical",
+                                  "trade_date": row["trade_date"], "as_of": row.get("fetched_at")})
+        envelope["data"]["compact"].setdefault("freshness_by_capability", {})["market.short_volume"] = {
+            **freshness, "observed_row_count": len(rows)}
+        envelope["data"]["compact"]["short_volume"] = rows
+    if action_interval and action_interval.get("facts_usable"):
+        envelope["data"]["compact"]["corporate_actions"] = action_interval
+        envelope["data"]["compact"].setdefault("freshness_by_capability", {})["corporate.actions"] = {
+            "status": "current", "as_of": action_interval["as_of"], "facts_usable": True, "decision_usable": False,
+            "coverage_status": action_interval["coverage_status"], "trade_date": action_interval["coverage_end"]}
     envelope["data"]["compact"]["ownership"] = {
         "insider_transactions": insider_transactions,
         "institutional_holdings": institutional_holdings,
         "institutional_evidence_role": "delayed_quarterly_context_only",
     }
+    if needs_institutional and institutional_holdings:
+        envelope["data"]["compact"].setdefault("freshness_by_capability", {})["ownership.distribution"] = {
+            **institutional_holdings["freshness"],
+            "as_of": institutional_holdings.get("as_of"),
+            "source": "sec_edgar",
+            "facts_usable": bool(institutional_holdings["quarters"]),
+            "decision_usable": False,
+            "coverage_status": institutional_holdings["status"],
+        }
     if not is_index:
         envelope["data_limitations"] = list(
             dict.fromkeys(

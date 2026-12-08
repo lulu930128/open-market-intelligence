@@ -26,7 +26,14 @@ depends_on: str | Sequence[str] | None = None
 
 
 def upgrade() -> None:
-    Base.metadata.create_all(bind=op.get_bind())
+    # Empty-database bootstrap only. Let 0033/0063 build the original holding
+    # shape that 0110 migrates alongside its new receipt table. Likewise 0096
+    # creates daily revisions from the price schema at that point in the graph.
+    owned_later = {"portfolio_holding", "portfolio_receipt", "market_daily_price_revision"}
+    Base.metadata.create_all(
+        bind=op.get_bind(),
+        tables=[table for table in Base.metadata.tables.values() if table.name not in owned_later],
+    )
 
 
 def downgrade() -> None:

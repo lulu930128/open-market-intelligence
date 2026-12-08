@@ -104,6 +104,10 @@ class SwingPriceMapEvidence(CanonicalModel):
     payload: dict[str, Any] = Field(default_factory=dict)
     reason_codes: tuple[SwingReason, ...] = ()
     snapshot_header: dict[str, Any] | None = Field(default=None, exclude_if=lambda value: value is None)
+    # A reconstruction is calculated today from inputs visible at a pinned
+    # cutoff. It has no prior publication in the current snapshot store.
+    computed_at: AwareDatetime | None = Field(default=None, exclude_if=lambda value: value is None)
+    knowledge_cutoff: AwareDatetime | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class SwingInstitutionalEvidence(CanonicalModel):
@@ -342,7 +346,11 @@ def _structure_reasons(request: SwingScreenRequest, item: SwingStockEvidence) ->
         return reasons
     reasons.extend(pm.reason_codes)
     payload = pm.payload
-    if pm.published_at is None:
+    if pm.knowledge_cutoff is not None:
+        if (pm.knowledge_cutoff != request.requested_at or pm.computed_at is None
+                or pm.computed_at < pm.knowledge_cutoff or pm.published_at is not None):
+            reasons.append(SwingReason.SOURCE_IDENTITY_MISMATCH)
+    elif pm.published_at is None:
         reasons.append(SwingReason.SOURCE_TIME_UNKNOWN)
     elif pm.published_at > request.requested_at:
         reasons.append(SwingReason.SOURCE_AFTER_CUTOFF)
@@ -635,16 +643,17 @@ def build_tw_swing_screening_snapshot(db: Session, *, request: SwingScreenReques
     return screen_tw_swing_candidates(request, read_tw_swing_evidence(db, request=request))
 
 
-def read_tw_swing_evidence(db: Session, *, request: SwingScreenRequest) -> tuple[SwingStockEvidence, ...]:
+def read_tw_swing_evidence(db: Session, *, request: SwingScreenRequest, include_published_map=True) -> tuple[SwingStockEvidence, ...]:
     """Actual internal read entry: bounded subset, no writes/network/refresh.
 
     Uses canonical receipt cutoff + existing technical engine. Published daily
     Price Maps are consumed as-is; missing/partial/stale snapshots stay limited.
     No route/AI/MCP capability is advertised here (G6 owns outward wiring).
     """
+    from app.market.technical_evidence import daily_research_seed_bars
     from app.market.price_map_snapshot_repository import (
         read_input_revisions, read_price_map_external_revision, read_price_map_snapshots,
-        snapshot_matches, snapshot_storage_available,
+        published_snapshot_matches, snapshot_storage_available,
     )
     from app.market.technical_parameters import get_technical_analysis_parameters
     from app.market.tw_bar_service import TaiwanBarService
@@ -653,7 +662,7 @@ def read_tw_swing_evidence(db: Session, *, request: SwingScreenRequest) -> tuple
 
     stocks = list_taiwan_stock_universe(db, stock_ids=request.stock_ids)
     ids = [stock.stock_id for stock in stocks]
-    storage = snapshot_storage_available(db)
+    storage = include_published_map and snapshot_storage_available(db)
     snapshots = read_price_map_snapshots(db, ids, "daily") if storage else {}
     revisions = read_input_revisions(db, ids) if storage else {}
     external_revision = read_price_map_external_revision() if snapshots else ""
@@ -665,9 +674,10 @@ def read_tw_swing_evidence(db: Session, *, request: SwingScreenRequest) -> tuple
     inputs = []
     for stock in stocks:
         bars = bar_service.read_bars(instrument_id=stock.stock_id, interval="1d",
-            to_time=end, requested_at=request.requested_at, include_partial=False, limit=DAILY_RESEARCH_INPUT_BARS,
+            to_time=end, requested_at=request.requested_at, include_partial=False, limit=daily_research_seed_bars(parameters),
             price_view="analysis", analysis_anchor=request.as_of_trade_date)
-        technical = technical_service.calculate(bars, parameters=parameters)
+        technical = technical_service.calculate(bars, parameters=parameters,
+            method_ids=frozenset({"ma", "atr_dmi_adx"}))
         row = snapshots.get(stock.stock_id)
         pm = None
         if row:
@@ -677,8 +687,9 @@ def read_tw_swing_evidence(db: Session, *, request: SwingScreenRequest) -> tuple
                 payload = {}
             if not isinstance(payload, dict):
                 payload = {}
-            matched = snapshot_matches(row, input_revision=revisions.get(stock.stock_id, 0),
-                parameter_revision=parameters.revision, corporate_revision=external_revision, basis_date=request.as_of_trade_date)
+            matched = published_snapshot_matches(db, row, payload=payload, input_revision=revisions.get(stock.stock_id, 0),
+                parameter_revision=parameters.revision, corporate_revision=external_revision,
+                basis_date=request.as_of_trade_date, cutoff=request.requested_at, parameters=parameters)
             published = row.published_at
             if published is not None and published.tzinfo is None:
                 published = published.replace(tzinfo=timezone.utc)

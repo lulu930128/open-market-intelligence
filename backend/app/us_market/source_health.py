@@ -250,6 +250,7 @@ def _realtime_entries(
     *,
     symbol: str | None,
     now: datetime,
+    quote_only: bool = False,
 ) -> list[USSourceHealthEntry]:
     entries: list[USSourceHealthEntry] = []
     stale_after = US_RECURRING_INTRADAY_PROFILE.consumer_stale_after_seconds
@@ -302,6 +303,8 @@ def _realtime_entries(
                     limitations=tuple(descriptor.limitations),
                 )
             )
+        if quote_only:
+            continue
         for descriptor in US_INTRADAY_PROVIDER_DESCRIPTORS:
             if is_index and "index" not in {
                 item.value for item in descriptor.instrument_types
@@ -369,9 +372,10 @@ def _entry_from_query(
     freshness_required: bool = False,
     source_url_attr: str | None = "source_url",
     order_by: tuple[Any, ...],
+    latest_query: Query | None = None,
 ) -> USSourceHealthEntry:
     row_count = query.count()
-    latest = _latest_or_none(query, *order_by)
+    latest = _latest_or_none(latest_query if latest_query is not None else query, *order_by)
     latest_data_date = getattr(latest, latest_data_attr, None) if latest and latest_data_attr else None
     latest_fetched_at = getattr(latest, latest_fetched_attr, None) if latest and latest_fetched_attr else None
     source_url = getattr(latest, source_url_attr, None) if latest and source_url_attr else None
@@ -381,6 +385,9 @@ def _entry_from_query(
         expected_data_date=expected_data_date,
         freshness_required=freshness_required,
     )
+    if latest_query is not None and row_count and latest is None:
+        status_value, ok, data_quality = "partial", False, "partial"
+        reason = "Stored rows have no visible, completed reporting period at the observation cutoff."
 
     return USSourceHealthEntry(
         resource=resource,
@@ -566,9 +573,15 @@ def _sec_facts_entry(
         from app.us_market.fundamentals_store import issuer_fact_filter
         query = query.filter(issuer_fact_filter(db, symbol))
 
+    cutoff = (now or datetime.now(timezone.utc)).date()
+    # Companyfacts includes future contractual obligations. Preserve the inventory
+    # count, but derive the observation clock from visible, already-ended periods.
+    observations = query.filter(USSecCompanyFact.period_end_date <= cutoff, USSecCompanyFact.filed_date <= cutoff,
+                                USSecCompanyFact.period_end_date <= USSecCompanyFact.filed_date)
     if symbol is None:
         return _entry_from_query(
             query=query,
+            latest_query=observations,
             resource="sec_facts",
             provider="sec_edgar",
             target="all",
@@ -583,7 +596,7 @@ def _sec_facts_entry(
 
     row_count = query.count()
     latest = (
-        query.filter(USSecCompanyFact.form.in_(("10-K", "10-K/A", "10-Q", "10-Q/A")))
+        observations.filter(USSecCompanyFact.form.in_(("10-K", "10-K/A", "10-Q", "10-Q/A")))
         .filter(USSecCompanyFact.accession_number.isnot(None))
         .order_by(
             USSecCompanyFact.filed_date.desc(),
@@ -927,6 +940,7 @@ def build_us_source_health(
     series_id: str | None = None,
     now: datetime | None = None,
     expected_daily_price_date: date | None = None,
+    quote_prices_only: bool = False,
 ) -> dict[str, Any]:
     normalized_symbol = normalize_us_symbol(symbol) if symbol else None
     normalized_series_id = series_id.strip().upper() if series_id else None
@@ -943,23 +957,18 @@ def build_us_source_health(
             symbol=normalized_symbol,
             expected_daily_price_date=expected_date,
         ),
-        _profile_entry(db, symbol=normalized_symbol),
-        _sec_facts_entry(db, symbol=normalized_symbol, now=now),
-        _sec_insider_transactions_entry(db, symbol=normalized_symbol, now=now),
-        _sec_institutional_holdings_entry(db, symbol=normalized_symbol),
-        _corporate_actions_entry(db, symbol=normalized_symbol),
-        _short_volume_entry(
-            db,
-            symbol=normalized_symbol,
-            expected_daily_price_date=expected_date,
-        ),
-        _macro_entry(db, series_id=normalized_series_id),
-        *_realtime_entries(
-            db,
-            symbol=normalized_symbol,
-            now=evaluated_at,
-        ),
     ]
+    if not quote_prices_only:
+        entries.extend([
+            _profile_entry(db, symbol=normalized_symbol),
+            _sec_facts_entry(db, symbol=normalized_symbol, now=now),
+            _sec_insider_transactions_entry(db, symbol=normalized_symbol, now=now),
+            _sec_institutional_holdings_entry(db, symbol=normalized_symbol),
+            _corporate_actions_entry(db, symbol=normalized_symbol),
+            _short_volume_entry(db, symbol=normalized_symbol, expected_daily_price_date=expected_date),
+            _macro_entry(db, series_id=normalized_series_id),
+        ])
+    entries.extend(_realtime_entries(db, symbol=normalized_symbol, now=evaluated_at, quote_only=quote_prices_only))
     entry_dicts = enrich_source_health_entries(
         db,
         market="us",
@@ -971,6 +980,7 @@ def build_us_source_health(
         "filters": {
             "symbol": normalized_symbol,
             "series_id": normalized_series_id,
+            **({"resource_scope": "quote_snapshots_and_daily_prices"} if quote_prices_only else {}),
         },
         "expected_daily_price_date": expected_date.isoformat() if expected_date else None,
         "summary": _summary(entries),

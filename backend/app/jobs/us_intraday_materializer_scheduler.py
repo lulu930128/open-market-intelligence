@@ -713,11 +713,22 @@ def _load_eod_durable_snapshot(*, now: datetime) -> None:
         _EOD_DURABLE_SNAPSHOT.update(snapshot)
 
 
-def reconcile_us_completed_intraday_bars(*, now: datetime | None = None) -> dict[str, Any]:
+def reconcile_us_completed_intraday_bars(
+    *, now: datetime | None = None, should_pause: Callable[[], bool] | None = None,
+) -> dict[str, Any]:
     """Latest completed date plus bounded recoverable backlog, explicit scope only."""
     requested_at = now or datetime.now(timezone.utc)
     if not settings.enable_us_intraday_reconciliation:
         return _record_eod_decision({"status": "skipped", "reason": "disabled", "checked_at": requested_at.isoformat()})
+    paused = False
+
+    def pause_observed() -> bool:
+        nonlocal paused
+        paused = paused or (should_pause is not None and should_pause())
+        return paused
+
+    if pause_observed():
+        return _record_eod_decision({"status": "skipped", "reason": "scheduler_pause", "checked_at": requested_at.isoformat()})
     configured = _eod_configured_symbols(requested_at)
     universe = resolve_us_eod_universe(configured)
     if not universe["scope_valid"]:
@@ -734,9 +745,13 @@ def reconcile_us_completed_intraday_bars(*, now: datetime | None = None) -> dict
     limit = settings.scheduler_us_intraday_reconciliation_max_external_calls
     scopes_checked = []
     for day in days:
+        if pause_observed():
+            break
         if not is_us_trading_day(day):
             continue
         for scope in ("all", "regular"):
+            if pause_observed():
+                break
             try:
                 completed_intraday_window(day, now=requested_at, session_scope=scope)
             except ValueError:
@@ -747,24 +762,27 @@ def reconcile_us_completed_intraday_bars(*, now: datetime | None = None) -> dict
                 continue
             batch_size = settings.scheduler_us_intraday_reconciliation_max_symbols or len(targets)
             for offset in range(0, len(targets), batch_size):
-                if limit is not None and reserved >= limit:
+                if pause_observed() or (limit is not None and reserved >= limit):
                     break
                 batch = targets[offset:offset + batch_size]
                 result = reconcile_us_intraday_session(
                     configured_symbols=",".join(batch), trade_date=day, session_scope=scope,
                     max_symbols=len(batch), max_external_calls=None if limit is None else limit - reserved,
                     now=requested_at, publish=_publish_intraday_consumer_read_models,
+                    **({"should_pause": pause_observed} if should_pause is not None else {}),
                 )
                 reserved += result["reserved_external_call_count"]
                 results.extend(result["results"])
+            if pause_observed():
+                break
             scopes_checked.append((day.isoformat(), scope))
     counts: dict[str, int] = {}
     for item in results:
         reason = item.get("reason", "unknown")
         counts[reason] = counts.get(reason, 0) + 1
     summary = {
-        "checked_at": requested_at.isoformat(), "status": "success" if results and all(i.get("postcondition_satisfied") for i in results) else "partial" if results else "skipped",
-        "reason": "bounded_completed_session_audit" if days else "no_eligible_completed_session",
+        "checked_at": requested_at.isoformat(), "status": "success" if results and not paused and all(i.get("postcondition_satisfied") for i in results) else "partial" if results else "skipped",
+        "reason": "scheduler_pause" if paused else "bounded_completed_session_audit" if days else "no_eligible_completed_session",
         "trade_dates": list(dict.fromkeys(day for day, _scope in scopes_checked)),
         "reserved_external_call_count": reserved, "results": results,
         "effective_symbol_count": len(universe["symbols"]),
@@ -776,7 +794,10 @@ def reconcile_us_completed_intraday_bars(*, now: datetime | None = None) -> dict
         "failed_count": sum(not i.get("postcondition_satisfied") for i in results),
         "retention_policy": "resume_persisted_dates_with_provider_reach",
     }
-    _load_eod_durable_snapshot(now=requested_at)
+    if paused:
+        logger.info("US completed-session reconciliation yielded to the owned restart after %s symbols.", len(results))
+    else:
+        _load_eod_durable_snapshot(now=requested_at)
     return _record_eod_decision(summary)
 
 
@@ -1249,6 +1270,8 @@ def add_us_intraday_materializer_jobs(scheduler: Any) -> bool:
             reconcile_us_completed_intraday_bars,
             trigger="interval", seconds=900,
             id="us_intraday_completed_session_reconciliation",
+            kwargs=({"should_pause": scheduler.restart_pause_requested}
+                    if hasattr(scheduler, "restart_pause_requested") else {}),
             replace_existing=True, coalesce=True, max_instances=1,
             next_run_time=now + timedelta(seconds=120),
         )

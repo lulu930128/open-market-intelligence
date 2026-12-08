@@ -2289,7 +2289,8 @@ def read_stock_context(
             requested_capabilities.difference_update({"intraday.bars", "quote.snapshot", "quote.last_trade",
                 "quote.order_book", "quote.auction", "quote.session_close"})
     requested_capabilities.update(("target.identity", "data.freshness"))
-    plan = compile_tw_stock_read_plan(requested_capabilities)
+    defer_structure_reports = params.get("defer_structure_reports") is True and "technical.structure" in requested_capabilities
+    plan = compile_tw_stock_read_plan(requested_capabilities, defer_structure_reports=defer_structure_reports)
     execution = ReadExecution(db, tuple(TW_STOCK_READ_NODES[key] for key in plan),
         total_seconds=min(45.0, max(0.0, float(params.get("read_budget_seconds", 45.0)))))
     read = execution.run
@@ -2299,6 +2300,11 @@ def read_stock_context(
     capability_parameters = params.get("capability_parameters") or {}
     technical_scope = capability_parameters.get("technical.indicators") or capability_parameters.get("technical.structure")
     structure_scope = TechnicalReadScope.model_validate(capability_parameters.get("technical.structure") or {})
+    # The canonical v2 structure consumes the completed daily snapshot, not
+    # weekly/monthly indicator snapshots. Keep the full seed and explicit
+    # interval requests; the fallback report reader owns its own timeframes.
+    if defer_structure_reports and not technical_scope and "technical.indicators" not in requested_capabilities:
+        technical_scope = {"intervals": ["1d"]}
     bars = max(int(limits.get("daily.ohlcv", limits.get("daily.points", bars))), 1)
     revenue_months = max(int(limits.get("fundamentals.revenue", revenue_months)), 1)
     financial_quarters = max(int(limits.get("fundamentals.financials", financial_quarters)), 1)
@@ -2313,9 +2319,10 @@ def read_stock_context(
     local_now = dependencies.now().astimezone(TAIPEI_TZ)
     historical_day = requested_session if requested_session and requested_session < local_now.date() else None
     requested_trade_date = parse_market_trade_date(params.get("trade_date")) or historical_day
-    latest_daily_evidence = read("latest_daily", lambda read_db: dependencies.read_taiwan_latest_daily_evidence(
-        read_db, normalized_stock_id, to_date=requested_trade_date,
-    ))
+    def read_daily_evidence(read_db: Session):
+        return dependencies.read_taiwan_latest_daily_evidence(read_db, normalized_stock_id, to_date=requested_trade_date)
+
+    latest_daily_evidence = read("latest_daily", read_daily_evidence)
     latest_daily = _latest_daily_value(latest_daily_evidence)
     latest_institutional = read("institutional", lambda read_db: dependencies.market_service.get_latest_stock_institutional_trade(read_db, normalized_stock_id, **({"to_date": historical_day} if historical_day else {})))
     latest_margin = read("margin", lambda read_db: dependencies.market_service.get_latest_stock_margin_trade(read_db, normalized_stock_id, **({"to_date": historical_day} if historical_day else {})))
@@ -2345,11 +2352,13 @@ def read_stock_context(
     financial_history = financial_inputs.get("history") or []
     latest_financial = financial_history[-1] if financial_history else None
     financial_contract = financial_inputs.get("contract") or {"status": "not_requested"}
-    chart = read("daily", lambda read_db: dependencies.market_service.list_stock_ohlc_chart_data(
-        db=read_db, stock_id=normalized_stock_id, timeframe="daily", bars=bars,
-        ensure_history=False, include_intraday=False, to_date=requested_trade_date,
-        allow_early_regular=True,
-    ), {})
+    def read_daily_chart(read_db: Session):
+        return dependencies.market_service.list_stock_ohlc_chart_data(
+            db=read_db, stock_id=normalized_stock_id, timeframe="daily", bars=bars,
+            ensure_history=False, include_intraday=False, to_date=requested_trade_date, allow_early_regular=True,
+        )
+
+    chart = read("daily", read_daily_chart, {})
     branch_summary = read("broker_branch", lambda read_db: dependencies.get_broker_branch_trade_summary(
         db=read_db, stock_id=normalized_stock_id, days=max(branch_days, 1), ensure_daily=False,
     ), {})
@@ -2358,18 +2367,21 @@ def read_stock_context(
         return {timeframe: dependencies.build_stock_technical_report(
             db=read_db, stock_id=normalized_stock_id, timeframe=timeframe,
             include_intraday=False, to_date=requested_trade_date,
+            **({"requested_at": local_now} if timeframe in {"weekly", "monthly"} else {}),
         ) for timeframe in ("daily", "weekly", "monthly")
           if {"daily": "1d", "weekly": "1w", "monthly": "1mo"}[timeframe] in structure_scope.intervals}
 
-    technical_reports = read("technical_reports", read_technical_reports, {})
-    technical_analysis: dict[str, Any] = {}
-    if "technical_reports" in plan:
-        technical_analysis = _apply_technical_sufficiency_gate(
-            _technical_analysis_summary(technical_reports=technical_reports, requested_horizon=analysis_horizon),
+    def read_report_analysis():
+        reports = read("technical_reports", read_technical_reports, {})
+        analysis = _apply_technical_sufficiency_gate(
+            _technical_analysis_summary(technical_reports=reports, requested_horizon=analysis_horizon),
             sufficiency=_evaluate_technical_evidence_sufficiency(
-                chart=chart, technical_reports=technical_reports, requested_horizon=analysis_horizon,
+                chart=chart, technical_reports=reports, requested_horizon=analysis_horizon,
             ),
         )
+        return reports, analysis
+
+    technical_reports, technical_analysis = read_report_analysis() if "technical_reports" in plan else ({}, {})
     technical_levels: dict[str, Any] = {}
     overnight_impact = read("overnight", lambda read_db: dependencies.build_us_overnight_impact_report(
         db=read_db, stock_id=normalized_stock_id,
@@ -2551,6 +2563,7 @@ def read_stock_context(
                 result = dependencies.build_tw_stock_technical_evidence(
                 db=read_db, stock_id=normalized_stock_id, corporate_event_history=corporate_event_history,
                 current_quote=quote if quote_requested else None,
+                knowledge_cutoff=local_now,
                 intraday_points=list((intraday_series.get("1m") or {}).get("points") or []),
                 market_calendar_status=market_calendar_status, to_date=requested_trade_date,
                 requested_capabilities=set(capability_dependency_closure(technical_outputs)),
@@ -2575,8 +2588,45 @@ def read_stock_context(
         return build(requested_capabilities, technical_scope)
 
     technical_evidence = read("technical_evidence", read_technical_evidence, {})
-    if any(run["node"] == "technical_evidence" and run["status"] != "completed"
-           for run in execution.runs):
+    structure = technical_evidence.get("structure_v2")
+    structure = structure if isinstance(structure, dict) else {}
+    lineage = structure.get("lineage")
+    lineage = lineage if isinstance(lineage, dict) else {}
+    latest_component = lineage.get("latest_component")
+    latest_component = latest_component if isinstance(latest_component, dict) else {}
+    independent_structure = bool(
+        structure.get("kind") == "tw_technical_current_state_v2"
+        and isinstance(structure.get("decision_usable"), bool)
+        and lineage.get("dataset_id") == "tw.daily.ohlcv" and lineage.get("series_revision")
+        and latest_component.get("event_at")
+        and any(run["node"] == "technical_evidence" and run["status"] == "completed"
+                for run in execution.runs)
+    )
+    if independent_structure:
+        as_of = _latest_date_string([as_of, structure.get("as_of")])
+    if defer_structure_reports and not independent_structure:
+        # The public resolver falls back to compact.technical only in the
+        # absence of independent v2 evidence. Keep the original inputs,
+        # deadline and memoized dependencies of the selected graph.
+        primary_plan = plan
+        plan = compile_tw_stock_read_plan(requested_capabilities)
+        execution.nodes.update({node: TW_STOCK_READ_NODES[node] for node in plan if node not in primary_plan})
+        latest_daily_evidence = read("latest_daily", read_daily_evidence)
+        latest_daily = _latest_daily_value(latest_daily_evidence)
+        if "latest_daily" not in primary_plan:
+            _add_missing(missing, "market_daily_price", latest_daily)
+            official_daily_release = _apply_taiwan_official_daily_release_truth(
+                latest_daily=latest_daily, calendar_status=market_calendar_status,
+                missing=missing, warnings=warnings, requested_trade_date=requested_trade_date,
+            )
+        chart = read("daily", read_daily_chart, {})
+        warnings.extend(chart.get("warnings") or [])
+        technical_reports, technical_analysis = read_report_analysis()
+        _append_source_ref_once(source_refs, {"type": "derived", "name": "app.market.technical_report"})
+        as_of = _latest_date_string([as_of, chart.get("latest_data_date"), getattr(latest_daily, "trade_date", None)])
+    failed_read = next((run for run in execution.runs
+                        if run["node"] == "technical_evidence" and run["status"] != "completed"), None)
+    if failed_read:
         # A failed planned read is not a successful empty/legacy input. Retain
         # observable report facts without upgrading unqualified fallback scores.
         sufficiency = dict(technical_analysis.get("sufficiency") or {})
@@ -2587,6 +2637,11 @@ def read_stock_context(
                 "status": "partial",
                 "decision_usable": False,
                 "coverage_status": "partial",
+                "read_error": {
+                    **{key: failed_read.get(key) for key in ("node", "status", "reason_code")},
+                    "phase": next((item["phase"] for item in reversed(failed_read.get("phases") or ())
+                                   if item["status"] == "error"), None),
+                },
                 "reason_codes": list(dict.fromkeys([
                     *(sufficiency.get("reason_codes") or []), "READ_NODE_UNAVAILABLE",
                 ])),
@@ -2668,12 +2723,12 @@ def read_stock_context(
                 **chart,
                 "from_date": _json_value(chart.get("from_date")),
                 "to_date": _json_value(chart.get("to_date")),
-                "returned_point_count": len(chart.get("points", [])),
+                "returned_point_count": len(chart.get("points") or []),
                 "volume_unit": "shares",
                 "trade_value_unit": "TWD",
                 "points": [
                     {key: _json_value(value) for key, value in point.items()}
-                    for point in chart.get("points", [])
+                    for point in chart.get("points") or []
                 ],
             },
             "technical_reports": technical_reports,
@@ -2861,6 +2916,15 @@ def read_stock_context(
     compact_payload = envelope["data"].get("compact")
     if isinstance(compact_payload, dict):
         _attach_price_map_to_compact(compact_payload, price_map)
+    if "technical.structure" in requested_capabilities:
+        compact_technical = compact_payload["technical"]
+        compact_technical["canonical_structure_independent"] = independent_structure
+        failed_report = next((run for run in execution.runs
+                              if run["node"] == "technical_reports" and run["status"] != "completed"), None)
+        if failed_report:
+            compact_technical["report_read_status"] = {
+                key: failed_report.get(key) for key in ("node", "status", "reason_code", "sqlite_errorname")
+            }
     compact_payload["chart"] = envelope["data"]["chart"]
     if "daily" in plan:
         status = str(chart.get("freshness_status") or "missing")
@@ -2889,25 +2953,9 @@ def read_stock_context(
         key: value for key, value in compact_payload["freshness_by_capability"].items()
         if key in requested_capabilities
     }
-    structure = technical_evidence.get("structure_v2")
-    structure = structure if isinstance(structure, dict) else {}
-    lineage = structure.get("lineage")
-    lineage = lineage if isinstance(lineage, dict) else {}
-    latest_component = lineage.get("latest_component")
-    latest_component = latest_component if isinstance(latest_component, dict) else {}
-    # The canonical v2 structure is produced by technical_evidence, with its
-    # own completed-daily lineage and quality. Legacy report/score diagnostics
-    # cannot replace that observation's freshness; their failure stays visible.
-    independent_structure = bool(
-        structure.get("kind") == "tw_technical_current_state_v2"
-        and isinstance(structure.get("decision_usable"), bool)
-        and lineage.get("dataset_id") == "tw.daily.ohlcv" and lineage.get("series_revision")
-        and latest_component.get("event_at")
-        and any(run["node"] == "technical_evidence" and run["status"] == "completed"
-                for run in execution.runs)
-    )
     failed_capabilities = {capability for capability in requested_capabilities
-                          if any(run["status"] != "completed" and run["node"] in compile_tw_stock_read_plan([capability])
+                          if any(run["status"] != "completed" and run["node"] in compile_tw_stock_read_plan(
+                              [capability], defer_structure_reports="technical_reports" not in plan)
                                  and not (capability == "technical.indicators" and run["node"] == "technical_evidence"
                                           and run["status"] == "partial" and run.get("completed_intervals"))
                                  and not (capability == "technical.structure" and independent_structure

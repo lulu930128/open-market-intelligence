@@ -6,7 +6,8 @@ import json
 from app.us_market.sector_distribution import USSectorDistributionRead
 
 
-US_DISTRIBUTION_CAPABILITIES = frozenset({"market.sectors", "market.hot_groups", "market.breadth"})
+US_DISTRIBUTION_CAPABILITIES = frozenset({"market.sectors", "market.hot_groups", "market.breadth", "market.volume_state",
+                                         "screening.ranking", "screening.coverage"})
 
 # This is an outward evidence projection, not a second aggregation. Full counts
 # and quality always describe the materialized universe, even when rows are cut.
@@ -38,7 +39,7 @@ def merge_us_distribution_context(result: dict, snapshot: USSectorDistributionRe
                                   requested: set[str], parameters: dict | None = None,
                                   limits: dict | None = None) -> dict:
     output = deepcopy(result)
-    payload = snapshot.model_dump(mode="json", exclude={"sectors", "industries", "hot_groups"})
+    payload = snapshot.model_dump(mode="json", exclude={"sectors", "industries", "hot_groups", "screening", "volume_state"})
     # Materialization validation metadata stays with its owner. The outward
     # projection carries the resulting freshness/limitations and price lineage,
     # without repeating internal revalidation inputs in every capability slot.
@@ -94,7 +95,33 @@ def merge_us_distribution_context(result: dict, snapshot: USSectorDistributionRe
         if unsupported_lane:
             value.update(status="unavailable", facts_usable=False, coverage_status="missing")
             value["warnings"] = [*value["warnings"], "US_INDICATIVE_LANE_NOT_SUPPORTED"]
-        if capability == "market.sectors":
+        if capability in {"market.volume_state", "screening.ranking", "screening.coverage"}:
+            name = capability.split(".")[-1]
+            owned = snapshot.volume_state if capability == "market.volume_state" else snapshot.screening.get(name)
+            path = ("volume_state",) if capability == "market.volume_state" else ("screening", name)
+            value = {**value, **(owned or {})}
+            if not owned:
+                value.update(status="missing", facts_usable=False, coverage_status="missing",
+                             warnings=["US_EOD_CHECKPOINT_REQUIRES_MATERIALIZATION"])
+            else:
+                value["facts_usable"] = owned.get("status") in {"ready", "partial"} and snapshot.freshness_status == "current"
+                value["coverage_status"] = owned["status"] if owned["status"] != "ready" else "complete"
+                if snapshot.freshness_status != "current":
+                    value["status"] = snapshot.freshness_status
+            if capability == "screening.ranking" and owned:
+                options = (parameters or {}).get(capability) or {}
+                rows = owned.get("rows") or []
+                if options.get("metric") not in {None, owned["metric"]} or options.get("window", 1) != 1:
+                    rows = []
+                    value.update(status="unavailable", facts_usable=False, warnings=["US_EOD_SCREENING_PARAMETERS_UNAVAILABLE"])
+                order = options.get("sort_order") or options.get("sort") or "desc"
+                if order == "asc":
+                    rows = sorted(rows, key=lambda row: (row["value"], row["symbol"]))
+                offset = int(options.get("offset") or 0)
+                value.update(rows=rows[offset:offset+limit], total_count=len(rows), sort_order=order, offset=offset)
+                projection["rows"] = {"available_count": len(rows), "returned_count": len(value["rows"]),
+                                      "truncated": offset + len(value["rows"]) < len(rows)}
+        elif capability == "market.sectors":
             for key, groups in (("items", snapshot.sectors), ("industries", snapshot.industries)):
                 value[key], projection[key] = _project_groups(groups, 0 if unsupported_lane else limit)
             path = ("market", "sectors")

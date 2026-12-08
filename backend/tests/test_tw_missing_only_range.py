@@ -15,6 +15,7 @@ from test_tw_price_map_screening import sessions
 from test_tw_history_gap_only import offline_share_report, seed_share_source
 from test_tw_corporate_required_scope import cache
 from r1d_test_support import isolated_job_lifecycle  # noqa: F401
+from test_job_cooperative_quiescence import database, wait_idle  # noqa: F401
 
 START, END = date(2026, 6, 1), date(2026, 8, 31)
 GAPS = {date(2026, 6, 3), date(2026, 6, 5), date(2026, 8, 19)}
@@ -22,10 +23,21 @@ GAPS = {date(2026, 6, 3), date(2026, 6, 5), date(2026, 8, 19)}
 
 @pytest.fixture(params=["TWSE", "TPEX"])
 def ranged(sessions, cache, monkeypatch, request):
-    venue = request.param
     across_year = getattr(request.node, "callspec", SimpleNamespace(params={})).params.get("year_boundary", False)
-    start, end = (date(2025, 12, 1), date(2026, 2, 27)) if across_year else (START, END)
-    gaps = {date(2025, 12, 3), date(2025, 12, 5), date(2026, 2, 3)} if across_year else GAPS
+    return _seed_range(sessions, monkeypatch, venue=request.param, across_year=across_year)
+
+
+@pytest.fixture
+def tpex_range(sessions, cache, monkeypatch):
+    return _seed_range(sessions, monkeypatch, venue="TPEX")
+
+
+def _seed_range(sessions, monkeypatch, *, venue, across_year=False, complete_window=None):
+    if complete_window is not None:
+        (start, end), gaps = complete_window, set()
+    else:
+        start, end = (date(2025, 12, 1), date(2026, 2, 27)) if across_year else (START, END)
+        gaps = {date(2025, 12, 3), date(2025, 12, 5), date(2026, 2, 3)} if across_year else GAPS
     days = [start + timedelta(days=i) for i in range((end - start).days + 1)
             if is_taiwan_trading_day(start + timedelta(days=i))]
     with sessions() as db:
@@ -70,6 +82,40 @@ def stored(db):
             db.query(MarketDailyPriceLineage).filter_by(daily_price_id=row.id).one_or_none().lineage_digest
             if db.query(MarketDailyPriceLineage).filter_by(daily_price_id=row.id).count() else None)
             for row in db.query(MarketDailyPrice).filter_by(stock_id="1102")}
+
+
+def replay_annual_reports(monkeypatch, *, venue, start, end):
+    from app.market import tw_corporate_events as events
+    from app.market.providers import tw_corporate_events as provider
+
+    def http(url, *, params=None, data=None, **kwargs):
+        arguments = params or data
+        first, last = (arguments[key].replace("/", "") for key in ("startDate", "endDate"))
+        family = next((name for (market, name), (endpoint, _) in provider.PRICE_REFERENCE_REPORTS.items()
+                       if market == venue and endpoint == url), "ex_dividend")
+        if venue == "TWSE":
+            payload = {"stat": "OK", "strDate": first, "endDate": last, "params": arguments, "data": []}
+            if family == "ex_dividend":
+                payload.update(title="除權除息計算結果表", fields=["資料日期", "股票代號", "股票名稱"])
+            else:
+                payload["fields"] = ["恢復買賣日期", "股票代號", "停止買賣前收盤價格", "恢復買賣參考價"]
+        else:
+            fields = (["除權息日期", "代號", "名稱"] if family == "ex_dividend" else [
+                "恢復買賣日期", "股票代號" if family == "capital_reduction" else "證券代號",
+                "最後交易日之收盤價格",
+                "減資恢復買賣開始日參考價格" if family == "capital_reduction" else "恢復買賣開始參考價"])
+            payload = {"stat": "ok", "date": f"{first}~{last}",
+                       "tables": [{"fields": fields, "data": [], "totalCount": 0}]}
+        return SimpleNamespace(url=url, text=json.dumps(payload, ensure_ascii=False),
+                               json=lambda: payload, raise_for_status=lambda: None)
+
+    monkeypatch.setattr(provider, "get", http)
+    monkeypatch.setattr(provider, "post", http)
+    for year in range(start.year, end.year + 1):
+        for family in ("capital_reduction", "par_change", "ex_dividend"):
+            result = events.refresh_taiwan_annual_basis_report(
+                venue=venue, family=family, end=min(end, date(year, 12, 31)), timeout_seconds=8)
+            assert result["status"] == "success", result
 
 
 def run(ranged, db, **kwargs):
@@ -175,6 +221,7 @@ def test_mid_swing_same_job_range_attempts_resume_across_sessions(ranged, monkey
     # TPEx does not have the TWSE event-history owner; for this price-only
     # acceptance, both venues retain the canonical UNKNOWN and use real OHLC.
     monkeypatch.setattr(readiness, "instrument_event_history_supported", lambda venue: False)
+    replay_annual_reports(monkeypatch, venue=ranged.venue, start=START, end=END)
     now = datetime(2026, 11, 13, tzinfo=timezone.utc)
     with ranged.sessions() as db:
         raw = db.query(RawFetchResult).one()
@@ -208,6 +255,175 @@ def test_mid_swing_same_job_range_attempts_resume_across_sessions(ranged, monkey
         assert len(stored(db)) == len(ranged.days)
 
 
+@pytest.mark.parametrize("explicit_scope", [False, True])
+def test_legacy_daily_tpex_batches_canonical_readback_on_same_job(database, cache, monkeypatch, explicit_scope):
+    from time import perf_counter
+    from sqlalchemy.orm import Session
+    from app.db.models import JobRun, StockProfile
+    from app.jobs import service as jobs, taiwan_historical_input_repair as repair
+    from app.market.trading_calendar import previous_taiwan_trading_day
+
+    basis = END
+    days = [basis]
+    while len(days) < 100:
+        days.append(previous_taiwan_trading_day(days[-1], include_value=False))
+    gaps = set(days[5:13])
+    later_gap = days[15]
+    skipped_date = basis - timedelta(days=1)
+    monkeypatch.setattr(backfill, "expected_daily_price_date", lambda: basis)
+    calls = []
+
+    def fetch(url, *, params, **kwargs):
+        day = datetime.strptime(params["date"], "%Y/%m/%d").date()
+        calls.append(day)
+        row = [f"{day.year - 1911}/{day.month:02}/{day.day:02}", "100000", "10000000",
+               "100", "102", "99", "101", "0", "100"]
+        return offline_share_report("TPEX", [row], url=url, params=params)
+
+    monkeypatch.setattr(tpex, "get_response", fetch)
+    now = datetime.now(timezone.utc)
+    with Session(database) as db:
+        source = seed_share_source(db, "TPEX")
+        raw = RawFetchResult(source_id=source.id, fetched_at=now - timedelta(days=1), status_code=200,
+                            content_hash="legacy-archive", raw_text="{}", parser_version="tpex_dated_daily_quotes.v1")
+        db.add(raw)
+        db.flush()
+        db.add(StockMaster(stock_id="1102", market="TPEX", instrument_type="stock", is_active=True))
+        db.add(StockProfile(stock_id="1102", market="TPEX", source_id=source.id,
+                            raw_result_id=raw.id, listed_date=min(days)))
+        prices = [MarketDailyPrice(stock_id="1102", source_id=source.id, raw_result_id=raw.id,
+            trade_date=day, open_price=100, high_price=102, low_price=99, close_price=101, trade_volume=100000,
+            trade_value=10000000, transaction_count=100, official=True, authority="exchange", finalization="final",
+            release_status="released") for day in days if day not in gaps]
+        db.add_all(prices)
+        db.flush()
+        db.add_all(MarketDailyPriceLineage(daily_price_id=row.id, raw_result_id=raw.id, evidence_kind="acquired",
+            source_interval="1d", lineage_digest=f"archive-{row.trade_date}") for row in prices)
+        db.commit()
+        # A retained pre-deployment request can include dates since covered.
+        request = {"stock_id": "1102", "basis": str(basis), "gap_id": "legacy-gap",
+                   "dispatch_operation_budget": 4, "dates": {str(day): ["daily_backfill"]
+                       for day in gaps | {skipped_date, days[2]}}}
+        if explicit_scope:
+            request["repair_scope"] = "daily"
+        job_id = jobs.create_job(db, job_type=repair.JOB_TYPE,
+            target="1102:daily:legacy-gap", request=request).id
+        original = stored(db)
+
+    with Session(database) as db:
+        jobs.start_job(db, job_id)
+        started = perf_counter()
+        first = repair.repair_taiwan_historical_input_job_step(db, job_id)
+        print(f"legacy scope={explicit_scope} first_slice_reads={first['dispatch']['canonical_reads']} "
+              f"calls={len(calls)} inserted={first['dispatch']['inserted_rows']} seconds={perf_counter()-started:.3f}")
+        assert first["dispatch"]["charged_operations"] == first["dispatch"]["inserted_rows"] == len(calls) == 4
+        assert len(set(calls)) == 4 and set(calls) <= gaps
+        assert first["dispatch"]["canonical_reads"] == 2
+        assert first["next_action"] == repair.CONTINUE
+        completed = stored(db)
+        assert all(completed[day] == value for day, value in original.items())
+        jobs.complete_job(db, job_id, result=first)
+        # Simulate a newly observed canonical gap in the isolated fixture.
+        db.query(MarketDailyPrice).filter_by(stock_id="1102", trade_date=later_gap).delete()
+        db.commit()
+
+    monkeypatch.setattr(jobs, "submit_job_task", lambda *args, **kwargs: None)
+    with Session(database) as db:
+        resumed = repair.continue_existing_historical_input_repair(db, stock_id="1102",
+            now=datetime.now(timezone.utc), repair_scope="daily", basis=basis, operation_budget=8)
+        assert resumed["submitted"] and resumed["job_id"] == job_id
+        jobs.start_job(db, job_id)
+        second = repair.repair_taiwan_historical_input_job_step(db, job_id)
+        assert second["dispatch"]["canonical_reads"] == 2
+        assert second["dispatch"]["inserted_rows"] == 5 and set(calls) == gaps | {later_gap}
+        assert len(calls) == 9 and not second["remaining"]["dates"]
+        after = stored(db)
+        assert all(after[day] == value for day, value in completed.items() if day != later_gap)
+        row = db.get(JobRun, job_id)
+        persisted = json.loads(row.request_json)
+        assert row.target == "1102:daily:legacy-gap" and db.query(JobRun).count() == 1
+        assert persisted["basis"] == request["basis"] and persisted["dates"] == request["dates"]
+        assert persisted.get("repair_scope") == request.get("repair_scope")
+        assert all(claim["count"] == 1 and claim["receipt"]["months"][0]["raw_result_id"]
+                   for attempt in second["attempts"].values() for claim in attempt["date_attempts"].values())
+
+
+@pytest.mark.parametrize("interruption", ["rate_limited", "queue_yield", "claim_commit_budget"])
+def test_legacy_daily_tpex_keeps_per_date_receipts_when_range_yields(tpex_range, monkeypatch, interruption):
+    from app.db.models import JobRun
+    from app.jobs import service as jobs, taiwan_historical_input_repair as repair
+
+    now = datetime.now(timezone.utc)
+    calls = []
+    original_fetch = tpex.get_response
+
+    def fetch(url, *, params, **kwargs):
+        day = datetime.strptime(params["date"], "%Y/%m/%d").date()
+        calls.append(day)
+        if interruption == "rate_limited" and len(calls) == 2:
+            return SimpleNamespace(url=url, text="too many requests", status_code=429,
+                                   headers={"Retry-After": "30"}, ok=False)
+        return original_fetch(url, params=params, **kwargs)
+
+    monkeypatch.setattr(tpex, "get_response", fetch)
+    monkeypatch.setattr(jobs, "submit_job_task", lambda *args, **kwargs: None)
+    if interruption == "queue_yield":
+        monkeypatch.setattr(jobs, "history_capacity_requested", lambda: len(calls) == 1)
+    with tpex_range.sessions() as db:
+        job_id = jobs.create_job(db, job_type=repair.JOB_TYPE, target="1102:daily:legacy",
+            request={"stock_id": "1102", "basis": str(END), "gap_id": "legacy",
+                     "dates": {str(day): ["daily_backfill"] for day in GAPS},
+                     "dispatch_operation_budget": 3}).id
+        jobs.start_job(db, job_id)
+        with monkeypatch.context() as local:
+            if interruption == "claim_commit_budget":
+                ticks = [0]
+                commit = db.commit
+                local.setattr(repair, "monotonic", lambda: ticks[0])
+
+                def delayed_commit():
+                    commit()
+                    state = json.loads(db.get(JobRun, job_id).result_json)
+                    if len(calls) == 1 and state["attempts"].get("2026-06:daily_backfill", {}).get("status") == "attempting":
+                        ticks[0] = repair.settings.taiwan_history_completion_time_budget_seconds + 1
+
+                local.setattr(db, "commit", delayed_commit)
+            first = repair.repair_taiwan_historical_input_job_step(db, job_id, clock=lambda: now)
+        jobs.complete_job(db, job_id, result=first)
+        if interruption == "rate_limited":
+            assert calls == [max(GAPS), min(GAPS)]
+            assert first["next_action"] == repair.WAIT_RETRY
+            assert first["attempts"]["2026-06:daily_backfill"]["date_attempts"][str(min(GAPS))]["classification"] == "throttled"
+            retry_at = datetime.fromisoformat(first["next_retry_at"])
+            assert retry_at >= now + timedelta(seconds=30)
+            early = repair.continue_existing_historical_input_repair(
+                db, stock_id="1102", now=retry_at - timedelta(seconds=1), basis=END, repair_scope="daily")
+            assert not early["submitted"] and len(calls) == 2
+            now = retry_at
+        else:
+            assert calls == [max(GAPS)] and first["next_action"] == repair.CONTINUE
+            assert not first["next_retry_at"] and "2026-06:daily_backfill" not in first["attempts"]
+            if interruption == "queue_yield":
+                assert first["dispatch"]["yielded_to_queue"]
+                monkeypatch.setattr(jobs, "history_capacity_requested", lambda: False)
+            else:
+                assert first["dispatch"]["not_dispatched"]["reason"] == "CLAIM_PERSISTENCE_EXHAUSTED_BUDGET"
+        assert first["dispatch"]["canonical_reads"] == 2
+        assert first["dispatch"]["inserted_rows"] == 1
+        before_resume = stored(db)[max(GAPS)]
+    with tpex_range.sessions() as db:
+        result = repair.continue_existing_historical_input_repair(
+            db, stock_id="1102", now=now, basis=END, repair_scope="daily", operation_budget=3)
+        assert result["submitted"] and result["job_id"] == job_id
+        jobs.start_job(db, job_id)
+        completed = repair.repair_taiwan_historical_input_job_step(db, job_id, clock=lambda: now)
+        assert not completed["remaining"]["dates"] and set(calls) == GAPS
+        assert len(calls) == 3 + int(interruption == "rate_limited")
+        assert stored(db)[max(GAPS)] == before_resume and db.query(JobRun).count() == 1
+        claims = completed["attempts"]["2026-06:daily_backfill"]["date_attempts"]
+        assert claims[str(min(GAPS))]["count"] == 1 + int(interruption == "rate_limited")
+
+
 def test_unreleased_range_never_acquires_or_writes(ranged, monkeypatch):
     monkeypatch.setattr(backfill, "expected_daily_price_date", lambda: START - timedelta(days=1))
     with ranged.sessions() as db:
@@ -216,6 +432,199 @@ def test_unreleased_range_never_acquires_or_writes(ranged, monkeypatch):
         assert result["status"] == "skipped_unreleased" and result["inserted_count"] == 0
         assert stored(db) == before
     assert ranged.calls == []
+
+
+def test_monthly_report_leading_components_are_repairable_by_existing_writer(ranged):
+    from app.db.models import StockProfile
+    from app.market.technical_report import build_stock_technical_report
+
+    prelisting, first_listed = ranged.days[:2]
+    expected = ranged.gaps | {first_listed}
+    with ranged.sessions() as db:
+        raw = db.query(RawFetchResult).one()
+        db.add(StockProfile(stock_id="1102", market=ranged.venue, source_id=raw.source_id,
+                            raw_result_id=raw.id, listed_date=first_listed))
+        db.query(MarketDailyPrice).filter(MarketDailyPrice.stock_id == "1102",
+            MarketDailyPrice.trade_date.in_((prelisting, first_listed))).delete()
+        db.commit()
+        before = build_stock_technical_report(db=db, stock_id="1102", timeframe="monthly", to_date=ranged.end)
+        quality = before["data"]["input_quality"]
+        scope = quality["availability"]["methods"]["atr_dmi_adx"]["input_scope"]
+        first_observed = date.fromisoformat(scope["from_time"][:10])
+        first_month = first_observed.replace(day=1)
+        last = date.fromisoformat(scope["to_time"][:10])
+        assert first_month <= prelisting < first_listed < first_observed
+        assert quality["history_coverage"]["missing_trading_day_count"] > 0
+
+        plan = backfill._missing_price_plan(db, "1102", first_month, last)
+        assert set(plan["dates"]) == expected
+        assert plan["listing_boundary"]["listed_date"] == str(first_listed)
+        db.rollback()
+        original = stored(db)
+        repair_dates = tuple(plan["dates"])
+        outcome = ranged.owner(db, "1102", min(repair_dates), max(repair_dates),
+                               repair_dates=repair_dates, missing_only=True, sleep_seconds=0)
+        assert outcome["inserted_count"] == len(expected)
+        saved = stored(db)
+        assert set(saved) - set(original) == expected
+        assert all(saved[day] == lineage for day, lineage in original.items())
+        after = build_stock_technical_report(db=db, stock_id="1102", timeframe="monthly", to_date=ranged.end)
+        assert after["data"]["input_quality"]["history_coverage"]["missing_trading_day_count"] == 0
+        assert before["data"]["point_count"] == after["data"]["point_count"] == 3
+
+
+@pytest.mark.parametrize("venue", ["TWSE", "TPEX"])
+def test_fixed_ui_monthly_job_resumes_exact_report_components(database, cache, venue, monkeypatch):
+    from unittest.mock import patch
+    from sqlalchemy.orm import sessionmaker
+    from app.db.models import JobRun, StockProfile
+    from app.jobs import service as jobs, taiwan_historical_input_repair as repair
+    from app.jobs import tw_fixed_research as fixed_owner
+    from app.jobs import tw_technical_input_readiness as readiness
+    from app.market.technical_report import build_stock_technical_report
+
+    ranged = _seed_range(sessionmaker(bind=database), monkeypatch, venue=venue)
+    replay_annual_reports(monkeypatch, venue=venue, start=START, end=END)
+    monkeypatch.setattr(jobs, "SessionLocal", ranged.sessions)
+    monkeypatch.setattr(readiness, "instrument_event_history_supported", lambda venue: False)
+    wakeups = []
+    wake = fixed_owner.wake_after_monthly_history
+    def capture_wake(db, job_id):
+        wakeups.append((job_id, db.get(JobRun, job_id).status))
+        return wake(db, job_id)
+    monkeypatch.setattr(fixed_owner, "wake_after_monthly_history", capture_wake)
+    cutoff = datetime.now(timezone.utc)
+    prelisting, first_listed = ranged.days[:2]
+    tail = ranged.days[-1]
+    wanted = {str(day) for day in ranged.gaps | {first_listed, tail}}
+    with ranged.sessions() as db:
+        raw = db.query(RawFetchResult).one()
+        db.add(StockProfile(stock_id="1102", market=ranged.venue, source_id=raw.source_id,
+                            raw_result_id=raw.id, listed_date=first_listed))
+        db.query(MarketDailyPrice).filter(MarketDailyPrice.stock_id == "1102",
+            MarketDailyPrice.trade_date.in_((prelisting, first_listed, tail))).delete()
+        db.commit()
+        original = stored(db)
+        before = build_stock_technical_report(db=db, stock_id="1102", timeframe="monthly", to_date=END)["data"]
+        args = {"stock_id": "1102", "basis": END, "now": cutoff, "input_revision": 1, "operation_budget": 1}
+        with patch.object(jobs, "submit_job_task"):
+            admitted = repair.prepare_taiwan_fixed_monthly_report_history(db, **args)
+            assert admitted["submitted"], admitted
+            job_id = admitted["job_id"]
+            with patch.object(readiness, "read_taiwan_historical_repair_input",
+                              side_effect=AssertionError("duplicate canonical read")):
+                active = repair.prepare_taiwan_fixed_monthly_report_history(db, **args)
+            assert active["job_id"] == job_id and not active["submitted"]
+        request = json.loads(db.get(JobRun, job_id).request_json)
+        assert request["repair_scope"] == readiness.FIXED_MONTHLY_REPORT_SCOPE
+        assert set(request["dates"]) == wanted and all(ops == ["daily_backfill"] for ops in request["dates"].values())
+        requirement = request["requirement"]
+        assert requirement["methods"]["1mo"] == before["input_quality"]["report_method_ids"]
+        assert requirement["windows"]["1mo"]["read_limit"] == 120
+        assert 3 < requirement["windows"]["1mo"]["minimum_sessions"] < 120
+        fixed = readiness.read_taiwan_historical_repair_input(db, stock_id="1102", to_date=END,
+            research_mode="historical_reconstruction", repair_scope="fixed_postclose")
+        assert fixed["requirement_identity"] != request["requirement_identity"]
+        assert fixed["requirement"]["windows"]["1mo"]["read_limit"] < 120
+        jobs.start_job(db, job_id)
+        first = repair.repair_taiwan_historical_input_job_step(db, job_id)
+        assert first["next_action"] == repair.CONTINUE and first["remaining"]["dates"]
+        db.get(JobRun, job_id).result_json = json.dumps(first)
+        db.commit()
+
+    task = repair.run_taiwan_historical_input_repair_job
+    jobs._persist_job_pause(job_id, task, (), "default", {"safe_point": "not_started"}, reason="work_slice")
+    with ranged.sessions() as db:
+        assert db.get(JobRun, job_id).status == "paused"
+        assert jobs.recover_paused_jobs(db) == 1
+    wait_idle(timeout=90)
+    with ranged.sessions() as db:
+        retained = repair.summarize_historical_input_job(db.get(JobRun, job_id), now=cutoff)
+        assert db.query(JobRun).filter_by(job_type=repair.JOB_TYPE).count() == 1
+        assert retained["requirement_identity"] == request["requirement_identity"] == first["requirement_identity"]
+        assert retained["remaining"]["dates"] == {}
+        assert retained["repair_status"] == "partial" and retained["next_action"] == "REVIEW_CANONICAL_BLOCKERS"
+        receipt = retained["input_receipt"]["intervals"]["1mo"]
+        assert receipt["from_date"] == str(first_listed) and receipt["to_date"] == str(END)
+        assert receipt["completed_bars"] == 3
+        after = build_stock_technical_report(db=db, stock_id="1102", timeframe="monthly", to_date=END)["data"]
+        assert after["input_quality"]["history_coverage"]["missing_trading_day_count"] == 0
+        saved = stored(db)
+        assert {str(day) for day in set(saved) - set(original)} == wanted
+        assert all(saved[day] == lineage for day, lineage in original.items())
+        assert prelisting not in saved
+    assert ranged.calls == ([8, 6] if ranged.venue == "TWSE" else [8, 8, 6, 6, 6])
+    assert wakeups == [(job_id, "success")]
+
+
+def test_fixed_ui_monthly_keeps_early_components_without_verified_listing(ranged):
+    from app.jobs import tw_technical_input_readiness as readiness
+
+    first_observed = date(2026, 6, 23)
+    missing = {day for day in ranged.days if day < first_observed}
+    with ranged.sessions() as db:
+        db.query(MarketDailyPrice).filter(MarketDailyPrice.stock_id == "1102",
+            MarketDailyPrice.trade_date < first_observed).delete()
+        db.commit()
+        value = readiness.read_taiwan_historical_repair_input(db, stock_id="1102", to_date=END,
+            research_mode="historical_reconstruction", repair_scope=readiness.FIXED_MONTHLY_REPORT_SCOPE)
+        assert value["listing_boundary"] is None and value["repair_from_date"] == START
+        plan = readiness.plan_taiwan_historical_input_repair(value, to_date=END)
+        actual = {date.fromisoformat(day) for day, ops in plan["dates"].items() if "daily_backfill" in ops}
+        assert actual == missing | ranged.gaps
+
+
+def test_fixed_ui_monthly_repairs_volume_only_for_required_method_windows(sessions, cache, monkeypatch):
+    from hashlib import sha256
+    from unittest.mock import patch
+    from app.db.models import SourceRegistry
+    from app.jobs import service as jobs, taiwan_historical_input_repair as repair
+    from app.jobs import tw_technical_input_readiness as readiness
+    from app.market.providers.tw_official_daily import TPEX_DAILY_PARSER_VERSION
+    from app.market.technical_report import build_stock_technical_report
+    from app.sources.defaults import TPEX_DAILY_QUOTES_SOURCE_NAME
+
+    old, recent = date(2024, 3, 5), date(2026, 8, 19)
+    start = old.replace(day=1)
+    ranged = _seed_range(sessions, monkeypatch, venue="TPEX", complete_window=(start, END))
+    replay_annual_reports(monkeypatch, venue="TPEX", start=start, end=END)
+    args = {"stock_id": "1102", "basis": END, "now": datetime.now(timezone.utc), "input_revision": 1}
+    with ranged.sessions() as db:
+        source = db.query(SourceRegistry).filter_by(source_name=TPEX_DAILY_QUOTES_SOURCE_NAME).one()
+        for day in (old, recent):
+            payload = json.dumps([{"Date": f"{day.year - 1911}{day:%m%d}", "SecuritiesCompanyCode": "1102",
+                "CompanyName": "test", "Open": "100", "High": "102", "Low": "99", "Close": "101",
+                "Change": "0", "TradingShares": "100000", "TransactionAmount": "10000000", "TransactionNumber": "100"}])
+            raw = RawFetchResult(source_id=source.id, fetched_at=args["now"], status_code=200, url=tpex.DAILY_QUOTES_URL,
+                parser_version=TPEX_DAILY_PARSER_VERSION, raw_text=payload, content_hash=sha256(payload.encode()).hexdigest())
+            db.add(raw)
+            db.flush()
+            row = db.query(MarketDailyPrice).filter_by(stock_id="1102", trade_date=day).one()
+            db.query(MarketDailyPriceLineage).filter_by(daily_price_id=row.id).delete()
+            row.source_id, row.raw_result_id, row.price_change = source.id, raw.id, 0
+        db.commit()
+
+        def observation():
+            return readiness.read_taiwan_historical_repair_input(db, stock_id="1102", to_date=END,
+                research_mode="historical_reconstruction", repair_scope=readiness.FIXED_MONTHLY_REPORT_SCOPE)
+
+        value = observation()
+        assert value["history_coverage"]["missing_trading_day_count"] == 0
+        assert all(state["state"] == "TRADED_WITH_PRICE" and state["market_open"] is True
+                   for state in value["day_states"] if state["trade_date"] in {str(old), str(recent)})
+        assert value["quantity_repair_dates"] == [str(recent)]
+        plan = readiness.plan_taiwan_historical_input_repair(value, to_date=END)
+        assert plan["dates"] == {str(recent): ["daily_backfill"]}
+        with patch.object(jobs, "submit_job_task"):
+            job_id = repair.prepare_taiwan_fixed_monthly_report_history(db, **args)["job_id"]
+        jobs.start_job(db, job_id)
+        outcome = repair.repair_taiwan_historical_input_job_step(db, job_id)
+        assert outcome["dispatch"]["inserted_rows"] == 1 and ranged.calls == [8]
+        assert not observation()["quantity_repair_dates"] and not outcome["remaining"]["dates"]
+        report = build_stock_technical_report(db=db, stock_id="1102", timeframe="monthly", to_date=END)
+        methods = report["data"]["input_quality"]["availability"]["methods"]
+        assert any("TW_TECHNICAL_SEED_VOLUME_MISSING" in methods[name]["reason_codes"] for name in ("pvo", "obv"))
+        assert all("TW_TECHNICAL_WINDOW_VOLUME_MISSING" not in methods[name]["reason_codes"] for name in ("volume_ma", "mfi"))
 
 
 def test_prelisting_and_unknown_calendar_remain_blocked(ranged, monkeypatch):
@@ -253,6 +662,7 @@ def test_mid_swing_process_loss_retains_first_raw_and_second_claim(ranged, monke
     from app.jobs import tw_technical_input_readiness as readiness
     monkeypatch.setattr(jobs, "submit_job_task", Mock())
     monkeypatch.setattr(readiness, "instrument_event_history_supported", lambda venue: False)
+    replay_annual_reports(monkeypatch, venue=ranged.venue, start=START, end=END)
     now = datetime(2026, 11, 13, tzinfo=timezone.utc)
     real = backfill.http_get if ranged.venue == "TWSE" else tpex.get_response
     def lose_process(*args, **kw):
@@ -289,6 +699,227 @@ def test_mid_swing_process_loss_retains_first_raw_and_second_claim(ranged, monke
         assert all(stored(db)[day] == value for day, value in before.items())
         assert db.query(JobRun).count() == 1
     assert ranged.calls == ([8, 6] if ranged.venue == "TWSE" else [8, 6, 6])
+
+
+def test_fourth_retry_after_uses_original_job_and_canonical_writer(ranged, monkeypatch):
+    from unittest.mock import Mock
+    from app.db.models import JobRun, StockProfile
+    from app.jobs import service as jobs, taiwan_historical_input_repair as repair
+    from app.jobs import tw_technical_input_readiness as readiness
+
+    day = max(ranged.gaps)
+    replay_annual_reports(monkeypatch, venue=ranged.venue, start=START, end=END)
+    monkeypatch.setattr(jobs, "submit_job_task", Mock())
+    monkeypatch.setattr(readiness, "instrument_event_history_supported", lambda venue: False)
+    with ranged.sessions() as db:
+        raw = db.query(RawFetchResult).one()
+        db.add(StockProfile(stock_id="1102", market=ranged.venue, source_id=raw.source_id,
+                            raw_result_id=raw.id, listed_date=START))
+        db.commit()
+        older = tuple(sorted(ranged.gaps - {day}))
+        ranged.owner(db, "1102", min(older), max(older), repair_dates=older, sleep_seconds=0, missing_only=True)
+        assert day not in stored(db)
+    calls = []
+    original_http = backfill.http_get if ranged.venue == "TWSE" else tpex.get_response
+    def http(url, **kwargs):
+        calls.append(url)
+        if len(calls) <= 3:
+            return SimpleNamespace(url=url, status_code=429, text="retry later",
+                                   headers={"Retry-After": "30"}, ok=False)
+        return original_http(url, **kwargs)
+
+    monkeypatch.setattr(backfill, "http_get", http)
+    monkeypatch.setattr(tpex, "get_response", http)
+    now = datetime.now(timezone.utc)
+    ids = set()
+    for index in range(4):
+        with ranged.sessions() as db:
+            admitted = repair.admit_taiwan_historical_input_repair(db, stock_id="1102", basis=END,
+                input_revision=1, now=now, repair_scope="mid_swing")
+            assert admitted["submitted"]
+            ids.add(admitted["job_id"])
+            jobs.start_job(db, admitted["job_id"])
+            out = repair.repair_taiwan_historical_input_job_step(db, admitted["job_id"], clock=lambda: now)
+            jobs.complete_job(db, admitted["job_id"], result=out)
+            if index < 3:
+                assert out["next_action"] == "WAIT_RETRY" and day not in stored(db)
+                due = datetime.fromisoformat(out["next_retry_at"])
+                assert now + timedelta(seconds=30) <= due < now + timedelta(seconds=35)
+                early = repair.admit_taiwan_historical_input_repair(db, stock_id="1102", basis=END,
+                    input_revision=1, now=due - timedelta(seconds=1), repair_scope="mid_swing")
+                assert not early["submitted"]
+                now = due
+    with ranged.sessions() as db:
+        assert len(ids) == db.query(JobRun).count() == 1
+        assert len(calls) == 4 and day in stored(db) and str(day) not in out["remaining"]["dates"]
+        attempt = out["attempts"][day.strftime("%Y-%m") + ":daily_backfill"]
+        claim = attempt["date_attempts"][str(day)]
+        assert claim["count"] == 4 and claim["classification"] == "acquired" and attempt["successful_receipts"]
+
+
+def test_point_in_time_frozen_policy_survives_two_slices_and_pause(ranged, monkeypatch):
+    from unittest.mock import patch
+    from app.db.models import JobRun, StockProfile
+    from app.jobs import service as jobs, taiwan_historical_input_repair as repair
+    from app.jobs import tw_technical_input_readiness as readiness
+    from app.research.observation_screening import read_settings
+
+    replay_annual_reports(monkeypatch, venue=ranged.venue, start=START, end=END)
+    monkeypatch.setattr(jobs, "SessionLocal", ranged.sessions)
+    monkeypatch.setattr(readiness, "instrument_event_history_supported", lambda venue: False)
+    cutoff = datetime.now(timezone.utc)
+    with ranged.sessions() as db:
+        original = db.query(RawFetchResult).one()
+        db.add(StockProfile(stock_id="1102", market=ranged.venue, source_id=original.source_id,
+                            raw_result_id=original.id, listed_date=START))
+        db.commit()
+        frozen = read_settings(db).model_dump(mode="json")
+    observed = []
+    canonical = readiness.read_taiwan_historical_repair_input
+    def capture(*args, **kw):
+        result = canonical(*args, **kw)
+        observed.append((kw["research_mode"], kw["knowledge_cutoff"], deepcopy(kw["frozen_policy"]),
+                         result["requirement_identity"], result["input_receipt"]["knowledge_cutoff"]))
+        return result
+    monkeypatch.setattr(readiness, "read_taiwan_historical_repair_input", capture)
+
+    with ranged.sessions() as db, patch.object(jobs, "submit_job_task"):
+        admitted = repair.admit_taiwan_historical_input_repair(db, stock_id="1102", basis=END,
+            input_revision=1, now=cutoff, operation_budget=1, repair_scope="screening_daily",
+            research_mode="point_in_time", knowledge_cutoff=cutoff, frozen_policy=frozen)
+        assert admitted["submitted"]
+        job_id = admitted["job_id"]
+        jobs.start_job(db, job_id)
+        first = repair.repair_taiwan_historical_input_job_step(db, job_id)
+        assert first["next_action"] == repair.CONTINUE
+        db.get(JobRun, job_id).result_json = json.dumps(first)
+        db.commit()
+    task = repair.run_taiwan_historical_input_repair_job
+    jobs._persist_job_pause(job_id, task, (), "default", {"safe_point": "not_started"}, reason="work_slice")
+    with ranged.sessions() as db:
+        paused = repair.summarize_historical_input_job(db.get(JobRun, job_id), now=cutoff)
+        assert paused["receipt_source"] == "paused.previous_result"
+        assert paused["knowledge_cutoff"] == cutoff.isoformat()
+    jobs._restore_paused_job(job_id, task, (), "default")
+    with ranged.sessions() as db:
+        jobs.start_job(db, job_id)
+        second = repair.repair_taiwan_historical_input_job_step(db, job_id)
+        jobs.complete_job(db, job_id, result=second)
+        persisted = json.loads(db.get(JobRun, job_id).request_json)
+        assert persisted["frozen_policy"] == frozen and persisted["knowledge_cutoff"] == cutoff.isoformat()
+        assert db.query(JobRun).count() == 1 and second["remaining"]["dates"]
+    assert len(ranged.calls) == 2 and len(observed) >= 5
+    identity = first["requirement_identity"]
+    assert second["requirement_identity"] == identity and second["status"] == "partial"
+    assert all(row == ("point_in_time", cutoff, frozen, identity, cutoff.isoformat()) for row in observed)
+
+
+@pytest.mark.parametrize("scope", ["screening_daily", "fixed_postclose", "fixed_monthly_report"])
+def test_multiyear_repair_job_service_rearms_original_consumer_demand(database, cache, monkeypatch, scope):
+    from urllib.parse import parse_qs, urlparse
+    from unittest.mock import patch
+    from sqlalchemy.orm import Session
+    from app.db.models import JobRun, StockProfile
+    from app.jobs import service as jobs, taiwan_historical_input_repair as repair
+    from app.jobs import tw_technical_input_readiness as readiness
+
+    basis = date(2026, 8, 31)
+    now = datetime.now(timezone.utc)
+    requirement = readiness.mid_swing_history_requirement(basis, daily_only=scope == "screening_daily",
+                                                          include_monthly=scope == "fixed_postclose")
+    monthly_report = scope == readiness.FIXED_MONTHLY_REPORT_SCOPE
+    start = date(2020, 8, 1) if monthly_report else requirement["from_date"] - timedelta(days=35)
+    sessions = [start + timedelta(days=offset) for offset in range((basis - start).days + 1)
+                if is_taiwan_trading_day(start + timedelta(days=offset))]
+    wanted = {sessions[len(sessions) // divider] for divider in (2, 3, 4)}
+    assert len({day.strftime("%Y-%m") for day in wanted}) == 3
+    replay_annual_reports(monkeypatch, venue="TWSE", start=start, end=basis)
+    pit_cutoff = datetime.now(timezone.utc)
+    # Missing and uncertain tradability can be clarified by positive official OHLC.
+    monkeypatch.setattr(readiness, "instrument_event_history_supported", lambda venue: False)
+    monkeypatch.setattr(backfill, "expected_daily_price_date", lambda: basis)
+
+    with Session(database) as db:
+        source = seed_share_source(db, "TWSE")
+        raw = RawFetchResult(source_id=source.id, fetched_at=now - timedelta(days=1), status_code=200,
+                            content_hash="retained-test-archive", raw_text="{}", parser_version="twse_stock_day_v1")
+        db.add(raw)
+        db.flush()
+        db.add(StockProfile(stock_id="1101", market="TWSE", source_id=source.id, raw_result_id=raw.id,
+                            listed_date=min(sessions)))
+        # Canonical preexisting bars carry independent immutable lineage.
+        prices = [MarketDailyPrice(stock_id="1101", source_id=source.id, raw_result_id=raw.id,
+            trade_date=day, open_price=100, high_price=102, low_price=99, close_price=101, trade_volume=100000,
+            trade_value=10000000, transaction_count=100, official=True, authority="exchange", finalization="final",
+            release_status="released") for day in sessions if day not in wanted]
+        db.add_all(prices)
+        db.flush()
+        db.add_all(MarketDailyPriceLineage(daily_price_id=row.id, raw_result_id=raw.id, evidence_kind="acquired",
+            source_interval="1d", lineage_digest=f"retained-{row.trade_date}") for row in prices)
+        db.commit()
+
+    calls = []
+    def fetch(url, **kw):
+        month = parse_qs(urlparse(url).query)["date"][0][:6]
+        calls.append(month)
+        body = {"stat": "OK", "title": "1101 各日成交資訊", "fields": backfill._TWSE_MONTH_FIELDS,
+                "data": [[f"{day.year - 1911}/{day.month:02}/{day.day:02}", "100000", "10000000",
+                          "100", "102", "99", "101", "0", "100"]
+                         for day in sessions if day.strftime("%Y%m") == month]}
+        return SimpleNamespace(url=url, text=json.dumps(body), headers={}, status_code=200, ok=True)
+
+    monkeypatch.setattr(backfill, "http_get", fetch)
+    with Session(database) as db, patch.object(jobs, "submit_job_task"):
+        admitted = repair.admit_taiwan_historical_input_repair(db, stock_id="1101", basis=basis,
+            now=now, input_revision=0, repair_scope=scope, operation_budget=1, research_mode="historical_reconstruction")
+        assert admitted["submitted"]
+        job_id = admitted["job_id"]
+    with Session(database) as db, patch.object(readiness, "read_taiwan_historical_repair_input",
+                                                side_effect=AssertionError("duplicate canonical read")):
+        active = repair.prepare_taiwan_mid_swing_history(db, stock_id="1101", basis=basis, now=now,
+            input_revision=0, repair_scope=scope, research_mode="historical_reconstruction",
+            budget={"remaining_calls": 1, "deadline": None}, persist=lambda: None)
+        assert active["job_id"] == job_id and not active["canonical_read_observed"]
+    with Session(database) as db:
+        jobs.start_job(db, job_id)
+        first = repair.repair_taiwan_historical_input_job_step(db, job_id)
+        assert first["next_action"] == repair.CONTINUE and len(calls) == 1
+        # Leave the worker running in the durable ledger, as after process loss.
+        db.rollback()
+        assert jobs.mark_interrupted_jobs(db) == 0
+        assert db.get(JobRun, job_id).status == "paused"
+    with Session(database) as db:
+        jobs.recover_paused_jobs(db)
+    wait_idle(timeout=90)
+    with Session(database) as db:
+        row = db.get(JobRun, job_id)
+        final = repair.summarize_historical_input_job(row, now=datetime.now(timezone.utc))
+        assert row.status == "success"
+        assert final["repair_status"] == "repaired", (final["remaining"], final["after"])
+        assert final["job_basis"] == str(basis) and final["research_mode"] == "historical_reconstruction"
+        assert final["requirement_identity"] == first["requirement_identity"]
+        assert not final["remaining"]["dates"] and final["input_receipt"]["basis"] == str(basis)
+        if monthly_report:
+            from app.market.technical_report import build_stock_technical_report
+
+            window = final["input_receipt"]["intervals"]["1mo"]
+            assert 60 <= window["completed_bars"] < window["seed_read_limit"] == 120
+            assert final["next_action"] == "USE_CURRENT_CANONICAL_INPUTS"
+            report = build_stock_technical_report(db=db, stock_id="1101", timeframe="monthly", to_date=basis)
+            assert report["data"]["input_quality"]["decision_usable"] is True
+            with patch.object(jobs, "submit_job_task") as submit:
+                ready = repair.prepare_taiwan_fixed_monthly_report_history(db, stock_id="1101", basis=basis,
+                    now=datetime.now(timezone.utc), input_revision=1)
+                assert ready["status"] == "ready" and not ready["submitted"]
+                submit.assert_not_called()
+        assert db.query(JobRun).filter_by(job_type=repair.JOB_TYPE).count() == 1
+        assert set(calls) == {day.strftime("%Y%m") for day in wanted} and len(calls) == len(wanted)
+        attempt = json.loads(row.result_json)["attempts"]
+        assert all(entry["count"] == 1 and entry["successful_receipts"] for entry in attempt.values())
+        pit, pit_plan = repair._read_plan(db, {"stock_id": "1101", "basis": str(basis), "repair_scope": scope,
+            "research_mode": "point_in_time", "knowledge_cutoff": pit_cutoff.isoformat()})
+        assert pit["input_receipt"]["knowledge_cutoff"] == pit_cutoff.isoformat()
+        assert pit["requirement_identity"] != final["requirement_identity"] and not pit_plan["decision_usable"]
 
 
 @pytest.mark.parametrize("venue", ["twse", "tpex"])

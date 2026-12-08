@@ -28,10 +28,12 @@ def project(rows, columns=None, **changes):
 
 class BrokerInventoryTests(unittest.TestCase):
     def test_zero_is_observed_in_each_category_but_not_complete_empty(self):
-        for part in project([row()]).values():
-            self.assertEqual(part["items"][0]["reported_total_shares"], 0)
-            self.assertEqual(part["items"][0]["closeable_shares"], 0)
-            self.assertEqual(part["items"][0]["orderable_shares"], 0)
+        for name, part in project([row()]).items():
+            # A bare legacy credit frame has no packet proof of even a zero.
+            expected = 0 if name == "cash" else None
+            self.assertEqual(part["items"][0]["reported_total_shares"], expected)
+            self.assertEqual(part["items"][0]["closeable_shares"], expected)
+            self.assertEqual(part["items"][0]["orderable_shares"], expected)
             self.assertEqual(part["quality"], "PARTIAL")
             self.assertTrue(part["account_verified"])
             self.assertFalse(part["complete"])
@@ -42,12 +44,17 @@ class BrokerInventoryTests(unittest.TestCase):
     def test_credit_survives_zero_cash_and_short_is_liability(self):
         result = project([row(NETQTY3="1000", NETQTY4="2000", SALEQTY4="800", AORDQTY4="600")])
         self.assertEqual(result["cash"]["items"][0]["reported_total_shares"], 0)
-        self.assertEqual(result["margin"]["items"][0]["reported_total_shares"], 1000)
+        self.assertEqual(result["margin"]["items"][0]["reported_quantity"], 1000)
+        self.assertIsNone(result["margin"]["items"][0]["reported_total_shares"])
         short = result["short_selling"]
         self.assertEqual(short["direction"], "SHORT_LIABILITY")
-        self.assertEqual(short["items"][0]["reported_total_shares"], 2000)
-        self.assertEqual(short["items"][0]["closeable_shares"], 800)
-        self.assertEqual(short["items"][0]["orderable_shares"], 600)
+        self.assertEqual(short["quantity_unit"], "UNVERIFIED")
+        self.assertEqual(short["items"][0]["reported_quantity"], 2000)
+        self.assertEqual(short["items"][0]["reported_closeable_quantity"], 800)
+        self.assertEqual(short["items"][0]["reported_orderable_quantity"], 600)
+        self.assertIsNone(short["items"][0]["reported_total_shares"])
+        self.assertIsNone(short["items"][0]["closeable_shares"])
+        self.assertIsNone(short["items"][0]["orderable_shares"])
 
     def test_odd_cash_ceiling_is_max_never_sum(self):
         for cash, odd, expected in ((0, 120, 120), (120, 120, 120), (1120, 120, 1120)):
@@ -83,10 +90,10 @@ class BrokerInventoryTests(unittest.TestCase):
     def test_account_scoped_frame_without_identity_columns_remains_usable(self):
         scoped = {k: v for k, v in row().items() if k not in {"Account", "BrokerID"}}
         for account in (ACCOUNT, "SELECTED"):
-            for part in project([scoped], set(scoped), account_id=account).values():
+            for name, part in project([scoped], set(scoped), account_id=account).items():
                 self.assertEqual(part["quality"], "PARTIAL")
                 self.assertEqual(part["account_basis"], "SELECTED_SESSION")
-                self.assertEqual(part["items"][0]["reported_total_shares"], 0)
+                self.assertEqual(part["items"][0]["reported_total_shares"], 0 if name == "cash" else None)
         # BrokerID is retained as a schema fact, not compared with private SDK state.
         self.assertIsNotNone(project([row(BrokerID="other-format")])["cash"]["items"])
 
@@ -116,7 +123,8 @@ class BrokerInventoryTests(unittest.TestCase):
                 with patch.object(runtime.session, "start", side_effect=AssertionError("no login")):
                     result = runtime.readback()
                 self.assertEqual(calls, ["B"])
-                self.assertEqual(result["inventory"]["margin"]["items"][0]["reported_total_shares"], 1000)
+                self.assertIsNone(result["inventory"]["margin"]["items"][0]["reported_total_shares"])
+                self.assertEqual(result["inventory"]["margin"]["items"][0]["reported_quantity"], 1000)
                 with runtime._journal.connection(readonly=True) as con:
                     self.assertEqual(before, list(map(tuple, con.execute("SELECT * FROM journal"))))
                 self.assertEqual(sdk.broker.attempts, [])

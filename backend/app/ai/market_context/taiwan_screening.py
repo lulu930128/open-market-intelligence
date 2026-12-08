@@ -138,6 +138,7 @@ def read_tw_screening_context(
                 else None
             ),
             generated_at=generated_at,
+            requested_trade_date=requested_day,
         )
         if daily_requested
         else None

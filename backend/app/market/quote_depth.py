@@ -2375,9 +2375,14 @@ def project_taiwan_quote_evidence_bundle(
             "last_trade_available", "last_trade_time", "last_trade_is_current_session",
             "actual_trade_occurred", "actual_trade_price_cached", "actual_trade_price_source",
             "actual_trade_price_as_of", "previous_close", "change", "change_pct",
+            "open_price", "high_price", "low_price",
         ):
             response[field] = projected_quote[field]
         quote = quote_result.resolved.quote
+        response["ohlc_summary"].update(
+            open=quote.open_price, high=quote.high_price, low=quote.low_price,
+            ohl_event_time=quote.lineage.event_at,
+        )
         # Canonical quotes need not have a legacy snapshot row. Keep receipt
         # time separate from the last trade, including when that trade is stale.
         response["snapshot_time"] = quote.lineage.received_at or quote.lineage.fetched_at

@@ -115,6 +115,7 @@ def _submit_batch(db, symbols, *, now, origin, enqueuer, target_plan=None):
             if origin == "scheduler":
                 _due_targets_waiting.set()
             break
+        job = None
         try:
             job, created = enqueuer(db, stock_id=symbol, requested_at=now,
                 trade_date=now.date().isoformat(), consumer=origin,
@@ -127,12 +128,14 @@ def _submit_batch(db, symbols, *, now, origin, enqueuer, target_plan=None):
             db.rollback()
             logger.warning("Taiwan admission failed %s: %s", symbol, type(exc).__name__)
             results.append({"stock_id": symbol, "status": "failed", "reason": str(exc)})
-        if origin == "scheduler":
+        if origin == "scheduler" and job is not None:
             state["last_admission_priority"] = symbol in priority
-            # Failed/backed-off/reused episodes also consume this consideration
-            # period. Demand remains the sole owner of retries and provider IO.
-            deadlines[symbol] = (now + timedelta(seconds=max(
-                60, int(settings.scheduler_taiwan_intraday_bar_interval_seconds)))).isoformat()
+            # The next completed minute can change the requested coverage.
+            # An admission failure has no durable owner and stays due. Queued
+            # episodes keep their identity and their provider-specific backoff.
+            interval = max(60, int(settings.scheduler_taiwan_intraday_bar_interval_seconds))
+            anchor = now.replace(second=0, microsecond=0) if interval == 60 else now
+            deadlines[symbol] = (anchor + timedelta(seconds=interval)).isoformat()
         cursor += 1
     else:
         if origin == "scheduler":

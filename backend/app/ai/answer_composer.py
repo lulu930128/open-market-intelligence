@@ -978,6 +978,7 @@ def build_quote_consumer_answer(
     response_preferences: dict[str, Any] | None,
     auction_quality: dict[str, Any] | None = None,
     auction_reconciliation: dict[str, Any] | None = None,
+    include_open_price: bool = False,
 ) -> dict[str, Any]:
     compact = (
         analysis_digest.get("compact_evidence")
@@ -989,6 +990,7 @@ def build_quote_consumer_answer(
     market = str(target.get("market") or compact.get("target", {}).get("market") or "TW")
     price = quote.get("price") if quote.get("price") is not None else quote.get("last_price")
     trade_date = quote.get("trade_date") or quote.get("quote_time") or analysis_digest.get("as_of")
+    event_time = quote.get("quote_time") or quote.get("last_trade_time") or trade_date
     freshness = quote.get("freshness") if isinstance(quote.get("freshness"), dict) else {}
     is_realtime = bool(quote.get("is_realtime"))
     quote_semantics = str(quote.get("quote_semantics") or "").strip().lower()
@@ -1110,14 +1112,14 @@ def build_quote_consumer_answer(
     elif english:
         headline = f"{label} latest quote: {price_text}"
         snapshot = (
-            f"As of {trade_date or 'unknown'}; {'real-time quote' if is_realtime else 'market snapshot, not a real-time quote'}."
+            f"As of {event_time or 'unknown'}; {'real-time quote' if is_realtime else 'market snapshot, not a real-time quote'}."
         )
     elif japanese:
         headline = f"{label} 最新価格：{price_text}"
-        snapshot = f"時点：{trade_date or '不明'}。{'リアルタイム' if is_realtime else '市場スナップショット（リアルタイムではありません）'}。"
+        snapshot = f"時点：{event_time or '不明'}。{'リアルタイム' if is_realtime else '市場スナップショット（リアルタイムではありません）'}。"
     else:
         headline = f"{label} 最近價格為 {price_text}"
-        snapshot = f"資料時間 {trade_date or '不明'}；目前為{'即時報價' if is_realtime else '市場快照，非即時報價'}。"
+        snapshot = f"報價時間 {event_time or '不明'}；目前為{'即時報價' if is_realtime else '市場快照，非即時報價'}。"
     if (
         quote_semantics in {"after_hours_last_trade", "pre_market_last_trade"}
         and quote.get("regular_session_close") is not None
@@ -1156,6 +1158,15 @@ def build_quote_consumer_answer(
             *data_limits,
             "Quote evidence is stale." if english else "報價データは古くなっています。" if japanese else "報價資料已過期。",
         ]
+    quote_summary = [snapshot]
+    if include_open_price:
+        opening = quote.get("open_price")
+        if opening is None:
+            quote_summary.append("Opening price is unavailable from the selected evidence." if english
+                else "選択した資料では始値を確認できません。" if japanese else "所選報價未提供可核對的開盤價。")
+        else:
+            caption = "Opening price" if english else "始値" if japanese else "開盤價"
+            quote_summary.append(f"{caption} {_quote_price_text(opening, market=market, english=english, japanese=japanese)}")
     answer = {
         "kind": "consumer_market_answer",
         "style": "quote_summary",
@@ -1168,13 +1179,13 @@ def build_quote_consumer_answer(
             "high" if price is not None and freshness.get("status") != "stale" else "low",
             response_preferences,
         ),
-        "summary": [snapshot][:summary_limit],
+        "summary": quote_summary[:summary_limit],
         "action_plan": [],
         "scenarios": [],
         "counter_evidence": [],
         "risks": [],
         "data_limits": list(dict.fromkeys(data_limits)),
-        "detail": snapshot,
+        "detail": "\n".join(quote_summary),
     }
     answer["text"] = consumer_text(
         answer,
@@ -1649,6 +1660,20 @@ def build_market_breadth_consumer_answer(
         counts = f"上漲 {advance_text}、下跌 {decline_text}、持平 {unchanged_text}。"
         limits_line = f"漲停 {limit_up_text}、跌停 {limit_down_text}。"
     summary = [counts]
+    market_rows = breadth.get("markets")
+    if all(value is None for value in (advance, decline, unchanged)) and isinstance(market_rows, dict) and market_rows:
+        pending = ", ".join(str(m) for m in breadth.get("pending_markets") or [])
+        aggregate = ("Combined breadth unavailable" if english else "両市場の合計は未確定" if japanese else "兩市合計廣度尚無資料")
+        summary = [f"{aggregate} ({pending} pending)" if pending else aggregate]
+        for venue, item in market_rows.items():
+            if not isinstance(item, dict) or item.get("status") in {"pending", "unavailable", "missing"}:
+                continue
+            values = [item.get(key) for key in ("advance_count", "decline_count", "unchanged_count")]
+            if any(value is not None for value in values):
+                titles = ("Advancers", "decliners", "unchanged") if english else (
+                    ("上昇", "下落", "変わらず") if japanese else ("上漲", "下跌", "持平"))
+                line = "、".join(f"{title} {breadth_count(value)}" for title, value in zip(titles, values))
+                summary.append(f"{venue} ({item.get('as_of') or item.get('trade_date') or '?'}) {line}")
     if limit_up is not None or limit_down is not None:
         summary.append(limits_line)
     scope_label = text_value(breadth.get("label"))
@@ -1799,6 +1824,524 @@ def build_intraday_evidence_gap_answer(
     return answer
 
 
+def build_selected_financial_consumer_answer(
+    *, target: dict[str, Any], evidence: dict[str, Any],
+    response_preferences: dict[str, Any] | None,
+) -> dict[str, Any]:
+    contract = evidence.get("financial_contract") or {}
+    filing = (contract.get("as_reported") or {}).get("official_filing") or {}
+    facts = filing.get("reported_basic_eps") or []
+    if not facts:
+        return {}
+    language = 1 if response_is_english(response_preferences) else 2 if response_is_japanese(response_preferences) else 0
+    labels = {
+        "discrete_3m": ("單季基本 EPS", "quarterly basic EPS", "四半期の基本EPS"),
+        "ytd_3m": ("前三個月基本 EPS", "three-month YTD basic EPS", "3か月累計の基本EPS"),
+        "ytd_6m": ("上半年基本 EPS", "six-month YTD basic EPS", "上期累計の基本EPS"),
+        "ytd_9m": ("前九個月基本 EPS", "nine-month YTD basic EPS", "9か月累計の基本EPS"),
+        "annual_12m": ("全年基本 EPS", "annual basic EPS", "通期の基本EPS"),
+    }
+    summary = []
+    for row in facts:
+        scope = row.get("period_scope")
+        if scope not in labels or row.get("unit") != "TWD_per_share" or row.get("value") is None:
+            continue
+        value = str(row["value"])
+        if "." in value and "e" not in value.lower():
+            value = value.rstrip("0").rstrip(".")
+        summary.append(f"{filing['period']} {labels[scope][language]} {value} TWD/share ({row['period_start']} – {row['period_end']})")
+    if not summary:
+        return {}
+    derived = contract.get("derived") or {}
+    limits = []
+    if derived.get("ttm_eps") is not None and derived.get("ttm_eps_status") == "ready":
+        ttm_label = ("依近四季資料計算的 TTM EPS", "Calculated four-quarter TTM EPS", "直近4四半期から算出した TTM EPS")[language]
+        line = f"{ttm_label} {derived['ttm_eps']} TWD/share"
+        ttm_periods = derived.get("ttm_periods") or []
+        if len(ttm_periods) == 4 and all(isinstance(period, str) and period for period in ttm_periods):
+            line += f" ({ttm_periods[0]} – {ttm_periods[-1]})"
+        sources = derived.get("ttm_input_sources") or []
+        if sources:
+            line += ("；各期申報來源 ", "; period filing sources ", "、各期の提出元 ")[language] + "、".join(sources)
+        methods = {
+            "annual_minus_nine_months": ("全年減前九個月", "annual less nine-month EPS", "通期から9か月累計を差し引く"),
+            "annual_minus_prior_quarters": ("全年減前三季合計", "annual less the first three quarters", "通期から第1～第3四半期の合計を差し引く"),
+        }
+        for quarter in derived.get("single_quarter_eps") or []:
+            if not isinstance(quarter, dict) or quarter.get("period") not in ttm_periods:
+                continue
+            method = methods.get(quarter.get("calculation_method"))
+            if method and quarter.get("status") == "ready" and quarter.get("value") is not None:
+                amount = str(quarter["value"])
+                if "." in amount and "e" not in amount.lower():
+                    amount = amount.rstrip("0").rstrip(".")
+                line += f" ({quarter['period']} {amount} TWD/share, {method[language]})"
+        summary.append(line)
+        for review in (contract.get("quality") or {}).get("ttm_basis_reviews") or []:
+            if review.get("rationale"):
+                summary.append(("申報版本與比較基礎的核對紀錄", "Filing-version and comparability review",
+                                "提出版と比較基準の検証記録")[language] + " — " + review["rationale"])
+    else:
+        summary.append(("近四季 EPS 尚無合格的四季可比資料。", "TTM EPS lacks four comparable qualified quarters.",
+                        "比較可能な4四半期がそろわず、直近12か月のEPSは算出できません。")[language])
+        missing_periods = derived.get("ttm_missing_qualified_periods") or []
+        if missing_periods:
+            summary[-1] += (" 待核對單季可比基礎 ", " Quarters requiring comparable figures: ",
+                            " 比較基準の確認待ち: ")[language] + "、".join(missing_periods)
+    headline = ("官方申報每股盈餘", "As-filed earnings per share", "提出済みの1株当たり利益")[language]
+    answer = {"kind": "consumer_market_answer", "style": "selected_financial_facts",
+              "source": "canonical_selected_evidence", "source_capabilities": ["fundamentals.financials"],
+              "headline": f"{target.get('id')} {headline}", "summary": summary, "data_limits": limits,
+              "detail": "\n".join(summary + limits), "action_plan": [], "scenarios": [], "risks": [],
+              "counter_evidence": []}
+    answer["text"] = consumer_text(answer, summary_limit=len(summary), response_preferences=response_preferences)
+    return answer
+
+
+def _finite_us_number(value):
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if math.isfinite(parsed) else None
+
+
+def _us_financial_facts(evidence: dict, label) -> tuple[list[str], list[str]]:
+    contract = evidence.get("financial_contract") or {}
+    derived = contract.get("derived") or {}
+    metrics = (contract.get("normalized") or {}).get("metrics") or {}
+    primary = next((ref.get("provider") for ref in contract.get("source_refs") or []
+                    if isinstance(ref, dict) and ref.get("type") == "sec_filing_fact"), None)
+    summary, limits = [], []
+    for metric, caption in (("revenue", label("營收", "revenue", "売上高")),
+                            ("eps_diluted", label("稀釋 EPS", "diluted EPS", "希薄化後 EPS"))):
+        periods = (derived.get("quarterly") or {}).get(metric) or []
+        normalized = metrics.get(metric) or []
+        discrete = [row for row in normalized if row.get("period_scope") in {"ytd_3m", "discrete_3m"}]
+        candidates = [*periods, *discrete]
+        last = max(candidates, key=lambda row: (str(row.get("period_end") or ""), row.get("status") == "ready"),
+                   default=None)
+        if last and last.get("status") == "ready" and last.get("value") is not None:
+            summary.append(f"{primary or ''} {label('單季', 'Quarterly', '四半期')} {caption} "
+                           f"{last['value']} {last.get('unit') or ''} ({last.get('period_end') or last.get('period')})".strip())
+            annual = next((fact for fact in reversed(normalized) if fact.get("period_scope") == "annual_12m"
+                           and fact.get("period_end") == last.get("period_end") and fact.get("status") == "ready"
+                           and fact.get("value") is not None), None)
+            if annual:
+                summary.append(f"{label('全年度', 'Fiscal year', '通期')} {caption} {annual['value']} {annual.get('unit') or ''}"
+                               f" ({annual.get('period_start')} – {annual.get('period_end')})")
+        elif normalized:
+            reported = max(normalized, key=lambda row: str(row.get("period_end") or ""))
+            if reported.get("status") == "ready" and reported.get("value") is not None:
+                scope = (label("全年度", "Fiscal year", "通期") if reported.get("period_scope") == "annual_12m"
+                         else label("申報期間", "Reported period", "報告期間"))
+                summary.append(f"{primary or ''} {scope} {caption} {reported['value']} {reported.get('unit') or ''} "
+                               f"({reported.get('period_start')} – {reported.get('period_end')}, {reported.get('period_scope')})".strip())
+            limits.append(label("單季資料尚未核定", "Quarterly value unavailable", "四半期値未確定") + f" ({caption})")
+        if metric == "eps_diluted":
+            ttm = (derived.get("ttm") or {}).get(metric) or {}
+            if ttm.get("status") == "ready" and ttm.get("value") is not None:
+                summary.append(f"TTM {caption} {ttm['value']} {ttm.get('unit') or ''} ({ttm.get('period_end') or ttm.get('period')})")
+            else:
+                codes = ", ".join(str(code) for code in ttm.get("issue_codes") or [])
+                limits.append(f"TTM {caption} " + label("未取得合格值", "unavailable", "算出不能") + (f" ({codes})" if codes else ""))
+    valuation = contract.get("valuation") or {}
+    if valuation.get("price_provider") and valuation.get("price") is not None:
+        pe = _finite_us_number(valuation.get("pe_ttm"))
+        qualifier = (f"P/E {pe:.2f}" if pe is not None
+                     else label("P/E 尚不可用", "P/E unavailable", "PER 算出不能"))
+        summary.append(label("估值價格", "Valuation price", "評価株価") + f" {valuation['price']} "
+                       f"({valuation['price_provider']}, {valuation.get('price_as_of')}) · {qualifier}")
+    owner_quality = contract.get("quality") or {}
+    if owner_quality.get("decision_usable") is False:
+        blocking = owner_quality.get("decision_blocking_issues") or owner_quality.get("issues") or []
+        limits.insert(0, label("申報數值可供研究，財報決策資格受限", "Reported facts have limited decision use",
+                            "報告値は閲覧可能、判断への利用は制限あり")
+                      + (f" ({', '.join(str(code) for code in blocking)})" if blocking else ""))
+    return summary, limits
+
+
+def _us_ownership_answer(cap, row, label):
+    lines, limits = [], []
+    if cap == "ownership.distribution":
+        coverage = row.get("coverage") or {}
+        for quarter in row.get("quarters") or []:
+            manager_count = quarter.get("reporting_manager_count")
+            shares = quarter.get("reported_long_shares")
+            if not quarter.get("report_quarter") or manager_count is None or shares is None:
+                continue
+            mapping = _finite_us_number(quarter.get("mapping_row_coverage"))
+            parts = [f"SEC 13F {quarter['report_quarter']}",
+                     f"{manager_count} " + label("申報機構", "reporting managers", "報告機関"),
+                     label("申報多頭股數", "reported long shares", "報告保有株数") + f" {shares}"]
+            for key, caption in (("new_manager_count", label("新增", "new", "新規")),
+                                 ("increased_manager_count", label("增加", "increased", "増加")),
+                                 ("reduced_manager_count", label("減少", "reduced", "減少")),
+                                 ("exited_manager_count", label("退出", "exited", "退出"))):
+                if quarter.get(key) is not None:
+                    parts.append(f"{caption} {quarter[key]}")
+            if quarter.get("mapping_version"):
+                parts.append(str(quarter["mapping_version"]) + (f" {mapping:.2%}" if mapping is not None else ""))
+            if quarter.get("source_release_id") is not None:
+                parts.append(f"release {quarter['source_release_id']}")
+            lines.append(" · ".join(parts))
+        if coverage.get("missing_quarters"):
+            limits.append("SEC 13F " + label("缺少季度", "missing quarters", "欠落四半期") + " " + ", ".join(coverage["missing_quarters"]))
+        limits.append(label("13F 為延後揭露的季度持股", "13F holdings are delayed quarterly disclosures",
+                            "13F は遅れて開示される四半期保有状況"))
+    else:
+        trades = row.get("transactions") or []
+        context = " · ".join(str(i) for i in (row.get("status"),row.get("as_of")) if i)
+        lines.append(f"SEC Form 4 · {label('已回傳交易', 'returned transactions', '取得済み取引')} {len(trades)}"
+                     + (f" ({context})" if context else ""))
+        for trade in trades:
+            names = ", ".join(owner["name"] for owner in trade.get("owners") or [] if owner.get("name"))
+            parts = [str(i) for i in (trade.get("transaction_date"), names, trade.get("transaction_code"),
+                                       trade.get("category"), trade.get("table_type")) if i]
+            if trade.get("shares") is not None:
+                parts.append(f"{trade['shares']} " + label("股", "shares", "株"))
+            if trade.get("price_per_share") is not None:
+                parts.append(label("每股", "per share", "1株当たり") + f" {trade['price_per_share']}")
+            if trade.get("filing_date"):
+                parts.append(label("申報", "filed", "提出") + f" {trade['filing_date']}")
+            if trade.get("accession_number"):
+                parts.append(trade["accession_number"])
+            if parts:
+                lines.append(" · ".join(parts))
+    return lines, limits
+
+
+def build_selected_us_consumer_answer(*, target: dict, projected_data: dict, quality: dict,
+                                      response_preferences: dict | None, technical_answer: dict) -> dict:
+    """Describe the selected US canonical evidence without mixing market, publication and valuation clocks."""
+    language = 1 if response_is_english(response_preferences) else 2 if response_is_japanese(response_preferences) else 0
+    def label(zh, en, ja):
+        return (zh, en, ja)[language]
+
+    summary, limits, sources = [], [], []
+    states = quality.get("capabilities") or {}
+    for cap, row in projected_data.items():
+        state = states.get(cap) or {}
+        if cap == "market.short_volume" and isinstance(row, list):
+            sources.append(cap)
+            latest = next((item for item in row if isinstance(item, dict) and item.get("trade_date")), {})
+            current = latest.get("freshness") or {}
+            heading = "FINRA · " + label("場外短售申報量／總申報量（股）與占比",
+                "off-exchange short-sale / total reported shares and ratio",
+                "取引所外の空売り／総報告株数と比率")
+            published = state.get("trade_date") or latest.get("trade_date")
+            expected = current.get("expected_trade_date") or state.get("expected_trade_date")
+            status = state.get("freshness_status") or current.get("status") or state.get("status")
+            metadata = [(label("最新資料日","latest trade date","最新日"),published),
+                        (label("預期資料日","expected trade date","対象日"),expected),
+                        (label("時效","freshness","鮮度"),status)]
+            summary.append(" · ".join([heading, *(f"{key} {value}" for key,value in metadata if value)]))
+            if state.get("facts_usable") is False or state.get("decision_usable") is False:
+                flags = [f"{key}=false" for key in ("facts_usable","decision_usable") if state.get(key) is False]
+                reasons = state.get("reason_codes") or state.get("issues") or []
+                limits.append("FINRA · " + ", ".join([*flags, *map(str,reasons)]))
+            for day in row:
+                ratio = _finite_us_number(day.get("short_ratio"))
+                if day.get("trade_date"):
+                    values = [str(day.get(key)) if day.get(key) is not None else "—" for key in ("short_volume","total_volume")]
+                    fresh = day.get("freshness") or {}
+                    row_clock = ", ".join(str(i) for i in (fresh.get("status"),fresh.get("as_of")) if i)
+                    line = f"{day['trade_date']} · {' / '.join(values)} · " + (f"{ratio:.2%}" if ratio is not None else "—")
+                    summary.append(line + (f" ({row_clock})" if row_clock else ""))
+            limits.append(label("FINRA 的場外短售申報只涵蓋部分成交場所，無法推算全市場空頭部位。",
+                                "FINRA facility volume cannot establish market-wide short interest.",
+                                "FINRAの対象施設の出来高から市場全体の空売り残高は推定できません。"))
+            continue
+        if cap == "macro.observations" and isinstance(row, list):
+            row = {"observations": row}
+        if not isinstance(row, dict):
+            continue
+        if cap == "fundamentals.financials":
+            lines, issues = _us_financial_facts(row, label)
+            summary.extend(lines)
+            limits.extend(issues)
+        elif cap in {"ownership.distribution", "ownership.insider_transactions"}:
+            lines, issues = _us_ownership_answer(cap, row, label)
+            summary.extend(lines)
+            limits.extend(issues)
+        elif cap == "events.upcoming":
+            count = row.get("result_count")
+            source = row.get("source") or cap
+            window = label("起算日", "from", "起算日") + f" {row.get('as_of') or '—'}"
+            if row.get("days") is not None:
+                window += f" · {row['days']} " + label("日", "days", "日間")
+            summary.append(label("即將到來的事件", "Upcoming events", "今後のイベント") + f" ({window}) · {source} · "
+                           + label("已取得", "observed", "取得") + f" {count if count is not None else '—'} ({row.get('status') or 'unknown'})")
+            for event in row.get("events") or []:
+                parts = [event.get("event_date"), event.get("title") or event.get("event_type")]
+                if any(parts):
+                    summary.append(" · ".join(str(i) for i in parts if i))
+            for item in (row.get("sources") or {}).values():
+                if item.get("source"):
+                    summary.append(" · ".join(str(i) for i in (item["source"],item.get("status"),item.get("fetched_at")) if i))
+            if row.get("missing"):
+                summary.append(label("事件來源缺件", "Event source gaps", "イベント情報の欠落") + " " + ", ".join(row["missing"]))
+        elif cap == "quote.snapshot":
+            quote = row.get("quote") or row
+            price = quote.get("last_trade_price")
+            if price is None:
+                price = quote.get("price")
+            event = row.get("selected_event_at") or state.get("event_time") or quote.get("event_at") or quote.get("event_time")
+            status = state.get("freshness_status") or row.get("status")
+            qualifiers = list(dict.fromkeys(value for value in (status,quote.get("state"),quote.get("trade_state")) if isinstance(value,str)))
+            if price is not None:
+                summary.append(label("報價觀測", "Observed quote", "観測株価") + f" {price} {quote.get('currency') or ''} "
+                               f"({event or '?'}, {row.get('selected_source') or row.get('selected_provider') or '?'}, {', '.join(qualifiers)})")
+            if state.get("policy_satisfied") is False:
+                limits.append(label("未滿足所要求的即時行情", "The required live quote was unavailable",
+                                    "要求されたリアルタイム価格は取得できませんでした") + " (policy_satisfied=false, live_requirement_not_satisfied)")
+            elif state.get("decision_usable") is False or row.get("research_usable") is False:
+                limits.append(label("報價使用資格受限", "Quote usability is limited", "株価の利用条件に制限あり")
+                              + f" ({', '.join(state.get('reason_codes') or [str(status)])})")
+        elif cap == "watchlist.groups":
+            groups = row.get("groups") or []
+            page = row.get("pagination") or {}
+            names = [f"{g['name']} (ID {g['group_id']})" for g in groups
+                     if g.get("name") and g.get("group_id") is not None]
+            if row.get("matched_count") is not None:
+                summary.append(label("符合條件的美股自選群組", "Matching US watchlists", "該当する米国株リスト")
+                               + f" {row['matched_count']}" + (f" · {', '.join(names)}" if names else ""))
+            if names:
+                summary.append(label("指定群組 ID 可讀取成員排行、覆蓋及 Radar。",
+                                     "Select a group ID to read its ranking, coverage and Radar.",
+                                     "グループ ID を指定すると銘柄順位、カバレッジ、Radar を確認できます。"))
+            if page.get("next_offset") is not None:
+                summary.append(label("下一頁", "Next page", "次のページ") + f" · watchlist.groups offset={page['next_offset']}")
+        elif cap in {"watchlist.ranking", "watchlist.radar"}:
+            radar = cap == "watchlist.radar"
+            title = "Radar" if radar else label("成員排行", "Member ranking", "構成銘柄の順位")
+            day = row.get("trade_date") or row.get("snapshot_date")
+            summary.append(f"{title} · {day}" if day else title)
+            for item in row.get("results") or []:
+                symbol = item.get("stock_id") if radar else item.get("symbol")
+                if not symbol:
+                    continue
+                if radar:
+                    values = [item.get("bucket")]
+                    score = item.get("priority_score")
+                    if score is not None:
+                        values.append(f"priority {score}")
+                else:
+                    change = _finite_us_number(item.get("change_pct"))
+                    values = [f"{change:+.2f}%" if change is not None else item.get("status")]
+                    if row.get("rank_by") == "volume" and item.get("volume") is not None:
+                        values.append(f"{item['volume']} {item.get('volume_unit') or ''}".rstrip())
+                summary.append(" · ".join([str(symbol), *(str(v) for v in values if v is not None)]))
+            limits.extend(str(v) for v in row.get("data_limitations") or [] if isinstance(v, str))
+        elif cap == "watchlist.coverage":
+            requested = row.get("requested_symbol_count")
+            if requested is not None and row.get("ranked_count") is not None:
+                summary.append(label("群組排行覆蓋", "Ranked members", "順位対象の銘柄")
+                               + f" {row['ranked_count']}/{requested}")
+            if row.get("radar_result_count") is not None:
+                summary.append(label("群組 Radar 結果", "Member Radar results", "グループ Radar の結果")
+                               + f" {row['radar_result_count']}")
+        elif cap in {"screening.ranking", "screening.coverage"}:
+            window = row.get("window") or {}
+            dates = [str(d) for d in (window.get("reference_trade_date"), row.get("as_of")) if d]
+            if dates:
+                summary.append(label("篩選期間", "Screening period", "スクリーニング期間") + " · " + " → ".join(dates))
+            if row.get("universe"):
+                summary.append(label("標的母體", "Universe", "対象銘柄群") + f" · {row['universe']}")
+            if cap == "screening.coverage" and row.get("covered_count") is not None and row.get("universe_count") is not None:
+                summary.append(label("可比較報酬覆蓋", "Comparable return coverage", "比較可能なリターンのカバレッジ")
+                               + f" {row['covered_count']}/{row['universe_count']}")
+            if row.get("metric") == "price_return_pct" and row.get("unit") == "percent":
+                for item in row.get("rows") or []:
+                    change = _finite_us_number(item.get("value"))
+                    if item.get("symbol") and change is not None:
+                        summary.append(f"{item['symbol']} {change:+.2f}%" + (f" · {item['source']}" if item.get("source") else ""))
+            limits.extend(str(v) for v in row.get("warnings") or [] if isinstance(v, str))
+        elif cap in {"technical.breakout", "technical.relative_strength", "technical.anchored_vwap"}:
+            if row.get("status") == "ready":
+                if cap == "technical.breakout":
+                    event = row.get("state")
+                    event_label = label("突破失敗", "failed breakout", "ブレイク失敗") if event == "failed" else event
+                    details = [label("突破觀測", "Breakout", "ブレイク観測"), event_label, row.get("bar_time") or row.get("last_evaluated_at")]
+                    level = row.get("breakout_level") if row.get("breakout_level") is not None else row.get("level")
+                    if isinstance(level, (str, int, float)):
+                        details.append(label("突破關卡", "breakout level", "ブレイク水準") + f" {level}")
+                    summary.append(" · ".join(str(v) for v in details if v is not None))
+                elif cap == "technical.relative_strength":
+                    for horizon, leg in (row.get("horizons") or {}).items():
+                        excess = _finite_us_number(leg.get("excess_return_pct"))
+                        if leg.get("status") == "ready" and excess is not None:
+                            summary.append(f"{row.get('benchmark') or ''} · {horizon} · {excess:+.4f} "
+                                           + label("百分點", "percentage points", "ポイント")
+                                           + " · " + " → ".join(str(leg[k]) for k in ("from_date","to_date") if leg.get(k)))
+                elif row.get("value") is not None:
+                    anchor = row.get("anchor_time")
+                    summary.append(label("錨定 VWAP", "Anchored VWAP", "アンカー VWAP") + f" {row['value']}"
+                                   + (label("，錨點 ", ", anchor ", "、起点 ") + str(anchor) if anchor else ""))
+                    if row.get("method") == "daily_typical_price_volume_weighted_from_confirmed_swing":
+                        limits.append(label("VWAP 採日線典型價加權近似。", "VWAP is a daily typical-price approximation.",
+                                            "VWAP は日足の代表価格による近似値です。"))
+                    if row.get("confidence"):
+                        summary.append(f"VWAP · {label('可信度', 'confidence', '信頼度')} {row['confidence']}")
+                if row.get("price_basis"):
+                    limits.append(label("價格基礎", "Price basis", "価格基準") + f" · {row['price_basis']}")
+            else:
+                limits.append(f"{cap} · {row.get('status') or 'unavailable'}")
+            for key in ("missing", "limitations", "warnings"):
+                limits.extend(v for v in row.get(key) or [] if isinstance(v, str))
+        elif cap == "market.volume_state":
+            shares = row.get("observed_volume_shares")
+            day = row.get("trade_date") or row.get("as_of")
+            if shares is not None and row.get("unit") == "shares":
+                summary.append(label("已完成交易日成交量", "Completed-session volume", "終了取引日の出来高")
+                               + (f" ({day})" if day else "") + f" {shares:,} " + label("股", "shares", "株"))
+            else:
+                limits.append(label("缺少合格的成交股數。", "Qualified share volume is unavailable.", "適格な出来高は未取得です。"))
+            if row.get("covered_count") is not None and row.get("universe_count") is not None:
+                summary.append(label("成交量覆蓋", "Volume coverage", "出来高の対象")
+                               + f" {row['covered_count']}/{row['universe_count']}")
+            if row.get("source_totals"):
+                summary.append(label("成交量來源", "Volume sources", "出来高の情報源") + " · " + ", ".join(row["source_totals"]))
+            limits.append(label("股數限於已覆蓋標的與來源，無法據此計算全市場成交金額。",
+                                "Reported shares cover the observed universe and feeds. Consolidated dollar turnover is unavailable.",
+                                "株数は対象銘柄と配信元の集計です。市場全体の売買代金は算出できません。"))
+        elif cap == "market.indices":
+            for item in (row.get("items") or [])[:SUMMARY_LIMIT_DEFAULT]:
+                if item.get("value") is not None:
+                    change = _finite_us_number(item.get("change_pct"))
+                    value = _finite_us_number(item.get("value"))
+                    if value is None:
+                        continue
+                    summary.append(f"{item.get('label') or item.get('symbol')} {value:.2f} "
+                                   + (f"({change:+.2f}%, " if change is not None else "(")
+                                   + f"{item.get('event_at') or item.get('trade_date') or row.get('as_of')})"
+                                   + (f" · {item['selected_source']}" if item.get("selected_source") else ""))
+            if row.get("decision_usable") is False:
+                limits.append(label("指數集合的決策資格受限，各指數保留個別觀測時點。",
+                                    "Decision use is limited for the index set. Individual observations retain their own timestamps.",
+                                    "指数集合の判断への利用には制限があります。各指数の観測時点を併記します。"))
+        elif cap == "market.breadth":
+            counts = row.get("counts") or {}
+            if all(counts.get(key) is not None for key in ("up", "down", "flat")):
+                cadence = label("已完成交易日", "completed session", "完了取引日") if row.get("is_intraday") is False else ""
+                summary.append(label("市場廣度", "Market breadth", "市場の騰落") + f" ({cadence} {row.get('expected_trade_date') or row.get('as_of')}): "
+                               + label("上漲／下跌／持平", "advancing / declining / unchanged", "上昇／下落／横ばい")
+                               + f" {counts['up']}/{counts['down']}/{counts['flat']}, "
+                               + label("可比較／範圍", "comparable / universe", "比較可能／対象")
+                               + f" {counts.get('comparable')}/{counts.get('universe')}")
+        elif cap in {"market.sectors", "market.hot_groups"}:
+            classified = row.get("classification_coverage") or {}
+            universe = (row.get("counts") or {}).get("universe")
+            if universe is not None and classified.get("mapped_count") is not None:
+                summary.append(label("產業分類覆蓋", "Classification coverage", "業種分類の網羅数")
+                               + f" {classified['mapped_count']}/{universe}")
+            for group in (row.get("groups") or row.get("items") or [])[:SUMMARY_LIMIT_DEFAULT]:
+                name = group.get("industry") if group.get("dimension") == "industry" else group.get("sector")
+                mean, median = _finite_us_number(group.get("avg_return_pct")), _finite_us_number(group.get("median_return_pct"))
+                counts = group.get("counts") or {}
+                if name and mean is not None and median is not None:
+                    line = (f"{name} ({row.get('expected_trade_date') or row.get('as_of')}), "
+                            + label("平均／中位數", "mean / median", "平均／中央値")
+                            + f" {mean:+.2f}%/{median:+.2f}%, "
+                            + label("可比較／成員", "comparable / members", "比較可能／構成銘柄")
+                            + f" {counts.get('comparable')}/{counts.get('universe')}")
+                    if mean > 0 and median <= 0:
+                        line += " · " + label("中位數未上漲", "the median did not advance", "中央値は上昇せず")
+                        members = [(gain, m["symbol"]) for m in group.get("members") or [] if isinstance(m, dict)
+                                   and m.get("symbol") and (gain := _finite_us_number(m.get("return_pct"))) is not None]
+                        if members:
+                            gain, symbol = max(members)
+                            line += f" ({symbol} {gain:+.2f}%)"
+                    summary.append(line)
+        elif cap == "corporate.actions":
+            events = row.get("actions") or []
+            count = row.get("result_count", len(events))
+            total = row.get("total_count")
+            if total is not None and total != count:
+                count = f"{count}/{total}"
+            summary.append(label("歷史公司行動", "Historical corporate actions", "過去の企業行動") + f" {count} · "
+                           + label("處理日涵蓋", "process-date coverage", "処理日の対象期間")
+                           + f" {row.get('coverage_start')} – {row.get('coverage_end')} ({row.get('coverage_status')}, {row.get('provider')})")
+            for event in events[:SUMMARY_LIMIT_DEFAULT]:
+                kind = event.get("kind") or event.get("action_type") or cap
+                name = {"cash_dividends":label("現金股利","Cash dividend","現金配当"),
+                        "forward_splits":label("股票分割","Forward split","株式分割"),
+                        "reverse_splits":label("反向股票分割","Reverse split","株式併合")}.get(kind, kind)
+                summary.append(f"{name} · ex_date {event.get('ex_date')} "
+                               + (f"· {event['rate']}" if event.get("rate") is not None else ""))
+        elif cap == "macro.series":
+            series = row.get("by_series") or ({row["series_id"]:row} if row.get("series_id") else {})
+            for series_id, series_row in series.items():
+                obs = series_row.get("latest") or {}
+                if obs.get("value") is not None:
+                    freshness = series_row.get("freshness") or {}
+                    status = freshness.get("status") if isinstance(freshness, dict) else str(freshness)
+                    summary.append(f"{series_id} {series_row.get('series_name') or ''}: {obs['value']} "
+                                   f"{obs.get('unit') or series_row.get('unit') or ''} ({obs.get('observation_date')}"
+                                   + (f", {status}" if status else "") + ")")
+        elif cap == "macro.observations":
+            rows = row.get("observations") or row.get("items") or []
+            described = set((projected_data.get("macro.series") or {}).get("by_series") or {})
+            for obs in sorted(rows, key=lambda item:str(item.get("observation_date") or ""), reverse=True)[:SUMMARY_LIMIT_DEFAULT]:
+                if obs.get("value") is not None and obs.get("series_id") not in described:
+                    summary.append(f"{obs.get('series_id') or target.get('id')} {obs['value']} {obs.get('unit') or ''} ({obs.get('observation_date')})")
+        elif cap in {"news.company_documents","news.events","news.changes","macro.official_releases"}:
+            items = row.get("items") or row.get("events") or []
+            names = {"news.company_documents":label("公司文件","company documents","企業資料"),
+                     "news.events":label("新聞事件","news events","ニュースイベント"),
+                     "news.changes":label("變更記錄","changes","変更履歴"),
+                     "macro.official_releases":label("官方發布日曆","official release calendar","公式発表カレンダー")}
+            count_known = bool(items) or row.get("status") in {"ready", "available", "complete","valid_empty"}
+            result = row.get("returned_count", len(items)) if count_known else row.get("status") or "unavailable"
+            source_time = ", ".join(str(value) for value in (row.get("provider"), row.get("generated_at") or row.get("as_of")) if value)
+            summary.append(f"{names[cap]} {result}" + (f" ({source_time})" if source_time else ""))
+            if cap == "macro.official_releases":
+                coverage = row.get("coverage") or {}
+                scoped = coverage.get("by_group") or {str((row.get("query") or {}).get("group") or "calendar"): coverage}
+                for group, details in scoped.items():
+                    if details.get("status") not in {None, "complete", "current"}:
+                        limits.append(f"{group} " + label("官方發布覆蓋", "release coverage", "公式発表の網羅性")
+                                      + f": {details['status']}")
+                if "fomc" in scoped:
+                    limits.append(label("FOMC 日期屬政策決議。FEDFUNDS 是另一項月度有效利率觀察。",
+                                        "FOMC dates refer to policy decisions. FEDFUNDS is a monthly effective-rate observation.",
+                                        "FOMC の日付は政策決定日です。FEDFUNDS は月次の実効金利です。"))
+            for item in items[:SUMMARY_LIMIT_DEFAULT]:
+                title = item.get("title") or item.get("release_group") or item.get("change_type") or item.get("id")
+                date = item.get("published_at") or item.get("occurred_at") or item.get("source_published_at") or item.get("scheduled_at") or item.get("event_time")
+                if title:
+                    line = f"{title}" + (f" ({date})" if date else "") + (f" · {item['status']}" if item.get("status") else "")
+                    if item.get("source_name"):
+                        line += f" · {item['source_name']}"
+                    if cap == "news.company_documents":
+                        stock = row.get("stock") or {}
+                        if stock.get("company_id") and any(company.get("id") == stock["company_id"]
+                                                          for company in item.get("companies") or []):
+                            line += f" · {stock.get('symbol') or target.get('id')} ({stock['company_id']})"
+                    summary.append(line)
+        else:
+            continue
+        sources.append(cap)
+        if state.get("facts_usable") is False:
+            limits.append(f"{cap}: {', '.join(state.get('reason_codes') or [str(state.get('status') or 'unavailable')])}")
+        elif cap in {"market.breadth","market.sectors","market.hot_groups","corporate.actions"} and row.get("decision_usable") is False:
+            limits.append(f"{cap}: " + label("可讀觀察，決策資格受限", "facts available, decision use limited",
+                                              "観測可能、判断への利用は制限あり"))
+    if not sources:
+        return {}
+    if technical_answer.get("style") == "selected_technical_facts":
+        summary.extend(technical_answer.get("summary") or [])
+        limits.extend(technical_answer.get("data_limits") or [])
+        sources.extend(technical_answer.get("source_capabilities") or [])
+    summary = list(dict.fromkeys(summary))
+    answer = {"kind":"consumer_market_answer", "style":"selected_us_facts","source":"canonical_selected_evidence",
+              "source_capabilities": list(dict.fromkeys(sources)), "headline": str(target.get("id") or target.get("label") or "US"),
+              "summary":summary,"data_limits":list(dict.fromkeys(limits)), "counter_evidence": technical_answer.get("counter_evidence") or [],
+              "detail":"\n".join(summary), "action_plan":[], "scenarios":[], "risks":[]}
+    answer["text"] = consumer_text(answer,summary_limit=len(summary),response_preferences=response_preferences)
+    return answer
+
+
 def build_selected_technical_consumer_answer(
     *, target: dict[str, Any], projected_data: dict[str, Any],
     quality: dict[str, Any], response_preferences: dict[str, Any] | None,
@@ -1819,7 +2362,16 @@ def build_selected_technical_consumer_answer(
     limits: list[str] = []
     sources: list[str] = []
     capability_quality = quality.get("capabilities") or {}
+    counter_facts: list[str] = []
     reason_labels = {
+        "This v2 structure is shadow evidence and does not change the active Radar or legacy technical score.": label(
+            "這份結構供研究對照，未納入 Radar 或既有技術分數。",
+            "The structure is shadow research and does not change the Radar or legacy technical score.",
+            "構造は比較研究用で、Radar や既存のテクニカル点数には反映しません。"),
+        "Volume Profile and anchored VWAP are daily-bar approximations, not official intraday trade-by-price measures.": label(
+            "成交量分布與錨定 VWAP 採用日線近似值，逐價盤中成交分布仍需逐筆資料。",
+            "Volume Profile and anchored VWAP are daily-bar approximations. Intraday trade-by-price requires trade-level data.",
+            "出来高分布とアンカー VWAP は日足による近似です。日中の価格別出来高には約定データが必要です。"),
         "CORPORATE_ACTION_COVERAGE_INCOMPLETE": label(
             "公司行動覆蓋尚未確認；原始價格指標僅供觀察，不能據此確立交易條件。",
             "Corporate-action coverage is unverified; raw-price indicators cannot establish trading conditions.",
@@ -1841,16 +2393,30 @@ def build_selected_technical_consumer_answer(
         evidence = projected_data.get(capability)
         resolved = capability_quality.get(capability) or {}
         if not isinstance(evidence, dict) or resolved.get("facts_usable") is not True:
+            if (capability in capability_quality or capability in projected_data) and "fundamentals.financials" in projected_data:
+                evidence_quality = evidence.get("quality") if isinstance(evidence, dict) else {}
+                reasons = resolved.get("reason_codes") or (evidence_quality or {}).get("reason_codes") or []
+                reason_text = ", ".join(str(code) for code in reasons) or str(resolved.get("status") or "unavailable")
+                analysis = evidence.get("analysis") if isinstance(evidence, dict) else None
+                if (isinstance(analysis, dict) and analysis.get("composite_state") in {"read_incomplete", "insufficient_evidence"}
+                        and analysis.get("selected_summary")):
+                    reason_text = f"{analysis['selected_summary']} ({reason_text})"
+                limits.append(f"{capability}: {reason_text}")
+                sources.append(capability)
             continue
         sources.append(capability)
         temporal = resolved.get("temporal") or {}
         daily_snapshot = (evidence.get("timeframes") or {}).get("daily") or {}
         current = evidence.get("current") or daily_snapshot.get("completed") or {}
-        date_label = current.get("time") or evidence.get("as_of") or temporal.get("latest_date") or "?"
-        summary.append(
-            f"{label('資料日期', 'Data date', 'データ日付')}: {date_label}; "
-            f"{label('價格基準', 'Price basis', '価格基準')}: {evidence.get('price_basis') or '?'}"
-        )
+        date_label = current.get("time") or evidence.get("as_of") or temporal.get("latest_date")
+        price_basis = evidence.get("price_basis") or (evidence.get("levels") or {}).get("technical_price_basis")
+        metadata = []
+        if date_label:
+            metadata.append(f"{label('資料日期', 'Data date', 'データ日付')}: {date_label}")
+        if price_basis:
+            metadata.append(f"{label('價格基準', 'Price basis', '価格基準')}: {price_basis}")
+        if metadata:
+            summary.append("; ".join(metadata))
         if capability == "technical.indicators":
             close = number(current.get("close"))
             if close is not None:
@@ -1895,17 +2461,73 @@ def build_selected_technical_consumer_answer(
                     limits.append(period_label + label("資料仍受暖機或使用資格限制。",
                         " evidence remains subject to warmup or usability limits.", "には計算期間または利用条件の制限があります。"))
         else:
-            summary.append(label("結構觀測", "Observed structure", "構造の観測")
-                           + ": " + " / ".join(state_labels.get(evidence.get(key), "?")
-                                              for key in ("trend_state", "breakout_state")))
+            observed = [state_labels.get(value, value) for key in ("trend_state", "breakout_state")
+                        if isinstance(value := evidence.get(key), str) and value]
+            shadow = evidence.get("advanced_shadow") or {}
+            breakout = evidence.get("breakout_context") or shadow.get("breakout_context") or {}
+            breakout_usable = False
+            if breakout:
+                state = breakout.get("state")
+                states = {
+                    "failed": label("突破失敗", "failed breakout", "ブレイク失敗"),
+                    "confirmed": label("突破已確認", "confirmed breakout", "ブレイク確認"),
+                    "weak_confirmation": label("突破確認偏弱", "weak breakout confirmation", "ブレイクの裏付けが弱い"),
+                    "rejected_attempt": label("突破遭壓回", "rejected breakout attempt", "ブレイク後に反落"),
+                    "retest_held": label("回測守穩", "retest held", "再テストで維持"),
+                    "continuation": label("突破延續", "breakout continuation", "ブレイク継続"),
+                    "inside_range": label("仍在區間內", "inside the range", "レンジ内"),
+                }
+                breakout_usable = (breakout.get("status") == "ready" and state in states
+                                   and breakout.get("input_qualified") is not False and breakout.get("research_usable") is not False)
+                if breakout_usable:
+                    level = number(breakout.get("breakout_level")) or number(breakout.get("level"))
+                    phrase = states[state]
+                    if level:
+                        phrase += " (" + label("檢驗價位", "tested level", "検証水準") + " " + level + ")"
+                    observed.append(phrase)
+                else:
+                    status = str(breakout.get("status") or state or "unavailable")
+                    status_label = label("暖機中", "warming up", "ウォームアップ中") if status == "warming_up" else (
+                        label("未取得合格的突破狀態", "no qualified breakout state", "適格なブレイク判定なし")
+                        if status == "ready" else status)
+                    codes = ", ".join(str(code) for code in breakout.get("reason_codes") or [])
+                    summary.append(label("突破判讀", "Breakout assessment", "ブレイク判定") + ": "
+                                   + status_label + (f" ({codes})" if codes else ""))
+            analysis = evidence.get("analysis") or {}
+            structure = " / ".join(observed) or analysis.get("selected_summary") or analysis.get("composite_state")
+            if structure:
+                summary.append(label("結構觀測", "Observed structure", "構造の観測") + ": " + structure)
+            elif not breakout:
+                limits.append(label("已選資料缺少趨勢與突破狀態。", "Trend and breakout states are unavailable.",
+                                    "トレンドとブレイクアウトの状態を確認できません。"))
+            momentum = evidence.get("momentum_confirmation") or shadow.get("momentum_confirmation") or {}
+            measures = [f"{name} {number(momentum[key])}" for key, name in (
+                ("rsi", "RSI"), ("macd_histogram", "MACD histogram"), ("pvo", "PVO")
+            ) if number(momentum.get(key)) is not None]
+            if measures:
+                direction = {
+                    "positive": label("動能偏正", "positive momentum", "モメンタムはプラス"),
+                    "negative": label("動能偏負", "negative momentum", "モメンタムはマイナス"),
+                    "mixed": label("動能訊號分歧", "mixed momentum", "モメンタムはまちまち"),
+                }.get(momentum.get("state"), label("動能指標", "Momentum indicators", "モメンタム指標"))
+                summary.append(direction + " (" + ", ".join(measures) + ")")
             levels = evidence.get("levels") or {}
             observed_range = [f"{key}: {number(levels.get(key))}" for key in ("support", "resistance")
                               if number(levels.get(key)) is not None]
             if observed_range:
                 summary.append(label("歷史區間邊界", "Observed historical range", "過去の値幅境界")
                                + "; " + " / ".join(observed_range))
-            for code in evidence.get("counter_evidence") or []:
-                limits.append(label("反向證據", "Counter-evidence", "反証") + f": {code}")
+            for item in evidence.get("counter_evidence") or shadow.get("counter_evidence") or []:
+                if isinstance(item, str):
+                    counter_facts.append(item)
+                elif isinstance(item, dict) and item.get("evidence"):
+                    name = str(item["evidence"])
+                    if item.get("type") == "breakout":
+                        if breakout and not breakout_usable:
+                            continue
+                        name = states.get(name, name) if breakout else name
+                    value = number(item.get("level")) or number(item.get("value"))
+                    counter_facts.append(name + (f" ({value})" if value else ""))
         reasons = [*(resolved.get("reason_codes") or []), *(evidence.get("limitations") or [])]
         for reason in reasons:
             limits.append(reason_labels.get(reason) or str(reason))
@@ -1916,18 +2538,24 @@ def build_selected_technical_consumer_answer(
         if resolved.get("fallback_used") is True:
             limits.append(label("採用備援資料", "Fallback evidence", "代替データ")
                           + f": {resolved.get('selected_source') or '?'}")
-    if not sources:
+    if not sources and "fundamentals.financials" not in projected_data:
         return {}
     quote = projected_data.get("quote.snapshot") or {}
     quote_quality = capability_quality.get("quote.snapshot") or {}
     if isinstance(quote, dict) and quote_quality.get("facts_usable") is True:
-        price = number(quote.get("price", quote.get("last_price")))
+        observed = quote.get("current_price")
+        price = number(observed.get("value") if isinstance(observed, dict) else quote.get("price", quote.get("last_price")))
         if price is not None:
-            quote_time = quote.get("event_time") or quote.get("quote_time") or quote.get("last_trade_time") or "?"
+            observed = observed if isinstance(observed, dict) else {}
+            quote_time = observed.get("event_time") or quote.get("event_time") or quote.get("quote_time") or quote.get("last_trade_time") or "?"
             quote_state = quote_quality.get("freshness_status") or quote.get("status") or "unknown"
-            summary.insert(0, label("報價觀測", "Quote observation", "価格観測")
+            quote_label = (label("正式收盤", "Official close", "公式終値") if observed.get("semantics") == "official_close"
+                           else label("報價觀測", "Quote observation", "価格観測"))
+            summary.insert(0, quote_label
                 + f": {price}; {quote_time}; {quote_state}")
             sources.append("quote.snapshot")
+    if not sources:
+        return {}
     summary = list(dict.fromkeys(summary))
     answer = {
         "kind": "consumer_market_answer", "style": "selected_technical_facts",
@@ -1935,10 +2563,103 @@ def build_selected_technical_consumer_answer(
         "headline": f"{target.get('id') or target.get('label') or ''} "
                     + label("技術資料與限制", "technical facts and limits", "テクニカル情報と制限"),
         "summary": summary, "data_limits": list(dict.fromkeys(limits)),
-        "action_plan": [], "scenarios": [], "risks": [], "counter_evidence": [],
+        "action_plan": [], "scenarios": [], "risks": [], "counter_evidence": list(dict.fromkeys(counter_facts)),
         "confidence": "low" if limits else "medium", "detail": "\n".join(summary),
     }
     answer["text"] = consumer_text(answer, summary_limit=len(summary), response_preferences=response_preferences)
+    return answer
+
+
+def build_position_facts_answer(
+    *, positions: list[dict], summary: dict, valuation: dict, previous: dict,
+    response_preferences: dict | None,
+) -> dict:
+    """Render only the selected Account projection, with its own observation clock."""
+    def label(zh: str, en: str, ja: str) -> str:
+        if response_is_english(response_preferences):
+            return en
+        return ja if response_is_japanese(response_preferences) else zh
+
+    def amount(value: int | float) -> str:
+        return f"{int(value):,}" if value == int(value) else f"{value:,}"
+
+    types = {"cash": label("現股", "cash", "現物"), "margin": label("融資", "margin", "信用買い"),
+             "short_selling": label("融券", "short sale", "信用売り")}
+    sides = {"short": label("空方", "short", "売り"), "long": label("多方", "long", "買い")}
+    lines = []
+    lookup_status = summary.get("lookup_status")
+    if lookup_status == "no_match":
+        lines.append(label("查無符合條件的研究持倉", "No matching research position", "該当する研究用建玉はありません"))
+    elif lookup_status == "access_blocked":
+        lines.append(label("持倉查詢需要可信任的呼叫來源", "A trusted caller is required", "建玉照会には信頼された接続が必要です"))
+    elif lookup_status == "read_failed":
+        lines.append(label("本次無法讀取研究持倉", "Research positions are unavailable", "研究用建玉を取得できません"))
+    count = summary.get("holding_count")
+    if count is not None:
+        lines.append(label(f"共 {count} 筆部位", f"{count} positions", f"保有建玉 {count} 件"))
+        if positions and len(positions) < count:
+            lines.append(label(f"本次列出 {len(positions)} 筆", f"{len(positions)} shown", f"{len(positions)} 件表示"))
+    for row in positions:
+        fields = [str(row.get("symbol") or ""), types.get(row.get("position_type"), ""),
+                  sides.get(row.get("side"), "")]
+        unit = row.get("quantity_unit") or ""
+        if unit == "SHARES":
+            unit = label("股", "shares", "株")
+        manual = (row.get("holding_source") or row.get("source")) == "manual"
+        if manual:
+            fields.append(label("人工紀錄", "manual record", "手入力"))
+        quantity = row.get("quantity")
+        if isinstance(quantity, (int, float)):
+            fields.append(f"{amount(quantity)} {unit}")
+        currency = row.get("currency") or ""
+        entry = row.get("entry_price", row.get("average_cost"))
+        if entry is not None:
+            fields.append(f"{label('均價', 'entry', '建値')} {entry} {currency}")
+            if row.get("cost_basis") == "Inventory.PRICE":
+                fields.append(label("券商成本均價", "broker average cost", "証券会社の平均取得単価") + " Inventory.PRICE")
+        elif "average_cost" in row or "has_entry_price" in row:
+            fields.append(label("成本未知，損益待確認", "unknown cost and PnL", "取得原価と損益は不明"))
+        if row.get("unrealized_pnl") is not None:
+            fields.append(f"{label('依紀錄成本估算損益', 'estimated PnL on recorded cost', '記録原価に基づく概算損益')} {amount(row['unrealized_pnl'])} {currency}")
+            if row.get("price_as_of"):
+                fields.append(f"{label('估價時間', 'priced', '評価時点')} {row['price_as_of']}")
+        if manual and row.get("confirmed_at"):
+            fields.append(f"{label('人工確認', 'manually confirmed', '手入力確認')} {row['confirmed_at']}")
+        broker = row.get("broker_observation") or {}
+        if broker.get("reported_quantity") is not None and broker.get("quantity") is None:
+            fields.append(f"{label('券商原值', 'broker raw', '証券会社の原値')} {broker['reported_quantity']}"
+                          + label("，資券股數單位未核實", ", credit share unit unverified", "（株数単位は未確認）"))
+        if isinstance(broker.get("quantity"), (int, float)):
+            fields.append(f"{label('券商觀測', 'broker reported', '証券会社観測')} {amount(broker['quantity'])} {unit}")
+            if broker.get("quantity_basis") == "Inventory.RQTY":
+                fields.append(f"{broker.get('source')} RQTY")
+                if broker.get("reported_quantity") is not None:
+                    fields.append(f"InventorySum(B) {label('原值', 'raw', '原値')} {broker['reported_quantity']}"
+                                  + label("，該欄單位未核實", ", unit unverified", "（単位未確認）"))
+        if row.get("observed_at"):
+            fields.append(f"{label('部位觀測', 'observed', '建玉確認')} {row['observed_at']}")
+        if row.get("reconciliation_status") == "conflict":
+            fields.append(label("來源衝突，待核對", "conflicting sources, unconfirmed", "情報不一致、要確認"))
+        elif row.get("confirmed") is False or row.get("id", row.get("holding_id")) in (summary.get("unconfirmed_positions") or []):
+            fields.append(label("上次紀錄，本次待確認", "last known, unconfirmed", "前回記録、未確認"))
+        lines.append(" ".join(field for field in fields if field))
+    if valuation.get("truncated"):
+        lines.append(label("估值僅涵蓋所選部位", "Valuation covers the selected subset", "評価は選択範囲のみ"))
+    for currency, gross in (valuation.get("gross_exposure_by_currency") or {}).items():
+        lines.append(f"{label('總曝險', 'Gross exposure', '総エクスポージャー')} {amount(gross)} {currency}")
+    if not lines:
+        return previous
+    answer = dict(previous)
+    answer.setdefault("source", "portfolio")
+    answer["style"] = "position_facts"
+    answer["headline"] = label("研究持倉", "Research positions", "保有状況")
+    revision = summary.get("scope_revision", summary.get("revision", valuation.get("revision")))
+    if revision is not None:
+        answer["headline"] += f" ({label('版本', 'revision', '版')} {revision})"
+    answer["summary"] = [*lines, *list(previous.get("summary") or [])]
+    answer["detail"] = "\n".join(answer["summary"])
+    answer["text"] = consumer_text(answer, summary_limit=len(answer["summary"]),
+                                   response_preferences=response_preferences)
     return answer
 
 
@@ -1953,11 +2674,41 @@ def build_selected_market_consumer_answer(
     """Render the selected canonical snapshot without another read or aggregation."""
     english = response_is_english(response_preferences)
     japanese = response_is_japanese(response_preferences)
+    def label(zh: str, en: str, ja: str) -> str:
+        return en if english else ja if japanese else zh
+
     summary: list[str] = []
     limits: list[str] = []
     sources: list[str] = []
+    volume = projected_data.get("market.volume_state")
+    if isinstance(volume, dict) and volume:
+        title = label("市場成交值", "Market turnover", "市場売買代金")
+        amount = volume.get("current_cumulative_trade_value")
+        scope = "+".join(volume.get("included_markets") or []) or "?"
+        if isinstance(amount, (int, float)) and volume.get("trade_value_complete") is True:
+            summary.append(f"{title} ({scope}, {volume.get('as_of') or '?'}): "
+                           f"{amount:,} {volume.get('currency') or '?'} "
+                           f"({volume.get('trade_value_freshness') or volume.get('status') or '?'})")
+        else:
+            limits.append(f"{title} ({scope}): {volume.get('trade_value_coverage_status') or volume.get('status') or '?'}")
+        for days in (5, 20):
+            baseline = volume.get(f"same_time_baseline_{days}d")
+            if not isinstance(baseline, dict):
+                continue
+            window = label(f"{days} 個交易日同分鐘成交值中位數", f"{days}-session same-minute median turnover",
+                           f"{days} 営業日の同時刻売買代金中央値")
+            ratio = baseline.get("pace_ratio")
+            if baseline.get("decision_usable") is True and isinstance(ratio, (int, float)):
+                minute = baseline.get("comparison_minute") or volume.get("comparison_minute") or "?"
+                median = baseline.get("median_cumulative_trade_value")
+                reference = f" ({median:,} {volume.get('currency') or '?'})" if isinstance(median, (int, float)) else ""
+                summary.append(f"{window} {minute}{reference}: {ratio:.3f}×")
+            else:
+                limits.append(f"{window}: {baseline.get('readiness_status') or baseline.get('status') or '?'} "
+                              f"({baseline.get('qualified_sample_days', '?')}/{days})")
+        sources.append("market.volume_state")
     breadth = projected_data.get("market.breadth")
-    if isinstance(breadth, dict) and (auction_intent or breadth.get("status") == "pending" or any(
+    if isinstance(breadth, dict) and (auction_intent or breadth.get("markets") or breadth.get("status") == "pending" or any(
         breadth.get(key) is not None for key in ("advance_count", "decline_count", "unchanged_count")
     )):
         breadth_answer = build_market_breadth_consumer_answer(
@@ -1986,6 +2737,53 @@ def build_selected_market_consumer_answer(
             index_count += 1
         if index_count:
             sources.append("market.indices")
+
+    contributions = projected_data.get("market.index_contributions")
+    if isinstance(contributions, dict) and contributions:
+        title = label("估算指數貢獻（點）", "Estimated index contribution (points)", "推定指数寄与度（ポイント）")
+        for index_id, item in (contributions.get("indices") or {}).items():
+            if not isinstance(item, dict):
+                continue
+            for side in ("positive", "negative"):
+                leaders = item.get(side) or []
+                if leaders and isinstance(leaders[0], dict) and leaders[0].get("contribution_points") is not None:
+                    row = leaders[0]
+                    summary.append(f"{title} {index_id} ({item.get('trade_date') or '?'}): "
+                                   f"{row.get('stock_id') or '?'} {row['contribution_points']:+.2f}")
+        if contributions.get("decision_usable") is not True:
+            limits.append(f"{title}: {', '.join(contributions.get('reason_codes') or []) or contributions.get('status') or '?'}")
+        sources.append("market.index_contributions")
+
+    for capability, fields in (
+        ("market.institutional_flow", (("total_institutional_net_value", label("法人合計買賣超", "Institutional net flow", "機関投資家売買差額"), "TWD"),)),
+        ("market.margin_short", (
+            ("margin_balance_change_value", label("融資餘額增減", "Margin balance change", "信用買い残高増減"), "TWD"),
+            ("short_balance_change_shares", label("融券餘額增減", "Short balance change", "信用売り残高増減"), "shares"),
+        )),
+    ):
+        data = projected_data.get(capability)
+        if not isinstance(data, dict) or not data:
+            continue
+        aggregate = data.get("aggregate") or {}
+        for key, title, unit in fields:
+            value = aggregate.get(key)
+            period = data.get("as_of") or (data.get("freshness") or {}).get("as_of") or "?"
+            if isinstance(value, (int, float)):
+                summary.append(f"{title} ({period}, {data.get('aggregate_scope') or '?'}): {value:,} {unit}")
+            else:
+                limits.append(f"{title} ({period}): {(data.get('field_status') or {}).get(key) or data.get('status') or '?'}")
+        sources.append(capability)
+
+    sectors = projected_data.get("market.sectors")
+    if isinstance(sectors, dict) and sectors:
+        title = label("類股樣本", "Sector sample", "業種サンプル")
+        for item in (sectors.get("items") or [])[:3]:
+            if isinstance(item, dict) and isinstance(item.get("change_pct"), (float, int)):
+                summary.append(f"{title} ({sectors.get('as_of') or '?'}): "
+                               f"{item.get('name') or item.get('sector_id') or '?'} {item['change_pct']:+.2f}%")
+        if sectors.get("is_full_market") is not True:
+            limits.append(f"{title}: {(sectors.get('coverage') or {}).get('coverage_status') or sectors.get('status') or '?'}")
+        sources.append("market.sectors")
 
     ranking = projected_data.get("screening.intraday")
     if isinstance(ranking, dict) and ranking.get("rows"):

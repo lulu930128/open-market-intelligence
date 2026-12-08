@@ -60,8 +60,12 @@ def _list_daily_history(
         return []
     rows = project_taiwan_daily_bars(db, tuple(series.bars))
     states = {bar.start_at.date(): state for bar, state in zip(series.bars, series.bar_states)}
+    qualified = {day for day, state in states.items() if state.technical_eligible or state.research_eligible}
+    gaps = set(series.expected_sessions) - qualified
+    gaps.update(day.trade_date for day in series.day_states if day.market_open is None)
     return [{**asdict(row),
         "official_final": row.official_final and state.official,
+        "research_gaps": gaps,
         "analysis_basis": series.analysis_basis}
         for row in rows for state in (states[row.trade_date],)]
 
@@ -707,6 +711,18 @@ def build_tw_stock_next_session_plan(
         return contract
 
     as_of_close = _number(contract.get("as_of_close"))
+    # Weekly/monthly geometry uses the completed reference, not the validity
+    # of a next-session MA scenario. Keep current execution freshness separate.
+    from app.market.tw_bar_service import analysis_basis_for_window
+    reference_basis = as_of_date or expected_trade_date
+    reference_analysis = analysis_basis_for_window(basis, contract.get("as_of_trade_date"))
+    research_gaps = raw_rows[0].get("research_gaps", ()) if raw_rows and isinstance(raw_rows[0], dict) else ()
+    contract["readiness"]["reference_usable"] = bool(
+        as_of_close and contract.get("as_of_trade_date") == reference_basis
+        and stock is not None and instrument_type == "stock" and market in SUPPORTED_MARKETS
+        and (reference_analysis is None or reference_analysis["status"] == "ready")
+        and reference_basis not in research_gaps
+    )
     if not history or as_of_close is None:
         contract["missing"].append("market_daily_price.close")
         contract["readiness"]["reason_codes"].append("daily_close_missing")
@@ -725,6 +741,13 @@ def build_tw_stock_next_session_plan(
         )
         is not None
     ]
+    for component in [*levels, contract["known_range"]]:
+        start = component.get("window_start_date")
+        component_basis = analysis_basis_for_window(basis, start)
+        component["research_usable"] = bool(start and contract["readiness"]["reference_usable"]
+            and not any(start <= day <= contract["as_of_trade_date"] for day in research_gaps)
+            and (component_basis is None or component_basis["status"] == "ready"))
+        component["analysis_basis_revision"] = (component_basis or {}).get("revision")
     available_level_keys = [str(level["key"]) for level in levels]
     missing_level_keys = [
         f"ma{period}_transition"
@@ -805,7 +828,8 @@ def build_tw_stock_next_session_plan(
         {
             "status": status,
             "decision_usable": decision_usable and contract["official_final"],
-            "research_usable": decision_usable,
+            "research_usable": (contract["readiness"]["reference_usable"]
+                                if as_of_date is not None else decision_usable),
             "reason_codes": reasons,
         }
     )
@@ -832,7 +856,8 @@ def build_tw_stock_next_session_plan(
     if basis is not None and basis["status"] != "ready":
         if contract["status"] == "ready":
             contract["status"] = "partial"
-        contract["readiness"].update(status="partial", research_usable=False, decision_usable=False)
+        contract["readiness"].update(status="partial", decision_usable=False,
+            research_usable=any(level["research_usable"] for level in levels))
         contract["readiness"]["reason_codes"].append("analysis_price_basis_unresolved")
     return contract
 

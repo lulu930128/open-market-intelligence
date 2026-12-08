@@ -15,10 +15,12 @@ from app.research.manual_desk_service import ManualDeskService
 from app.research.conditional_candidate import ManualStageOrder, OrderProtection
 
 
+from app.routers.trade_plans import router as trade_plans_router
 from app.routers.exit_plans import router as exit_plans_router
 
 
 router = APIRouter()
+router.include_router(trade_plans_router, prefix="/trade-plans", tags=["trade-plans"])
 router.include_router(exit_plans_router, prefix="/exit-plans", tags=["exit-plans"])
 
 

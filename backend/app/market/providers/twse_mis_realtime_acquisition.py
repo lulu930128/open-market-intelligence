@@ -10,6 +10,7 @@ from typing import Any
 
 from app.market.providers import twse_mis
 from app.market.providers.twse_mis_breadth_evidence import (
+    AcquisitionDeadlineExceeded,
     AcquisitionInFlight,
     bounded_fetch,
 )
@@ -70,6 +71,7 @@ class TwseMisProviderSnapshot:
     content_type: str | None = None
     error: str | None = None
     operational_status: OperationalStatus | None = None
+    connection_status: ConnectionStatus | None = None
     detail_code: str | None = None
     retry_after_seconds: int | None = None
     cooldown_until: datetime | None = None
@@ -85,6 +87,8 @@ def _default_reader(
     symbol: str,
     venue: str | None,
     timeout_seconds: int,
+    *,
+    guard_after_wait: Callable | None = None,
 ) -> TwseMisProviderSnapshot:
     seconds = min(timeout_seconds, MIS_SINGLE_SYMBOL_MAX_WAIT_SECONDS)
 
@@ -103,7 +107,11 @@ def _default_reader(
 
     # Same process-local venue slot as breadth. A timed-out worker retains it
     # until transport completion; late responses cannot publish cache/guard state.
-    return bounded_fetch(fetch, seconds, interactive=True, exchange=exchange_code_for_venue(venue))
+    return bounded_fetch(
+        fetch, seconds, interactive=True, exchange=exchange_code_for_venue(venue),
+        scan_remaining=seconds, admission_evidence={},
+        guard_after_wait=guard_after_wait or TWSE_MIS_PROVIDER_GUARD.snapshot,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -139,6 +147,7 @@ class TwseMisRealtimeAcquisitionAdapter:
         healthy: bool,
         detail_code: str,
         operational: OperationalStatus | None = None,
+        connection: ConnectionStatus | None = None,
         retry_after_seconds: int | None = None,
         cooldown_until: datetime | None = None,
     ) -> ProviderResourceHealth:
@@ -147,7 +156,7 @@ class TwseMisRealtimeAcquisitionAdapter:
             market=requirement.target.instrument.market,
             capability=requirement.request.capability_id,
             enablement=EnablementStatus.ENABLED,
-            connection=(
+            connection=connection or (
                 ConnectionStatus.CONNECTED
                 if healthy
                 else ConnectionStatus.DISCONNECTED
@@ -225,6 +234,7 @@ class TwseMisRealtimeAcquisitionAdapter:
                     detail_code=decision.detail_code,
                     retry_after_seconds=decision.retry_after_seconds,
                     cooldown_until=decision.cooldown_until,
+                    connection_status=ConnectionStatus.UNKNOWN,
                     external_calls=0,
                 )
             else:
@@ -234,14 +244,18 @@ class TwseMisRealtimeAcquisitionAdapter:
                         "TWSE MIS guard allowed a request without an attempt token"
                     )
                 try:
-                    provider_snapshot = self._reader(
-                        instrument.symbol,
-                        instrument.venue,
-                        route.timeout_seconds,
-                    )
-                except AcquisitionInFlight as exc:
-                    # No provider IO was admitted. Do not penalize provider
-                    # health or consume a half-open recovery probe.
+                    if self._reader is _default_reader:
+                        provider_snapshot = _default_reader(
+                            instrument.symbol, instrument.venue, route.timeout_seconds,
+                            guard_after_wait=self._provider_guard.snapshot,
+                        )
+                    else:
+                        provider_snapshot = self._reader(
+                            instrument.symbol, instrument.venue, route.timeout_seconds,
+                        )
+                except (AcquisitionInFlight, AcquisitionDeadlineExceeded) as exc:
+                    # Neither admission refusal nor a caller deadline establishes
+                    # a provider failure. A started worker still owns its slot.
                     self._provider_guard.cancel_attempt(guard_attempt)
                     guard_attempt = None
                     provider_snapshot = TwseMisProviderSnapshot(
@@ -249,8 +263,9 @@ class TwseMisRealtimeAcquisitionAdapter:
                         url=endpoint_for_instrument(instrument),
                         error=str(exc),
                         operational_status=OperationalStatus.UNAVAILABLE,
+                        connection_status=ConnectionStatus.UNKNOWN,
                         detail_code=str(exc),
-                        external_calls=0,
+                        external_calls=int(isinstance(exc, AcquisitionDeadlineExceeded)),
                     )
                 except Exception as exc:
                     status_code, headers = response_failure_metadata(exc)
@@ -334,7 +349,7 @@ class TwseMisRealtimeAcquisitionAdapter:
             # Preserve the known no-IO denial through the Gateway route summary.
             # A busy venue slot or guard rejection is not an HTTP failure; keep
             # the generic code for compatibility without discarding its cause.
-            if provider_snapshot.external_calls == 0 and provider_snapshot.detail_code:
+            if provider_snapshot.detail_code:
                 limitations = (*limitations, provider_snapshot.detail_code)
             if guard_attempt is not None:
                 self._provider_guard.record_failure(
@@ -350,6 +365,7 @@ class TwseMisRealtimeAcquisitionAdapter:
                 healthy=False,
                 detail_code=provider_snapshot.detail_code or "PROVIDER_REQUEST_FAILED",
                 operational=provider_snapshot.operational_status,
+                connection=provider_snapshot.connection_status,
                 retry_after_seconds=provider_snapshot.retry_after_seconds,
                 cooldown_until=provider_snapshot.cooldown_until,
             )

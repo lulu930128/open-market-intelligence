@@ -585,14 +585,24 @@ class TaiwanCurrentMarketRepository:
                 else:
                     limitations = tuple(code for code in limitations if code != FUGLE_INDEX_PREVIOUS_CLOSE_LINEAGE_LIMITATION)
             amount_role = "cumulative_trade_value" in requirement.quality.required_fields
+            closing_amount = False
             if amount_role:
                 amount = observation.cumulative_trade_value
                 if amount is None or amount.lineage.event_at > requirement.requested_at:
                     continue
                 amount_age = (requirement.requested_at - amount.lineage.event_at).total_seconds()
-                if amount_age < 0 or amount_age > requirement.freshness.max_age_seconds:
+                event = amount.lineage.event_at.astimezone(TAIPEI_TZ)
+                closing_amount = (
+                    row.source == "fugle_http_index_quote" and payload.get("isClose") is True
+                    and requirement.session == MarketSession.POST_CLOSE
+                    and observation.trade_date == event.date() == requirement.requested_at.astimezone(TAIPEI_TZ).date()
+                    and event.time() == TAIWAN_SESSION_CLOSE_TIME
+                )
+                if amount_age < 0 or (amount_age > requirement.freshness.max_age_seconds and not closing_amount):
                     continue
             freshness = _freshness(requirement, observation.lineage.event_at)
+            if closing_amount:
+                freshness = EvidenceFreshness.FRESH
             event_times.append(observation.lineage.event_at)
             freshness_values.append(freshness)
             candidates.append(
@@ -1042,6 +1052,7 @@ class TaiwanCurrentMarketRepository:
 
     def iter_minute_replay_batches(
         self, requirement: DataRequirementV2, *, trade_date: date, as_of: datetime,
+        event_minute: datetime | None = None,
     ):
         """Decode all visible canonical events on one exchange date, in clock order."""
         is_index = requirement.target.dataset_id == TW_CURRENT_INDEX_DATASET_ID
@@ -1061,6 +1072,9 @@ class TaiwanCurrentMarketRepository:
                 table.received_at <= receipt_cutoff, table.fetched_at <= receipt_cutoff,
                 RawFetchResult.fetched_at <= receipt_cutoff)
             .order_by(table.event_at, table.id))
+        if event_minute is not None:
+            start = event_minute.astimezone(TAIPEI_TZ).replace(second=0, microsecond=0, tzinfo=None)
+            query = query.filter(table.event_at >= start, table.event_at < start + timedelta(minutes=1))
         if not is_index:
             for name in ("limits_json", "classification_diagnostics_json", "price_states_json"):
                 if name not in columns:
@@ -1413,6 +1427,47 @@ def _retained_symbol_prices(db, *, venue, symbols, states, expected_date, reques
             logger.warning("Invalid retained %s breadth price receipt %s", venue, rid)
 
 
+def _restore_receipt_ohl(db: Session, *, states: dict, venue: str) -> None:
+    """Read legacy companions only for an explicit symbol selection and its verified receipt."""
+    from app.market.tw_market_breadth_contract import actual_quote_ohl
+
+    by_raw = {}
+    for code, state in states.items():
+        lineage = state["lineage"]
+        if (lineage["source"] == "twse_mis_live_breadth"
+                and any(state.get(key) is None for key in ("open_price", "high_price", "low_price"))):
+            raw_id = int(lineage["raw_receipt_id"].split(":")[1])
+            by_raw.setdefault(raw_id, set()).add(code)
+    for raw_id, codes in by_raw.items():
+        raw = db.get(RawFetchResult, raw_id)
+        if (not raw or raw.status_code != 200 or raw.error_message or not raw.raw_text
+                or sha256(raw.raw_text.encode("utf-8")).hexdigest() != raw.content_hash):
+            continue
+        try:
+            payload = json.loads(raw.raw_text)
+        except ValueError:
+            continue
+        if not isinstance(payload, dict) or payload.get("market") != venue:
+            continue
+        matches = {}
+        for row in payload.get("component_stock_rows") or ():
+            if not isinstance(row, dict) or row.get("code") not in codes or row.get("market") != venue:
+                continue
+            code = row["code"]
+            # A duplicate symbol in one receipt has no unambiguous companion.
+            matches[code] = row if code not in matches else None
+        for code, row in matches.items():
+            state = states[code]
+            if (row and raw.content_hash == state["lineage"]["content_hash"]
+                    and row.get("trade_date") == state["trade_date"].isoformat()
+                    and row.get("price_as_of") == state["price_as_of"].isoformat()
+                    and isinstance(row.get("current_price"), (int, float))
+                    and Decimal(str(row["current_price"])) == state["price"]):
+                for key, value in actual_quote_ohl(row).items():
+                    if state.get(key) is None:
+                        state[key] = Decimal(str(value))
+
+
 def read_breadth_price_states(db: Session, *, venue: str, requested_at: datetime,
                             symbols: tuple[str, ...] | None = None,
                             trade_date: date | None = None) -> dict[str, dict]:
@@ -1511,4 +1566,5 @@ def read_breadth_price_states(db: Session, *, venue: str, requested_at: datetime
     if symbols:
         _retained_symbol_prices(db, venue=venue, symbols=symbols, states=states,
                                 expected_date=expected_date, requested_at=requested_at)
+        _restore_receipt_ohl(db, states=states, venue=venue)
     return states

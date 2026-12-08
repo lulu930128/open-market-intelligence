@@ -9,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 import os
 import struct
 import sys
+from threading import Event
 
 from execution.validation import require
 from execution.contracts import ExecutionRejected
@@ -232,6 +233,14 @@ class NativeSessionFactory:
                     if connected is True:
                         raise ExecutionRejected("KGI_LOGIN_RESPONSE_UNKNOWN")
                 raise ExecutionRejected("KGI_LOGIN_INCOMPLETE")
+            # The SDK owns the connection before account discovery/subscription.
+            # Install one session-scoped latch now and hand that same latch off.
+            disconnect_latch = Event()
+            api.set_disconnect_cb(disconnect_latch.set)
+            if getattr(getattr(api, "_ObjOrder", None), "FIsConnected", None) is False:
+                disconnect_latch.set()  # Disconnect before registration.
+            if disconnect_latch.is_set():
+                raise SessionTransportError("KGI_CONNECT_FAILED")
             accounts = api.show_account()
             selected = select_account(accounts, self.settings.account)
             require(self._selected_account in {None, selected}, "KGI_RECONNECT_ACCOUNT_CHANGED")
@@ -255,8 +264,11 @@ class NativeSessionFactory:
                     us_reason = None
                 except Exception as exc:
                     us_reason = exc.code if isinstance(exc, ExecutionRejected) else "KGI_US_BINDING_FAILED"
+            if disconnect_latch.is_set():
+                raise SessionTransportError("KGI_CONNECT_FAILED")
             return SessionBinding(api, sdk, selected, self.trade_date, self.current_day,
-                                  cash_inventory_required=True, us=us, us_reason=us_reason, native_session=True)
+                                  cash_inventory_required=True, us=us, us_reason=us_reason, native_session=True,
+                                  disconnect_latch=disconnect_latch)
         except BaseException as exc:
             # Unknown login is a separate classification, never a transport
             # error. Its single recovery attempt fails closed on any failure.

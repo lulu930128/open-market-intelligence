@@ -1,20 +1,23 @@
 """Bounded Fugle intraday HTTP acquisition; no persistence or fallback policy.
 
-Quote and candles share one in-flight transport and a 60/minute admission window.
+One shared transport. Intraday and historical endpoints have separate rate windows.
 HTTP does not consume or alter the existing WebSocket subscription allocation.
 """
 from __future__ import annotations
 
-from collections import deque
-from dataclasses import dataclass
+from collections import defaultdict, deque
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from hashlib import sha256
 import json
+from math import ceil
 from threading import Event, Lock, Thread
 from time import monotonic
 
 from app.config import settings
+from app.http_client import new_session
 from app.market.providers._http import get
+from app.market.trading_calendar import TAIWAN_SESSION_CLOSE_TIME
 from app.market.providers.fugle_realtime import (
     FugleStreamRecord, TAIPEI_TZ, _decimal, _event_time, _iso_time, _microsecond_time, _lots,
     _validate_stock_payload_identity, fugle_opening_trade_at, fugle_quote_acquisition, is_fugle_stock_symbol,
@@ -39,8 +42,17 @@ from app.observability.provider_http import ProviderHttpError
 BASE_URL = "https://api.fugle.tw/marketdata/v1.0/stock/intraday"
 _lock = Lock()
 _transport = Lock()
-_calls: deque[float] = deque()
-_cooldown_until = 0.0
+_session = None  # Accessed only while this provider owns _transport.
+
+
+@dataclass
+class _RateWindow:
+    calls: deque[float] = field(default_factory=deque)
+    limit: int = 60
+    cooldown_until: float = 0.0
+
+
+_windows: dict[str, _RateWindow] = defaultdict(_RateWindow)
 
 
 @dataclass(frozen=True)
@@ -52,27 +64,32 @@ class FugleHttpPayload:
     retry_after_seconds: int | None = None
 
 
-def http_admission_status() -> dict:
+def http_admission_status(*, historical: bool = False) -> dict:
     with _lock:
         now = monotonic()
-        return {"in_flight": _transport.locked(),
-                "calls_last_minute": sum(at > now - 60 for at in _calls),
-                "cooldown_seconds": max(0, _cooldown_until - now)}
+        window = _windows["historical" if historical else "intraday"]
+        return {"in_flight": _transport.locked(), "limit": window.limit,
+                "calls_last_minute": sum(at > now - 60 for at in window.calls),
+                "cooldown_seconds": max(0, window.cooldown_until - now)}
 
 
-def read_fugle_http(kind: str, symbol: str, timeout_seconds: int) -> FugleHttpPayload:
+def read_fugle_http(kind: str, symbol: str, timeout_seconds: int, *,
+                    from_date: date | None = None, to_date: date | None = None) -> FugleHttpPayload:
     """One request, no retry; timed-out transport retains ownership until exit."""
-    global _cooldown_until
     # Canonical Taiwan stock/ETF codes can carry an uppercase suffix (00981A,
     # 00679B). Keep this a bounded ASCII path segment; instrument eligibility
     # still belongs to StockMaster and the canonical acquisition route.
     supported_symbol = isinstance(symbol, str) and (
         is_fugle_stock_symbol(symbol)
-        or (kind == "quote" and symbol in {"IX0001", "IX0043"})
+        or (kind in {"quote", "candles", "historical_index_candles"} and symbol in {"IX0001", "IX0043"})
         or (kind == "snapshot_quotes" and symbol in {"TSE", "OTC"})
     )
-    if kind not in {"quote", "candles", "snapshot_quotes"} or not supported_symbol:
+    if kind not in {"quote", "candles", "snapshot_quotes", "historical_index_candles"} or not supported_symbol:
         raise ValueError("unsupported Fugle HTTP target")
+    if kind == "historical_index_candles" and (symbol not in {"IX0001", "IX0043"}
+            or from_date is None or to_date is None or to_date < from_date
+            or (to_date.year - from_date.year, to_date.month, to_date.day) >= (1, from_date.month, from_date.day)):
+        raise ValueError("Fugle historical index candles require an index and a sub-year window")
     key = str(settings.fugle_api_key or "").strip()
     if not key:
         return FugleHttpPayload(error="FUGLE_CREDENTIAL_MISSING")
@@ -81,31 +98,53 @@ def read_fugle_http(kind: str, symbol: str, timeout_seconds: int) -> FugleHttpPa
         return FugleHttpPayload(error="FUGLE_PREVIOUS_TRANSPORT_IN_FLIGHT")
     with _lock:
         now = monotonic()
-        while _calls and _calls[0] <= now - 60:
-            _calls.popleft()
-        if now < _cooldown_until or len(_calls) >= 60:
+        window = _windows["historical" if kind == "historical_index_candles" else "intraday"]
+        while window.calls and window.calls[0] <= now - 60:
+            window.calls.popleft()
+        next_at = window.cooldown_until
+        if len(window.calls) >= window.limit:
+            next_at = max(next_at, window.calls[0] + 60)
+        if next_at > now:
             _transport.release()
-            return FugleHttpPayload(error="FUGLE_RATE_LIMITED", retry_after_seconds=60)
+            return FugleHttpPayload(error="FUGLE_RATE_LIMITED", retry_after_seconds=ceil(next_at - now))
         budget = deadline - now
         if budget <= 0:
             _transport.release()
             return FugleHttpPayload(error="FUGLE_PREVIOUS_TRANSPORT_IN_FLIGHT")
-        _calls.append(now)
+        window.calls.append(now)
     done = Event()
     outcome: list[FugleHttpPayload] = []
 
     def run() -> None:
-        global _cooldown_until
+        global _session
         try:
+            if _session is None:
+                _session = new_session()
             url = (f"{BASE_URL.rsplit('/', 1)[0]}/snapshot/quotes/{symbol}"
                    if kind == "snapshot_quotes" else f"{BASE_URL}/{kind}/{symbol}")
-            response = get(url, provider=FUGLE_PROVIDER,
-                resource=f"intraday.{kind}", target=symbol, timeout_seconds=budget,
+            if kind == "historical_index_candles":
+                url = f"{BASE_URL.rsplit('/', 1)[0]}/historical/candles/{symbol}"
+            response = get(url, provider=FUGLE_PROVIDER, request_callable=_session.request,
+                resource="historical.candles" if kind == "historical_index_candles" else f"intraday.{kind}", target=symbol, timeout_seconds=budget,
                 headers={"X-API-KEY": key, "Accept": "application/json"},
                 params={"timeframe": "1", "sort": "asc"} if kind == "candles" else
-                    {"type": "COMMONSTOCK"} if kind == "snapshot_quotes" else None,
+                    {"type": "COMMONSTOCK"} if kind == "snapshot_quotes" else
+                    {"timeframe": "1", "from": from_date.isoformat(), "to": to_date.isoformat(),
+                     "fields": "volume", "sort": "asc"} if kind == "historical_index_candles" else None,
                 allow_redirects=False)
             code = response.status_code
+            headers = getattr(response, "headers", {})
+            limit = str(headers.get("X-RateLimit-Limit", ""))
+            if limit.isascii() and limit.isdigit() and int(limit) > 0:
+                with _lock:
+                    window.limit = min(60, int(limit))
+                    if headers.get("X-RateLimit-Remaining") == "0":
+                        try:
+                            delay = float(headers["Retry-After"])
+                        except (KeyError, TypeError, ValueError):
+                            delay = 0
+                        if 0 < delay < float("inf"):
+                            window.cooldown_until = max(window.cooldown_until, monotonic() + delay)
             error = None if code == 200 else {
                 401: "FUGLE_AUTH_FAILED", 403: "FUGLE_PLAN_RESTRICTED",
                 429: "FUGLE_RATE_LIMITED",
@@ -125,7 +164,7 @@ def read_fugle_http(kind: str, symbol: str, timeout_seconds: int) -> FugleHttpPa
         finally:
             if outcome and outcome[0].status_code == 429:
                 with _lock:
-                    _cooldown_until = max(_cooldown_until, monotonic() + (outcome[0].retry_after_seconds or 60))
+                    window.cooldown_until = max(window.cooldown_until, monotonic() + (outcome[0].retry_after_seconds or 60))
             _transport.release()
             done.set()
 
@@ -173,6 +212,7 @@ def index_trade_value_observation(data: dict, *, scope: str, lineage: SourceLine
     return MarketTradeValueObservation(market="TW", venue="TWSE" if scope == "TAIEX" else "TPEX",
         trade_date=day, value=amount, currency="TWD", scope="venue_regular_market",
         semantics="vendor_cumulative_trade_value", official=False, is_estimate=False,
+        is_session_close=data.get("isClose") is True and event.astimezone(TAIPEI_TZ).time() == TAIWAN_SESSION_CLOSE_TIME,
         lineage=lineage.model_copy(update={"event_at": event}))
 
 

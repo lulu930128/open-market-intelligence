@@ -8,7 +8,8 @@ from zoneinfo import ZoneInfo
 import hashlib
 import json
 import re
-from typing import Any
+from typing import Any, Callable
+from urllib.parse import parse_qs, urlsplit
 
 from bs4 import BeautifulSoup
 
@@ -33,6 +34,7 @@ TPEX_EX_DIVIDEND_URL = (
 TWSE_EX_DIVIDEND_HISTORY_URL = (
     "https://www.twse.com.tw/rwd/zh/exRight/TWT49U"
 )
+TWSE_EX_DIVIDEND_HISTORY_START = date(2003, 5, 5)
 TPEX_EX_DIVIDEND_HISTORY_URL = (
     "https://www.tpex.org.tw/www/zh-tw/bulletin/exDailyQ"
 )
@@ -279,13 +281,15 @@ def _reported_adjustment_inputs(table, row, identity_fields):
     expected = [*identity_fields, "除權息前收盤價", "除權息參考價"]
     if not isinstance(fields, list) or fields[:5] != expected:
         return {}
-    try:
-        prices = [Decimal(str(value).replace(",", "")) for value in row[3:5]]
-    except InvalidOperation:
-        return {}
-    if len(prices) != 2 or not all(p.is_finite() and p > 0 for p in prices):
-        return {}
-    return {"adjustment_inputs": {"preclose": str(prices[0]), "reference_price": str(prices[1])}}
+    values = {}
+    for key, raw in zip(("preclose", "reference_price"), row[3:5]):
+        try:
+            price = Decimal(str(raw).replace(",", ""))
+            if price.is_finite() and price > 0:
+                values[key] = str(price)
+        except InvalidOperation:
+            continue
+    return {"adjustment_inputs": values} if values else {}
 
 
 def parse_twse_ex_dividend_history(payload: Any) -> list[dict[str, Any]]:
@@ -679,11 +683,21 @@ PRICE_REFERENCE_REPORTS = {
 }
 
 
+# These two start dates are published by the report owners. The other dates
+# in PRICE_REFERENCE_REPORTS describe the previously checked adapter range.
+PRICE_REFERENCE_PUBLISHED_START = {
+    ("TWSE", "capital_reduction"): date(2011, 1, 1),
+    ("TPEX", "capital_reduction"): date(2013, 1, 1),
+}
+
+
 def fetch_price_reference_history(*, venue: str, family: str, date_from: date, date_to: date, timeout_seconds: float):
     """Exchange resumption price report. Keep the exact requested interval and receipt."""
-    url, earliest = PRICE_REFERENCE_REPORTS[venue, family]
-    if not earliest <= date_from <= date_to:
-        raise ValueError("PRICE_REFERENCE_OUTSIDE_REPORT_HISTORY")
+    url, _ = PRICE_REFERENCE_REPORTS[venue, family]
+    if date_from > date_to:
+        raise ValueError("PRICE_REFERENCE_INVALID_RANGE")
+    if date_from < PRICE_REFERENCE_PUBLISHED_START.get((venue, family), date.min):
+        raise ValueError("PRICE_REFERENCE_BEFORE_PUBLISHED_ARCHIVE")
     fmt = "%Y%m%d" if venue == "TWSE" else "%Y/%m/%d"
     response = get(url, provider=TWSE_PROVIDER if venue == "TWSE" else TPEX_PROVIDER,
         resource=RESOURCE, target=f"{venue}:{family}:{date_from}:{date_to}",
@@ -691,7 +705,15 @@ def fetch_price_reference_history(*, venue: str, family: str, date_from: date, d
         timeout_seconds=timeout_seconds)
     response.raise_for_status()
     response.encoding = "utf-8"
-    raw = response.text
+    return parse_price_reference_history(venue=venue, family=family, date_from=date_from, date_to=date_to,
+        raw=response.text, url=response.url, fetched_at=datetime.now(timezone.utc))
+
+
+def parse_price_reference_history(*, venue, family, date_from, date_to, raw, url, fetched_at):
+    """Replay the exact exchange report under its original scope and evidence time."""
+    expected_url, _ = PRICE_REFERENCE_REPORTS[venue, family]
+    if url.partition("?")[0] != expected_url or date_from > date_to:
+        raise ValueError("PRICE_REFERENCE_ARCHIVE_SCOPE_MISMATCH")
     result = json.loads(raw)
     start, end = date_from.strftime("%Y%m%d"), date_to.strftime("%Y%m%d")
     if str(result.get("stat", "")).lower() != "ok":
@@ -714,28 +736,34 @@ def fetch_price_reference_history(*, venue: str, family: str, date_from: date, d
         raise ValueError("PRICE_REFERENCE_ARCHIVE_SCOPE_MISMATCH")
     columns = [table["fields"].index(name) for name in ("恢復買賣日期", code_field, *price_fields)]
     digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
-    fetched = datetime.now(timezone.utc).isoformat()
+    fetched = fetched_at.isoformat()
     receipt_id = f"tw.{family}:{venue}:{start}:{end}:{digest}"
     lineage = dict(provider=TWSE_PROVIDER if venue == "TWSE" else TPEX_PROVIDER,
         source=f"official_{family}_reference", authority="exchange", fetched_at=fetched,
         raw_receipt_id=receipt_id, content_hash=digest)
     entries = []
+    identities = set()
     for row in table["data"]:
         effective, code, prior, reference = [row[i] for i in columns]
         day = _parse_market_date(effective)
         if not day or not date_from <= day <= date_to or not isinstance(code, str) or not code.strip():
             raise ValueError("PRICE_REFERENCE_ARCHIVE_ROW_INVALID")
+        code = code.strip()
+        identity = (code, day)
+        if identity in identities:
+            raise ValueError("PRICE_REFERENCE_DUPLICATE_EVENT")
+        identities.add(identity)
         entries.append(dict(event_id=f"{venue}:{family}:{code}:{day}",
             event_type="capital_reduction" if family == "capital_reduction" else "price_basis_change", subtype=family,
             start_date=day.isoformat(), end_date=day.isoformat(), stock_id=code.strip(), market=venue,
-            source_url=response.url, lineage=lineage, adjustment_inputs={
+            source_url=url, lineage=lineage, adjustment_inputs={
                 "preclose": str(prior).replace(",", ""), "reference_price": str(reference).replace(",", "")}))
     window = dict(window_id=f"{venue}:{family}:{start}:{end}", event_types=[family],
         scope="venue_etfs" if family.startswith("etf_") else "venue_ordinary_stocks",
         market=venue, start_date=date_from.isoformat(), end_date=date_to.isoformat(),
         complete=True, lineage=lineage)
     return dict(entries=entries, evidence_windows=[window], request_count=1,
-        raw_receipts=[dict(receipt_id=receipt_id, url=response.url, fetched_at=fetched, raw_text=raw, content_hash=digest)])
+        raw_receipts=[dict(receipt_id=receipt_id, url=url, fetched_at=fetched, raw_text=raw, content_hash=digest)])
 
 
 def fetch_twse_ex_dividends(*, timeout_seconds: int = 20) -> list[dict[str, Any]]:
@@ -760,6 +788,20 @@ def fetch_tpex_ex_dividends(*, timeout_seconds: int = 20) -> list[dict[str, Any]
     return parse_tpex_ex_dividends(payload)
 
 
+def twse_empty_ex_dividend_report(report, *, first, last, url, fetched_at):
+    """TWT49U omits the date echo for its specific no-results response."""
+    if (not isinstance(report, dict) or report.get("stat") != "很抱歉，沒有符合條件的資料!"
+            or set(report) - {"stat", "data", "date", "total"} or report.get("data") not in (None, [])
+            or not (report.get("total") is None or type(report["total"]) is int and report["total"] == 0)
+            or not isinstance(url, str) or url.partition("?")[0] != TWSE_EX_DIVIDEND_HISTORY_URL
+            or fetched_at is None or fetched_at.utcoffset() is None
+            or not TWSE_EX_DIVIDEND_HISTORY_START <= first <= last < fetched_at.astimezone(ZoneInfo("Asia/Taipei")).date()):
+        return False
+    request = urlsplit(url)
+    return not request.fragment and parse_qs(request.query, keep_blank_values=True) == {
+        "startDate": [first.strftime("%Y%m%d")], "endDate": [last.strftime("%Y%m%d")], "response": ["json"]}
+
+
 def ex_dividend_report_complete(report, venue, first, last, row_count):
     start, end = first.strftime("%Y%m%d"), last.strftime("%Y%m%d")
     if venue == "TWSE":
@@ -775,16 +817,21 @@ def ex_dividend_report_complete(report, venue, first, last, row_count):
 class _ExDividendRows(list):
     """List-compatible history result retaining the single underlying venue report."""
 
-    def __init__(self, entries, response, *, venue, first, last):
+    def __init__(self, entries, response, *, venue, first, last, fetched_at=None):
         raw = response.text
         digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
-        fetched = datetime.now(timezone.utc).isoformat()
+        fetched_at = fetched_at or datetime.now(timezone.utc)
+        fetched = fetched_at.isoformat()
         ref = f"{venue}:ex_dividend:{first}:{last}:{digest}"
         report = response.json()
-        complete = ex_dividend_report_complete(report, venue, first, last, len(entries))
+        verified_empty = (venue == "TWSE" and not entries and twse_empty_ex_dividend_report(
+            report, first=first, last=last, url=response.url, fetched_at=fetched_at))
+        complete = verified_empty or ex_dividend_report_complete(report, venue, first, last, len(entries))
         self.raw_receipt = dict(receipt_id=ref, url=response.url, content_hash=digest, market=venue,
                                 date_from=first.isoformat(), date_to=last.isoformat(),
                                 complete=complete, fetched_at=fetched, raw_text=raw)
+        if verified_empty:
+            self.raw_receipt["scope_proof"] = "twse_empty_request"
         source = f"{venue.lower()}_ex_dividend_history"
         for entry in entries:
             if entry["market"] != venue or not first <= entry["start_date"] <= last:
@@ -814,16 +861,13 @@ def fetch_twse_ex_dividend_history(
     )
     response.raise_for_status()
     response.encoding = "utf-8"
+    fetched_at = datetime.now(timezone.utc)
     payload = response.json()
-    if (date_from <= date_to < datetime.now(ZoneInfo("Asia/Taipei")).date()
-            and isinstance(payload, dict)
-            and payload.get("stat") == "很抱歉，沒有符合條件的資料!"
-            and payload.get("data") in (None, []) and not payload.get("error")
-            and set(payload) <= {"stat", "data", "date", "total"} and payload.get("total") in (None, 0)):
+    if twse_empty_ex_dividend_report(payload, first=date_from, last=date_to, url=response.url, fetched_at=fetched_at):
         rows = []
     else:
         rows = parse_twse_ex_dividend_history(payload)
-    return _ExDividendRows(rows, response, venue="TWSE", first=date_from, last=date_to)
+    return _ExDividendRows(rows, response, venue="TWSE", first=date_from, last=date_to, fetched_at=fetched_at)
 
 
 def fetch_tpex_ex_dividend_history(
@@ -928,6 +972,7 @@ def _fetch_mops_conference_window(
     year: int,
     month: int | None,
     timeout_seconds: int,
+    checkpoint: Callable[[], None] | None = None,
 ) -> list[dict[str, Any]]:
     month_text = f"{month:02d}" if month is not None else ""
     target_window = f"{year}-{month_text}" if month_text else str(year)
@@ -977,6 +1022,8 @@ def _fetch_mops_conference_window(
             exception_type="InvalidRedirectPayload",
         )
 
+    if checkpoint is not None:
+        checkpoint()
     result_response = get(
         result_url,
         provider=MOPS_PROVIDER,
@@ -1009,6 +1056,7 @@ def _fetch_mops_window_with_retries(
     month: int | None,
     timeout_seconds: int,
     max_attempts: int,
+    checkpoint: Callable[[], None] | None = None,
 ) -> tuple[
     list[dict[str, Any]],
     int,
@@ -1017,6 +1065,8 @@ def _fetch_mops_window_with_retries(
 ]:
     bounded_attempts = max(1, min(int(max_attempts), 3))
     for attempt in range(1, bounded_attempts + 1):
+        if checkpoint is not None:
+            checkpoint()
         try:
             entries = _fetch_mops_conference_window(
                 market_kind=market_kind,
@@ -1024,9 +1074,12 @@ def _fetch_mops_window_with_retries(
                 year=year,
                 month=month,
                 timeout_seconds=timeout_seconds,
+                **({"checkpoint": checkpoint} if checkpoint is not None else {}),
             )
             return entries, attempt * 2, None, attempt - 1
         except Exception as exc:
+            if checkpoint is not None:
+                checkpoint()
             failure = _mops_failure_from_exception(
                 exc,
                 market=market,
@@ -1047,6 +1100,7 @@ def fetch_mops_conferences(
     month_count: int = 2,
     timeout_seconds: int = 20,
     max_attempts: int = 2,
+    checkpoint: Callable[[], None] | None = None,
 ) -> MopsConferenceBatch:
     windows = _month_windows(as_of, month_count)
     entries: list[dict[str, Any]] = []
@@ -1065,6 +1119,7 @@ def fetch_mops_conferences(
                 month=month,
                 timeout_seconds=timeout_seconds,
                 max_attempts=max_attempts,
+                **({"checkpoint": checkpoint} if checkpoint is not None else {}),
             )
             request_count += requests_used
             retry_count += retries_used

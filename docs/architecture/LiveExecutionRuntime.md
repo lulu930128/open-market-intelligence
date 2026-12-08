@@ -1,5 +1,17 @@
 # 每單人工執行接線（2026-11-06 current source）
 
+## 2026-12-04 美股行情觀察與 STOP 價格契約
+
+Native 的 `us-quote-observe` 沿同一 KGI session 的 USQuote v1 觀察公開欄位。每個 generation 共用回呼，觀察需求不加入策略訂閱集合。只清理由觀察建立且仍屬本次的訂閱。收據分列原始報價、量增、時間資格與未知盤別。觀察沒有交易權限。美股現股 STOP 的絕對底價、通道限制及剩餘量契約見[活躍規格](../exec-plans/active/us-stop-quote-evidence-20261204/Plan.md)。尚無新 US 計畫派單 consumer。原有手動路徑不變。
+
+## 2026-12-04 台股限價與庫存
+
+`ExecutionRuntime` 的 TradeLifecycle 沿原 SDK lane、Journal、reducer、price callback 與 pump 處理明確授權。前端與 MCP 讀取 [同一契約](../exec-plans/active/broker-owned-trade-lifecycle-20261204/Consumer.md)。GET 不刷新、不喚醒。TRADE_PLAN 保存規格、控制、價限、觸發與 claim，POSITION_ALLOCATION 保存帳戶、標的、方向的分配上下界、退場及待涵蓋量。EXIT_PLAN_FLAT 記錄舊持倉已平。原成交流水保留。缺列不推零。
+
+InventorySum(B) 同列兩種股數有重疊疑義時查核同帳戶 Inventory(M) 股票與交易類別小計 RQTY，或以當日完整零股餘額等式及去重成交佐證。信用量沿原小計驗證，出售與可委託量另核單位。Portfolio 投影沿原 receipt，晚於手動修正開始的合格庫存可接回數量。來源無 as-of 仍標未知。
+
+固定 Entry 和 TP 由寫排程提供當日價格與窗口。缺價限沿原 Gateway 取得並持久化，同標的共用採集完成時點。停損須當日同世代、非試撮且成交量前進。台股新 STOP 一律 LIMIT，現股跌停賣、融券漲停買回。歷史 MARKET 保留重播，下文較早的選價政策已被取代。US 手動契約不變。未知委託保留身分與容量。單一計畫控制確認不授權其他策略。
+
 ## KGI 同一連線的讀回與判讀
 
 TW 與 US 共用原 Native SDK lane。連線恢復會核對已綁定市場。例行 heartbeat 依市場視窗取報，策略 callback 與停損查詢只喚醒有需求的市場。已占滿數量的跨日出場保留 claim，由新證據或 heartbeat 再評估。前景命令保有 FIFO、期限與停損優先權。

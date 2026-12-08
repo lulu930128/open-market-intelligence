@@ -128,7 +128,17 @@ export type ObservationAssessment = {
   components: { timeframe: string; factor: string; value: number | null; weight: number; contribution: number | null }[];
 };
 export type ProposalList = { event_subtype_filter_supported?: boolean; as_of: string; items: ProposalRead[]; limit: number; offset: number; has_more: boolean };
+export type ResearchSummary = {
+  creation_id?: string;
+  issues?: { code: string; scope: "current" | "basis" | "provenance"; message: string }[];
+  revision_id: string; checked_at: string; basis_date: string; why: string; position: string;
+  next_condition: string; limitations: string[]; href: string; state: string;
+  quote: { label?: string; trade_at?: string; source?: string; source_label?: string | null; delayed?: boolean };
+  price_map?: { scope?: string; zones: string[]; revision: string; published_at: string } | null;
+};
+
 export type ProposalSummary = {
+  research_summary?: ResearchSummary | null;
   creation_id: string; revision_id: string; revision: number; market: ResearchMarket; symbol: string;
   stock_name: string | null; direction: "long" | "short" | "neutral"; status: "proposed" | "scheduled";
   screening?: ScreeningSignal | null;
@@ -144,9 +154,13 @@ export type ProposalSummaryList = {
 };
 export type StockProposalGroup = {
   market: ResearchMarket; symbol: string; stock_name: string | null; scenarios: ProposalSummary[];
+  empty_reason?: "no_saved_research" | "no_matching_scenarios" | "data_blocked" | "research_state_unknown" | null;
+  fixed_basis?: string | null;
+  fixed_status?: string | null;
 };
 export type StockProposalGroupList = Omit<ProposalSummaryList, "projection" | "items"> & {
   projection: "research.proposal_list.stock_grouped_summary.v1"; items: StockProposalGroup[];
+  watchlist?: "fixed" | null;
 };
 export type RevisionList = { creation_id: string; as_of: string; revisions: ProposalRead[] };
 export type ProposalPromotion = {
@@ -161,6 +175,7 @@ export type NominationResult = {
     proposal: ProposalRead | null }[];
 };
 export type ResearchMonitor = {
+  research_summary?: ResearchSummary | null;
   left_reaction?: ReversalReaction;
   research_hypothesis_warning?: boolean;
   creation_id: string; revision_id: string; status: string; checked_at: string;
@@ -173,6 +188,7 @@ export type ResearchMonitor = {
   observation_id: string; limitations: string[]; execution_ready: false;
 };
 export type NominationSnapshot = {
+  research_warnings?: string[];
   observation?: ObservationAssessment;
   price_maps?: Record<string, { payload: { zones?: { tier_label: string; lower_bound: number; upper_bound: number }[] } }>;
   identity?: { market: ResearchMarket; symbol?: string; venue?: string; stock_id?: string; stock_name?: string | null };

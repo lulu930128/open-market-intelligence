@@ -74,6 +74,7 @@ def test_scheduler_event_stages(monkeypatch, event_output, history_status, send_
     if history_status == "error":
         prepare.side_effect = RuntimeError(secret)
     monkeypatch.setattr(market_report_history, "prepare_discord_market_report_history", prepare)
+    monkeypatch.setattr(report, "finalize_report", lambda db, **kw: SimpleNamespace(local_now=kw["local_now"]))
     monkeypatch.setattr(scheduler, "SessionLocal", MagicMock())
     failure = RuntimeError(secret)
     runner = Mock(return_value={"status": "sent", "sent_chunks": 1},
@@ -130,6 +131,8 @@ def transport(monkeypatch):
 
 @pytest.fixture
 def prepared(monkeypatch, webhook):
+    # Exercise the detached chart projection without a research journal.
+    monkeypatch.setattr(report, "finalize_report", report.build_report_selection)
     monkeypatch.setattr(report.settings, "discord_market_report_webhook_url", webhook)
     calendar = Mock(return_value={"is_trading_day": True, "calendar_limit": None})
     monkeypatch.setattr(report, "build_taiwan_calendar_status", calendar)
@@ -247,7 +250,7 @@ def test_phase_selection_preserves_asof_warnings_missing(prepared, phase, label,
     assert result["evidence_time_mode"] == "live"
     assert result["semantics"] == "strict_availability"
     db = prepared.sessions.return_value.__enter__.return_value
-    prepared.preview.assert_called_once_with(db, market="tw", trade_date=NOW.date(), report_phase=phase)
+    prepared.preview.assert_called_once_with(db, market="tw", trade_date=NOW.date(), requested_session_date=NOW.date(), evidence_cutoff=NOW, report_phase=phase)
     assert str(db.execute.call_args.args[0]) == "PRAGMA query_only=ON"
     db.commit.assert_not_called()
     prepared.sessions.return_value.__exit__.assert_called_once()
@@ -286,6 +289,8 @@ def test_template_failure_never_sends(prepared):
 
 
 def test_real_template_uses_formal_reader_only(monkeypatch, webhook, transport):
+    # Exercise the detached chart projection without a research journal.
+    monkeypatch.setattr(report, "finalize_report", report.build_report_selection)
     # Real template/render/transport with an injected canonical reader fixture.
     # No provider, LLM, SMTP or production DB participates.
     monkeypatch.setattr(report.settings, "discord_market_report_webhook_url", webhook)
@@ -304,8 +309,9 @@ def test_real_template_uses_formal_reader_only(monkeypatch, webhook, transport):
     reader.assert_called_once()
     assert reader.call_args.kwargs["limit"] == 8
     assert reader.call_args.kwargs["market_data_params"] == {
-        "requested_capabilities": ["market.indices", "market.breadth", "market.volume_state"],
-        "capability_parameters": {}, "trade_date": NOW.date().isoformat()}
+        "requested_capabilities": ["market.indices", "market.breadth", "market.volume_state",
+            "market.sectors", "market.sample_ranking", "market.cross_market"],
+        "requested_session_date": NOW.date().isoformat(), "capability_parameters": {}, "trade_date": NOW.date().isoformat()}
     assert reader.call_args.kwargs["include_intraday"] is False
     content = transport.return_value.request.call_args.kwargs["body"].decode("utf-8", errors="replace")
     assert "canonical stale" in content and "canonical breadth" in content
@@ -321,7 +327,8 @@ def test_discord_modules_cannot_import_market_data_providers_or_ai():
         "app.dispatch.market_report_presentation", "app.dispatch.market_report_discord",
         "app.dispatch.market_report_chart", "time", "app.market.stock_price_map",
         "app.market.service", "app.market.daily_ohlcv_platform", "app.market.technical_report",
-        "app.market.taiwan_rules", "app.dispatch.market_report_phase",
+        "app.market.taiwan_rules", "app.dispatch.market_report_phase", "app.dispatch.market_report_research",
+        "app.dispatch.market_research_text", "app.dispatch.discord_report_events",
     }
     module_boundaries = (
         (report, orchestration_allowed),
@@ -640,7 +647,7 @@ def test_indices_request_does_not_suppress_other_canonical_readers(monkeypatch):
     Base.metadata.create_all(engine)
     try:
         with Session(engine) as db:
-            preview = report.templates.build_market_overview_preview(db, market="tw")
+            preview = report.templates.build_market_overview_preview(db, market="tw", report_phase="postclose")
         for key, reader in readers.items():
             reader.assert_called_once()
             assert preview["metadata"][key]["fixture_marker"] == key

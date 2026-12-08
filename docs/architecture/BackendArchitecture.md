@@ -463,7 +463,9 @@ KGI bridge 的行情 transport retry／subscription restore 由已檢查的 SDK 
 
 KGI resource health 讀取需求指定標的的既有 snapshot，不以 bridge process_running 宣稱 CONNECTED 或 LIVE；runtime_status 的 running 僅表示程序存活。此 read path 不觸發登入、訂閱或 repair。
 
-Portfolio 批次取代須取得 `report_complete is True`；成功返回資料列或空 DataFrame 不足以證明完整庫存。現行已檢查的 TW `InventorySum`／US `StockPositionReport` 以等待期限收集回覆，沒有 qualified completeness watermark，因此 bridge 明示 `report_complete=false`，manager 回 partial，同步保留既有持倉。此限制與 Native 唯讀庫存／可賣量的證據品質分開，不能為了恢復同步而自行填 complete=true。
+TW 帳戶庫存由 Native 的既有登入取得。InventorySum(B) 的等待期限與靜默時間不足以證明完整。Native 發布同代帳戶快照，純讀 inventory-snapshot 可離線查詢，只有明示 inventory-refresh 或原自然採集才查 SDK。JobService 消費快照，Portfolio writer 在同一交易保存 receipt、revision、前值和有效投影。有效列可個別更新，明確零只關同一 key，partial 缺列保留最後證據。人工更正以市場、帳戶、股票、類型與方向區分，完整替換限明示範圍。無法證實先後的矛盾保留兩方。研究更正不回寫執行容量、策略或委託。US StockPositionReport 沿用原取得入口，完整回報只更新自身未綁定券商列。
+
+Native 持倉行情與研究行情保留來源、事件及接收時間、session generation、單位和訂閱理由。JobService 只將合格成交沿原 KGI adapter 與 public quote transaction 投影。輪詢可能跳過中間成交，不據此合成完整分鐘。Portfolio API、OMI 和研究名單只讀持久投影，行情時間與持倉時間分列。
 
 能力狀態可以彼此不同，例如：
 

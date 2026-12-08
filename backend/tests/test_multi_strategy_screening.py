@@ -167,6 +167,116 @@ def test_read_service_uses_completed_canonical_daily_and_independent_method_qual
     assert reader.call_args.kwargs["price_view"] == "analysis" and reader.call_args.kwargs["analysis_anchor"] == CUTOFF
 
 
+def test_volume_only_demand_preserves_actual_atr_for_new_and_continuing_event(engine, monkeypatch):
+    from decimal import Decimal
+    from app.db.models import StockMaster
+    from app.market.technical_parameters import get_technical_analysis_parameters
+    from test_tw_swing_screening import _evidence, REQUESTED_AT, CUTOFF
+
+    StockMaster.__table__.create(engine)
+    policy = TaiwanObservationSettings(screening={"reversal": {"enabled": False}, "range": {"enabled": False},
+                                                 "directions": {"trend_enabled": False}, "accumulation": None})
+    assert observation.screening_method_ids(policy.screening) == {"atr_dmi_adx"}
+    series = _evidence("2330").bars.model_copy(update={"analysis_basis": {
+        "status": "ready", "price_basis": "adjusted", "revision": "fixture"}})
+    bars = list(series.bars)
+    previous = []
+    def heads(db, **filters):
+        return previous if filters.get("screening_family") == "volume" else []
+    monkeypatch.setattr(trade_journal, "list_proposal_heads", heads)
+    monkeypatch.setattr("app.market.price_map_snapshot_repository.read_input_revisions", lambda *a: {})
+    monkeypatch.setattr(observation, "TaiwanBarService", lambda db: SimpleNamespace(read_bars=lambda **kw: series))
+    def assess(db, day):
+        return observation._evaluate_screening(db, stock_id="2330", basis=day, cutoff=REQUESTED_AT,
+                parameters=get_technical_analysis_parameters(persisted_settings={}), policy=policy)
+    with Session(engine) as db:
+        assert assess(db, CUTOFF)["families"]["volume"]["status"] == "no_match"
+        anchor = bars[-2]
+        bars[-2] = anchor.model_copy(update={"volume": anchor.volume.model_copy(update={"value": Decimal(4000000)})})
+        series = series.model_copy(update={"bars": tuple(bars[:-1]), "bar_states": series.bar_states[:-1],
+                                           "expected_sessions": series.expected_sessions[:-1]})
+        start = assess(db, anchor.start_at.date())
+        assert start["families"]["volume"]["status"] == "matched"
+        event = ScreeningSignal.model_validate(start["signals"][0])
+        assert event.metrics["atr"] > 0
+        previous.append(SimpleNamespace(strategy=SimpleNamespace(screening=event)))
+        complete = _evidence("2330").bars
+        series = series.model_copy(update={"bars": tuple(bars), "bar_states": complete.bar_states,
+                                           "expected_sessions": complete.expected_sessions})
+        continued = assess(db, CUTOFF)
+        assert continued["families"]["volume"]["status"] == "matched"
+        assert continued["signals"][0]["event_id"] == event.event_id
+        assert continued["signals"][0]["metrics"]["event_age_sessions"] == 1
+
+
+def test_triggered_history_receipt_rechecks_only_consumed_extended_window(engine, monkeypatch):
+    from datetime import datetime, time
+    from decimal import Decimal
+    from app.db.models import StockMaster
+    from app.market.technical_parameters import get_technical_analysis_parameters
+    from app.market.trading_calendar import TAIWAN_TZ
+    from app.market.tw_bar_aggregation import observed_trade_coverage
+    from app.market.tw_bar_identity import build_taiwan_bar_series_identity
+    from test_screening_accumulation import history
+    from test_tw_swing_screening import _evidence
+
+    StockMaster.__table__.create(engine)
+    example = _evidence("2330").bars
+    rows = history(17)
+    basis = date.fromisoformat(rows[-1]["time"])
+    cutoff = datetime.combine(basis, time(18), TAIWAN_TZ)
+    policy = TaiwanObservationSettings(screening={"range": {"enabled": False}, "reversal": {"enabled": False},
+        "directions": {"trend_enabled": False}, "accumulation": {"history_sessions": 800, "minimum_samples": 2}})
+    parameters = get_technical_analysis_parameters(persisted_settings={})
+    limits = []
+
+    def read_bars(**scope):
+        limit = scope["limit"]
+        limits.append(limit)
+        bars, states = [], []
+        for row in rows[-limit:]:
+            day = date.fromisoformat(row["time"])
+            start = datetime.combine(day, time(9), TAIWAN_TZ)
+            end = datetime.combine(day, time(13, 30), TAIWAN_TZ)
+            bar = example.bars[0]
+            bars.append(bar.model_copy(update={"start_at": start, "end_at": end,
+                "lineage": bar.lineage.model_copy(update={"received_at": end, "event_at": end,
+                                                          "content_hash": observation.content_hash(row)}),
+                **{key + "_price": Decimal(str(row[key])) for key in ("open", "close", "high", "low")},
+                "volume": bar.volume.model_copy(update={"value": Decimal(str(row["volume"]))})}))
+            states.append(example.bar_states[0].model_copy(update={"start_at": start}))
+        coverage = observed_trade_coverage(tuple(bars), trading_policy_version="tw.trading_policy.daily.v1")
+        identity = build_taiwan_bar_series_identity(instrument=example.instrument, requested_interval="1d",
+            base_interval="1d", bars=tuple(bars), coverage=coverage, aggregation_version=None, state={})
+        return example.model_copy(update={"bars": tuple(bars), "identity": identity, "bucket_coverage": coverage,
+            "bar_states": tuple(states), "expected_sessions": tuple(b.start_at.date() for b in bars),
+            "analysis_basis": {"price_basis": "adjusted", "status": "ready", "revision": "test"}})
+
+    monkeypatch.setattr(observation, "TaiwanBarService", lambda db: SimpleNamespace(read_bars=read_bars))
+    monkeypatch.setattr(observation, "get_technical_analysis_parameters", lambda: parameters)
+    monkeypatch.setattr("app.market.price_map_snapshot_repository.read_input_revisions", lambda *args: {})
+    monkeypatch.setattr("app.market.price_map_snapshot_repository.read_price_map_external_revision", lambda: "calendar")
+    with Session(engine) as db:
+        args = dict(stock_id="2330", basis=basis, cutoff=cutoff)
+        assess = lambda: observation._evaluate_screening(db, **args, parameters=parameters, policy=policy)
+        original = assess()
+        def study(assessment):
+            return next(s["event_history"] for s in assessment["signals"] if s.get("event_subtype"))
+        assert original["extended_history_input"]["sessions"] == 800
+        assert study(original) and limits == [400, 800]
+        assert observation.reusable_observation_assessment(db, **args, assessment=original, frozen_policy=policy)
+        # Remove a past launch that falls outside the seed but inside the historical study.
+        rows[-501].update(close=100.5, high=102., volume=100.)
+        assert observation.reusable_observation_assessment(db, **args, assessment=original, frozen_policy=policy) is None
+        assert study(assess()) != study(original)
+        rows[-1].update(close=100.5, high=102., volume=100.)
+        limits.clear()
+        quiet = assess()
+        assert not quiet["extended_history_input"] and limits == [400]
+        assert observation.reusable_observation_assessment(db, **args, assessment=quiet, frozen_policy=policy)
+        assert limits == [400, 400]
+
+
 @pytest.mark.parametrize("directions", [False, True])
 def test_scheduler_rechecks_excluded_stocks_after_policy_change_and_keeps_neutral(harness, monkeypatch, directions):
     from unittest.mock import Mock

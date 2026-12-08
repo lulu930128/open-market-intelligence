@@ -703,13 +703,17 @@ def _project_trade_value_observation(amount, health) -> dict[str, object]:
     if amount is None or not health.facts_usable:
         return {"status": "missing", "trade_value": None,
                 "resolved_health": health.model_dump(mode="json")}
+    return {**project_taiwan_index_turnover(amount), "resolved_health": health.model_dump(mode="json")}
+
+
+def project_taiwan_index_turnover(amount) -> dict[str, object]:
     return {"status": "available", "market": amount.venue, "trade_date": amount.trade_date.isoformat(),
         "as_of": amount.lineage.event_at.isoformat(), "trade_value": int(amount.value),
         "currency": amount.currency, "trade_value_unit": amount.currency, "scope": amount.scope,
         "trade_value_semantics": amount.semantics, "trade_value_is_estimate": amount.is_estimate,
-        "official_flag": amount.official, "provider": amount.lineage.provider, "source": amount.lineage.source,
-        "raw_result_id": amount.lineage.raw_receipt_id, "lineage": amount.lineage.model_dump(mode="json"),
-        "resolved_health": health.model_dump(mode="json")}
+        "official_flag": amount.official, "is_session_close": amount.is_session_close,
+        "provider": amount.lineage.provider, "source": amount.lineage.source,
+        "raw_result_id": amount.lineage.raw_receipt_id, "lineage": amount.lineage.model_dump(mode="json")}
 
 
 def _project_auction_breadth(result: MarketDataResultV1) -> dict[str, object]:
@@ -927,6 +931,35 @@ def _resolve_replay_role(requirement, candidates, *, role, limitations=()):
         limitations=limitations)
 
 
+def _project_replay_amount(requirement, candidates):
+    def revision(candidate):
+        lineage = candidate.observation.lineage
+        return lineage.event_at, lineage.fetched_at, int(lineage.raw_receipt_id.partition(":")[2])
+    known_at = max(max(c.observation.lineage.received_at, c.observation.lineage.fetched_at,
+        c.observation.lineage.event_at) for c in candidates)
+    req = requirement.model_copy(update={"requested_at": known_at,
+        "quality": requirement.quality.model_copy(update={
+            "required_fields": ("value", "currency", "trade_date", "lineage.event_at")})})
+    selected, health = resolve_market_trade_value(sorted(candidates, key=revision, reverse=True), requirement=req)
+    return _project_trade_value_observation(selected, health)
+
+
+def read_taiwan_market_minute_replay_amount(db: Session, *, index_id: str, minute: datetime, as_of: datetime) -> dict:
+    """Inspect an indexed price-minute slice for an independently timestamped, replayable amount."""
+    requirement = build_taiwan_current_requirement(dataset_id=TW_CURRENT_INDEX_DATASET_ID,
+        capability_id=TW_CURRENT_INDEX_CAPABILITY_ID, scope_key=index_id, requested_at=minute,
+        policy=RealtimePolicy.CACHE_ONLY, acquiring=False)
+    candidates = []
+    for _, _, batch, _ in TaiwanCurrentMarketRepository(db).iter_minute_replay_batches(
+            requirement, trade_date=minute.date(), as_of=as_of, event_minute=minute):
+        for candidate in batch.candidates:
+            amount = candidate.observation.cumulative_trade_value
+            if (amount is not None and amount.lineage.event_at is not None
+                    and amount.lineage.event_at.replace(second=0, microsecond=0) == minute):
+                candidates.append(replace(candidate, observation=amount))
+    return _project_replay_amount(requirement, candidates) if candidates else {}
+
+
 def build_taiwan_market_minute_replay(
     db: Session, *, trade_date: date, as_of: datetime,
 ) -> dict:
@@ -1014,19 +1047,9 @@ def build_taiwan_market_minute_replay(
                     event = candidate.observation.lineage.event_at.astimezone(TAIWAN_TZ)
                     amounts[event.replace(second=0, microsecond=0)].append(candidate)
             for minute, candidates in amounts.items():
-                def revision(candidate):
-                    lineage = candidate.observation.lineage
-                    return lineage.event_at, lineage.fetched_at, int(lineage.raw_receipt_id.partition(":")[2])
-                known_at = max(max(c.observation.lineage.received_at, c.observation.lineage.fetched_at,
-                    c.observation.lineage.event_at) for c in candidates)
-                req = requirement.model_copy(update={"requested_at": known_at,
-                    "quality": requirement.quality.model_copy(update={
-                        "required_fields": ("value", "currency", "trade_date", "lineage.event_at")})})
-                selected, health = resolve_market_trade_value(sorted(candidates, key=revision, reverse=True),
-                    requirement=req)
-                amount = _project_trade_value_observation(selected, health)
+                amount = _project_replay_amount(requirement, candidates)
                 if amount.get("trade_value") is None:
-                    rejected[health.selection_reason] += 1
+                    rejected[amount["resolved_health"]["selection_reason"]] += 1
                     continue
                 item_at(minute)["trade_value_observation"] = amount
         if as_of >= datetime.combine(trade_date, TAIWAN_SESSION_CLOSE_TIME, tzinfo=TAIWAN_TZ):

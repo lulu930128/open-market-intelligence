@@ -153,6 +153,8 @@ def scan_us_stock_gaps(
     session_scope: str = "regular",
     intraday_interval: str = "1m",
     require_daily_close: bool = False,
+    corporate_action_params: dict | None = None,
+    corporate_action_interval: dict | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
     from app.ai.market_date_request import requests_us_daily_close, resolve_us_market_date_request
@@ -214,6 +216,14 @@ def scan_us_stock_gaps(
         if needs_corporate_actions
         else (0, None)
     )
+    if needs_corporate_actions and instrument_type != "index":
+        from app.us_market.corporate_action_history import read_research_action_interval
+        if corporate_action_interval is None:
+            corporate_action_interval = read_research_action_interval(db, symbol=normalized_symbol, end=requested_date,
+                cutoff=evaluated_at, parameters=corporate_action_params)
+        if corporate_action_interval.get("facts_usable"):
+            corporate_action_count = corporate_action_interval["total_count"]
+            corporate_action_fetched_at = corporate_action_interval["as_of"]
     expected_dates: dict[str, Any] = {}
     if daily_request is not None:
         expected_dates["us_daily_request"] = daily_request.model_dump(mode="json")
@@ -337,6 +347,7 @@ def scan_us_stock_gaps(
         instrument_type != "index"
         and "us_corporate_action" in required_capabilities
         and corporate_action_count <= 0
+        and not (corporate_action_interval or {}).get("empty_result_is_valid")
     ):
         missing.append("us_corporate_action")
 
@@ -513,6 +524,7 @@ def run_us_stock_tool_session(
     requested_trade_date: str | None = None,
     session_scope: str = "regular",
     intraday_interval: str = "1m",
+    corporate_action_params: dict | None = None,
     force_selected_capabilities: bool = False,
     progress_callback: progress_events.ProgressCallback | None = None,
 ) -> dict[str, Any]:
@@ -522,6 +534,7 @@ def run_us_stock_tool_session(
         db,
         normalized_symbol,
         question=question,
+        corporate_action_params=corporate_action_params,
         requested_capabilities=requested_capabilities,
         requested_trade_date=requested_trade_date,
         session_scope=session_scope,
@@ -579,6 +592,7 @@ def run_us_stock_tool_session(
         db,
         normalized_symbol,
         question=question,
+        corporate_action_params=corporate_action_params,
         satisfied_capabilities=satisfied_capabilities,
         requested_capabilities=requested_capabilities,
         requested_trade_date=requested_trade_date,

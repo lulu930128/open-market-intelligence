@@ -16,7 +16,7 @@ from test_tw_breadth_acquisition_evidence import clock, offline, CODES, NOW, fak
 def test_rescue_failure_health_survives_cache_hit_without_new_provider_io(clock, monkeypatch, cache_path):
     calls = []
     monkeypatch.setattr(provider.twse_mis, "fetch_stock_messages",
-                        fake_fetch(clock, calls, scan_duration=0.1, rescue_duration=5))
+                        fake_fetch(clock, calls, scan_duration=0.1, rescue_duration=30))
     first = provider.read_twse_mis_current_breadth("TWSE", 20, universe_reader=lambda _: CODES)
     if cache_path == "after_lock":
         # Another caller finishes acquisition while this caller waits for the lock.
@@ -37,13 +37,13 @@ def test_rescue_failure_health_survives_cache_hit_without_new_provider_io(clock,
     health = _health(requirement, provider="twse_mis", checked_at=NOW, payload=cached, healthy=True)
     assert health.operational is OperationalStatus.DEGRADED
     assert cached.detail_code == first.detail_code == "TWSE_MIS_BREADTH_RESCUE_FAILED"
-    assert cached.payload["missing_z_rescue"]["backoff_seconds"] == 300
+    assert cached.payload["missing_z_rescue"]["backoff_seconds"] == 60
 
 
 def test_new_successful_acquisition_replaces_cached_failure_health(clock, monkeypatch):
     calls = []
     monkeypatch.setattr(provider.twse_mis, "fetch_stock_messages",
-                        fake_fetch(clock, calls, scan_duration=0.1, rescue_duration=5))
+                        fake_fetch(clock, calls, scan_duration=0.1, rescue_duration=30))
     failed = provider.read_twse_mis_current_breadth("TWSE", 20, universe_reader=lambda _: CODES)
     assert failed.operational_status is OperationalStatus.DEGRADED
     clock.seconds += 301

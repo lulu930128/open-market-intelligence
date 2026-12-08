@@ -3,6 +3,8 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, time, timedelta
 from decimal import Decimal
 
+from app.market.exchange_calendar_cache import exchange_calendar_read_scope
+
 from .conditional_candidate import Evidence, TAIPEI, digest, metrics
 
 
@@ -36,12 +38,21 @@ def _quote_evidence(result, observation, value, now):
 
 def read_research_price_evidence(db, symbol, now) -> MarketEvidence:
     """Share canonical last-trade adaptation without execution candidate intent."""
-    from app.market.public_quote_platform import (
-        read_taiwan_public_last_trade_quote, project_taiwan_public_last_trade_quote,
-    )
+    from app.market.public_quote_platform import read_taiwan_public_last_trade_quote
+    return _research_price(read_taiwan_public_last_trade_quote(db, stock_id=symbol, requested_at=now), symbol, now)
+
+
+@exchange_calendar_read_scope()
+def read_research_prices(db, symbols, now):
+    from app.market.public_quote_platform import read_research_last_trades
+    return {symbol: _research_price(result, symbol, now)
+            for symbol, result in read_research_last_trades(db, symbols=symbols, requested_at=now)}
+
+
+def _research_price(result, symbol, now):
+    from app.market.public_quote_platform import project_taiwan_public_last_trade_quote
     from .conditional_candidate import Metric
 
-    result = read_taiwan_public_last_trade_quote(db, stock_id=symbol, requested_at=now)
     projected = project_taiwan_public_last_trade_quote(result)
     quote = result.resolved.quote
     metric = Metric(kind="price", field="last_trade", timeframe="snapshot")
@@ -55,7 +66,8 @@ def read_research_price_evidence(db, symbol, now) -> MarketEvidence:
     metadata = {key: projected.get(key) for key in (
         "trade_date", "quote_time", "received_at", "fetched_at", "actual_trade_occurred",
         "last_trade_is_current_session", "session_phase", "freshness", "provider", "source", "limitations")}
-    metadata.update(trade_state=quote.trade_state.value if quote else "unknown",
+    metadata.update(instrument=quote.instrument.model_dump(mode="json") if quote else None,
+                    facts_usable=result.resolved.health.facts_usable, trade_state=quote.trade_state.value if quote else "unknown",
                     market=quote.instrument.venue if quote else None,
                     price_semantics="actual_trade" if projected["actual_trade_occurred"] else
                     "auction_indicative" if quote and quote.trade_state.value == "indicative_observed" else "unknown")

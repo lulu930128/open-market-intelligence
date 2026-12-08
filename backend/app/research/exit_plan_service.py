@@ -81,6 +81,10 @@ def protection_market_evidence(strategy, now, quote, trading_status=None):
     reasons = [] if source else ["OFFICIAL_PRICE_LIMITS_UNVERIFIED"]
     if quote is None or quote.instrument.symbol != strategy["symbol"] or quote.instrument.instrument_type.value != "stock":
         reasons.append("INSTRUMENT_EVIDENCE_MISSING")
+    if strategy.get("venue", venue) != venue:
+        reasons.append("VENUE_MISMATCH")
+    if trading_status and trading_status.official and trading_status.status.value != "tradable":
+        reasons.append("INSTRUMENT_NOT_TRADABLE")
     if not proof["calendar_known"] or not proof["trading_day"]:
         reasons.append("TRADING_DAY_UNCONFIRMED")
     def at(hour, minute=0):
@@ -110,7 +114,7 @@ def protection_market_evidence(strategy, now, quote, trading_status=None):
         "targets": {p["limit_price"]: p["legal"] for p in proof["legs"]}, "reasons": reasons}
 
 
-def deliver_protection_market(db, *, control=request_control, now=None, strategies=None):
+def deliver_protection_market(db, *, control=request_control, now=None, strategies=None, acquire_missing=False, completion_clock=None):
     from app.market.public_quote_platform import read_taiwan_quote_snapshot
 
     now = now or datetime.now(timezone.utc)
@@ -118,6 +122,8 @@ def deliver_protection_market(db, *, control=request_control, now=None, strategi
         strategies = command(control, ["protection-catalog"])["strategies"]
     results = []
     snapshots = {}
+    evaluated_at = {}
+    attempted = set()
     for strategy in strategies:
         strategy_id = None
         try:
@@ -135,11 +141,27 @@ def deliver_protection_market(db, *, control=request_control, now=None, strategi
             # TW quote snapshots carry published limits. The separate intraday
             # instrument.trading_status capability has no official cached reader.
             snapshot = snapshots[symbol]
-            evidence = protection_market_evidence(strategy, now, snapshot.resolved.quote)
+            evaluated = evaluated_at.get(symbol, now)
+            evidence = protection_market_evidence(strategy, evaluated, snapshot.resolved.quote)
+            if (acquire_missing and db is not None and strategy.get("trade_plan") and symbol not in attempted
+                    and evidence["limits"] is None and "TRADING_DAY_UNCONFIRMED" not in evidence["reasons"]):
+                from app.market.public_quote_platform import acquire_taiwan_price_limits
+                attempted.add(symbol)
+                acquire_taiwan_price_limits(db, stock_id=symbol, requested_at=now)
+                evaluated_at[symbol] = evaluated = completion_clock() if completion_clock else datetime.now(timezone.utc)
+                with db.begin() if not db.in_transaction() else nullcontext():
+                    snapshots[symbol] = snapshot = read_taiwan_quote_snapshot(
+                        db, stock_id=symbol, requested_at=evaluated, require_price_limits=True)
+                evidence = protection_market_evidence(strategy, evaluated, snapshot.resolved.quote)
             evidence["source"]["quote_resolution"] = {"reason": snapshot.resolved.health.selection_reason,
                                                        "limitations": list(snapshot.limitations)}
-            receipt = command(control, ["protection-market", strategy_id, "--evidence-json", json.dumps(evidence)])
-            matched = receipt.get("strategy_id") == strategy_id and receipt.get("market_evidence") == evidence
+            route = "trade-market" if strategy.get("trade_plan") else "protection-market"
+            receipt = command(control, [route, strategy_id, "--evidence-json", json.dumps(evidence)])
+            # Native retains the first evaluation of unchanged, equally valid evidence.
+            pinned = receipt.get("market_evidence") or {}
+            matched = (receipt.get("strategy_id") == strategy_id and ("evaluated_at" in pinned)
+                       and pinned == dict(evidence, evaluated_at=pinned["evaluated_at"])
+                       and datetime.fromisoformat(pinned["evaluated_at"]) <= evaluated)
             results.append({"strategy_id": strategy_id, "status": "DELIVERED" if matched else "READBACK_UNCONFIRMED",
                             "market_order_allowed": evidence["market_order_allowed"], "reasons": evidence["reasons"]})
         except Exception as exc:
@@ -175,7 +197,13 @@ class ExitPlanService:
         self.clock = clock or (lambda: datetime.now(timezone.utc))
 
     def deliver_protection_market(self, now):
-        return deliver_protection_market(self.db, control=self.control, now=now)
+        return deliver_protection_market(self.db, control=self.control, now=now, acquire_missing=True, completion_clock=self.clock)
+
+    def trade_status(self, plan_id=None):
+        return command(self.control, ["trade-status", *([plan_id] if plan_id else [])])
+
+    def trade_change(self, plan_id, action, value):
+        return command(self.control, ["trade-change", plan_id, action, "--value", json.dumps(value, allow_nan=False)])
 
     def create(self, value):
         return command(self.control, ["exit-plan-create", "--plan-json", json.dumps(value, allow_nan=False)])

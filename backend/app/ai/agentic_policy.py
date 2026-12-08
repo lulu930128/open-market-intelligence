@@ -66,6 +66,12 @@ ALLOWED_TOOLS: dict[str, ToolDefinition] = {
         external_fetch=True,
         writes_cache=True,
     ),
+    "market.index_summary_refresh": ToolDefinition(
+        name="market.index_summary_refresh",
+        description="Replay existing Taiwan receipts for missing historical same-minute turnover samples.",
+        external_fetch=False,
+        writes_cache=True,
+    ),
     "tw.refresh_daily_price": ToolDefinition(
         name="tw.refresh_daily_price",
         description="Refresh daily OHLCV cache for one Taiwan stock.",
@@ -150,6 +156,10 @@ ALLOWED_TOOLS: dict[str, ToolDefinition] = {
         description="Refresh local SEC EDGAR company facts for one US symbol.",
         external_fetch=True,
         writes_cache=True,
+    ),
+    "us.refresh_macro_series": ToolDefinition(
+        name="us.refresh_macro_series", description="Refresh selected FRED series observations and metadata.",
+        external_fetch=True, writes_cache=True,
     ),
     "us.refresh_insider_transactions": ToolDefinition(
         name="us.refresh_insider_transactions",

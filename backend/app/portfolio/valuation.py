@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from math import isfinite
 
 from sqlalchemy.orm import Session
 
@@ -19,6 +20,24 @@ _READERS = {
     "jp": read_jp_valuation_price,
     "kr": read_kr_valuation_price,
 }
+
+
+def value_position(*, side: str | None, quantity: float | None, price: float | None,
+                   cost_amount: float | None) -> dict[str, float | None]:
+    """Native-currency exposure and gross trading PnL, before fees or financing."""
+    direction = {"long": 1, "short": -1}.get(side)
+    gross = (quantity * price if quantity is not None and isfinite(quantity) and quantity >= 0
+             and price is not None and isfinite(price) and price > 0 else None)
+    signed = direction * gross if gross is not None and direction is not None else None
+    cost = cost_amount if cost_amount is not None and isfinite(cost_amount) and cost_amount >= 0 else None
+    pnl = direction * (gross - cost) if signed is not None and cost is not None else None
+    return {
+        "market_value": gross,
+        "gross_exposure": gross,
+        "signed_exposure": signed,
+        "unrealized_pnl": pnl,
+        "unrealized_pnl_pct": pnl / cost * 100 if pnl is not None and cost else None,
+    }
 
 
 def read_portfolio_market_valuation(
@@ -39,4 +58,4 @@ def read_portfolio_market_valuation(
     )
 
 
-__all__ = ["read_portfolio_market_valuation"]
+__all__ = ["read_portfolio_market_valuation", "value_position"]

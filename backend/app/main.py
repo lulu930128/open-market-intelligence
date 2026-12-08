@@ -79,6 +79,7 @@ async def add_request_context(request: Request, call_next):
     request_id = request.headers.get("x-request-id") or str(uuid.uuid4())
     request.state.request_id = request_id
     started_at = time.perf_counter()
+    request.state.request_started_at = started_at
 
     try:
         response = await call_next(request)
@@ -95,6 +96,8 @@ async def add_request_context(request: Request, call_next):
 
     duration_ms = (time.perf_counter() - started_at) * 1000
     response.headers["x-request-id"] = request_id
+    if "Server-Timing" in response.headers:
+        response.headers.append("Server-Timing", f"app;dur={duration_ms:.2f}")
     request_logger.info(
         "request method=%s path=%s status=%s duration_ms=%.1f request_id=%s",
         request.method,

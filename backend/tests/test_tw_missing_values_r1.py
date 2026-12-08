@@ -120,7 +120,7 @@ def test_latest_row_null_does_not_resurrect_old_value_and_margin_stays_endpoint_
         ).one()
         latest.foreign_investor_net = None
         fixture.db.commit()
-        result = screening.build_tw_screening_snapshot(fixture.db, parameters={
+        result = screening.build_tw_screening_snapshot(fixture.db, generated_at=fixture.probe_clock, parameters={
             "metric": "foreign_investor_net_shares", "window": 5,
             "require_complete_window": False,
         })
@@ -130,7 +130,7 @@ def test_latest_row_null_does_not_resurrect_old_value_and_margin_stays_endpoint_
         assert row["missing_value_days"] == [fixture.day_two.isoformat()]
         metric = next(metric for metric in screening.METRICS.values()
                       if metric.model is screening.MarginTradingDaily)
-        margin = screening.build_tw_screening_snapshot(fixture.db, parameters={
+        margin = screening.build_tw_screening_snapshot(fixture.db, generated_at=fixture.probe_clock, parameters={
             "metric": metric.metric_id, "window": 5,
         })
         assert len(margin["ranking"]["rows"]) == 2

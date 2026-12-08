@@ -4035,7 +4035,7 @@ def get_market_index_contributions(
 
     normalized_limit = min(limit, 100)
     cache_key = f"{normalized_index_id}:{normalized_limit}"
-    cached = _CONTRIBUTION_CACHE.get(cache_key)
+    cached = _CONTRIBUTION_CACHE.get(cache_key) if db is None else None
 
     if cached and monotonic() < float(cached["expires_at"]):
         payload = cached.get("payload")
@@ -4047,7 +4047,7 @@ def get_market_index_contributions(
             )
 
     market = str(config["market"])
-    if db is None or allow_provider_io:
+    if allow_provider_io:
         rows, shares_by_code, source, keys = _contribution_quote_rows(
             market,
             db=db,
@@ -4060,7 +4060,7 @@ def get_market_index_contributions(
                 operation="indices.contribution_index_quote",
             )
             index_item = None
-    else:
+    elif db is not None:
         cached_shares = _SHARES_CACHE.get(market) or {}
         shares_by_code = (
             dict(cached_shares.get("shares") or {})
@@ -4073,6 +4073,8 @@ def get_market_index_contributions(
             shares_by_code=shares_by_code,
         )
         index_item = None
+    else:
+        rows, shares_by_code, source, keys, index_item = [], {}, "unavailable", {}, None
     index_close = _as_float(index_item.get("close")) if index_item else None
     index_change = _as_float(index_item.get("change")) if index_item else None
     trade_date = _parse_trade_date(rows[0].get(keys["date"])) if rows else None
@@ -4246,7 +4248,7 @@ def get_market_index_contributions(
         "positive": ranked(positive),
         "negative": ranked(negative),
     }
-    if db is None:
+    if db is None and allow_provider_io:
         _CONTRIBUTION_CACHE[cache_key] = {
             "expires_at": monotonic() + INDEX_LIST_CACHE_TTL_SECONDS,
             "payload": payload,
@@ -4806,6 +4808,7 @@ def _shared_current_market_summary(
     requested_at: datetime | None = None,
     allow_universe_fallback: bool = True,
     indices_only: bool = False,
+    include_trade_value: bool = False,
 ) -> dict:
     from app.market.tw_current_market_platform import (
         project_taiwan_current_trade_value,
@@ -4838,9 +4841,10 @@ def _shared_current_market_summary(
         breadth_payload = None
         completed_auctions = []
         breadth_lanes = {}
-        if not indices_only:
+        if not indices_only or include_trade_value:
             amount = project_taiwan_current_trade_value(read_taiwan_current_index(
                 db, index_id=index_id, requested_at=now, require_trade_value=True))
+        if not indices_only:
             breadth_result = read_taiwan_current_breadth(
                 db,
                 venue=venue,
@@ -5144,13 +5148,15 @@ def get_market_index_summary(
     requested_at: datetime | None = None,
     allow_universe_fallback: bool = True,
     indices_only: bool = False,
+    include_trade_value: bool = False,
 ) -> dict:
     if force_refresh:
         logger.warning(
             "Deprecated force_refresh on GET market index summary was ignored; use the explicit POST refresh route."
         )
     return _shared_current_market_summary(db, requested_at=requested_at,
-                                          allow_universe_fallback=allow_universe_fallback, indices_only=indices_only)
+                                          allow_universe_fallback=allow_universe_fallback, indices_only=indices_only,
+                                          include_trade_value=include_trade_value)
 
 
 def refresh_market_index_summary(
@@ -5233,6 +5239,14 @@ def _timed_current_acquisition(db: Session, port, method: str, phase: str):
                 counts["external_calls"] += acquired.summary.external_calls
             status = acquired.summary.status.value
             counts["statuses"][status] = counts["statuses"].get(status, 0) + 1
+            if method == "acquire_market_breadth_observations":
+                counts["venue_evidence"] = [
+                    {"venue": obs.venue, "universe": obs.universe_count,
+                     "received": diag.received_count, "complete": diag.acquisition_complete,
+                     "attempt_status": diag.latest_attempt_status, "skipped_batches": diag.skipped_batch_count,
+                     "receipt_evidence_id": diag.receipt_evidence_id}
+                    for obs in acquired.observations if (diag := obs.acquisition_diagnostics) is not None
+                ]
             return acquired
 
     return SimpleNamespace(**{method: acquire})

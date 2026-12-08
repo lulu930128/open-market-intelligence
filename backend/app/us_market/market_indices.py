@@ -12,6 +12,7 @@ from pydantic import Field, field_validator, model_validator
 from sqlalchemy.orm import Session
 
 from app.market.calendar_status import build_us_calendar_status
+from app.us_market.daily_market_state import expected_us_completed_daily_state
 from app.market_data.contracts import (
     CanonicalModel,
     EvidenceFreshness,
@@ -40,7 +41,7 @@ US_MARKET_INDEX_DEFINITIONS: tuple[tuple[str, str], ...] = (
 US_MARKET_INDEX_SYMBOLS = tuple(symbol for symbol, _ in US_MARKET_INDEX_DEFINITIONS)
 _US_MARKET_INDICES_CACHE_TTL_SECONDS = 9.75
 _US_MARKET_INDICES_CACHE_LOCK = RLock()
-_US_MARKET_INDICES_CACHE: dict[tuple[int, str], tuple[float, "USMarketIndicesSnapshot"]] = {}
+_US_MARKET_INDICES_CACHE: dict[tuple[int, str, bool], tuple[float, "USMarketIndicesSnapshot"]] = {}
 
 
 class USMarketIndexItem(CanonicalModel):
@@ -55,6 +56,7 @@ class USMarketIndexItem(CanonicalModel):
     trade_date: date | None = None
     event_at: datetime | None = None
     observation_kind: USObservationKind | None = None
+    close_evidence_kind: USCloseEvidenceKind | None = None
     comparison_purpose: USComparisonPurpose = USComparisonPurpose.HEADLINE_CHANGE
     reference_trade_date: date | None = None
     reference_kind: USCloseEvidenceKind | None = None
@@ -110,6 +112,7 @@ class USMarketIndicesSnapshot(CanonicalModel):
     contract_version: str = "omi.market.us_indices.v1"
     kind: Literal["us_market_indices"] = "us_market_indices"
     market: Literal["US"] = "US"
+    trade_date: date | None = None
     status: Literal["ready", "partial", "missing"]
     evaluated_at: datetime
     as_of: datetime | None = None
@@ -157,6 +160,7 @@ def _item_from_truth(
     symbol: str,
     label: str,
     snapshot: USMarketTruthSnapshot,
+    requested_close_date: date | None = None,
 ) -> USMarketIndexItem:
     if (
         snapshot.instrument.market is not Market.US
@@ -204,6 +208,14 @@ def _item_from_truth(
         and observation.observation_id
         == snapshot.current_observation.observation_id
     )
+    close_evidence = None
+    if requested_close_date is not None:
+        close_evidence = evidence_by_id.get(snapshot.close_roles.latest_completed_id)
+        current_for_requested_session = bool(
+            observation and observation.kind is USObservationKind.CLOSE and close_evidence
+            and observation.trade_date == requested_close_date
+            and observation.observation_id == close_evidence.observation_id
+        )
     decision_usable = bool(
         facts_usable
         and current_for_requested_session
@@ -212,9 +224,9 @@ def _item_from_truth(
         and metric is not None
         and metric.research_usable
     )
-    limitations: list[str] = list(snapshot.limitations)
+    limitations = list(snapshot.limitations if requested_close_date is None else snapshot.health.daily.limitations)
     if observation is None:
-        limitations.append("US_INDEX_HEADLINE_OBSERVATION_MISSING")
+        limitations.append("US_INDEX_COMPLETED_CLOSE_MISSING" if requested_close_date else "US_INDEX_HEADLINE_OBSERVATION_MISSING")
     else:
         limitations.extend(observation.limitations)
         if observation.freshness is EvidenceFreshness.STALE:
@@ -236,6 +248,7 @@ def _item_from_truth(
         trade_date=observation.trade_date if observation is not None else None,
         event_at=observation.event_at if observation is not None else None,
         observation_kind=observation.kind if observation is not None else None,
+        close_evidence_kind=close_evidence.evidence_kind if close_evidence else None,
         reference_trade_date=(
             reference.reference_trade_date if reference is not None else None
         ),
@@ -282,13 +295,14 @@ def compose_us_market_indices(
     *,
     snapshots: tuple[USMarketTruthSnapshot, ...],
     evaluated_at: datetime,
+    requested_close_date: date | None = None,
 ) -> USMarketIndicesSnapshot:
     """Compose a deterministic aggregate from six already-resolved snapshots."""
 
     if len(snapshots) != len(US_MARKET_INDEX_DEFINITIONS):
         raise ValueError("US market indices require exactly six Market Truth snapshots")
     items = tuple(
-        _item_from_truth(symbol=symbol, label=label, snapshot=snapshot)
+        _item_from_truth(symbol=symbol, label=label, snapshot=snapshot, requested_close_date=requested_close_date)
         for (symbol, label), snapshot in zip(US_MARKET_INDEX_DEFINITIONS, snapshots)
     )
     usable_count = sum(item.facts_usable for item in items)
@@ -327,6 +341,7 @@ def compose_us_market_indices(
         )
     )
     return USMarketIndicesSnapshot(
+        trade_date=requested_close_date or (next(iter(trade_dates)) if len(trade_dates) == 1 else None),
         status=(
             "ready"
             if coverage_status == "complete"
@@ -368,6 +383,7 @@ def read_us_market_indices(
     db: Session,
     *,
     evaluated_at: datetime,
+    latest_completed_session: bool = False,
 ) -> USMarketIndicesSnapshot:
     """Read six canonical Market Truth snapshots without provider IO or writes."""
 
@@ -375,7 +391,8 @@ def read_us_market_indices(
     market_phase = str(
         build_us_calendar_status(evaluated_at).get("phase") or "market_closed"
     )
-    cache_key = (bind_identity, market_phase)
+    requested_close_date = expected_us_completed_daily_state(now=evaluated_at).expected_trade_date if latest_completed_session else None
+    cache_key = (bind_identity, market_phase, latest_completed_session)
     # The six-symbol aggregate is a frequent shared dashboard dependency. A
     # short backend-owned cache plus one build lock prevents simultaneous UI,
     # AI and MCP reads from each recomputing the same canonical components
@@ -385,7 +402,9 @@ def read_us_market_indices(
         cached = _US_MARKET_INDICES_CACHE.get(cache_key)
         if cached is not None:
             cached_at, cached_snapshot = cached
-            if time.monotonic() - cached_at <= _US_MARKET_INDICES_CACHE_TTL_SECONDS:
+            if (time.monotonic() - cached_at <= _US_MARKET_INDICES_CACHE_TTL_SECONDS
+                    and cached_snapshot.evaluated_at <= evaluated_at
+                    and (requested_close_date is None or cached_snapshot.trade_date == requested_close_date)):
                 return cached_snapshot
             _US_MARKET_INDICES_CACHE.pop(cache_key, None)
 
@@ -394,12 +413,14 @@ def read_us_market_indices(
                 db,
                 symbol=symbol,
                 evaluated_at=evaluated_at,
+                **({"latest_completed_session": True} if latest_completed_session else {}),
             )
             for symbol in US_MARKET_INDEX_SYMBOLS
         )
         result = compose_us_market_indices(
             snapshots=snapshots,
             evaluated_at=evaluated_at,
+            requested_close_date=requested_close_date,
         )
         _US_MARKET_INDICES_CACHE[cache_key] = (time.monotonic(), result)
         return result

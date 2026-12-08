@@ -152,7 +152,8 @@ def test_tick_records_stage_work_and_preserves_valid_no_setup(harness):
     result = harness.run()
     assert result["progress"]["valid_completed"] == 1
     performance = result["performance"]
-    assert performance["stages"]["history_prepare"]["calls"] == 1
+    assert performance["stages"]["technical_score"]["calls"] == 1
+    assert "history_prepare" not in performance["stages"]  # This complete daily score needs no acquisition.
     assert performance["stages"]["research"]["calls"] == 1
     assert all(row["elapsed_seconds"] >= 0 for row in performance["stages"].values())
     assert performance["external_steps_submitted"] == 0

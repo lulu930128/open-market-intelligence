@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import date, datetime
 import hashlib
 import json
+import math
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
@@ -1387,6 +1388,66 @@ def resolve_taiwan_index_truth(
     )
 
 
+def delayed_index_reference(
+    headline: dict[str, Any], observation: dict[str, Any], *, cutoff: datetime,
+) -> dict[str, Any] | None:
+    """Expose a resolved trade as a dated fact without changing its live or decision status."""
+    health = observation.get("resolved_health") or {}
+    lineage = observation.get("lineage") or {}
+    if not isinstance(health, dict) or not isinstance(lineage, dict):
+        return None
+    value = _number(headline.get("value"))
+    if not (
+        headline.get("freshness_status") == health.get("status") == "stale"
+        and health.get("facts_usable") is True
+        and headline.get("resolution_id") and not headline.get("compatibility_fallback")
+        and headline.get("quote_semantics") == "current_session_last_trade"
+        and headline.get("finalization") == "intraday"
+        and observation.get("session") in {"continuous", "closing_auction"}
+        and not headline.get("provisional_estimate")
+        and value is not None and math.isfinite(value) and value > 0
+        and value == _number(observation.get("close"))
+        and headline.get("index_id") == observation.get("index_id")
+        and lineage.get("raw_receipt_id")
+    ):
+        return None
+    for key in ("source", "provider"):
+        selected = headline.get(key)
+        if not selected or not (selected == observation.get(key) == health.get("selected_" + key)
+                                == lineage.get(key, selected)):
+            return None
+
+    # Do not infer a timezone or use receipt time as the trade clock.
+    try:
+        event, selected_at, raw_event, received, fetched = (
+            datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
+            for stamp in (headline.get("event_time"), health.get("selected_event_at"),
+                          lineage.get("event_at"), lineage.get("received_at"), lineage.get("fetched_at"))
+        )
+        # Vendor and receipt clocks are independent. Each must be known by the cutoff.
+        if any(stamp.tzinfo is None or stamp.utcoffset() is None
+               for stamp in (event, selected_at, raw_event, received, fetched, cutoff)):
+            return None
+        if not (event == selected_at == raw_event and max(event, received, fetched) <= cutoff):
+            return None
+    except (TypeError, ValueError):
+        return None
+    taipei = ZoneInfo("Asia/Taipei")
+    local_event = event.astimezone(taipei)
+    day = local_event.date().isoformat()
+    if not (day == cutoff.astimezone(taipei).date().isoformat()
+            == str(headline.get("trade_date")) == str(observation.get("trade_date"))):
+        return None
+    return dict(index_id=headline["index_id"], value=value, trade_date=day,
+                event_time=local_event.isoformat(), available_at=max(received, fetched).isoformat(),
+                cutoff=cutoff.isoformat(), source=headline["source"], provider=headline["provider"],
+                resolution_id=headline["resolution_id"], raw_receipt_id=lineage["raw_receipt_id"],
+                # A vendor intraday trade may be provisional. It is never an official close.
+                provisional=observation.get("provisional"), finalization="intraday",
+                freshness_status="stale", display_usable=True, facts_usable=True, research_usable=False,
+                decision_usable=False, current_for_requested_session=False)
+
+
 def project_taiwan_index_headline(
     index_item: dict[str, Any],
 ) -> dict[str, Any] | None:
@@ -1695,6 +1756,7 @@ __all__ = [
     "ResolvedTaiwanIndexTruth",
     "TaiwanIndexTruthCandidate",
     "TaiwanIndexTruthObservation",
+    "delayed_index_reference",
     "index_candidate_date",
     "index_candidate_datetime",
     "latest_intraday_point",

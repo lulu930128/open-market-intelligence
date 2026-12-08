@@ -74,13 +74,36 @@ class CashHolding:
 
 
 @dataclass(frozen=True)
+class CreditHolding:
+    symbol: str
+    reported_quantity: int
+    reported_quantity_verified: bool
+    reported_closeable_quantity: int | None
+    reported_orderable_quantity: int | None
+    quantity_basis: str
+    reason_codes: tuple[str, ...]
+    quantity_verified: bool = False
+    lot_size: int | None = None
+    lot_size_verified: bool = False
+    reported_total_shares: int | None = None
+    odd_shares: None = None
+    holding_upper_bound_shares: None = None
+    sellable_shares: None = None
+    quality: str = "PARTIAL"
+    closeable_shares: None = None
+    orderable_shares: None = None
+    odd_closeable_shares: None = None
+    odd_orderable_shares: None = None
+
+
+@dataclass(frozen=True)
 class InventoryPart:
     quality: str
     source: str | None
     source_as_of: str | None
     queried_at: str | None
     received_at: str | None
-    items: tuple[CashHolding, ...] | None
+    items: tuple[CashHolding | CreditHolding, ...] | None
     complete: bool
     reasons: tuple[str, ...]
     quantity_unit: str = "SHARES"
@@ -94,10 +117,31 @@ class InventoryPart:
 
 
 @dataclass(frozen=True)
+class CreditInventoryPart(InventoryPart):
+    quantity_unit: str = "UNVERIFIED"
+    account_ref: str | None = None
+    snapshot_id: str | None = None
+    session_generation: int | None = None
+
+
+@dataclass(frozen=True)
 class BrokerInventory:
     cash: InventoryPart
     margin: InventoryPart
     short_selling: InventoryPart
+
+
+@dataclass(frozen=True)
+class UnallocatedOrderEvent:
+    event_id: str
+    trade_date: str
+    source: str
+    source_time: str | None
+    received_at: str
+    kind: str
+    symbol: str
+    seqno: str
+    execution_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -116,21 +160,59 @@ class BrokerReadback:
     inventory: BrokerInventory
     unparsed_reports: tuple[dict, ...]
     invalid_trade_count: int
+    unallocated_order_events: tuple[UnallocatedOrderEvent, ...] = ()
+
+
+def _credit_part(name, payload, receipt):
+    # A desk read acquires B only. It cannot borrow a prior 4316 subtotal
+    # or the portfolio's manual quantity as this acquisition's share count.
+    if receipt.get("inventory_sum_received_at") != payload.get("received_at"):
+        receipt = {}
+    observed = {p["symbol"]: p for p in receipt.get("positions", ()) if p["position_type"] == name}
+    items = []
+    reasons = list(payload["reasons"])
+    for row in payload["items"] or ():
+        raw = row["reported_total_shares"]
+        item = observed.get(row["symbol"], {})
+        if receipt and not item.get("account_verified"):
+            payload["account_verified"] = False
+        verified = bool(item.get("account_verified") and item.get("reported_quantity_verified")
+                        and item.get("reported_quantity") == raw)
+        codes = list(item.get("reason_codes", ()))
+        if not verified:
+            codes.append("CREDIT_REPORTED_QUANTITY_UNVERIFIED")
+        if raw or row.get("closeable_shares") or row.get("orderable_shares"):
+            codes.append("CREDIT_QUANTITY_UNIT_UNVERIFIED")
+        reasons.extend(codes)
+        zero = bool(verified and raw == 0 and item.get("quantity_verified"))
+        items.append(CreditHolding(
+            symbol=row["symbol"], reported_quantity=raw, reported_quantity_verified=verified,
+            reported_closeable_quantity=row.get("closeable_shares"),
+            reported_orderable_quantity=row.get("orderable_shares"),
+            quantity_basis="InventorySum.FType=B", reason_codes=tuple(dict.fromkeys(codes)),
+            lot_size=item.get("lot_size"), lot_size_verified=bool(item.get("lot_size_verified")),
+            quantity_verified=zero, reported_total_shares=0 if zero else None))
+    payload.update(quantity_unit="UNVERIFIED", items=None if payload["items"] is None else tuple(items),
+                   reasons=tuple(dict.fromkeys(reasons)), account_ref=receipt.get("account_ref"),
+                   snapshot_id=receipt.get("snapshot_id"), session_generation=receipt.get("session_generation"))
+    return CreditInventoryPart(**payload)
 
 
 def inventory_projection(value, *, error=None):
     if value is not None and "categories" in value:
         def part(name):
             payload = dict(value["categories"][name])
-            if name == "cash" and value.get("report_error"):
+            payload["fields_present"] = tuple(payload["fields_present"])
+            if name != "cash":
+                return _credit_part(name, payload, value.get("credit_receipt") or {})
+            if value.get("report_error"):
                 payload["reasons"] = [*payload["reasons"], value["report_error"]]
             payload["items"] = (tuple(CashHolding(**row) for row in payload["items"])
                                 if payload["items"] is not None else None)
             payload["reasons"] = tuple(payload["reasons"])
-            payload["fields_present"] = tuple(payload["fields_present"])
             return InventoryPart(**payload)
         return BrokerInventory(part("cash"), part("margin"), part("short_selling"))
-    unknown = InventoryPart("UNKNOWN", "Account.InventorySum(B)", None, None, None, None, False,
+    unknown = CreditInventoryPart("UNKNOWN", "Account.InventorySum(B)", None, None, None, None, False,
                             (error or "INVENTORY_CATEGORY_NOT_REPORTED",))
     if value is None:
         cash = InventoryPart("UNKNOWN", "Account.InventorySum(B)", None, None, None, None,
@@ -145,15 +227,18 @@ def inventory_projection(value, *, error=None):
 
 
 def project(*, trade_date, generation, queried_at, received_at, batch: QueryBatch,
-            observations, managed, reviews, inventory, inventory_error=None):
+            observations, managed, reviews, inventory, inventory_error=None, order_lineage=None):
     """Exact broker keys only. SDK status/cumulative never manufacture a Deal.
 
     `observations` includes existing durable callback/report evidence and this
     read's normalized SDK rows. There is no persistence or economic matching.
     """
-    grouped = {}
+    grouped, unallocated = {}, {}
     for item, stamp, current in observations:
-        if not item.key.order_id:
+        if item.is_unallocated_order_event:
+            execution_id = (order_lineage or {}).get((item.sdk_session_ref, item.key.trade_date, item.seqno))
+            unallocated.setdefault(item.event_id, UnallocatedOrderEvent(item.event_id, item.key.trade_date,
+                item.source, item.source_time or None, stamp, item.kind, item.symbol, item.seqno, execution_id))
             continue
         grouped.setdefault(item.key, {})[item.event_id] = (item, stamp, current)
     orders, fills = [], []
@@ -233,4 +318,4 @@ def project(*, trade_date, generation, queried_at, received_at, batch: QueryBatc
         quality, batch.sources, tuple(reviews), tuple(orders), tuple(fills), batch.fill_history_complete,
         inv, tuple({"source": d.source, "row_index": d.row_index, "reason": d.reason,
                     "trade_date": d.trade_date, "fields": d.fields} for d in batch.diagnostics),
-        batch.invalid_trade_count)
+        batch.invalid_trade_count, tuple(unallocated.values()))

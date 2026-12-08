@@ -603,6 +603,9 @@ class TaiwanPublicQuoteRepository:
                     state=ObservationState.AVAILABLE if state.current_price_verified else ObservationState.STALE,
                     trade_state=TradeObservationState.TRADE_OBSERVED,
                     last_trade_price=state.price,
+                    open_price=state.open_price,
+                    high_price=state.high_price,
+                    low_price=state.low_price,
                     previous_close=state.previous_close,
                     price_limits=limits,
                     cumulative_quantity=_quantity_from_lots(state.cumulative_volume_lots),
@@ -874,6 +877,7 @@ def read_current_stock_price_states(
         states[row.stock_id] = BreadthPriceState(
             trade_date=quote.trade_date, price=quote.last_trade_price,
             price_as_of=quote.lineage.event_at, lineage=quote.lineage,
+            open_price=quote.open_price, high_price=quote.high_price, low_price=quote.low_price,
             previous_close=quote.previous_close,
             cumulative_volume_lots=row.total_volume_lots,
         ).model_dump(mode="python")

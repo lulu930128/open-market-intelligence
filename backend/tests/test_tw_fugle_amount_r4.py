@@ -88,6 +88,16 @@ def test_newer_stream_does_not_hide_amount_or_satisfy_amount_requirement(monkeyp
         projected=project_taiwan_current_trade_value(amount)
         assert projected['source']=='fugle_http_index_quote'
         assert datetime.fromisoformat(projected['as_of'])!=price.resolved.market_index.lineage.event_at
+        from app.ai import tools as ai_tools
+        monkeypatch.setattr(ai_tools, '_now', lambda: now)
+        context = ai_tools.read_tw_index_context(db, 'TAIEX', bars=20)
+        quote = context['data']['compact']['quote']
+        assert context['data']['index']['trade_value'] == projected['trade_value']
+        assert quote['trade_value'] == projected['trade_value']
+        assert quote['trade_value_source'] == projected['source']
+        assert quote['trade_value_as_of'] == projected['as_of']
+        assert quote['trade_value_unit'] == 'TWD'
+        assert quote['trade_value_status'] == 'vendor_reported'
         # Remove the amount row in the isolated DB; the fresh price is not a
         # satisfied turnover requirement and the registered FETCH runs once.
         db.delete(http);db.commit()
@@ -218,3 +228,35 @@ def test_completion_cutoff_never_mutates_second_route_acquisition_plan():
         assert result.resolved.market_index is None
         assert result.requirement.requested_at==now
     finally:db.close();engine.dispose()
+
+
+def test_postclose_http_retains_event_and_turnover_without_claiming_final(monkeypatch):
+    from app.market_data.contracts import EvidenceFreshness, MarketSession
+    from app.market_data.resolution import ResolutionCandidate, resolve_market_index
+    from test_tw_current_market_platform import _db
+
+    db, engine = _db()
+    try:
+        original = RECEIPTS[0]
+        close = datetime.fromisoformat("2026-10-29T13:30:00+08:00")
+        postclose = close + timedelta(hours=3)
+        raw = json.loads(original["raw_text"])
+        raw.update(isClose=True, closeTime=int(close.timestamp() * 1_000_000))
+        raw["total"]["time"] = raw["closeTime"]
+        raw_text = json.dumps(raw, ensure_ascii=False)
+        receipt = dict(original, raw_text=raw_text, content_hash=sha256(raw_text.encode()).hexdigest(),
+                       received_at=postclose.isoformat())
+        result = replay(db, monkeypatch, receipt, requested_at=postclose, completion_clock=lambda: postclose)
+        observation = result.resolved.market_index
+        assert observation is not None and observation.provisional
+        assert observation.trade_value == json.loads(receipt["raw_text"])["total"]["tradeValue"]
+        assert observation.lineage.event_at < postclose
+        candidate = ResolutionCandidate(observation, freshness=EvidenceFreshness.STALE,
+                                        session=MarketSession.POST_CLOSE)
+        completed = resolve_market_index((candidate,), policy="completed_session", now=postclose,
+                                         max_age=timedelta(days=1))
+        assert completed.market_index is None
+        assert any(row.reason_code == "INDEX_NOT_FINALIZED" for row in completed.candidates)
+    finally:
+        db.close()
+        engine.dispose()

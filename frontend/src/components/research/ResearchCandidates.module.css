@@ -29,7 +29,7 @@
 .strategyFilter { grid-column: 1 / -1; }
 .candidateList { list-style: none; margin: 16px -8px; padding: 3px; max-height: 620px; overflow-y: auto; scrollbar-gutter: stable; }
 .candidateList > li + li, .scenarioList > li + li { margin-top: 6px; }
-.stockCard { border: 1px solid var(--omi-color-border-subtle); border-radius: 8px; padding: 4px; min-width: 0; }
+.stockCard { border: 1px solid var(--omi-color-border-subtle); border-radius: 4px; padding: 4px; min-width: 0; }
 .scenarioList { list-style: none; margin: 0; padding: 4px 4px 4px 12px; }
 .page .candidate { display: block; width: 100%; padding: 14px 12px; text-align: left; background: var(--omi-color-surface); border-color: transparent; border-bottom-color: var(--omi-color-border-subtle); }
 .page .candidate[aria-pressed="true"] { background: var(--omi-color-info-soft); border-color: var(--omi-color-info-border); }
@@ -83,6 +83,26 @@
 .tableScroll { max-width: 100%; overflow-x: auto; margin: 16px 0; }
 .tableScroll table { width: 100%; border-collapse: collapse; font-size: 13px; }
 .tableScroll th, .tableScroll td { text-align: left; padding: 8px; border-bottom: 1px solid var(--omi-color-border-subtle); white-space: nowrap; }
+.fixedSummary { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px 18px; margin: 18px 0 12px; font-size: 13px; }
+.fixedGrid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; list-style: none; margin: 0; padding: 0; }
+.fixedGrid > li { min-width: 0; }
+.page .fixedStock { display: flex; flex-direction: column; align-items: stretch; gap: 6px; width: 100%; height: 100%; padding: 10px 12px; text-align: left; background: var(--omi-color-surface); overflow-wrap: anywhere; }
+.page .fixedStock[aria-pressed="true"] { background: var(--omi-color-info-soft); border-color: var(--omi-color-info-border); box-shadow: inset 3px 0 var(--omi-color-info); }
+.fixedStockHeading { display: flex; align-items: flex-start; justify-content: space-between; flex-wrap: wrap; gap: 6px 10px; }
+.fixedIdentity { display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px; }
+.fixedIdentity strong { font-size: 16px; font-weight: 600; }
+.fixedIdentity .symbol { font-size: 13px; }
+.fixedDirections, .fixedDate { line-height: 1.5; color: var(--omi-color-text-muted); font-size: 13px; }
+.fixedReason { color: var(--omi-color-warning-strong); font-size: 12px; line-height: 1.5; }
+.fixedDetail { margin-top: 20px; padding-top: 4px; border-top: 1px solid var(--omi-color-border); }
+.evidenceHeading { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; margin-top: 24px; }
+.evidenceHeading h3, .evidenceHeading h4 { margin: 0; font-size: 16px; font-weight: 600; }
+.keyMetrics dd[data-value-kind="number"] { font-size: 20px; font-weight: 600; }
+.conditionState { display: inline-block; padding: 2px 7px; border-radius: 3px; font-size: 13px; color: var(--omi-color-text-muted); background: var(--omi-color-surface-muted); }
+.conditionState[data-state="pass"] { color: var(--omi-color-info-strong); background: var(--omi-color-info-soft); }
+.conditionState[data-state="fail"] { color: var(--omi-color-warning-strong); background: var(--omi-color-warning-soft); }
+@media (max-width: 1050px) { .fixedGrid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 600px) { .fixedGrid { grid-template-columns: minmax(0, 1fr); } }
 @media (max-width: 1150px) { .nomination { grid-template-columns: repeat(3, minmax(0, 1fr)); } .workspace { grid-template-columns: 280px minmax(0, 1fr); } .prices dd { font-size: 21px; } }
 @media (max-width: 900px) { .prices { grid-template-columns: repeat(2, minmax(0, 1fr)); } .prices > div:nth-child(3) { border-left: 0; } .prices > div:nth-child(n+3) { border-top: 1px solid var(--omi-color-border-subtle); } }
 @media (max-width: 800px) { .workspace { grid-template-columns: minmax(0, 1fr); } .nomination { grid-template-columns: repeat(2, minmax(0, 1fr)); } .page { padding: 14px; } .panel { padding: 18px; } .candidateList { max-height: 330px; } }
@@ -92,4 +112,12 @@
   overflow: auto;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+.progress { margin: 16px 0; padding: 4px 0 12px 16px; border-left: 3px solid var(--omi-color-border-subtle); overflow-wrap: anywhere; line-height: 1.6; }
+.progress strong { display: inline-block; margin-right: .75em; }
+.progress small { display: block; margin-bottom: 12px; }
+@media (max-width: 800px) {
+  .workspace[data-selected="true"] > .panel:last-child { grid-row: 1; }
+  .panel { min-width: 0; overflow-wrap: anywhere; }
 }

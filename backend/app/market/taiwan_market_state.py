@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 from app.db.models import TaiwanMarketMinuteState, utc_now
 from app.market.trading_calendar import (
     TAIWAN_TZ,
+    previous_taiwan_trading_day,
     taiwan_market_session_phase,
 )
 
@@ -647,7 +648,8 @@ def _merge_minute(existing, values, components, minute, finalized):
 
 def _comparable_amount(row, prior):
     return (prior is not None and prior.cumulative_trade_value is not None
-            and _row_trade_value_source_identity(row) == _row_trade_value_source_identity(prior)
+            and (origin := _row_trade_value_source_identity(row)) is not None
+            and origin == _row_trade_value_source_identity(prior)
             and _row_comparison_identity(row) == _row_comparison_identity(prior))
 
 
@@ -816,7 +818,7 @@ def stage_taiwan_market_minute_state(
                 component["trade_value_evidence"] = {
                     key: deepcopy(value_evidence.get(key))
                     for key in ("official_flag", "total_count", "acquisition_diagnostics", "coverage_reason_counts",
-                                "provider", "source", "scope", "currency", "trade_value_unit", "lineage")
+                                "provider", "source", "scope", "currency", "trade_value_unit", "lineage", "is_session_close")
                 }
                 component["trade_value_evidence"]["official_flag"] = (
                     value_evidence.get("official_flag") is True
@@ -1065,7 +1067,7 @@ def _has_usable_trade_value(row: TaiwanMarketMinuteState) -> bool:
     )
 
 
-def _row_trade_value_source_identity(row: TaiwanMarketMinuteState) -> tuple[str, str] | None:
+def _row_trade_value_source_identity(row: TaiwanMarketMinuteState) -> tuple[str | None, ...] | None:
     """Compare origins across minutes; each endpoint keeps its own receipt ID."""
     try:
         components = json.loads(row.component_sources_json or "[]")
@@ -1074,7 +1076,17 @@ def _row_trade_value_source_identity(row: TaiwanMarketMinuteState) -> tuple[str,
         if owner is None:
             owner = next((item for item in components if item.get("domain") == domain), {})
         provider, source = owner.get("provider"), owner.get("source")
-        return (provider, source) if provider and source else None
+        if not provider or not source:
+            return None
+        if owner.get("domain") == "market_trade_value" and owner.get("owns_trade_value") is True:
+            # A minute row also carries index/breadth. Their selected origins
+            # can rotate without changing either adjacent cumulative endpoint.
+            evidence = owner.get("trade_value_evidence") or {}
+            if (not owner.get("scope") or evidence.get("scope") != owner["scope"]
+                    or evidence.get("provider") != provider or evidence.get("source") != source):
+                return None
+            return (provider, source, owner["scope"])
+        return (provider, source, row.source, row.breadth_scope)
     except (ValueError, TypeError, AttributeError):
         return None
 
@@ -1172,7 +1184,7 @@ def _baseline_payload(
         "backfill_status": (
             "not_required"
             if sample_complete
-            else "unavailable_no_trusted_historical_minute_provider"
+            else "replay_evidence_unverified"
         ),
         "sample_status": (
             "complete"
@@ -1224,6 +1236,51 @@ def _current_trade_value_lineage_usable(component: dict[str, Any]) -> bool:
     selected = _as_taiwan_datetime(component.get("as_of"))
     return bool(event and selected and event.replace(second=0, microsecond=0)
                 == selected.replace(second=0, microsecond=0))
+
+
+def _same_minute_replay_receipts(db: Session, minute: datetime, identities: dict, *, as_of: datetime) -> dict[str, int]:
+    """Identify matching historical amount endpoints visible at the requested as-of."""
+    from app.market.tw_current_market_platform import read_taiwan_market_minute_replay_amount
+
+    receipts = {}
+    for venue, index_id in INDEX_ID_BY_MARKET.items():
+        item = read_taiwan_market_minute_replay_amount(db, index_id=index_id, minute=minute, as_of=as_of)
+        event = _as_taiwan_datetime(item.get("as_of"))
+        lineage = item.get("lineage") or {}
+        ref = str(lineage.get("raw_receipt_id") or "")
+        if (item.get("market") != venue or _as_trade_date(item.get("trade_date")) != minute.date()
+                or event is None or event.replace(second=0, microsecond=0) != minute
+                or not _current_trade_value_lineage_usable(item) or not ref.startswith("raw_fetch_result:")
+                or not ref.removeprefix("raw_fetch_result:").isdigit()
+                or _volume_comparison_identity(item) != identities.get(venue)
+                or not _trade_value_qualification(item)["decision_usable"]):
+            return {}
+        receipts[venue] = int(ref.removeprefix("raw_fetch_result:"))
+    return receipts
+
+
+def _same_minute_delta_endpoint(selected: list[dict], stored: list[dict]) -> bool:
+    """A minute row has a bucket clock; match its amount owner's actual observation."""
+    by_venue = {item["market"]: item for item in stored}
+    if set(by_venue) != SUPPORTED_MARKETS or {item["market"] for item in selected} != SUPPORTED_MARKETS:
+        return False
+    for item in selected:
+        row = by_venue[item["market"]]
+        lineage = item.get("lineage") or {}
+        owner = row.get("lineage") or {}
+        event = _as_taiwan_datetime(lineage.get("event_at"))
+        bucket = _as_taiwan_datetime(row.get("as_of"))
+        if (
+            event is None or bucket is None or event.replace(second=0, microsecond=0) != bucket
+            or event != _as_taiwan_datetime(owner.get("event_at"))
+            or lineage.get("raw_receipt_id") not in (row.get("component_raw_result_ids") or [])
+            or any(not owner.get(key) or lineage.get(key) != owner[key]
+                   for key in ("raw_receipt_id", "content_hash", "provider", "source"))
+            or item.get("cumulative_trade_value") != row.get("cumulative_trade_value")
+            or _volume_comparison_identity(item) != _volume_comparison_identity(row)
+        ):
+            return False
+    return True
 
 
 def _can_retain_current_volume_state(state: dict[str, Any], *, requested_at: datetime) -> bool:
@@ -1339,9 +1396,7 @@ def compose_taiwan_market_volume_state(
         selection_source = "canonical_market_trade_value" if has_current_selection else "canonical_market_breadth"
         if has_current_selection:
             selected_at = max((item["as_of"] for item in components if item["as_of"]), default=None)
-            selected_identity = {item["market"]: _volume_comparison_identity(item) for item in components}
-            same_selection = (selected_at == output.get("as_of")
-                and selected_identity == {item["market"]: _volume_comparison_identity(item) for item in output.get("markets") or []})
+            same_selection = qualified and _same_minute_delta_endpoint(components, output.get("markets") or [])
             output.update(markets=components, as_of=selected_at,
                 trade_date=next(iter(dates)).isoformat() if len(dates) == 1 and None not in dates else None,
                 comparison_minute=next(iter(minutes)) if len(minutes) == 1 else None,
@@ -1457,6 +1512,9 @@ def _qualify_volume_comparisons(output: dict[str, Any]) -> dict[str, Any]:
                 comparison_identity=comparison_identity,
             )
             output[key] = baseline
+            output["baseline_diagnostics"].pop("replay_checked_at", None)
+            output["baseline_diagnostics"].pop("historical_acquisition", None)
+            output["baseline_diagnostics"]["replay_candidates"] = []
             output["history_trade_dates"] = []
             output["baseline_readiness_status"] = "warming_up"
         median_value = _as_float(baseline.get("median_cumulative_trade_value"))
@@ -1464,6 +1522,7 @@ def _qualify_volume_comparisons(output: dict[str, Any]) -> dict[str, Any]:
         comparable = bool(
             current is not None and median_value is not None and median_value > 0
             and qualification["decision_usable"]
+            and baseline.get("current_endpoint_status") != "incomplete_amount_bucket"
             and type(baseline.get("qualified_sample_days")) is int
             and baseline["qualified_sample_days"] == sample_days
             and sample_days >= days and baseline.get("sample_status") == "complete"
@@ -1481,13 +1540,18 @@ def _qualify_volume_comparisons(output: dict[str, Any]) -> dict[str, Any]:
         baseline.update(status=readiness, readiness_status=readiness,
                         remaining_sample_days=remaining,
                         expected_ready_after_sessions=(remaining if readiness in {"ready", "warming_up"} else None),
-                        next_fill="scheduler_accumulation" if readiness == "warming_up" else None)
+                        next_fill=({"replay_available": "replay_cached_market_minute_state",
+                                    "historical_acquisition_available": "fetch_historical_index_minute_turnover"
+                                    }.get(baseline.get("backfill_status"), "scheduler_accumulation")
+                                   if readiness == "warming_up" else None))
         baseline.update(
             pace_ratio=current / median_value if comparable else None,
             decision_usable=comparable,
             pace_ratio_status="calculated" if comparable else "insufficient_history" if sample_days < days else "incomparable_current_or_baseline",
             qualification_reason_codes=(
                 qualification["reason_codes"]
+                + (["CURRENT_MINUTE_ENDPOINT_UNVERIFIED"]
+                   if baseline.get("current_endpoint_status") == "incomplete_amount_bucket" else [])
                 + (["HISTORICAL_QUALIFICATION_EVIDENCE_MISSING"]
                    if baseline.get("qualified_sample_days") != sample_days
                    or type(baseline.get("qualified_sample_days")) is not int else [])
@@ -1498,25 +1562,416 @@ def _qualify_volume_comparisons(output: dict[str, Any]) -> dict[str, Any]:
         (state for state in ("current_unqualified", "incomparable", "warming_up") if state in readiness_states), "ready")
     for days in (5, 20):
         output[f"expected_{days}d_ready_after_sessions"] = output[f"same_time_baseline_{days}d"]["expected_ready_after_sessions"]
-    output["next_fill"] = "scheduler_accumulation" if output["baseline_readiness_status"] == "warming_up" else None
+    output["missing"] = []
+    if not qualification["decision_usable"]:
+        output["missing"].append("market_volume.qualified_current_trade_value")
+    for days in (5, 20):
+        baseline = output[f"same_time_baseline_{days}d"]
+        if baseline["remaining_sample_days"]:
+            output["missing"].append(f"market_volume.same_time_baseline_{days}d")
+        elif baseline["readiness_status"] == "incomparable":
+            output["missing"].append(f"market_volume.comparable_same_time_baseline_{days}d")
+    suggestions = [output[f"same_time_baseline_{days}d"]["next_fill"] for days in (5, 20)]
+    endpoint_missing = any(output[f"same_time_baseline_{days}d"].get("current_endpoint_status")
+                           == "incomplete_amount_bucket" for days in (5, 20))
+    output["next_fill"] = ("refresh_current_market_trade_value" if not qualification["decision_usable"] or endpoint_missing
+                           else "replay_cached_market_minute_state" if "replay_cached_market_minute_state" in suggestions
+                           else "fetch_historical_index_minute_turnover" if "fetch_historical_index_minute_turnover" in suggestions
+                           else "scheduler_accumulation" if "scheduler_accumulation" in suggestions else None)
     has_current_evidence = current is not None or _as_int(output.get("available_cumulative_trade_value")) is not None
     if output.get("status") not in {"empty", "missing"} or has_current_evidence:
         output["status"] = "ready" if output["same_time_baseline_5d"]["decision_usable"] else "partial"
     return output
 
 
+def _read_volume_baselines(db: Session, *, selected_minute: datetime, generated_at: datetime,
+                           current_value: int | None, component_scope: dict, comparison_identity: dict,
+                           raw_scopes: dict, lookback_days: int, check_receipts: bool,
+                           replay_visible_at: datetime | None = None, completed_bucket: bool = False,
+                           historical_visible_at: datetime | None = None, closed_prefix_only: bool = False) -> dict:
+    latest_trade_date = selected_minute.date()
+    # Compare the requested trading sessions, including dates without any rows.
+    # Each comparison requires one bucket, never a full-day history scan.
+    expected_days = []
+    prior = latest_trade_date
+    for _ in range(max(lookback_days, 20)):
+        prior = previous_taiwan_trading_day(prior, include_value=False)
+        expected_days.append(prior)
+    expected_days.reverse()
+    comparison_time = selected_minute.time()
+    buckets = [datetime.combine(day, comparison_time) for day in expected_days]
+    history_rows = () if closed_prefix_only else (
+        db.query(TaiwanMarketMinuteState)
+        .filter(TaiwanMarketMinuteState.trade_date.in_(expected_days))
+        .filter(TaiwanMarketMinuteState.minute_at.in_(buckets))
+        .filter(TaiwanMarketMinuteState.updated_at <= (replay_visible_at or generated_at).astimezone(timezone.utc))
+        .order_by(
+            TaiwanMarketMinuteState.trade_date.asc(),
+            TaiwanMarketMinuteState.minute_at.asc(),
+        )
+        .all()
+    )
+    rows_by_date: dict[date, list[TaiwanMarketMinuteState]] = defaultdict(list)
+    original_pairs: dict[date, dict[str, int]] = {}
+    for row in history_rows:
+        if replay_visible_at is not None and _as_taiwan_datetime(row.updated_at) > generated_at:
+            # Rebuilt rows may become visible after the request only if the
+            # amount owner is the canonical receipt that was visible at t0.
+            if row.trade_date not in original_pairs:
+                original_pairs[row.trade_date] = _same_minute_replay_receipts(
+                    db, _row_minute_at(row), comparison_identity, as_of=generated_at)
+            rid = original_pairs[row.trade_date].get(row.market)
+            lineage = _row_trade_value_evidence(row).get("lineage") or {}
+            if rid is None or lineage.get("raw_receipt_id") != f"raw_fetch_result:{rid}":
+                continue
+        rows_by_date[row.trade_date].append(row)
+    historical_values: list[int] = []
+    historical_dates: list[str] = []
+    historical_authorities: list[str] = []
+    baseline_diagnostics = {
+        "prior_session_count": len(expected_days), "usable_sample_count": 0,
+        "replay_candidates": [], "replay_checked_at": generated_at.isoformat(),
+        "completed_amount_bucket": completed_bucket,
+        "missing_comparison_minute": 0, "missing_market_component": 0,
+        "scope_mismatch": 0, "unusable_value_or_lineage": 0,
+        "unqualified_trade_value": 0,
+        "trade_date_mismatch": 0,
+        "raw_scope_mismatch": 0, "canonical_scope_mismatch": 0,
+        "trade_value_semantic_mismatch": 0, "authority_mismatch": 0,
+        "equivalent_scope_sample_count": 0, "sessions": [],
+    }
+    for trade_date_value in expected_days:
+        session_rows = rows_by_date[trade_date_value]
+        diagnostic = {"trade_date": trade_date_value.isoformat(), "usable": False, "exclusion_reasons": []}
+        baseline_diagnostics["sessions"].append(diagnostic)
+        if closed_prefix_only:
+            diagnostic["exclusion_reasons"].append("completed_index_minute_prefix_required")
+            continue
+        if any(_row_minute_at(row).time() == comparison_time
+               and row.trade_date != _row_minute_at(row).date() for row in session_rows):
+            baseline_diagnostics["trade_date_mismatch"] += 1
+            diagnostic["exclusion_reasons"].append("trade_date_mismatch")
+            continue
+        groups = _complete_minute_groups(session_rows)
+        candidates = [minute_at for minute_at in groups if minute_at.time() == comparison_time]
+        if not candidates:
+            baseline_diagnostics["missing_comparison_minute"] += 1
+            diagnostic["exclusion_reasons"].append("missing_comparison_minute")
+            continue
+        selected_history_rows = groups[max(candidates)]
+        if any(row.trade_date != _row_minute_at(row).date() for row in selected_history_rows.values()):
+            baseline_diagnostics["trade_date_mismatch"] += 1
+            diagnostic["exclusion_reasons"].append("trade_date_mismatch")
+            continue
+        if not SUPPORTED_MARKETS.issubset(selected_history_rows):
+            baseline_diagnostics["missing_market_component"] += 1
+            diagnostic["exclusion_reasons"].append("missing_market_component")
+            continue
+        history_identity = {market: _row_comparison_identity(row) for market, row in selected_history_rows.items()}
+        diagnostic["raw_component_scope"] = {
+            market: [row.breadth_scope, row.trade_value_semantics, row.trade_value_is_estimate]
+            for market, row in selected_history_rows.items()
+        }
+        diagnostic["comparison_identity"] = history_identity
+        raw_mismatch = any(row.breadth_scope != raw_scopes[market]
+                           for market, row in selected_history_rows.items() if market in raw_scopes)
+        if raw_mismatch:
+            baseline_diagnostics["raw_scope_mismatch"] += 1
+        for reason, axis in (("canonical_scope_mismatch", "universe_class"),
+                             ("trade_value_semantic_mismatch", "trade_value_semantic_class"),
+                             ("authority_mismatch", "authority_class")):
+            if any(not identity.get(axis) or identity.get(axis) != comparison_identity.get(market, {}).get(axis)
+                   for market, identity in history_identity.items()):
+                baseline_diagnostics[reason] += 1
+                diagnostic["exclusion_reasons"].append(reason)
+        if diagnostic["exclusion_reasons"]:
+            # Compatibility aggregate: one session with any canonical scope,
+            # semantic or authority mismatch. Axis counters may overlap.
+            baseline_diagnostics["scope_mismatch"] += 1
+        value = _combined_trade_value(selected_history_rows)
+        if value is None:
+            baseline_diagnostics["unusable_value_or_lineage"] += 1
+            diagnostic["exclusion_reasons"].append("unusable_value_or_lineage")
+        history_qualification = _combined_trade_value_qualification([
+            _row_trade_value_evidence(row) for row in selected_history_rows.values()
+        ])
+        if not history_qualification["decision_usable"]:
+            baseline_diagnostics["unqualified_trade_value"] += 1
+            diagnostic["exclusion_reasons"].append("unqualified_trade_value")
+            diagnostic["qualification_reason_codes"] = history_qualification["reason_codes"]
+        if diagnostic["exclusion_reasons"]:
+            continue
+        diagnostic["usable"] = True
+        if raw_mismatch:
+            baseline_diagnostics["equivalent_scope_sample_count"] += 1
+        historical_values.append(value)
+        historical_dates.append(trade_date_value.isoformat())
+        historical_authorities.append(_trade_value_authority_status(selected_history_rows))
+    baseline_diagnostics["usable_sample_count"] = len(historical_values)
+    same_role = (set(comparison_identity) == SUPPORTED_MARKETS and all(
+        identity.get("authority_class") == "vendor_reported" for identity in comparison_identity.values()))
+    missing_sessions = {date.fromisoformat(item["trade_date"]) for item in baseline_diagnostics["sessions"][-20:]
+                        if not item["usable"]}
+    history = {}
+    needs_historical = []
+    if same_role and missing_sessions:
+        from app.market.tw_index_volume_history import history_acquisition_due, read_index_volume_history
+
+        history = read_index_volume_history(db, days=missing_sessions, minute=comparison_time, visible_at=historical_visible_at or generated_at)
+    for diagnostic in baseline_diagnostics["sessions"][-20:]:
+        if diagnostic["usable"]:
+            continue
+        day = date.fromisoformat(diagnostic["trade_date"])
+        if history:
+            pair = {venue: observed.get(day, {}) for venue, observed in history.items()}
+            if all(item.get("amount") is not None for item in pair.values()):
+                historical_values.append(sum(item["amount"] for item in pair.values()))
+                historical_dates.append(day.isoformat())
+                historical_authorities.append("vendor_reported")
+                diagnostic.update(usable=True, minute_state_exclusions=diagnostic["exclusion_reasons"],
+                    exclusion_reasons=[], source="fugle_historical_index_minute_turnover",
+                    amount_basis="sum_regular_market_minute_turnover_twd_through_completed_bucket",
+                    historical_components=pair)
+                continue
+            diagnostic["historical_components"] = pair
+        if not same_role or not check_receipts:
+            diagnostic["replay_status"] = "replay_evidence_unverified"
+            continue
+        receipts = original_pairs.get(day)
+        if closed_prefix_only:
+            receipts = {}
+        elif receipts is None:
+            receipts = _same_minute_replay_receipts(db, datetime.combine(day, comparison_time, tzinfo=TAIWAN_TZ),
+                                                   comparison_identity, as_of=generated_at)
+        diagnostic["replay_status"] = "replay_available" if receipts else "no_matching_cached_receipt_pair"
+        if receipts:
+            baseline_diagnostics["replay_candidates"].append({
+                "trade_date": day.isoformat(), "comparison_minute": selected_minute.strftime("%H:%M"),
+                "component_raw_result_ids": receipts})
+        elif history and day >= date(2023, 5, 23):
+            missing_venues = [observed.get(day, {}) for observed in history.values()
+                              if observed.get(day, {}).get("amount") is None]
+            if any(history_acquisition_due(info, historical_visible_at or generated_at) for info in missing_venues):
+                needs_historical.append(day.isoformat())
+    if needs_historical:
+        baseline_diagnostics["historical_acquisition"] = {"trade_dates": needs_historical,
+            "comparison_minute": selected_minute.strftime("%H:%M"), "comparison_trade_date": latest_trade_date.isoformat(),
+            "checked_at": generated_at.isoformat(), "required_external_calls": sum(
+                any(history_acquisition_due(observed.get(date.fromisoformat(day), {}), historical_visible_at or generated_at)
+                    for day in needs_historical)
+                for observed in history.values())}
+    baseline_diagnostics["usable_sample_count"] = len(historical_values)
+    evidence_by_date = {item["trade_date"]: item for item in baseline_diagnostics["sessions"] if item["usable"]}
+    baseline_diagnostics["reason"] = (
+        "NO_PRIOR_SESSIONS" if not history_rows else
+        "NO_COMPARABLE_SAMPLES" if not historical_values else
+        "WARMING_UP" if len(historical_values) < 5 else "AVAILABLE"
+    )
+    def history_for_window(days: int) -> dict[str, Any]:
+        window_start = expected_days[-days].isoformat()
+        selected = sorted((day, value, authority) for day, value, authority in
+                    zip(historical_dates, historical_values, historical_authorities) if day >= window_start)
+        baseline = _baseline_payload(current_value, [value for _, value, _ in selected], days,
+            dates=[day for day, _, _ in selected], authorities=[authority for _, _, authority in selected],
+            comparison_minute=selected_minute.strftime("%H:%M"), comparison_trade_date=latest_trade_date.isoformat(),
+            component_scope=component_scope, comparison_identity=comparison_identity)
+        if len(selected) < days and same_role and check_receipts:
+            baseline["backfill_status"] = ("replay_available" if any(
+                item["trade_date"] >= window_start for item in baseline_diagnostics["replay_candidates"])
+                else "historical_acquisition_available" if any(day >= window_start for day in needs_historical)
+                else "no_matching_cached_receipt_pair")
+        # Candle prefixes cover a full minute. A still-forming quote can
+        # drive acquisition of past sessions without becoming comparable.
+        needs_closed_endpoint = any(
+            evidence_by_date[day].get("source") == "fugle_historical_index_minute_turnover"
+            for day, _, _ in selected
+        )
+        if not completed_bucket and (needs_closed_endpoint or (same_role and comparison_time < TAIWAN_SESSION_CLOSE)):
+            baseline.update(current_endpoint_status="incomplete_amount_bucket",
+                            pace_ratio=None, decision_usable=False,
+                            pace_ratio_status="current_minute_endpoint_unverified")
+        for sample in baseline["samples"]:
+            evidence = evidence_by_date[sample["trade_date"]]
+            if evidence.get("historical_components"):
+                sample.update(source=evidence["source"], amount_basis=evidence["amount_basis"],
+                    component_raw_result_ids={v: item["raw_result_id"] for v,item in evidence["historical_components"].items()})
+        return baseline
+
+    return {
+        "history_trade_dates": sorted(historical_dates), "available_sample_days": len(historical_dates),
+        "same_time_baseline_5d": history_for_window(5), "same_time_baseline_20d": history_for_window(20),
+        "baseline_diagnostics": baseline_diagnostics,
+    }
+
+
+def _index_amount_bucket_complete(db: Session, components: dict, *, visible_at: datetime) -> bool:
+    """A confirmed close or independently matching end-of-minute amount for both venues."""
+    from app.market.tw_index_volume_history import read_index_volume_history
+
+    if set(components) != SUPPORTED_MARKETS:
+        return False
+    minutes = set()
+    for component in components.values():
+        event = _as_taiwan_datetime((component.get("lineage") or {}).get("event_at"))
+        if event is None or not _vendor_reported_trade_value(component):
+            return False
+        minutes.add(event.replace(second=0, microsecond=0))
+    if len(minutes) != 1:
+        return False
+    minute = minutes.pop()
+    if minute.time() == TAIWAN_SESSION_CLOSE and all(item.get("is_session_close") is True for item in components.values()):
+        return True
+    history = read_index_volume_history(db, days={minute.date()}, minute=minute.time(), visible_at=visible_at)
+    for venue,item in components.items():
+        total = item.get("trade_value", item.get("cumulative_trade_value"))
+        known = history[venue].get(minute.date(), {}).get("amount")
+        if known is None or known != total:
+            return False
+    return True
+
+
+def _empty_volume_state(generated_at: datetime) -> dict:
+    return _qualify_volume_comparisons({
+        "kind": "taiwan_market_volume_state",
+        "generated_at": generated_at.isoformat(),
+        "as_of": None,
+        "trade_date": None,
+        "status": "empty",
+        "session_status": "unavailable",
+        "currency": "TWD",
+        "trade_value_unit": "TWD",
+        "current_cumulative_trade_value": None,
+        "available_cumulative_trade_value": None,
+        "trade_value_available": False,
+        "trade_value_complete": False,
+        "trade_value_coverage_status": "missing",
+        "trade_value_authority_status": "unavailable",
+        "trade_value_status": "missing",
+        "included_markets": [],
+        "missing_markets": ["TWSE", "TPEX"],
+        "trade_value_estimate": None,
+        "trade_value_estimate_method": "not_estimated",
+        "same_time_baseline_5d": _baseline_payload(None, [], 5),
+        "same_time_baseline_20d": _baseline_payload(None, [], 20),
+        "baseline_readiness_status": "warming_up",
+        "available_sample_days": 0,
+        "comparison_identity": {},
+        "baseline_diagnostics": {
+            "prior_session_count": 0, "usable_sample_count": 0, "reason": "NO_CURRENT_SESSION",
+            "missing_comparison_minute": 0, "missing_market_component": 0,
+            "scope_mismatch": 0, "raw_scope_mismatch": 0, "canonical_scope_mismatch": 0,
+            "trade_value_semantic_mismatch": 0, "authority_mismatch": 0,
+            "unusable_value_or_lineage": 0, "trade_date_mismatch": 0,
+            "equivalent_scope_sample_count": 0, "sessions": [],
+        },
+        "expected_5d_ready_after_sessions": 5,
+        "expected_20d_ready_after_sessions": 20,
+        "next_fill": "scheduler_accumulation",
+        "field_status": {
+            "current_cumulative_trade_value": {
+                "status": "missing",
+                "reason": "No Taiwan market minute-state row is available.",
+            },
+            "previous_minute_cumulative_trade_value": {
+                "status": "missing",
+                "reason": "No prior complete minute is available.",
+            },
+            "one_minute_trade_value_change": {
+                "status": "missing",
+                "reason": "Current and previous complete minutes are required.",
+            },
+        },
+        "markets": [],
+        "warnings": [
+            "No qualified current market value is available; a same-time readiness estimate cannot be established."
+        ],
+        "source_refs": [{"type": "table", "name": "taiwan_market_minute_state"}],
+    })
+
+
 def read_taiwan_market_volume_state(
     db: Session, *, lookback_days: int = 20, requested_at: datetime | None = None,
+    replay_visible_at: datetime | None = None, requested_comparison_minute: str | None = None,
+    historical_visible_at: datetime | None = None,
+    current_components: dict[str, dict] | None = None, components_checked_at: datetime | None = None,
+) -> dict[str, Any]:
+    now = requested_at or datetime.now(timezone.utc)
+    if historical_visible_at is not None and (requested_comparison_minute is None
+            or historical_visible_at.utcoffset() is None or now.utcoffset() is None or historical_visible_at < now):
+        raise ValueError("historical volume readback requires an original comparison minute and an aware read cutoff")
+    state = _read_selected_volume_state(db, lookback_days=lookback_days, requested_at=now,
+        replay_visible_at=replay_visible_at, historical_visible_at=historical_visible_at,
+        shared_components=(current_components if components_checked_at == now else None))
+    from app.market.tw_index_volume_history import read_intraday_index_amounts
+    from app.market.tw_current_market_platform import project_taiwan_index_turnover
+
+    rejected = {}
+    amounts = read_intraday_index_amounts(db, now, rejected=rejected)
+    if rejected:
+        state["baseline_diagnostics"]["rejected_intraday_index_receipts"] = rejected
+    if set(amounts) == SUPPORTED_MARKETS:
+        minute = _as_taiwan_datetime(amounts["TWSE"].lineage.event_at)
+        if requested_comparison_minute in (None, minute.strftime("%H:%M")):
+            latest = {key: state.get(key) for key in (
+                "as_of", "current_cumulative_trade_value", "trade_value_qualification",
+                "trade_value_freshness", "trade_value_components", "latest_trade_value_attempt")}
+            parts = {venue: project_taiwan_index_turnover(amount) for venue, amount in amounts.items()}
+            composed = compose_taiwan_market_volume_state(state, breadth=None, current_components=parts)
+            if (composed.get("trade_value_complete") and composed.get("trade_value_freshness") != "stale"
+                    and composed.get("trade_date") == minute.date().isoformat()
+                    and composed.get("comparison_minute") == minute.strftime("%H:%M")
+                    and composed.get("current_cumulative_trade_value") == sum(v.value for v in amounts.values())):
+                state = composed
+                scopes = {v: [item["scope"], item["trade_value_semantics"], item["trade_value_is_estimate"]]
+                          for v, item in parts.items()}
+                state.update(_read_volume_baselines(db, selected_minute=minute, generated_at=now,
+                    current_value=state["current_cumulative_trade_value"], component_scope=scopes,
+                    comparison_identity=state["comparison_identity"], raw_scopes={v: s[0] for v,s in scopes.items()},
+                    lookback_days=lookback_days, check_receipts=True, completed_bucket=True,
+                    historical_visible_at=historical_visible_at, closed_prefix_only=True))
+                state["latest_trade_value_attempt"] = latest
+                state["as_of"] = (minute + timedelta(minutes=1)).isoformat()
+                state["trade_value_freshness"] = "current"
+                for days in (5, 20):
+                    state[f"same_time_baseline_{days}d"]["comparison_endpoint"] = {
+                        "basis": "sum_completed_index_candle_turnover_twd", "bucket_start": minute.isoformat(),
+                        "bucket_end_exclusive": state["as_of"], "value": state["current_cumulative_trade_value"],
+                        "components": parts, "latest_rejected_receipts": rejected,
+                    }
+                state = _qualify_volume_comparisons(state)
+    if requested_comparison_minute is not None and (state.get("comparison_minute") != requested_comparison_minute
+            or state.get("trade_date") != now.astimezone(TAIWAN_TZ).date().isoformat()):
+        empty = _empty_volume_state(now)
+        empty["baseline_diagnostics"].update(reason="REQUESTED_COMPARISON_MINUTE_UNAVAILABLE",
+            requested_comparison_minute=requested_comparison_minute, observed_comparison_minute=state.get("comparison_minute"))
+        return empty
+    return state
+
+
+def _read_selected_volume_state(
+    db: Session, *, lookback_days: int = 20, requested_at: datetime | None = None,
+    replay_visible_at: datetime | None = None, historical_visible_at: datetime | None = None,
+    shared_components: dict[str, dict] | None = None,
 ) -> dict[str, Any]:
     from app.market.tw_current_market_platform import read_taiwan_current_index, project_taiwan_current_trade_value
     now = requested_at or datetime.now(timezone.utc)
-    persisted = _read_taiwan_market_minute_volume_state(db, lookback_days=lookback_days, requested_at=now)
+    if replay_visible_at is not None and (replay_visible_at.utcoffset() is None or now.utcoffset() is None
+                                         or replay_visible_at < now):
+        raise ValueError("volume replay visibility must be an aware cutoff at or after the original request")
     components = {}
     for venue, index_id in INDEX_ID_BY_MARKET.items():
-        item = project_taiwan_current_trade_value(read_taiwan_current_index(
+        item = (project_taiwan_current_trade_value(read_taiwan_current_index(
             db, index_id=index_id, requested_at=now, require_trade_value=True))
+            if shared_components is None else shared_components.get(venue) or {})
         if item.get("trade_value") is not None:
             components[venue] = item
+    component_minutes = {event.replace(second=0, microsecond=0) for item in components.values()
+                         if (event := _as_taiwan_datetime(item.get("as_of")))}
+    comparison_minute = (next(iter(component_minutes))
+                         if len(component_minutes) == 1 and set(components) == SUPPORTED_MARKETS else None)
+    persisted = _read_taiwan_market_minute_volume_state(db, lookback_days=lookback_days, requested_at=now,
+                                                       comparison_minute=comparison_minute, replay_visible_at=replay_visible_at,
+                                                       historical_visible_at=historical_visible_at)
     if not components:
         if (persisted.get("current_cumulative_trade_value") is not None
             and persisted.get("trade_value_authority_status") == "vendor_reported"):
@@ -1530,7 +1985,22 @@ def read_taiwan_market_volume_state(
                 "missing_markets": sorted(SUPPORTED_MARKETS),
             }))
         return persisted
-    return compose_taiwan_market_volume_state(persisted, breadth=None, current_components=components)
+    output = compose_taiwan_market_volume_state(persisted, breadth=None, current_components=components)
+    event = _as_taiwan_datetime(output.get("as_of"))
+    diag = output.get("baseline_diagnostics") or {}
+    bucket_complete = _index_amount_bucket_complete(db, components, visible_at=historical_visible_at or now)
+    if (event and output.get("trade_value_complete") and (diag.get("rejected_comparison_context")
+            or bucket_complete != bool(diag.get("completed_amount_bucket")))):
+        scope = {market: [item.get("scope"), item.get("trade_value_semantics"), item.get("trade_value_is_estimate")]
+                 for market, item in components.items()}
+        output.update(_read_volume_baselines(db, selected_minute=event.replace(second=0, microsecond=0),
+            generated_at=now, current_value=output["current_cumulative_trade_value"],
+            component_scope=scope, comparison_identity=output["comparison_identity"],
+            raw_scopes={market: item["scope"] for market, item in components.items()},
+            lookback_days=lookback_days, check_receipts=True, replay_visible_at=replay_visible_at,
+            completed_bucket=bucket_complete, historical_visible_at=historical_visible_at))
+        return _qualify_volume_comparisons(output)
+    return output
 
 
 def _read_taiwan_market_minute_volume_state(
@@ -1538,71 +2008,19 @@ def _read_taiwan_market_minute_volume_state(
     *,
     lookback_days: int = 20,
     requested_at: datetime | None = None,
+    comparison_minute: datetime | None = None,
+    replay_visible_at: datetime | None = None, historical_visible_at: datetime | None = None,
 ) -> dict[str, Any]:
     generated_at = requested_at or datetime.now(timezone.utc)
     cutoff = generated_at.astimezone(TAIWAN_TZ).replace(tzinfo=None)
     latest_trade_date = db.query(TaiwanMarketMinuteState.trade_date).filter(
+        TaiwanMarketMinuteState.trade_date <= cutoff.date(),
         TaiwanMarketMinuteState.minute_at <= cutoff,
         TaiwanMarketMinuteState.updated_at <= generated_at.astimezone(timezone.utc)).order_by(
         TaiwanMarketMinuteState.trade_date.desc()
     ).limit(1).scalar()
     if latest_trade_date is None:
-        return _qualify_volume_comparisons({
-            "kind": "taiwan_market_volume_state",
-            "generated_at": generated_at.isoformat(),
-            "as_of": None,
-            "trade_date": None,
-            "status": "empty",
-            "session_status": "unavailable",
-            "currency": "TWD",
-            "trade_value_unit": "TWD",
-            "current_cumulative_trade_value": None,
-            "available_cumulative_trade_value": None,
-            "trade_value_available": False,
-            "trade_value_complete": False,
-            "trade_value_coverage_status": "missing",
-            "trade_value_authority_status": "unavailable",
-            "trade_value_status": "missing",
-            "included_markets": [],
-            "missing_markets": ["TWSE", "TPEX"],
-            "trade_value_estimate": None,
-            "trade_value_estimate_method": "not_estimated",
-            "same_time_baseline_5d": _baseline_payload(None, [], 5),
-            "same_time_baseline_20d": _baseline_payload(None, [], 20),
-            "baseline_readiness_status": "warming_up",
-            "available_sample_days": 0,
-            "comparison_identity": {},
-            "baseline_diagnostics": {
-                "prior_session_count": 0, "usable_sample_count": 0, "reason": "NO_CURRENT_SESSION",
-                "missing_comparison_minute": 0, "missing_market_component": 0,
-                "scope_mismatch": 0, "raw_scope_mismatch": 0, "canonical_scope_mismatch": 0,
-                "trade_value_semantic_mismatch": 0, "authority_mismatch": 0,
-                "unusable_value_or_lineage": 0, "trade_date_mismatch": 0,
-                "equivalent_scope_sample_count": 0, "sessions": [],
-            },
-            "expected_5d_ready_after_sessions": 5,
-            "expected_20d_ready_after_sessions": 20,
-            "next_fill": "scheduler_accumulation",
-            "field_status": {
-                "current_cumulative_trade_value": {
-                    "status": "missing",
-                    "reason": "No Taiwan market minute-state row is available.",
-                },
-                "previous_minute_cumulative_trade_value": {
-                    "status": "missing",
-                    "reason": "No prior complete minute is available.",
-                },
-                "one_minute_trade_value_change": {
-                    "status": "missing",
-                    "reason": "Current and previous complete minutes are required.",
-                },
-            },
-            "markets": [],
-            "warnings": [
-                "No qualified current market value is available; a same-time readiness estimate cannot be established."
-            ],
-            "source_refs": [{"type": "table", "name": "taiwan_market_minute_state"}],
-        })
+        return _empty_volume_state(generated_at)
 
     current_rows = (
         db.query(TaiwanMarketMinuteState)
@@ -1665,13 +2083,7 @@ def _read_taiwan_market_minute_volume_state(
     comparable = SUPPORTED_MARKETS.issubset(selected_rows) and SUPPORTED_MARKETS.issubset(previous_rows)
     if comparable:
         comparable = all(
-            (selected_rows[market].source, selected_rows[market].breadth_scope,
-             selected_rows[market].trade_value_semantics, selected_rows[market].trade_value_is_estimate)
-            == (previous_rows[market].source, previous_rows[market].breadth_scope,
-                previous_rows[market].trade_value_semantics, previous_rows[market].trade_value_is_estimate)
-            and _row_comparison_identity(selected_rows[market]) == _row_comparison_identity(previous_rows[market])
-            and _row_trade_value_source_identity(selected_rows[market]) is not None
-            and _row_trade_value_source_identity(selected_rows[market]) == _row_trade_value_source_identity(previous_rows[market])
+            _comparable_amount(selected_rows[market], previous_rows[market])
             and selected_rows[market].cumulative_trade_value is not None
             and previous_rows[market].cumulative_trade_value is not None
             and selected_rows[market].cumulative_trade_value >= previous_rows[market].cumulative_trade_value
@@ -1701,113 +2113,20 @@ def _read_taiwan_market_minute_volume_state(
         else None
     )
 
-    history_start = latest_trade_date - timedelta(days=max(lookback_days * 3, 45))
-    history_rows = (
-        db.query(TaiwanMarketMinuteState)
-        .filter(TaiwanMarketMinuteState.trade_date >= history_start)
-        .filter(TaiwanMarketMinuteState.trade_date < latest_trade_date)
-        .filter(TaiwanMarketMinuteState.updated_at <= generated_at.astimezone(timezone.utc))
-        .order_by(
-            TaiwanMarketMinuteState.trade_date.asc(),
-            TaiwanMarketMinuteState.minute_at.asc(),
-        )
-        .all()
-    )
-    rows_by_date: dict[date, list[TaiwanMarketMinuteState]] = defaultdict(list)
-    for row in history_rows:
-        rows_by_date[row.trade_date].append(row)
-    historical_values: list[int] = []
-    historical_dates: list[str] = []
-    historical_authorities: list[str] = []
-    comparison_time = selected_minute.time()
     component_scope = {
         market: [row.breadth_scope, row.trade_value_semantics, row.trade_value_is_estimate]
         for market, row in selected_rows.items()
     }
     comparison_identity = {market: _row_comparison_identity(row) for market, row in selected_rows.items()}
-    baseline_diagnostics = {
-        "prior_session_count": len(rows_by_date), "usable_sample_count": 0,
-        "missing_comparison_minute": 0, "missing_market_component": 0,
-        "scope_mismatch": 0, "unusable_value_or_lineage": 0,
-        "unqualified_trade_value": 0,
-        "trade_date_mismatch": 0,
-        "raw_scope_mismatch": 0, "canonical_scope_mismatch": 0,
-        "trade_value_semantic_mismatch": 0, "authority_mismatch": 0,
-        "equivalent_scope_sample_count": 0, "sessions": [],
-    }
-    for trade_date_value in sorted(rows_by_date):
-        session_rows = rows_by_date[trade_date_value]
-        diagnostic = {"trade_date": trade_date_value.isoformat(), "usable": False, "exclusion_reasons": []}
-        baseline_diagnostics["sessions"].append(diagnostic)
-        if any(_row_minute_at(row).time() == comparison_time
-               and row.trade_date != _row_minute_at(row).date() for row in session_rows):
-            baseline_diagnostics["trade_date_mismatch"] += 1
-            diagnostic["exclusion_reasons"].append("trade_date_mismatch")
-            continue
-        groups = _complete_minute_groups(session_rows)
-        candidates = [minute_at for minute_at in groups if minute_at.time() == comparison_time]
-        if not candidates:
-            baseline_diagnostics["missing_comparison_minute"] += 1
-            diagnostic["exclusion_reasons"].append("missing_comparison_minute")
-            continue
-        selected_history_rows = groups[max(candidates)]
-        if any(row.trade_date != _row_minute_at(row).date() for row in selected_history_rows.values()):
-            baseline_diagnostics["trade_date_mismatch"] += 1
-            diagnostic["exclusion_reasons"].append("trade_date_mismatch")
-            continue
-        if not SUPPORTED_MARKETS.issubset(selected_history_rows):
-            baseline_diagnostics["missing_market_component"] += 1
-            diagnostic["exclusion_reasons"].append("missing_market_component")
-            continue
-        history_identity = {market: _row_comparison_identity(row) for market, row in selected_history_rows.items()}
-        diagnostic["raw_component_scope"] = {
-            market: [row.breadth_scope, row.trade_value_semantics, row.trade_value_is_estimate]
-            for market, row in selected_history_rows.items()
-        }
-        diagnostic["comparison_identity"] = history_identity
-        raw_mismatch = any(row.breadth_scope != selected_rows[market].breadth_scope
-                           for market, row in selected_history_rows.items() if market in selected_rows)
-        if raw_mismatch:
-            baseline_diagnostics["raw_scope_mismatch"] += 1
-        for reason, axis in (("canonical_scope_mismatch", "universe_class"),
-                             ("trade_value_semantic_mismatch", "trade_value_semantic_class"),
-                             ("authority_mismatch", "authority_class")):
-            if any(not identity.get(axis) or identity.get(axis) != comparison_identity.get(market, {}).get(axis)
-                   for market, identity in history_identity.items()):
-                baseline_diagnostics[reason] += 1
-                diagnostic["exclusion_reasons"].append(reason)
-        if diagnostic["exclusion_reasons"]:
-            # Compatibility aggregate: one session with any canonical scope,
-            # semantic or authority mismatch. Axis counters may overlap.
-            baseline_diagnostics["scope_mismatch"] += 1
-        value = _combined_trade_value(selected_history_rows)
-        if value is None:
-            baseline_diagnostics["unusable_value_or_lineage"] += 1
-            diagnostic["exclusion_reasons"].append("unusable_value_or_lineage")
-        history_qualification = _combined_trade_value_qualification([
-            _row_trade_value_evidence(row) for row in selected_history_rows.values()
-        ])
-        if not history_qualification["decision_usable"]:
-            baseline_diagnostics["unqualified_trade_value"] += 1
-            diagnostic["exclusion_reasons"].append("unqualified_trade_value")
-            diagnostic["qualification_reason_codes"] = history_qualification["reason_codes"]
-        if diagnostic["exclusion_reasons"]:
-            continue
-        diagnostic["usable"] = True
-        if raw_mismatch:
-            baseline_diagnostics["equivalent_scope_sample_count"] += 1
-        historical_values.append(value)
-        historical_dates.append(trade_date_value.isoformat())
-        historical_authorities.append(_trade_value_authority_status(selected_history_rows))
-    baseline_diagnostics["usable_sample_count"] = len(historical_values)
-    baseline_diagnostics["reason"] = (
-        "NO_PRIOR_SESSIONS" if not rows_by_date else
-        "NO_COMPARABLE_SAMPLES" if not historical_values else
-        "WARMING_UP" if len(historical_values) < 5 else "AVAILABLE"
-    )
-    historical_values = historical_values[-max(lookback_days, 20) :]
-    historical_dates = historical_dates[-max(lookback_days, 20) :]
-    historical_authorities = historical_authorities[-max(lookback_days, 20) :]
+    baselines = _read_volume_baselines(db, selected_minute=selected_minute, generated_at=generated_at,
+        current_value=current_value, component_scope=component_scope, comparison_identity=comparison_identity,
+        raw_scopes={m: r.breadth_scope for m, r in selected_rows.items()}, lookback_days=lookback_days,
+        check_receipts=comparison_minute is None or comparison_minute == selected_minute,
+        replay_visible_at=replay_visible_at, completed_bucket=_index_amount_bucket_complete(db, {
+            m: {**_row_trade_value_evidence(row), "cumulative_trade_value": row.cumulative_trade_value}
+            for m, row in selected_rows.items()}, visible_at=historical_visible_at or generated_at),
+        historical_visible_at=historical_visible_at)
+    sample_days = baselines["available_sample_days"]
 
     market_payloads = []
     for market in ("TWSE", "TPEX"):
@@ -1869,14 +2188,6 @@ def _read_taiwan_market_minute_volume_state(
             "Combined cumulative trade value includes provider-derived estimates; "
             "inspect market-level semantics before using it as an official value."
         )
-    if len(historical_values) < 5:
-        warnings.append(
-            "Fewer than 5 prior sessions are available at the same minute; volume pace remains provisional."
-        )
-    if len(historical_values) < 20:
-        warnings.append(
-            "The 20-session same-time baseline is incomplete and will improve as minute history accumulates."
-        )
     session_statuses = {row.session_status for row in selected_rows.values()}
     session_status = "final" if session_statuses == {"final"} else "provisional"
     trade_value_coverage_status = (
@@ -1893,7 +2204,7 @@ def _read_taiwan_market_minute_volume_state(
         else trade_value_coverage_status
     )
     baseline_readiness_status = (
-        "ready" if len(historical_values) >= 20 else "warming_up"
+        "ready" if sample_days >= 20 else "warming_up"
     )
     field_status = {
         "current_cumulative_trade_value": {
@@ -1936,7 +2247,7 @@ def _read_taiwan_market_minute_volume_state(
         "generated_at": generated_at.isoformat(),
         "as_of": selected_minute.isoformat(),
         "trade_date": latest_trade_date.isoformat(),
-        "status": "ready" if len(historical_values) >= 5 and current_value is not None else "partial",
+        "status": "ready" if sample_days >= 5 and current_value is not None else "partial",
         "session_status": session_status,
         "currency": "TWD",
         "trade_value_unit": "TWD",
@@ -1978,38 +2289,14 @@ def _read_taiwan_market_minute_volume_state(
         "previous_minute_cumulative_trade_value": previous_value,
         "one_minute_trade_value_change": one_minute_change,
         "field_status": field_status,
-        "same_time_baseline_5d": _baseline_payload(
-            current_value,
-            historical_values,
-            5,
-            dates=historical_dates,
-            authorities=historical_authorities,
-            comparison_minute=selected_minute.strftime("%H:%M"),
-            comparison_trade_date=latest_trade_date.isoformat(),
-            component_scope=component_scope,
-            comparison_identity=comparison_identity,
-        ),
-        "same_time_baseline_20d": _baseline_payload(
-            current_value,
-            historical_values,
-            20,
-            dates=historical_dates,
-            authorities=historical_authorities,
-            comparison_minute=selected_minute.strftime("%H:%M"),
-            comparison_trade_date=latest_trade_date.isoformat(),
-            component_scope=component_scope,
-            comparison_identity=comparison_identity,
-        ),
+        **baselines,
         "baseline_readiness_status": baseline_readiness_status,
-        "available_sample_days": len(historical_values),
-        "baseline_diagnostics": baseline_diagnostics,
         "comparison_identity": comparison_identity,
-        "expected_5d_ready_after_sessions": max(5 - len(historical_values), 0),
-        "expected_20d_ready_after_sessions": max(20 - len(historical_values), 0),
+        "expected_5d_ready_after_sessions": max(5 - sample_days, 0),
+        "expected_20d_ready_after_sessions": max(20 - sample_days, 0),
         "next_fill": (
             None if baseline_readiness_status == "ready" else "scheduler_accumulation"
         ),
-        "history_trade_dates": historical_dates,
         "markets": market_payloads,
         "warnings": warnings,
         "source_refs": [{"type": "table", "name": "taiwan_market_minute_state"}],

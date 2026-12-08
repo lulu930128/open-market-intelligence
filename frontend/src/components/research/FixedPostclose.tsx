@@ -14,10 +14,12 @@ type Row = { stock_id: string; stock_name?: string; basis: string; status: strin
   cutoff?: string; next_check?: string; reason_codes?: string[]; report?: Report | null };
 type Result = { basis: string | null; session_recorded: boolean | null; items: Row[]; has_more: boolean;
   session?: { enabled_stock_ids: string[]; status_counts: Record<string, number> } | null };
-type Ref = { creation_id: string; plan_ready: boolean; plan_status: string; reason_codes: string[]; analysis?: { job_status: string; status?: string;
-  reason_codes: string[]; proposal_refs: { creation_id: string }[] } };
+type Analysis = { creation_id?: string; research_warnings?: string[]; job_status: string; status?: string;
+  reason_codes: string[]; proposal_refs?: { creation_id: string }[]; historical_refs?: { creation_id: string }[] };
+type Ref = { research_warnings?: string[]; creation_id: string; plan_ready: boolean; plan_status: string; reason_codes: string[]; analysis?: Analysis };
 type Report = { directions: Record<string, { status: string; reason_codes: string[];
   signals: { label: string; counter_evidence: string[] }[] }>; observations: Ref[];
+  program_leaf_outcomes?: Analysis[]; research_warnings?: string[];
   timeframes?: Record<string, { decision_usable: boolean; completed?: { time?: string; [key: string]: unknown } }>;
   technical?: object; price_map?: object; qualification?: object; institutional?: object; fundamentals?: object;
   events?: object; preparation?: object; source_refs?: string[]; source_ref_count?: number;
@@ -26,6 +28,12 @@ const labels: Record<string, string> = { NO_SETUP: "無合格方案", DATA_BLOCK
   PENDING: "待研究", WAIT_ANALYSIS: "待進出場分析", SETUP: "有條件研究方案", PAUSED: "已停用", DISABLED: "策略已停用", volume_anomaly: "異常爆量", accumulation_launch: "蓄勢放量",
   daily: "日線", weekly: "週線", monthly: "月線", QUALIFICATION_BLOCKED: "交易研究資格受限",
   AUTOMATIC_ANALYSIS_DISABLED: "已停用自動方案分析", AWAITING_ANALYSIS: "待方案分析", ...researchCategories };
+const reasonLabels: Record<string, string> = {
+  NO_QUALIFIED_TRADE_SETUP: "尚無合格交易方案",
+  QUALIFICATION_BLOCKED: "交易研究資格受限",
+  AUTOMATIC_ANALYSIS_DISABLED: "已停用自動方案分析",
+  AWAITING_ANALYSIS: "待方案分析",
+};
 const message = (err: unknown) => err instanceof Error ? err.message : String(err);
 
 function checkedRoster(data: Roster) {
@@ -45,7 +53,19 @@ function checkedHistory(data: Result) {
   return data;
 }
 
+function ResearchWarnings({ report }: { report: Report }) {
+  const warnings = new Set([...(report.research_warnings ?? []), ...report.observations.flatMap(ref =>
+    [...(ref.research_warnings ?? []), ...(ref.analysis?.research_warnings ?? [])])]);
+  return Array.from(warnings, warning => <p key={warning} className={styles.caveat}><strong>{warning}</strong></p>);
+}
+
 function Evidence({ report, open }: { report: Report; open: (id: string) => void }) {
+  const direct = new Set(report.observations.map(ref => ref.creation_id));
+  const outcome = (analysis: Analysis) => <>
+    <span> {analysis.job_status} · {analysis.status} {analysis.reason_codes.join("、")}</span>
+    {analysis.proposal_refs?.map(p => <button key={p.creation_id} onClick={() => open(p.creation_id)}>查看進出場、成本與交易資格</button>)}
+    {analysis.historical_refs?.map(p => <button key={p.creation_id} onClick={() => open(p.creation_id)}>查看歷史研究方案</button>)}
+  </>;
   return <>
     <ul>{Object.entries(report.directions).map(([key, row]) => <li key={key}>
       <strong>{labels[key] ?? key}</strong> · {labels[row.status] ?? row.status} · {row.reason_codes.join("、")}
@@ -62,9 +82,10 @@ function Evidence({ report, open }: { report: Report; open: (id: string) => void
     {report.observations.map(ref => <div key={ref.creation_id}>
       <button type="button" onClick={() => open(ref.creation_id)}>查看觀察與價格研究</button>
       {!ref.analysis && <span> {labels[ref.plan_status] ?? ref.plan_status} {ref.reason_codes?.join("、")}</span>}
-      {ref.analysis && <span> {ref.analysis.job_status} · {ref.analysis.status} {ref.analysis.reason_codes.join("、")}</span>}
-      {ref.analysis?.proposal_refs.map(p => <button key={p.creation_id} onClick={() => open(p.creation_id)}>查看進出場、成本與交易資格</button>)}
+      {ref.analysis && outcome(ref.analysis)}
     </div>)}
+    {report.program_leaf_outcomes?.filter(a => a.creation_id && !direct.has(a.creation_id)).map(a =>
+      <div key={a.creation_id}>{outcome(a)}</div>)}
     {Object.entries({ "技術與相對強弱": report.technical, "各週期指標": report.timeframes, "價格結構": report.price_map,
       "流動性與研究資格": report.qualification, "法人籌碼": report.institutional, "基本面": report.fundamentals,
       "事件與來源": report.events, "補件進度": report.preparation, "資料版本與來源": {
@@ -75,7 +96,7 @@ function Evidence({ report, open }: { report: Report; open: (id: string) => void
   </>;
 }
 
-export default function FixedPostclose({ open }: { open: (id: string) => void }) {
+export default function FixedPostclose({ open, onRosterSaved }: { open: (id: string) => void; onRosterSaved: () => void }) {
   const [roster, setRoster] = useState<Roster | null>(null);
   const [draft, setDraft] = useState<Stock[]>([]);
   const [symbol, setSymbol] = useState("");
@@ -131,13 +152,14 @@ export default function FixedPostclose({ open }: { open: (id: string) => void })
     try {
       const saved = await requestJson<Roster>(SETTINGS, { method: "PUT", body: JSON.stringify({
         expected_revision: roster.revision, stocks: draft }) });
+      onRosterSaved();
       const actual = checkedRoster(await fetchJson<Roster>(SETTINGS));
       setRoster(actual); setDraft(actual.stocks);
       setNotice(actual.revision === saved.revision ? "固定名單已儲存並讀回。" : "讀回時名單已再次更新，請核對。");
       search();
     } catch (err) { setSettingsError(message(err)); } finally { setSaving(false); }
   }
-  return <section className={styles.panel} aria-label="盤後固定研究股"><h2>盤後固定研究股</h2>
+  return <details className={styles.panel}><summary>自選股名單管理與盤後研究診斷</summary>
     <details><summary>管理固定名單{roster && `（啟用 ${roster.stocks.filter(s => s.enabled).length} 檔）`}</summary>
       <fieldset disabled={saving || !roster}><legend>研究標的</legend>
         {draft.map((s, i) => <div key={s.stock_id} className={styles.toolbar}><label>
@@ -156,24 +178,49 @@ export default function FixedPostclose({ open }: { open: (id: string) => void })
       <button>查詢研究紀錄</button>
     </form>
     {error ? <p role="alert">{error}</p> : !list ? <p>讀取研究紀錄中…</p> : <>
-      {list.basis && <p>交易日 {list.basis}{list.session && ` · 啟用 ${list.session.enabled_stock_ids.length} 檔　${Object.entries(
-        list.session.status_counts).map(([status, count]) => `${labels[status] ?? status} ${count}`).join("　")}`}</p>}
+      <div className={styles.fixedSummary}>
+        {list.basis && <strong>交易日 {list.basis}</strong>}
+        {list.session && <span>啟用 {list.session.enabled_stock_ids.length} 檔</span>}
+        {list.session && Object.entries(list.session.status_counts).map(([status, count]) =>
+          <span key={status}>{labels[status] ?? status} <strong>{count}</strong></span>)}
+      </div>
       {!list.items.length && <p>{list.session_recorded ? "這個交易日沒有符合條件的固定股紀錄。" : "尚無此範圍的盤後研究紀錄。"}</p>}
-      <ul>{list.items.map(row => <li key={row.basis + row.stock_id}>
-        <button onClick={() => { setSelected({ ...row }); setDetail(null); setDetailError(""); }}>
-          {row.stock_id} {row.stock_name ?? roster?.stock_names?.[row.stock_id]} · {labels[row.status] ?? row.status}</button> {row.basis}
-          {row.direction_summary?.OBSERVED?.length ? ` · ${row.direction_summary.OBSERVED.map(k => labels[k] ?? k).join("、")}` : ""}
-          {row.reason_codes?.length ? ` · ${row.reason_codes[0]}` : ""}
-      </li>)}</ul>
+      <ul className={styles.fixedGrid} aria-label="固定股研究紀錄">{list.items.map(row => {
+        const name = row.stock_name || roster?.stock_names?.[row.stock_id];
+        const reason = row.reason_codes?.[0];
+        const active = selected?.stock_id === row.stock_id && selected.basis === row.basis;
+        return <li key={row.basis + row.stock_id}>
+          <button type="button" className={styles.fixedStock} aria-pressed={active}
+            aria-controls={selected ? "fixed-research-detail" : undefined}
+            onClick={() => { setSelected({ ...row }); setDetail(null); setDetailError(""); }}>
+            <span className={styles.fixedStockHeading}>
+              <span className={styles.fixedIdentity}><strong>{name || row.stock_id}</strong>
+                {name && <span className={styles.symbol}>{row.stock_id}</span>}</span>
+              <span className={styles.badge} data-tone={row.status === "DATA_BLOCKED" ? "warning" : row.status === "SETUP" ? "info" : undefined}>
+                {labels[row.status] ?? row.status}</span>
+            </span>
+            {!!row.direction_summary?.OBSERVED?.length && <span className={styles.fixedDirections}>
+              {row.direction_summary.OBSERVED.map(key => labels[key] ?? key).join("、")}</span>}
+            {(!list.basis || row.basis !== list.basis) && <span className={styles.fixedDate}>交易日 {row.basis}</span>}
+            {reason && !(reason === "NO_QUALIFIED_TRADE_SETUP" && row.status === "NO_SETUP") &&
+              <span className={styles.fixedReason}>{reasonLabels[reason] ?? "另有研究限制，查看詳細原因"}</span>}
+          </button>
+        </li>;
+      })}</ul>
       {query.offset > 0 && <button onClick={() => { setList(null); setSelected(null); setQuery({ ...query, offset: Math.max(0, query.offset - 20) }); }}>上一頁</button>}
       {list.has_more && <button onClick={() => search(query.offset + 20)}>下一頁</button>}
     </>}
-    {selected && <article><h3>{selected.stock_id} {selected.basis}</h3>{detailError ? <p role="alert">{detailError}</p> :
-      !detail ? <p>讀取中…</p> : <><p>已嘗試 {detail.attempts} 次 · 資料截止 {detail.cutoff ?? "待研究"}
+    {selected && <article id="fixed-research-detail" className={styles.fixedDetail}>
+      <h3>{selected.stock_name || roster?.stock_names?.[selected.stock_id] || selected.stock_id}
+        {(selected.stock_name || roster?.stock_names?.[selected.stock_id]) && <span className={styles.symbol}> {selected.stock_id}</span>}</h3>
+      <p className={styles.identityMeta}>交易日 {selected.basis}</p>{detailError ? <p role="alert">{detailError}</p> :
+      !detail ? <p>讀取中…</p> : <>{detail.report && <ResearchWarnings report={detail.report} />}<p>已嘗試 {detail.attempts} 次 · 資料截止 {detail.cutoff ?? "待研究"}
         {detail.next_check && ` · 下次可檢查 ${detail.next_check}`}</p>
-        {!!detail.reason_codes?.length && <p>{detail.reason_codes.join("、")}</p>}
+        {!!detail.reason_codes?.length && <details><summary>詳細原因（{detail.reason_codes.length}）</summary>
+          <ul>{detail.reason_codes.map(reason => <li key={reason}>{reasonLabels[reason] && <>{reasonLabels[reason]} · </>}<code>{reason}</code></li>)}</ul>
+        </details>}
         {detail.last_probe && <details><summary>最近補件檢查 {detail.last_probe}</summary>
           <pre className={styles.fixedEvidence}>{JSON.stringify(detail.latest_preparation, null, 2)}</pre></details>}
         {detail.report && <Evidence report={detail.report} open={open} />}</>}</article>}
-  </section>;
+  </details>;
 }

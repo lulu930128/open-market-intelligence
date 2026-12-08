@@ -3,13 +3,18 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import math
 import re
+from uuid import uuid4
 from typing import Any, Callable
 
 from sqlalchemy.orm import Session
 
 from app.db.models import PortfolioHolding, USStockMaster
+from app.portfolio.inventory import apply_native_snapshot as apply_native_snapshot, snapshot_projected as snapshot_projected
 from app.market.providers.kgi_superpy import fetch_kgi_superpy_portfolio_holdings
-from app.portfolio.service import DEFAULT_CURRENCIES, PortfolioError, normalize_market, normalize_symbol
+from app.portfolio.receipts import write_once
+from app.portfolio.service import (
+    DEFAULT_CURRENCIES, PortfolioDuplicateHoldingError, PortfolioError, normalize_market, normalize_symbol, remember,
+)
 
 
 KGI_PORTFOLIO_MARKETS = {"tw", "us"}
@@ -165,65 +170,56 @@ def replace_kgi_holdings(
     source_updated_at: datetime,
     warnings: list[str],
 ) -> dict[str, Any]:
-    existing_rows = (
-        db.query(PortfolioHolding)
-        .filter(PortfolioHolding.market == market)
-        .all()
-    )
-    existing_by_symbol = {row.symbol: row for row in existing_rows}
-    desired_symbols = {record["symbol"] for record in records}
-    created_count = 0
-    updated_count = 0
-    removed_count = 0
-
-    try:
-        for row in existing_rows:
-            if row.symbol not in desired_symbols:
-                db.delete(row)
-                removed_count += 1
-
-        for record in records:
-            row = existing_by_symbol.get(record["symbol"])
+    if market != "us":
+        raise KgiPortfolioPayloadError("TW inventory must use the Native receipt owner.")
+    # The legacy US report identifies no separate account. Do not let it
+    # replace manual positions or another account with the same symbol.
+    def apply(receipt):
+        rows = db.query(PortfolioHolding).filter_by(market=market, account_ref="unbound").populate_existing().all()
+        desired = {item["symbol"]: item for item in records}
+        owned = {}
+        for row in rows:
+            if row.source != KGI_PORTFOLIO_SOURCE or row.position_type != "legacy_unclassified":
+                if row.symbol in desired:
+                    raise PortfolioDuplicateHoldingError("美股未綁定部位與券商回報重疊，請先核對帳戶")
+                continue
+            owned[row.symbol] = row
+        created = updated = removed = 0
+        for symbol, row in owned.items():
+            if symbol not in desired and row.is_active:
+                remember(receipt, row)
+                row.is_active = False
+                row.quantity = 0
+                row.cost_amount = None
+                row.revision = receipt.revision
+                row.source_updated_at = source_updated_at
+                removed += 1
+        for symbol, record in desired.items():
+            row = owned.get(symbol)
             if row is None:
-                row = PortfolioHolding(
-                    market=market,
-                    symbol=record["symbol"],
-                    note=None,
-                    tags=None,
-                    strategy_horizon=None,
-                    opened_at=None,
-                )
+                row = PortfolioHolding(market=market, symbol=symbol, account_ref="unbound",
+                                       position_type="legacy_unclassified", source=KGI_PORTFOLIO_SOURCE)
                 db.add(row)
-                created_count += 1
+                created += 1
             else:
-                updated_count += 1
+                remember(receipt, row)
+                updated += 1
             row.symbol_name = record["symbol_name"] or row.symbol_name
             row.quantity = record["quantity"]
             row.cost_amount = record["cost_amount"]
             row.currency = record["currency"]
             row.is_active = True
-            row.source = KGI_PORTFOLIO_SOURCE
             row.source_updated_at = source_updated_at
+            row.revision = receipt.revision
+        return dict(market=market, status="synced", source=KGI_PORTFOLIO_SOURCE,
+                    holding_count=len(records), created_count=created, updated_count=updated,
+                    removed_count=removed, closed_count=removed, revision=receipt.revision,
+                    missing_cost_basis_count=sum(item["cost_amount"] is None for item in records),
+                    warnings=_display_warnings(warnings), source_updated_at=source_updated_at)
 
-        db.commit()
-    except Exception:
-        db.rollback()
-        raise
-
-    return {
-        "market": market,
-        "status": "synced",
-        "source": KGI_PORTFOLIO_SOURCE,
-        "holding_count": len(records),
-        "created_count": created_count,
-        "updated_count": updated_count,
-        "removed_count": removed_count,
-        "missing_cost_basis_count": sum(
-            1 for record in records if record["cost_amount"] is None
-        ),
-        "warnings": _display_warnings(warnings),
-        "source_updated_at": source_updated_at,
-    }
+    return write_once(db, operation_id="us-sync:" + str(uuid4()), kind="us_sync", market=market,
+                      account_ref="unbound", payload=dict(records=records, source_updated_at=source_updated_at),
+                      apply=apply)
 
 
 def sync_kgi_holdings(
@@ -236,6 +232,10 @@ def sync_kgi_holdings(
     if normalized_market not in KGI_PORTFOLIO_MARKETS:
         raise KgiPortfolioSyncError("KGI portfolio sync supports only tw and us.")
 
+    if normalized_market == "tw":
+        from app.portfolio.native import read_native_snapshot
+
+        return apply_native_snapshot(db, read_native_snapshot(refresh=True))
     provider_payload = fetcher(normalized_market)
     provider_status = str(provider_payload.get("status") or "failed")
     if provider_status not in {"available", "empty"}:

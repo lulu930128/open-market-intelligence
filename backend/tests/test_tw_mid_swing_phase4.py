@@ -106,12 +106,21 @@ def test_recovered_lifecycle_prefilter_exclusion_consumes_admission_wait(harness
     assert harness.repair.call_count == 1 and not harness.discover.called
 
 
-def seed_handoff(harness, sessions):
+def repaired_daily_job(db, symbol, basis):
+    job = jobs.create_job(db, job_type=repair.JOB_TYPE, target=f"{symbol}:daily:fixture",
+        request={"stock_id": symbol, "basis": str(basis), "repair_scope": "screening_daily"})
+    jobs.complete_job(db, job.id, result={"status": "repaired", "next_action": "WAIT_ORIGINAL_PRICE_MAP_PRODUCER"})
+    return job.id
+
+
+def seed_handoff(harness, sessions, *, job_basis=None):
     harness.symbols = ['2330', '2331']
     harness.repair.return_value = {'pending': True, 'job_id': 17}
-    harness.run()
+    with pytest.MonkeyPatch.context() as initial:
+        initial.setattr(harness.score, 'return_value', {'decision_usable': False, 'missing': ['DAILY_HISTORY_GAP']})
+        harness.run()
     with sessions() as db:
-        jid = make_job(db, '2330', domain='repaired', action='WAIT_ORIGINAL_PRICE_MAP_PRODUCER').id
+        jid = repaired_daily_job(db, '2330', job_basis or harness.now.date())
     state = harness.read()
     state['cursor'], state['recheck_cursor'] = len(harness.symbols), 1
     state['deferred']['2330']['repair'] = {'pending': True, 'job_id': jid}
@@ -147,7 +156,9 @@ def test_handoff_consumed_only_after_observation_result(harness, sessions, monke
     harness.discover.side_effect = discover
     harness.run()
     row = harness.read()['deferred']['2330']
-    assert row['repair_handoff']['status'] == 'pending'
+    # Scoring finished the current stock, even if there is no time for another.
+    # Only discovery failing before its domain result leaves the handoff pending.
+    assert row['repair_handoff']['status'] == ('completed' if interruption == 'deadline' else 'pending')
     assert row['repair_handoff']['job_id'] == jid
     assert not harness.publications
     harness.now += timedelta(minutes=5)
@@ -159,8 +170,9 @@ def test_handoff_consumed_only_after_observation_result(harness, sessions, monke
     assert all(call.kwargs['budget']['remaining_calls'] == 0 for call in harness.repair.call_args_list[2:] if call.kwargs['stock_id'] == '2330')
 
 
-def test_old_basis_repaired_handoff_rereads_today_without_external_reservation(harness, sessions, monkeypatch):
-    jid = seed_handoff(harness, sessions)
+def test_old_basis_repaired_handoff_cannot_complete_todays_obligation(harness, sessions, monkeypatch):
+    old_basis = harness.now.date() - timedelta(days=1)
+    jid = seed_handoff(harness, sessions, job_basis=old_basis)
     monkeypatch.setattr(scheduler, 'SessionLocal', sessions)
     install_unprepared_cheap(harness, monkeypatch)
     budgets = []
@@ -173,11 +185,11 @@ def test_old_basis_repaired_handoff_rereads_today_without_external_reservation(h
     harness.repair.side_effect = prepare
     harness.run()
     row = harness.read()['deferred']['2330']
-    assert row['repair_handoff']['status'] == 'waiting_repair' and row['research_attempts'] == 0
+    assert not row.get('repair_handoff') and row['research_attempts'] == 0
     assert harness.read()['deferred']['2331']['detail_outcome'] == 'valid_no_setup'
-    harness.now += timedelta(minutes=5)
-    harness.run()
-    assert budgets[0] == 0 and budgets[1] > 0  # Returns to original external IO owner.
+    assert not budgets
+    with sessions() as db:
+        assert repair.read_mid_swing_repaired_handoff(db, records={'2330': row}, basis=old_basis)['job_id'] == jid
 
 
 def test_rollover_unfinished_repaired_job_gets_detail_before_cold_primary_tail(harness, sessions, monkeypatch):
@@ -197,8 +209,9 @@ def test_rollover_unfinished_repaired_job_gets_detail_before_cold_primary_tail(h
                      'reason': 'MID_SWING_HISTORY_REPAIR_PENDING'})
     harness.path().write_text(json.dumps(state), encoding='utf-8')
     monkeypatch.setattr(scheduler, 'SessionLocal', sessions)
-    monkeypatch.setattr(readiness, 'read_taiwan_historical_repair_input', lambda *a, **kw:
-        dict(quality([]), repair_scope='mid_swing'))
+    ready_score = harness.score.return_value
+    harness.score.side_effect = lambda *a, **kw: (ready_score if kw['stock_id'] == '2330'
+        else {'decision_usable': False, 'missing': ['DAILY_HISTORY_GAP']})
     budgets = []
     def prepare(db, **kw):
         if kw['stock_id'] != '2330':
@@ -209,7 +222,7 @@ def test_rollover_unfinished_repaired_job_gets_detail_before_cold_primary_tail(h
     harness.discover.side_effect = lambda db, request: valid_result(request.stock_ids[0], no_setup=True)
     result = harness.run()
     row = harness.read()['deferred']['2330']
-    assert budgets == [0]  # Wakeup rereads canonical readiness, with no extra IO admission.
+    assert budgets == []  # Already-qualified daily evidence needs no external acquisition.
     assert row['repair_handoff'] == dict(row['repair_handoff'], job_id=jid, status='completed')
     assert row['detail_outcome'] == 'valid_no_setup' and row['research_attempts'] == 1
     assert not harness.publications  # Daily observation does not publish Price Maps.
@@ -400,19 +413,18 @@ def test_abort_resume_during_admission_exception_keeps_wakeup(database, monkeypa
 
 
 def test_handoff_entry_deadline_before_canonical_read_keeps_priority(harness, sessions, monkeypatch):
-    from app.market import price_map_snapshot_repository as repository
     jid = seed_handoff(harness, sessions)
     monkeypatch.setattr(scheduler, 'SessionLocal', sessions)
     monkeypatch.setattr(repair, 'prepare_taiwan_mid_swing_history', ORIGINAL_PREPARE)
     timer, once = {'value': 0}, {'value': True}
     monkeypatch.setattr('time.monotonic', lambda: timer['value'])
-    original = repository.read_input_revisions
-    def expire(db, ids):
-        value = original(db, ids)
-        if ids == ['2330'] and once['value']:
+    original = scheduler._read_taiwan_swing_released
+    def expire(ids, *args):
+        value = original(ids, *args)
+        if '2330' in ids and once['value']:
             once['value'] = False; timer['value'] = 61
         return value
-    monkeypatch.setattr(repository, 'read_input_revisions', expire)
+    monkeypatch.setattr(scheduler, '_read_taiwan_swing_released', expire)
     install_unprepared_cheap(harness, monkeypatch)
     harness.run()
     row = harness.read()['deferred']['2330']
@@ -502,10 +514,12 @@ def test_older_history_progresses_after_two_eod_interferences(database, monkeypa
 def test_repaired_handoff_precedes_due_cursor_and_deduplicates_fresh(harness, sessions, monkeypatch, primary_overlap):
     harness.symbols = ['2330', *[str(x) for x in range(3000, 3060)]]
     harness.repair.return_value = {'pending': True, 'job_id': 17}
-    harness.run()
+    with monkeypatch.context() as initial:
+        initial.setattr(harness.score, 'return_value', {'decision_usable': False, 'missing': ['DAILY_HISTORY_GAP']})
+        harness.run()
     state = harness.read()
     with sessions() as db:
-        jid = make_job(db, '2330', domain='repaired', action='WAIT_ORIGINAL_PRICE_MAP_PRODUCER').id
+        jid = repaired_daily_job(db, '2330', harness.now.date())
     state['deferred']['2330']['repair'] = {'pending': True, 'job_id': jid}
     state['cursor'] = 0 if primary_overlap else len(harness.symbols)
     state['recheck_cursor'] = 1

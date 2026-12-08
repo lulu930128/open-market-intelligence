@@ -494,7 +494,9 @@ def test_sparse_prefix_requires_two_matching_reports_and_every_positive_bar(faul
 
 @pytest.mark.parametrize("later_volume,reference,expected", [(4, 100, True), (2, 100, False),
                                                            (1, 100, False), (None, 100, False), (4, 99, False)])
-def test_prefix_locates_contemporaneous_exchange_receipt_after_later_trade(monkeypatch, later_volume, reference, expected):
+@pytest.mark.parametrize("selected_vendor", [True, False])
+def test_prefix_locates_contemporaneous_exchange_receipt_after_later_trade(monkeypatch, later_volume, reference,
+                                                                        expected, selected_vendor):
     from types import SimpleNamespace
     from app.market import intraday_repository as repo
     from app.market.tw_intraday_capabilities import NSTOCK_INTRADAY_SOURCE
@@ -502,11 +504,12 @@ def test_prefix_locates_contemporaneous_exchange_receipt_after_later_trade(monke
 
     received = NOW.replace(minute=4)
     later = NOW.replace(hour=13, minute=30)
-    vendor = SimpleNamespace(content_hash="v")
+    vendor = SimpleNamespace(content_hash="v", fetched_at=received, id=2)
     exchange = SimpleNamespace(content_hash="e")
     source = _bar(0)
     source = source.model_copy(update={"lineage": source.lineage.model_copy(update={
-        "source": NSTOCK_INTRADAY_SOURCE, "raw_receipt_id": "raw_fetch_result:2",
+        "source": NSTOCK_INTRADAY_SOURCE if selected_vendor else "fugle_intraday_candles",
+        "raw_receipt_id": "raw_fetch_result:2" if selected_vendor else "raw_fetch_result:3",
         "content_hash": vendor.content_hash, "fetched_at": received})})
     receipt = dict(source="twse_mis_live_breadth", raw_receipt_id="raw_fetch_result:1", content_hash="e")
     old = dict(lineage=receipt, price_as_of=received-timedelta(minutes=1), previous_close=100, cumulative_volume_lots=2)
@@ -520,7 +523,13 @@ def test_prefix_locates_contemporaneous_exchange_receipt_after_later_trade(monke
     monkeypatch.setattr(repo, "_verified_intraday_prefix",
                         lambda *args: proof if args[-2:] == (exchange, vendor) else {})
     db = SimpleNamespace(get=lambda model, key: {1: exchange, 2: vendor}[key])
-    result = repo.TaiwanIntradayBarRepository(db)._reconciled_intraday_prefix(
+    reader = repo.TaiwanIntradayBarRepository(db)
+    def report(instrument, start, end, at, *, provider, source, received_since):
+        assert not selected_vendor and instrument == INSTRUMENT and at == later
+        assert source == NSTOCK_INTRADAY_SOURCE and received_since == start
+        return vendor
+    monkeypatch.setattr(reader, "_minute_report", report)
+    result = reader._reconciled_intraday_prefix(
         INSTRUMENT, NOW.replace(minute=0), later, later, (source,))
     assert calls == [later, received]
     assert result == (proof if expected else {})

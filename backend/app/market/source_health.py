@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, datetime, time, timezone
+from datetime import date, datetime, timezone
 import json
-from typing import Any
+from typing import Any, Callable
 
 from sqlalchemy import func
 from sqlalchemy.orm import Query, Session
@@ -47,7 +47,7 @@ from app.market.taiwan_rules import (
 )
 from app.market.tw_bar_service import TaiwanBarService
 from app.market.tw_instrument import TaiwanInstrumentResolutionError
-from app.market.trading_calendar import taiwan_presentation_session
+from app.market.tw_intraday_platform import project_taiwan_intraday_series_coverage
 from app.market.tw_daily_freshness import read_taiwan_daily_freshness
 from app.market.tw_intraday_universe import (
     resolve_taiwan_intraday_target_universe,
@@ -618,6 +618,8 @@ def _stock_intraday_entry(
     calendar_status: dict[str, Any],
     current_time: datetime,
     required: bool,
+    checkpoint: Callable[[], None] | None = None,
+    observation_clock: Callable[[], datetime] | None = None,
 ) -> TaiwanSourceHealthEntry:
     if stock_id is None:
         return _stock_intraday_universe_entry(
@@ -625,6 +627,8 @@ def _stock_intraday_entry(
             calendar_status=calendar_status,
             current_time=current_time,
             required=required,
+            checkpoint=checkpoint,
+            observation_clock=observation_clock,
         )
 
     # Bind the Taiwan venue axis as well as symbol/interval. Besides excluding
@@ -642,14 +646,16 @@ def _stock_intraday_entry(
         MarketIntradayBar.bar_time.desc(),
         MarketIntradayBar.id.desc(),
     )
-    # Resolve exactly the same bounded 1d series used by the history chart.
-    # Latest provider storage remains diagnostic; it does not select coverage.
-    presentation_date = taiwan_presentation_session(current_time)["trade_date"]
+    if observation_clock is not None:
+        # The survey may outlast several ingestions. Each natural probe reads
+        # the receipt revisions visible now. Explicit as-of queries keep their clock.
+        sampled_at = observation_clock()
+        sampled_calendar = build_taiwan_calendar_status(now=sampled_at)
+        if _expected_observation_date(sampled_calendar) == _expected_observation_date(calendar_status):
+            current_time, calendar_status = sampled_at, sampled_calendar
     try:
-        series = TaiwanBarService(db).read_bars(
-            instrument_id=stock_id, interval="1m",
-            from_time=datetime.combine(presentation_date, time.min, tzinfo=TAIWAN_TZ),
-            to_time=current_time, requested_at=current_time,
+        series = TaiwanBarService(db).read_current_session_bars(
+            instrument_id=stock_id, interval="1m", requested_at=current_time,
         )
     except TaiwanInstrumentResolutionError as exc:
         return TaiwanSourceHealthEntry(
@@ -677,59 +683,11 @@ def _stock_intraday_entry(
     if not selected_bars and calendar_status.get("phase") in {"preopen_pending", "preopen"}:
         status_value, ok, data_quality = "pending", False, "pending"
         reason = "Awaiting qualified bars for the requested presentation session."
-    coverage_count = len(selected_bars)
-    first_bar_at = selected_bars[0].start_at if selected_bars else None
-    last_bar_at = observed_at
-    session_start_covered = bool(
-        first_bar_at is not None and first_bar_at.time() <= time(9, 1)
-    )
-    phase = str(calendar_status.get("phase") or "unknown")
-    local_current_time = current_time.astimezone(TAIWAN_TZ)
-    active_same_session = bool(
-        latest_data_date == local_current_time.date()
-        and phase == "regular"
-        and local_current_time.time() < time(13, 25)
-    )
-    expected_end_minutes = 13 * 60 + 24
-    if active_same_session:
-        expected_end_minutes = min(
-            local_current_time.hour * 60 + local_current_time.minute - 1,
-            expected_end_minutes,
-        )
-    expected_point_count = max(expected_end_minutes - 9 * 60 + 1, 0)
-    expected_end_clock = (
-        time(expected_end_minutes // 60, expected_end_minutes % 60)
-        if expected_point_count > 0
-        else None
-    )
-    expected_window_end_covered = bool(
-        last_bar_at is not None
-        and expected_end_clock is not None
-        and last_bar_at.time() >= expected_end_clock
-    )
-    full_session_end_covered = bool(
-        last_bar_at is not None and last_bar_at.time() >= time(13, 24)
-    )
-    gap_count = max(expected_point_count - int(coverage_count or 0), 0)
-    expected_window_complete = bool(
-        session_start_covered and expected_window_end_covered and gap_count == 0
-    )
-    coverage_status = (
-        "missing"
-        if not coverage_count
-        else "complete_session"
-        if expected_window_complete and full_session_end_covered
-        else "complete_prefix"
-        if expected_window_complete
-        else "sparse"
-        if session_start_covered and expected_window_end_covered
-        else "trailing_window"
-        if not session_start_covered and expected_window_end_covered
-        else "partial_prefix"
-        if session_start_covered
-        else "partial_window"
-    )
-    if required and coverage_status not in {"complete_prefix", "complete_session"} and ok:
+    series_coverage = project_taiwan_intraday_series_coverage(series)
+    if not selected_bars and series_coverage.get("current_window_complete"):
+        status_value, ok, data_quality = "available", True, "ok"
+        reason = "The requested session window has verified coverage without a trade bar."
+    if required and not series_coverage.get("current_window_complete") and ok:
         status_value = "partial"
         ok = False
         data_quality = "partial"
@@ -759,12 +717,13 @@ def _stock_intraday_entry(
             "version": "tw.intraday.health.v1",
             "target_scope": "single_symbol",
             "operation_profile": "request_symbol",
+            "sampled_at": current_time.isoformat(),
             "scope": "request_symbol",
             "target_count": 1,
             "full_market": False,
             "requested_symbol_count": 1,
             "current_count": 1 if ok else 0,
-            "missing_symbols": [stock_id] if row_count <= 0 else [],
+            "missing_symbols": [stock_id] if status_value == "empty" else [],
             "series_identity": series.identity.model_dump(mode="json"),
             "provider_diagnostics": {
                 "latest_provider": getattr(latest, "provider", None),
@@ -772,25 +731,16 @@ def _stock_intraday_entry(
                 "latest_stored_at": str(latest.bar_time) if latest else None,
             },
             "series_coverage": {
-                "status": coverage_status,
-                "provider": selected_provider,
-                "source": selected_source,
-                "trade_date": latest_data_date.isoformat() if latest_data_date else None,
-                "observed_bar_count": int(coverage_count or 0),
-                "expected_point_count_approx": expected_point_count,
-                "expected_full_session_point_count_approx": 265,
-                "first_bar_at": first_bar_at.isoformat() if first_bar_at else None,
-                "last_bar_at": last_bar_at.isoformat() if last_bar_at else None,
-                "session_start_covered": session_start_covered,
-                "session_end_covered": full_session_end_covered,
-                "expected_window_end_covered": expected_window_end_covered,
-                "opening_covered": session_start_covered,
-                "current_window_complete": expected_window_complete,
-                "continuous_session_covered": coverage_status == "complete_session",
-                "session_volume_complete": coverage_status == "complete_session",
-                "current_cumulative_volume_complete": expected_window_complete,
-                "gap_count": gap_count,
-                "coverage_semantics": "resolved_provider_observed_regular_minute_window",
+                **{key: series_coverage.get(key) for key in (
+                    "contract_version", "snapshot_revision", "status", "trade_date", "observed_bar_count",
+                    "observed_bucket_count", "missing_bucket_count", "expected_point_count_approx",
+                    "expected_full_session_point_count_approx", "first_bar_at", "last_bar_at",
+                    "session_start_covered", "session_end_covered", "expected_window_end_covered",
+                    "opening_covered", "current_window_complete", "continuous_session_covered",
+                    "session_volume_complete", "current_cumulative_volume_complete", "gap_count",
+                    "gap_reason", "coverage_semantics",
+                )},
+                "provider": selected_provider, "source": selected_source,
             },
         },
     )
@@ -802,6 +752,8 @@ def _stock_intraday_universe_entry(
     calendar_status: dict[str, Any],
     current_time: datetime,
     required: bool,
+    checkpoint: Callable[[], None] | None = None,
+    observation_clock: Callable[[], datetime] | None = None,
 ) -> TaiwanSourceHealthEntry:
     # This aggregate probes a bounded sample; individual health and the
     # cadence ledger use the full production obligation set.
@@ -818,12 +770,15 @@ def _stock_intraday_universe_entry(
     row_count = 0
 
     for symbol in symbols:
+        if checkpoint is not None:
+            checkpoint()
         symbol_health = _stock_intraday_entry(
             db,
             stock_id=symbol,
             calendar_status=calendar_status,
             current_time=current_time,
             required=required,
+            observation_clock=observation_clock,
         )
         symbol_row_count = symbol_health.row_count
         row_count += symbol_row_count
@@ -839,6 +794,7 @@ def _stock_intraday_universe_entry(
             {
                 "stock_id": symbol,
                 "status": status_value,
+                "sampled_at": symbol_health.health_dimensions.get("sampled_at"),
                 "ok": ok,
                 "row_count": symbol_row_count,
                 "latest_observed_at": (
@@ -862,7 +818,7 @@ def _stock_intraday_universe_entry(
         item["status"] in {"current", "available"} for item in target_statuses
     )
     missing_symbols = [
-        item["stock_id"] for item in target_statuses if item["row_count"] <= 0
+        item["stock_id"] for item in target_statuses if item["status"] == "empty"
     ]
     stale_symbols = [
         item["stock_id"] for item in target_statuses if item["status"] == "stale"
@@ -918,8 +874,10 @@ def _stock_intraday_universe_entry(
     latest_data_date = (
         latest_observed_at.date() if latest_observed_at is not None else None
     )
+    last_sample = max((datetime.fromisoformat(item["sampled_at"]) for item in target_statuses
+                       if item.get("sampled_at")), default=current_time)
     age_seconds = (
-        max(int((current_time - latest_observed_at).total_seconds()), 0)
+        max(int((last_sample - latest_observed_at).total_seconds()), 0)
         if latest_observed_at is not None
         else None
     )
@@ -1540,6 +1498,7 @@ def build_taiwan_source_health(
     now: datetime | None = None,
     sync_snapshots: bool = False,
     limit: int | None = None,
+    checkpoint: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     if limit is not None and (
         isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 500
@@ -1547,6 +1506,8 @@ def build_taiwan_source_health(
         raise ValueError("source health limit must be between 1 and 500")
     if sync_snapshots and limit is not None:
         raise ValueError("bounded source health projections cannot sync snapshots")
+    if checkpoint is not None:
+        checkpoint()
     normalized_stock_id = _normalized_stock_id(stock_id)
     normalized_index_id = _normalized_index_id(index_id)
     normalized_dataset = (dataset or "").strip() or None
@@ -1598,6 +1559,8 @@ def build_taiwan_source_health(
             calendar_status=calendar_status,
             current_time=current_time,
             required=realtime_required,
+            checkpoint=checkpoint,
+            observation_clock=(lambda: _taiwan_now(None)) if now is None else None,
         )]),
         ("taiwan_market_minute_state", lambda: [_market_minute_state_entry(
             db,
@@ -1618,6 +1581,8 @@ def build_taiwan_source_health(
     entries = []
     truncated = False
     for resource, build in builders:
+        if checkpoint is not None:
+            checkpoint()
         if limit is not None and len(entries) >= limit:
             truncated = True
             break
@@ -1634,6 +1599,8 @@ def build_taiwan_source_health(
         remaining = len(built) if limit is None else limit - len(entries)
         entries.extend(built[:remaining])
         truncated = truncated or len(built) > remaining
+    if checkpoint is not None:
+        checkpoint()
     entry_dicts = enrich_source_health_entries(
         db,
         market="tw",

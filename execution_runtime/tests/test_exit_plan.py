@@ -49,7 +49,7 @@ class ExitHarness:
         self.broker.day = self.day
         self.sdk = FakeSession(self.broker, submit_mode=mode)
         self.sdk.Account.InventorySum = lambda mode: Frame([
-            {"Symbol": "8227", "NETQTY0": self.total, "NETQTY9": min(self.total, 999),
+            {"Symbol": "8227", "NETQTY0": self.total, "NETQTY9": 0,
              "SALEQTY0": self.total, "AORDQTY0": self.total,
              "SALEQTY9": min(self.total, 999), "AORDQTY9": min(self.total, 999)}],
             {"Symbol", "NETQTY0", "NETQTY9", "SALEQTY0", "AORDQTY0", "SALEQTY9", "AORDQTY9"})

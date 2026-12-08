@@ -17,7 +17,9 @@ from app.ai import (
     tools,
 )
 from app.ai import ask_policy
-from app.ai.market_date_request import parse_market_trade_date, requested_us_trade_date, requests_us_daily_close
+from app.ai.market_date_request import (
+    parse_market_trade_date, requested_us_trade_date, requests_latest_us_completed_session, requests_us_daily_close,
+)
 from app.ai.schemas import AiAskRequest
 from app.us_market.market_indices import read_us_market_indices
 from app.us_market.sector_distribution import read_us_sector_distribution
@@ -104,6 +106,11 @@ def _market_data_params(
         ]))
         params["capability_limits"] = dict((plan.get("selection") or {}).get("limits") or {})
         params["capability_parameters"] = dict((plan.get("selection") or {}).get("parameters") or {})
+        params["defer_structure_reports"] = (
+            "technical.structure" in params["requested_capabilities"]
+            and "technical_evidence" in (plan.get("required_readers") or ())
+            and "technical_reports" not in plan["required_readers"]
+        )
     if plan:
         origins = (plan.get("selection") or {}).get("capability_origins") or {}
         params["quote_acquisition_requested"] = any(
@@ -416,11 +423,12 @@ def _read_market_context(
             capability for capability in US_DISTRIBUTION_CAPABILITIES
             if _requests_capability(payload, capability_id=capability, policy=policy)
         }
-        selected = set(params.get("requested_capabilities") or [])
-        distribution_only = bool(distribution_requested) and not (
-            selected - US_DISTRIBUTION_CAPABILITIES - {"target.identity", "data.freshness"}
-        )
-        result = {} if distribution_only else agentic_tools.read_us_stock_context(
+        selected = set(params.get("requested_capabilities") or (
+            cap for key in ("include", "required", "optional") for cap in (payload.selection or {}).get(key, [])
+        ))
+        market_reads = US_DISTRIBUTION_CAPABILITIES | {"market.indices"}
+        market_only = bool(selected & market_reads) and selected <= market_reads | {"target.identity", "data.freshness"}
+        result = {} if market_only else agentic_tools.read_us_stock_context(
             db=db, symbol=symbol, tool_runs=tool_runs, market_data_params=params,
         )
         if distribution_requested:
@@ -429,11 +437,6 @@ def _read_market_context(
                 distribution_requested, params.get("capability_parameters"),
                 limits=params.get("capability_limits"),
             )
-            if distribution_only:
-                result["target"] = {"type": "market", "id": "US", "market": "US", "label": "US Market"}
-                result["scope"] = {"type": "market", "market": "US"}
-                result["data"]["compact"]["target"] = result["target"]
-                return "omi.read_market_overview", result
         if _requests_capability(
             payload,
             capability_id="market.indices",
@@ -442,6 +445,7 @@ def _read_market_context(
             indices = read_us_market_indices(
                 db,
                 evaluated_at=evaluated_at,
+                latest_completed_session=requests_latest_us_completed_session(payload.question),
             ).model_dump(mode="json")
             data = result.setdefault("data", {})
             data.setdefault("market", {})["indices"] = indices
@@ -454,6 +458,13 @@ def _read_market_context(
             }
             if source_ref not in source_refs:
                 source_refs.append(source_ref)
+        if market_only:
+            result.setdefault("kind", "market_overview")
+            result.setdefault("generated_at", evaluated_at.isoformat())
+            result["target"] = {"type": "market", "id": "US", "market": "US", "label": "US Market"}
+            result["scope"] = {"type": "market", "market": "US"}
+            result["data"]["compact"]["target"] = result["target"]
+            return "omi.read_market_overview", result
     elif market == "JP":
         result = agentic_tools.read_jp_stock_context(
             db=db,
@@ -497,7 +508,7 @@ def _build_market_context_brief(
     market = _requested_market(payload)
     if market == "US" and any(
         _requests_capability(payload, capability_id=capability, policy=policy)
-        for capability in US_DISTRIBUTION_CAPABILITIES
+        for capability in US_DISTRIBUTION_CAPABILITIES | {"market.indices"}
     ):
         # The existing decision pipeline composes the answer from the same
         # market-owned evidence; a representative stock report is not breadth.
@@ -808,7 +819,13 @@ def _read_data_only(
         )
 
     if scope_type == "us_macro":
-        series_id = _require_scope_id(payload, scope_type)
+        series_id = _request_target_id(payload)
+        if not series_id:
+            from app.ai.market_context.macro_context import combine_us_macro_contexts
+
+            contexts = [agentic_tools.read_us_macro_context(db=db, series_id=sid, market_data_params=payload.market_data_params)
+                        for sid in scope_resolution.request_macro_series(payload)]
+            return "omi.read_us_macro_context", combine_us_macro_contexts(contexts)
         return "omi.read_us_macro_context", agentic_tools.read_us_macro_context(
             db=db,
             series_id=series_id,
@@ -817,9 +834,16 @@ def _read_data_only(
 
     if scope_type == "portfolio":
         trust_source = str((policy or {}).get("server_trust_source") or "untrusted")
+        params = dict(payload.market_data_params)
+        market = str((payload.target or {}).get("market") or "").strip().lower()
+        if market and market not in {"all", "multi"}:
+            requested = str(params.get("market") or "").strip().lower()
+            if requested and requested != market:
+                raise ValueError("portfolio target.market conflicts with market_data_params.market")
+            params["market"] = market
         return "omi.read_portfolio_context", agentic_tools.read_portfolio_context(
             db=db,
-            market_data_params=payload.market_data_params,
+            market_data_params=params,
             trusted=trust_source != "untrusted",
         )
 
@@ -841,6 +865,14 @@ def _read_data_only(
         )
 
     if scope_type in {"us_watchlist", "jp_watchlist", "kr_watchlist"}:
+        if scope_type == "us_watchlist" and not _request_target_id(payload):
+            from app.ai.market_context.regional_watchlist_context import read_us_watchlist_directory
+
+            filters = (payload.selection.get("parameters") or {}).get("watchlist.groups") or {}
+            return "omi.read_us_watchlist_context", read_us_watchlist_directory(
+                db, search=filters.get("search") or payload.target.get("label"), enabled_only=payload.enabled_only,
+                offset=filters.get("offset", 0), limit=(payload.selection.get("limits") or {}).get("watchlist.groups"),
+            )
         group_id_text = _require_scope_id(payload, scope_type)
         try:
             group_id = int(group_id_text)
@@ -852,6 +884,17 @@ def _read_data_only(
             if market == "us"
             else payload.market_data_params
         )
+        context_limit = payload.context_limit
+        if market == "us":
+            limits = (((policy or {}).get("query_plan") or {}).get("selection") or {}).get("limits") or {}
+            context_limit = max(context_limit, limits.get("watchlist.ranking", 0))
+            if limits.get("watchlist.radar"):
+                # Retain the existing full-group count when a smaller public
+                # page is requested. Read enough candidates for larger pages.
+                from app.ai.market_payload_contract import bounded_int_param
+                existing = bounded_int_param(params, ("radar_limit", "limit"), default=min(context_limit, 30),
+                                             minimum=1, maximum=100)
+                params = {**params, "radar_limit": max(existing, limits["watchlist.radar"])}
         return f"omi.read_{scope_type}_context", agentic_tools.read_regional_watchlist_context(
             db=db,
             market=market,
@@ -862,7 +905,7 @@ def _read_data_only(
             sort_order=payload.sort_order,
             radar_mode=_watchlist_radar_mode(question_intent),
             market_data_params=params,
-            context_limit=payload.context_limit,
+            context_limit=context_limit,
         )
 
     group_id = _require_group_id(payload)
@@ -1294,10 +1337,22 @@ def _check_freshness(
         )
 
     if scope_type == "us_stock":
+        params = _us_market_data_params(payload)
+        selection = payload.selection or {}
+        capabilities = tuple(dict.fromkeys(
+            cap for key in ("required", "include", "optional")
+            for cap in selection.get(key, ()) if isinstance(cap, str)))
+        action_params = (selection.get("parameters") or {}).get("corporate.actions") or {}
         return agentic_tools.scan_us_stock_gaps(
             db=db,
             symbol=_require_scope_id(payload, "us_stock"),
             question=payload.question,
+            requested_capabilities=capabilities or None,
+            requested_trade_date=params.get("trade_date"),
+            session_scope=params.get("session_scope") or "regular",
+            intraday_interval=params.get("intraday_interval") or "1m",
+            require_daily_close=bool(params.get("require_daily_close")),
+            corporate_action_params={**action_params, "bars": params.get("bars") or 90},
         )
 
     if scope_type in {"jp_stock", "jp_index", "kr_stock", "kr_index"}:

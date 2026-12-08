@@ -94,7 +94,8 @@ class StrategyTests(unittest.TestCase):
 
     def test_partial_entry_stop_cancel_ack_late_fill_to_zero(self):
         self.fill(self.entry_oid, 60, "entry-60")
-        self.assertEqual(self.status()["protected_quantity"], 60)
+        self.assertEqual(self.status()["effective_position"], 60)
+        self.assertIsNone(self.status()["protected_quantity"])
         stopped = self.stop()
         self.assertEqual(self.sdk.broker.cancels, [self.entry_oid])
         self.assertEqual([e["quantity"] for e in stopped["exits"]], [60])
@@ -111,7 +112,8 @@ class StrategyTests(unittest.TestCase):
         self.assertNotEqual(self.status()["state"], "CLOSED")
         closed = self.cancel_final()
         self.assertEqual((closed["state"], closed["entry_remaining"], closed["effective_position"]), ("CLOSED", 0, 0))
-        self.assertEqual(closed["protected_quantity"], 0)
+        self.assertEqual(closed["effective_position"], 0)
+        self.assertIsNone(closed["protected_quantity"])
         self.assertTrue(self.runtime.verify())
 
     def test_revision_snapshot_restart_and_immutable_entry(self):
@@ -125,7 +127,8 @@ class StrategyTests(unittest.TestCase):
         restored = self.status()
         self.assertEqual(restored["rules"], revised["rules"])
         self.assertEqual(restored["source_snapshot"], revised["source_snapshot"])
-        self.assertEqual(restored["protected_quantity"], 60)
+        self.assertEqual(restored["effective_position"], 60)
+        self.assertIsNone(restored["protected_quantity"])
         self.assertEqual(self.app.status(self.value["review_id"])["snapshot"], original)
         self.app.observe_strategy_price("strategy-1", source("new-stop", 1), request_id="new-stop",
                                         expected_revision=2, symbol="TEST", price="485")
@@ -219,7 +222,8 @@ class StrategyTests(unittest.TestCase):
         self.assertEqual(value["exits"][0]["quantity"], 20)
         self.fill(value["exits"][0]["broker_order_id"], 20, "reduce-filled", "100003", "480")
         self.assertEqual(self.cancel_final()["state"], "ACTIVE")
-        self.assertEqual(self.status()["protected_quantity"], 40)
+        self.assertEqual(self.status()["effective_position"], 40)
+        self.assertIsNone(self.status()["protected_quantity"])
         with self.assertRaisesRegex(ValueError, "NEW_EXPOSURE_REQUIRES_PREVIEW_CONFIRM"):
             self.manual("increase", target=50)
         stopped = self.stop()
@@ -282,8 +286,10 @@ class StrategyTests(unittest.TestCase):
         mobile_oid = self.sdk.broker.add(self.sdk.broker.attempts[0], channel="MOBILE")
         self.sdk.broker.fill(mobile_oid, 40, "mobile-fill")
         self.app.query()
-        self.assertEqual(self.status()["protected_quantity"], 60)
-        self.assertEqual(self.app.strategy_status("agent-1")["protected_quantity"], 20)
+        self.assertEqual(self.status()["effective_position"], 60)
+        self.assertIsNone(self.status()["protected_quantity"])
+        self.assertEqual(self.app.strategy_status("agent-1")["effective_position"], 20)
+        self.assertIsNone(self.app.strategy_status("agent-1")["protected_quantity"])
         self.assertEqual(self.runtime.external_orders()[0]["space_id"], "USER_SPACE")
         self.assertEqual(self.status()["space_id"], "USER_SPACE")
         self.assertEqual(self.app.strategy_status("agent-1")["space_id"], "AGENT_SPACE")
@@ -349,7 +355,7 @@ class StrategyTests(unittest.TestCase):
         self.sdk.submit_mode = "reject"
         value = self.stop()
         self.assertEqual(value["exits"][0]["state"], "REJECTED")
-        self.assertEqual(len(value["unresolved_exit_claims"]), 1)
+        self.assertEqual(value["unresolved_exit_claims"], [])
         for _ in range(3):
             self.app.query()
         self.assertEqual(len(self.status()["exits"]), 1)

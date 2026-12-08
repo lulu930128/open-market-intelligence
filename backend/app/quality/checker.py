@@ -475,6 +475,8 @@ def _check_tpex_institutional_bundle(raw_text: str) -> DataQualityResult:
         "dealer_buy",
         "dealer_sell",
     }
+    if "daily_trade_shares" in bundle:
+        required_keys.add("daily_trade_shares")
     missing_keys = sorted(required_keys - set(bundle.keys()))
 
     if missing_keys:

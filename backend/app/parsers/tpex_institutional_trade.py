@@ -1,10 +1,12 @@
 import re
+from urllib.parse import parse_qs, urlsplit
 
 from app.db.models import RawFetchResult
 from app.parsers.twse_common import (
     coalesce_int,
     load_json_payload,
     normalize_text,
+    parse_date,
     parse_int,
     payload_trade_date,
     sum_nullable,
@@ -12,6 +14,8 @@ from app.parsers.twse_common import (
 
 
 LOT_TO_SHARE_MULTIPLIER = 1000
+TPEX_DAILY_SHARES_VERSION = "tpex.institutional.daily_shares.v1"
+_DAILY_SHARES_FIELDS = ["代號", "名稱", *(["買進股數", "賣出股數", "買賣超股數"] * 7), "三大法人買賣超股數合計"]
 
 
 def _extract_first_table(payload: dict) -> dict:
@@ -64,6 +68,18 @@ def _load_bundle_payloads(raw_result: RawFetchResult) -> dict[str, dict]:
         if isinstance(raw_text, str) and raw_text.strip():
             payloads[name] = load_json_payload(raw_text, f"TPEx institutional {name}")
 
+    if "daily_trade_shares" in bundle:
+        entry = bundle["daily_trade_shares"]
+        if not isinstance(entry, dict) or entry.get("status_code") != 200 or "daily_trade_shares" not in payloads:
+            raise ValueError("TPEX_INSTITUTIONAL_DAILY_SHARES_RECEIPT_MISSING")
+        url = urlsplit(entry.get("url") or "")
+        query = parse_qs(url.query)
+        if (url.scheme != "https" or url.netloc != "www.tpex.org.tw" or url.path != "/www/zh-tw/insti/dailyTrade"
+                or query.get("type") != ["Daily"] or query.get("sect") != ["EW"] or len(query.get("date", [])) != 1):
+            raise ValueError("TPEX_INSTITUTIONAL_DAILY_SHARES_SCOPE_MISMATCH")
+        requested = parse_date(query["date"][0])
+        if requested is None or parse_date(payloads["daily_trade_shares"].get("date")) != requested:
+            raise ValueError("TPEX_INSTITUTIONAL_DAILY_SHARES_DATE_MISMATCH")
     return payloads
 
 
@@ -214,7 +230,45 @@ def _merge_dealer_payload(
     return skipped_count
 
 
-def parse_tpex_institutional_trade_raw(raw_result: RawFetchResult) -> tuple[list[dict], int]:
+def _merge_daily_shares(records: dict, raw_result: RawFetchResult, payload: dict) -> int:
+    # TPEx /template/insti/dailyTrade defines the order of the seven share-count groups.
+    table = _extract_first_table(payload)
+    rows = table["data"]
+    trade_date = parse_date(payload["date"])
+    if (payload.get("stat") != "ok" or payload.get("template") != "/template/insti/dailyTrade"
+            or table.get("fields") != _DAILY_SHARES_FIELDS or not rows or table.get("totalCount") != len(rows)
+            or parse_date(table.get("date")) != trade_date
+            or any(record["trade_date"] != trade_date for record in records.values())):
+        raise ValueError("TPEX_INSTITUTIONAL_DAILY_SHARES_SCHEMA_OR_DATE_MISMATCH")
+
+    seen = set()
+    for row in rows:
+        if not isinstance(row, list) or len(row) != len(_DAILY_SHARES_FIELDS):
+            raise ValueError("TPEX_INSTITUTIONAL_DAILY_SHARES_INVALID_ROW")
+        stock_id = normalize_text(row[0])
+        if not stock_id or stock_id in seen:
+            raise ValueError("TPEX_INSTITUTIONAL_DAILY_SHARES_INVALID_ID")
+        seen.add(stock_id)
+        values = []
+        for cell in row[2:]:
+            text = str(cell).strip()
+            if not re.fullmatch(r"-?(?:\d+|\d{1,3}(?:,\d{3})+)", text):
+                raise ValueError(f"TPEX_INSTITUTIONAL_DAILY_SHARES_INVALID_QUANTITY: {stock_id}")
+            values.append(int(text.replace(",", "")))
+        if (any(values[i] - values[i + 1] != values[i + 2] for i in range(0, 21, 3))
+                or values[2] + values[11] + values[20] != values[-1]):
+            raise ValueError(f"TPEX_INSTITUTIONAL_DAILY_SHARES_INCONSISTENT_NET: {stock_id}")
+        record = _ensure_record(records, raw_result, trade_date, stock_id, row[1])
+        for idx, group in enumerate(("foreign_investor", "foreign_dealer", None, "investment_trust",
+                                     "dealer_self", "dealer_hedge", "dealer")):
+            if group is not None:
+                for part, count in zip(("buy", "sell", "net"), values[idx * 3:idx * 3 + 3]):
+                    record[f"{group}_{part}"] = count
+        record["total_institutional_net"] = values[-1]
+    return len(seen)
+
+
+def parse_tpex_institutional_trade_report(raw_result: RawFetchResult) -> tuple[list[dict], int, int | None]:
     payloads = _load_bundle_payloads(raw_result)
 
     if not payloads:
@@ -238,13 +292,18 @@ def parse_tpex_institutional_trade_raw(raw_result: RawFetchResult) -> tuple[list
         if payload is not None:
             skipped_count += _merge_dealer_payload(records, raw_result, payload)
 
-    parsed_rows = list(records.values())
-
-    for record in parsed_rows:
+    for record in records.values():
         record["total_institutional_net"] = sum_nullable(
             record.get("foreign_investor_net"),
             record.get("investment_trust_net"),
             record.get("dealer_net"),
         )
 
-    return parsed_rows, skipped_count
+    detail_count = (_merge_daily_shares(records, raw_result, payloads["daily_trade_shares"])
+                    if "daily_trade_shares" in payloads else None)
+    return list(records.values()), skipped_count, detail_count
+
+
+def parse_tpex_institutional_trade_raw(raw_result: RawFetchResult) -> tuple[list[dict], int]:
+    rows, skipped, _ = parse_tpex_institutional_trade_report(raw_result)
+    return rows, skipped

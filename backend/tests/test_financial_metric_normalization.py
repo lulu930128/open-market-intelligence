@@ -211,6 +211,8 @@ class FinancialMetricNormalizationTests(unittest.TestCase):
             discrete[1].input_fact_ids,
             ("2327-2025Q2-discrete",),
         )
+        self.assertEqual(discrete[1].calculation_method, "reported_quarter")
+        self.assertEqual(discrete[3].calculation_method, "annual_minus_prior_quarters")
         self.assertEqual(
             discrete[3].input_fact_ids,
             (
@@ -311,6 +313,7 @@ class FinancialMetricNormalizationTests(unittest.TestCase):
             discrete[3].input_fact_ids,
             ("2327-2025Q4-annual", "2327-2025Q3-ytd"),
         )
+        self.assertEqual(discrete[3].calculation_method, "annual_minus_nine_months")
 
         reconciliation = reconcile_annual_to_discrete(
             annual_fact=next(

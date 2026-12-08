@@ -402,6 +402,15 @@ def build_us_sec_financial_contract(
                 quarter_values,
                 metric_code=metric_code,
             )
+        if metric_code in {"eps_basic", "eps_diluted"} and canonical[metric_code]:
+            last_end = max(fact.period.period_end for fact in canonical[metric_code])
+            annual = next((fact for fact in canonical[metric_code] if fact.period.period_end == last_end
+                           and fact.period.scope == "annual_12m" and fact.period.status == "ready"), None)
+            if annual is not None:
+                ttm_values[metric_code] = DerivedValue(metric_code=f"{metric_code}_ttm", fiscal_year=annual.period.fiscal_year,
+                    fiscal_quarter=4, period_end=last_end, value=annual.value, unit=annual.unit.normalized_unit or annual.source_fact.unit,
+                    status="ready", derivation="reported_fiscal_year", formula="reported EPS for the trailing fiscal year",
+                    input_fact_ids=(annual.source_fact.fact_id,), issue_codes=())
 
     ratios: list[DerivedValue] = []
     for numerator, result_metric in (
@@ -437,6 +446,8 @@ def build_us_sec_financial_contract(
 
     annual_reconciliations: list[DerivedValue] = []
     for metric_code in duration_metrics:
+        if metric_code in {"eps_basic", "eps_diluted"}:
+            continue  # Quarterly weighted-share EPS is not additive to the reported year.
         annual_reconciliations.extend(
             reconcile_annual(
                 metric_code=metric_code,

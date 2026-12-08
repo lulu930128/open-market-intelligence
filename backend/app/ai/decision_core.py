@@ -722,8 +722,20 @@ def extract_position_entry_price(question: str) -> tuple[float | None, str | Non
 
 def infer_position_context(question: str) -> PositionContext:
     entry_price, entry_price_source = extract_position_entry_price(question)
+    # Institutional holdings and market-wide short positions describe public
+    # data. A personal position or explicit entry price retains its own intent.
+    position_question = question
+    if entry_price is None and not requests_saved_position_context(question):
+        position_question = re.sub(
+            r"(?:機構|法人|內部人)持股(?:分布|分佈|變化)?|市場的?(?:空頭|多頭)部位"
+            r"|\binstitutional\s+(?:share)?holdings?\b|\bmarket(?:-wide)?\s+short\s+positions?\b",
+            "", question, flags=re.I,
+        )
+        if re.search(r"\b(?:13f|finra)\b", question, re.I):
+            position_question = re.sub(r"持股|空頭部位|\b(?:short\s+positions?|holdings?)\b",
+                                       "", position_question, flags=re.I)
     has_position_context = entry_price is not None or contains_non_negated_hint(
-        question,
+        position_question,
         POSITION_CONTEXT_HINTS,
     )
 
@@ -749,7 +761,8 @@ def infer_position_context(question: str) -> PositionContext:
         entry_price=entry_price,
         entry_price_source=entry_price_source,
         decision_topic=decision_topic,
-        position_side="long" if has_position_context else None,
+        position_side=("short" if contains_non_negated_hint(question, ("融券賣出", "做空", "放空", "空單", "short position"))
+                       else "long") if has_position_context else None,
     )
 
 

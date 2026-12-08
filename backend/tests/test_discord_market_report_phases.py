@@ -38,7 +38,7 @@ def envelope(phase):
                "observed_trade_date": DAY.isoformat(), "event_time": stamp,
                "coverage": {"coverage_ratio": .5}, "rows": [row], "decision_usable": False}
     groups = {**ranking, "as_of": stamp, "price_semantics": semantics,
-              "groups": [{"group_name": "半導體", "mean_return_pct": 1.5}]}
+              "groups": [{"group_name": "半導體", "mean_return_pct": 1.5, "facts_usable_for_ranking": True}]}
     auction = {"as_of": f"{DAY}T08:54:00+08:00", "status": "provisional",
                "price_semantics": "auction_indicative", "source": "canonical_auction_breadth",
                "is_provisional": True, "decision_usable": False,
@@ -153,6 +153,7 @@ def test_fixed_times_use_distinct_reader_contracts_and_surfaces(monkeypatch, pha
     args = reader.call_args.kwargs
     assert args["include_intraday"] is (phase == "intraday")
     assert args["market_data_params"]["trade_date"] == str(DAY if phase == "postclose" else PREVIOUS)
+    assert args["market_data_params"]["requested_session_date"] == str(DAY)
     params = args["market_data_params"]["capability_parameters"]
     if phase != "postclose":
         assert params["screening.intraday"]["lane"] == ("indicative" if phase == "preopen" else "actual")
@@ -218,6 +219,8 @@ def test_postclose_does_not_promote_session_close_or_estimates(monkeypatch, fiel
     payload["data"]["market"]["indices"]["items"][0][field] = value
     model = select(monkeypatch, "postclose", payload)[0].model
     assert [row["index_id"] for row in model.indices["items"]] == ["TPEX"]
+    assert model.indices["count"] == 1 and model.indices["missing"] == ["TAIEX"]
+    assert model.indices["coverage_status"] == "partial" and not model.indices["decision_usable"]
     assert model.phase_selection["sections"]["index.TAIEX"]["status"] == "pending"
 
 
@@ -322,3 +325,11 @@ def test_real_reader_routing_is_cache_only_on_empty_fixture_database(monkeypatch
         assert pack.call_args.kwargs["include_intraday"] is (phase == "intraday")
     finally:
         engine.dispose()
+
+
+def test_trade_before_cutoff_received_later_is_not_replay_evidence(monkeypatch):
+    payload = envelope("intraday")
+    row = payload["data"]["screening"]["intraday"]["rows"][0]
+    row["observation_received_at"] = f"{DAY}T11:30:00+08:00"
+    model = select(monkeypatch, "intraday", payload)[0].model
+    assert model.phase_selection["candidates"]["rows"] == []

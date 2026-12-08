@@ -48,24 +48,44 @@
       },
       "continuation": {
         "additionalProperties": false,
-        "description": "Optional prior fill plan id and selected action ids. Backend revalidates each action.",
+        "anyOf": [
+          {
+            "maxProperties": 0
+          },
+          {
+            "required": [
+              "plan_id",
+              "plan_action_ids",
+              "selected_action_ids"
+            ]
+          }
+        ],
+        "description": "Omit for a new request. To execute a fill plan supply all three fields from the original invoke. The backend binds their identity to the target.",
         "properties": {
           "plan_action_ids": {
+            "description": "Complete ordered action id list from the original plan.",
             "items": {
+              "minLength": 1,
               "type": "string"
             },
             "maxItems": 32,
+            "minItems": 1,
             "type": "array",
             "uniqueItems": true
           },
           "plan_id": {
+            "description": "Original fill plan id.",
+            "minLength": 1,
             "type": "string"
           },
           "selected_action_ids": {
+            "description": "Nonempty subset of plan_action_ids to execute.",
             "items": {
+              "minLength": 1,
               "type": "string"
             },
             "maxItems": 8,
+            "minItems": 1,
             "type": "array",
             "uniqueItems": true
           }
@@ -113,6 +133,12 @@
         "additionalProperties": true,
         "description": "Optional bounded market-data parameters for readers, for example provider, providers, symbols, symbol, instrument_type, interval, timeframe, bars, include_intraday, payload_level, intraday_limit, session_scope, trade_date, observations, holding_limit, health_limit, radar_limit, market, resource, target, or limit.",
         "properties": {
+          "account_ref": {
+            "description": "Opaque research portfolio account reference.",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
           "health_limit": {
             "maximum": 500,
             "minimum": 1,
@@ -187,6 +213,15 @@
               "compact",
               "standard",
               "full"
+            ],
+            "type": "string"
+          },
+          "position_type": {
+            "enum": [
+              "cash",
+              "margin",
+              "short_selling",
+              "legacy_unclassified"
             ],
             "type": "string"
           },
@@ -303,6 +338,10 @@
         ],
         "type": "string"
       },
+      "refresh_if_missing": {
+        "description": "Explicit request for bounded market-cache acquisition, subject to server policy. Alias of allow_external_fetch; supply only one.",
+        "type": "boolean"
+      },
       "refresh_policy": {
         "description": "Controls whether OMI should refresh stale local evidence before answering.",
         "properties": {
@@ -406,6 +445,7 @@
                 "technical.swings",
                 "technical.volume_profile",
                 "watchlist.coverage",
+                "watchlist.groups",
                 "watchlist.radar",
                 "watchlist.ranking"
               ],
@@ -502,6 +542,7 @@
                 "technical.swings",
                 "technical.volume_profile",
                 "watchlist.coverage",
+                "watchlist.groups",
                 "watchlist.radar",
                 "watchlist.ranking"
               ],
@@ -601,6 +642,7 @@
                 "technical.swings",
                 "technical.volume_profile",
                 "watchlist.coverage",
+                "watchlist.groups",
                 "watchlist.radar",
                 "watchlist.ranking"
               ],
@@ -870,8 +912,31 @@
                     "maxLength": 40,
                     "type": "string"
                   },
+                  "groups": {
+                    "items": {
+                      "enum": [
+                        "cpi",
+                        "employment",
+                        "fomc",
+                        "pce",
+                        "ppi",
+                        "gdp"
+                      ],
+                      "type": "string"
+                    },
+                    "minItems": 1,
+                    "type": "array",
+                    "uniqueItems": true
+                  },
                   "release_id": {
                     "maxLength": 180,
+                    "type": "string"
+                  },
+                  "release_view": {
+                    "enum": [
+                      "calendar",
+                      "latest_published"
+                    ],
                     "type": "string"
                   },
                   "to": {
@@ -946,6 +1011,26 @@
                       "technology",
                       "hazards"
                     ],
+                    "type": "string"
+                  },
+                  "exchange": {
+                    "enum": [
+                      "TWSE",
+                      "TPEX",
+                      "NASDAQ",
+                      "NYSE"
+                    ],
+                    "type": "string"
+                  },
+                  "order": {
+                    "enum": [
+                      "forward",
+                      "recent"
+                    ],
+                    "type": "string"
+                  },
+                  "symbol": {
+                    "maxLength": 12,
                     "type": "string"
                   }
                 },
@@ -1899,6 +1984,19 @@
                 },
                 "title": "TechnicalReadScope",
                 "type": "object"
+              },
+              "watchlist.groups": {
+                "additionalProperties": false,
+                "properties": {
+                  "offset": {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "search": {
+                    "type": "string"
+                  }
+                },
+                "type": "object"
               }
             },
             "type": "object"
@@ -1980,6 +2078,7 @@
                 "technical.swings",
                 "technical.volume_profile",
                 "watchlist.coverage",
+                "watchlist.groups",
                 "watchlist.radar",
                 "watchlist.ranking"
               ],
@@ -2156,8 +2255,31 @@
               "maxLength": 40,
               "type": "string"
             },
+            "groups": {
+              "items": {
+                "enum": [
+                  "cpi",
+                  "employment",
+                  "fomc",
+                  "pce",
+                  "ppi",
+                  "gdp"
+                ],
+                "type": "string"
+              },
+              "minItems": 1,
+              "type": "array",
+              "uniqueItems": true
+            },
             "release_id": {
               "maxLength": 180,
+              "type": "string"
+            },
+            "release_view": {
+              "enum": [
+                "calendar",
+                "latest_published"
+              ],
               "type": "string"
             },
             "to": {
@@ -2374,6 +2496,26 @@
                 "technology",
                 "hazards"
               ],
+              "type": "string"
+            },
+            "exchange": {
+              "enum": [
+                "TWSE",
+                "TPEX",
+                "NASDAQ",
+                "NYSE"
+              ],
+              "type": "string"
+            },
+            "order": {
+              "enum": [
+                "forward",
+                "recent"
+              ],
+              "type": "string"
+            },
+            "symbol": {
+              "maxLength": 12,
               "type": "string"
             }
           },
@@ -2596,8 +2738,6 @@
           "source_grade",
           "cache_hit",
           "cache_written",
-          "currency",
-          "price_unit",
           "score_unit",
           "market_status",
           "session_phase",
@@ -2806,7 +2946,6 @@
           "provider",
           "primary_provider",
           "selected_provider",
-          "fallback_used",
           "fallback_provider",
           "fallback_reason",
           "provider_attempts",
@@ -2814,8 +2953,6 @@
           "source_grade",
           "cache_hit",
           "cache_written",
-          "currency",
-          "price_unit",
           "score_unit",
           "market_status",
           "session_phase",
@@ -3450,7 +3587,6 @@
           "provider",
           "freshness",
           "warnings",
-          "is_partial",
           "continuity",
           "volume_semantics",
           "volume_status",
@@ -3629,7 +3765,6 @@
           "provider",
           "freshness",
           "warnings",
-          "is_partial",
           "continuity",
           "volume_semantics",
           "volume_status",
@@ -3688,7 +3823,6 @@
           "bar_type",
           "synthetic",
           "indicator_eligible",
-          "session_phase",
           "market_event",
           "source_event_type",
           "gap_reason",
@@ -4833,10 +4967,23 @@
         ],
         "fill_operations": {},
         "frequency": "daily",
-        "market_schema_versions": [],
+        "market_contracts": {
+          "US": {
+            "description": "Completed daily breakout state machine with resistance, volume and PVO confirmation.",
+            "event_time_basis": "us_completed_trade_date",
+            "title": "US completed-bar breakout quality"
+          }
+        },
+        "market_schema_versions": [
+          [
+            "US",
+            "us.technical.breakout.v1"
+          ]
+        ],
         "market_scopes": [],
         "markets": [
-          "TW"
+          "TW",
+          "US"
         ],
         "parameter_schema": {
           "additionalProperties": false,
@@ -4853,7 +5000,8 @@
         "replacement_capabilities": [],
         "schema_version": "tw.technical.breakout.v2",
         "scopes": [
-          "stock"
+          "stock",
+          "us_stock"
         ],
         "side_effect_policy": "read_only",
         "slot": "technical",
@@ -4988,10 +5136,23 @@
         ],
         "fill_operations": {},
         "frequency": "daily",
-        "market_schema_versions": [],
+        "market_contracts": {
+          "US": {
+            "description": "Daily typical prices weighted by share volume from a confirmed swing on adjusted US bars.",
+            "event_time_basis": "us_confirmed_swing_anchor",
+            "title": "US daily anchored VWAP approximation"
+          }
+        },
+        "market_schema_versions": [
+          [
+            "US",
+            "us.technical.anchored_vwap.v1"
+          ]
+        ],
         "market_scopes": [],
         "markets": [
-          "TW"
+          "TW",
+          "US"
         ],
         "parameter_schema": {
           "additionalProperties": false,
@@ -5008,7 +5169,8 @@
         "replacement_capabilities": [],
         "schema_version": "tw.technical.anchored_vwap.v1",
         "scopes": [
-          "stock"
+          "stock",
+          "us_stock"
         ],
         "side_effect_policy": "read_only",
         "slot": "technical",
@@ -5063,10 +5225,24 @@
         ],
         "fill_operations": {},
         "frequency": "daily",
-        "market_schema_versions": [],
+        "market_contracts": {
+          "US": {
+            "description": "Twenty-session excess price return against the configured US equity benchmark.",
+            "event_time_basis": "aligned_us_completed_trade_dates",
+            "title": "US matched-benchmark relative strength",
+            "unit_semantics": "percentage_points"
+          }
+        },
+        "market_schema_versions": [
+          [
+            "US",
+            "us.technical.relative_strength.v1"
+          ]
+        ],
         "market_scopes": [],
         "markets": [
-          "TW"
+          "TW",
+          "US"
         ],
         "parameter_schema": {
           "additionalProperties": false,
@@ -5083,11 +5259,12 @@
         "replacement_capabilities": [],
         "schema_version": "tw.technical.relative_strength.v1",
         "scopes": [
-          "stock"
+          "stock",
+          "us_stock"
         ],
         "side_effect_policy": "read_only",
         "slot": "technical",
-        "title": "Taiwan stock relative strength versus TAIEX",
+        "title": "Equity relative strength versus the market-specific benchmark",
         "unit_semantics": "field_defined",
         "writes_cache": false
       },
@@ -5428,7 +5605,17 @@
           "trade_date",
           "distribution",
           "source",
-          "freshness"
+          "freshness",
+          "contract_version",
+          "symbol",
+          "cik",
+          "status",
+          "as_of",
+          "summary",
+          "quarters",
+          "quality",
+          "coverage",
+          "source_refs"
         ],
         "default_limit": 10,
         "deprecated": false,
@@ -5440,7 +5627,18 @@
           "distribution",
           "history",
           "source",
-          "freshness"
+          "freshness",
+          "contract_version",
+          "symbol",
+          "cik",
+          "status",
+          "as_of",
+          "summary",
+          "quarters",
+          "managers",
+          "quality",
+          "coverage",
+          "source_refs"
         ],
         "fill_operations": {
           "stock": "tw.refresh_shareholding"
@@ -5455,6 +5653,8 @@
           "type": "object"
         },
         "paths": [
+          "compact.ownership.institutional_holdings",
+          "data.institutional_holdings",
           "compact.chips.shareholding",
           "data.shareholding_distribution"
         ],
@@ -5463,7 +5663,8 @@
         "replacement_capabilities": [],
         "schema_version": "omi.capability.v1",
         "scopes": [
-          "stock"
+          "stock",
+          "us_stock"
         ],
         "side_effect_policy": "read_only",
         "slot": "chips_flows",
@@ -6366,7 +6567,10 @@
           "market_center",
           "short_volume",
           "total_volume",
-          "short_ratio"
+          "short_ratio",
+          "volume_unit",
+          "freshness",
+          "coverage"
         ],
         "default_limit": 20,
         "deprecated": false,
@@ -6381,7 +6585,11 @@
           "short_volume",
           "total_volume",
           "short_ratio",
-          "fetched_at"
+          "fetched_at",
+          "volume_unit",
+          "freshness",
+          "coverage",
+          "source_url"
         ],
         "fill_operations": {},
         "frequency": "request",
@@ -6394,7 +6602,8 @@
           "type": "object"
         },
         "paths": [
-          "data.short_volume"
+          "data.short_volume",
+          "compact.short_volume"
         ],
         "refresh_requires_market_open_scopes": [],
         "refresh_strategies": {},
@@ -6635,6 +6844,16 @@
         ],
         "fill_operations": {},
         "frequency": "request",
+        "market_contracts": {
+          "US": {
+            "description": "Advancing, declining and unchanged listings with comparable daily closes, against the dated US equity universe.",
+            "event_time_basis": "us_completed_trade_date",
+            "frequency": "daily",
+            "side_effect_policy": "scheduler_owned_cache_read_only",
+            "title": "US completed-session market breadth",
+            "unit_semantics": "counts_and_ratio"
+          }
+        },
         "market_schema_versions": [
           [
             "US",
@@ -7388,6 +7607,16 @@
         ],
         "fill_operations": {},
         "frequency": "intraday_or_daily",
+        "market_contracts": {
+          "US": {
+            "description": "Classified US listings with comparable closes, group returns, member counts and classification coverage.",
+            "event_time_basis": "us_completed_trade_date",
+            "frequency": "daily",
+            "side_effect_policy": "scheduler_owned_cache_read_only",
+            "title": "US completed-session sector and industry performance",
+            "unit_semantics": "percent_counts_and_ratios"
+          }
+        },
         "market_schema_versions": [
           [
             "US",
@@ -7959,10 +8188,57 @@
         ],
         "fill_operations": {},
         "frequency": "daily",
-        "market_schema_versions": [],
+        "market_contracts": {
+          "US": {
+            "description": "Ranks comparable constituents by one-session price return from the dated US EOD universe.",
+            "event_time_basis": "us_completed_trade_date",
+            "fill_operations": {},
+            "frequency": "daily",
+            "parameter_schema": {
+              "additionalProperties": false,
+              "properties": {
+                "metric": {
+                  "enum": [
+                    "price_return_pct"
+                  ],
+                  "type": "string"
+                },
+                "offset": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "sort_order": {
+                  "enum": [
+                    "asc",
+                    "desc"
+                  ],
+                  "type": "string"
+                },
+                "window": {
+                  "maximum": 1,
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              },
+              "type": "object"
+            },
+            "refresh_strategies": {
+              "market": "cache_only"
+            },
+            "title": "US completed-session equity ranking",
+            "unit_semantics": "percent_price_return"
+          }
+        },
+        "market_schema_versions": [
+          [
+            "US",
+            "us.screening.ranking.v2"
+          ]
+        ],
         "market_scopes": [],
         "markets": [
-          "TW"
+          "TW",
+          "US"
         ],
         "parameter_schema": {
           "additionalProperties": false,
@@ -8075,7 +8351,7 @@
         ],
         "side_effect_policy": "cache_read_only_no_refresh",
         "slot": "screening_ranking",
-        "title": "Taiwan stock screening ranking",
+        "title": "Completed-session stock screening ranking",
         "unit_semantics": "metric_defined_shares_or_percent",
         "writes_cache": false
       },
@@ -8092,6 +8368,9 @@
           "available_window_trade_days",
           "window_start",
           "window_end",
+          "expected_window_start",
+          "expected_window_end",
+          "missing_trade_dates",
           "universe_count",
           "covered_count",
           "complete_window_count",
@@ -8127,6 +8406,9 @@
           "available_window_trade_days",
           "window_start",
           "window_end",
+          "expected_window_start",
+          "expected_window_end",
+          "missing_trade_dates",
           "universe_count",
           "eligible_count",
           "covered_count",
@@ -8147,10 +8429,29 @@
         ],
         "fill_operations": {},
         "frequency": "daily",
-        "market_schema_versions": [],
+        "market_contracts": {
+          "US": {
+            "description": "Eligible same-source price returns and the full dated US listed-equity denominator.",
+            "event_time_basis": "us_completed_trade_date",
+            "fill_operations": {},
+            "frequency": "daily",
+            "refresh_strategies": {
+              "market": "cache_only"
+            },
+            "title": "US completed-session screening coverage",
+            "unit_semantics": "counts_and_ratio"
+          }
+        },
+        "market_schema_versions": [
+          [
+            "US",
+            "us.screening.coverage.v2"
+          ]
+        ],
         "market_scopes": [],
         "markets": [
-          "TW"
+          "TW",
+          "US"
         ],
         "parameter_schema": {
           "additionalProperties": false,
@@ -8170,7 +8471,7 @@
         ],
         "side_effect_policy": "cache_read_only_no_refresh",
         "slot": "screening_coverage",
-        "title": "Taiwan stock screening coverage",
+        "title": "Completed-session stock screening coverage",
         "unit_semantics": "counts_and_ratio",
         "writes_cache": false
       },
@@ -9164,6 +9465,20 @@
         ],
         "fill_operations": {},
         "frequency": "rolling_minute_state",
+        "market_contracts": {
+          "US": {
+            "description": "Ranked groups from the materialized US daily sector and industry distribution; member coverage and dispersion qualify each group.",
+            "event_time_basis": "us_completed_trade_date",
+            "frequency": "daily",
+            "parameter_schema": {
+              "additionalProperties": false,
+              "properties": {},
+              "type": "object"
+            },
+            "title": "US completed-session leading industry groups",
+            "unit_semantics": "percent_counts_and_ratios"
+          }
+        },
         "market_schema_versions": [
           [
             "US",
@@ -9223,6 +9538,11 @@
         "capability_id": "market.volume_state",
         "compatibility_schema_versions": [],
         "default_fields": [
+          "unit",
+          "observed_volume_shares",
+          "covered_count",
+          "universe_count",
+          "source_totals",
           "as_of",
           "trade_date",
           "status",
@@ -9266,6 +9586,11 @@
         "domain": "volume",
         "event_time_basis": "taiwan_market_event_time",
         "fields": [
+          "unit",
+          "observed_volume_shares",
+          "covered_count",
+          "universe_count",
+          "source_totals",
           "kind",
           "as_of",
           "trade_date",
@@ -9308,12 +9633,34 @@
           "limitations",
           "source_refs"
         ],
-        "fill_operations": {},
+        "fill_operations": {
+          "market": "market.index_summary_refresh"
+        },
         "frequency": "intraday",
-        "market_schema_versions": [],
+        "market_contracts": {
+          "US": {
+            "description": "Sum of selected providers' reported share volumes for the dated US equity universe, with per-source totals and coverage.",
+            "event_time_basis": "us_completed_trade_date",
+            "fill_operations": {},
+            "frequency": "daily",
+            "refresh_strategies": {
+              "market": "cache_only"
+            },
+            "side_effect_policy": "read_only",
+            "title": "US completed-session stock volume",
+            "unit_semantics": "provider_reported_shares"
+          }
+        },
+        "market_schema_versions": [
+          [
+            "US",
+            "us.market.volume_state.v2"
+          ]
+        ],
         "market_scopes": [],
         "markets": [
-          "TW"
+          "TW",
+          "US"
         ],
         "parameter_schema": {
           "additionalProperties": false,
@@ -9333,7 +9680,7 @@
         ],
         "side_effect_policy": "read_only",
         "slot": "market_volume",
-        "title": "Taiwan market volume state",
+        "title": "Market volume state by market and measurement basis",
         "unit_semantics": "TWD",
         "writes_cache": false
       },
@@ -9441,6 +9788,69 @@
         "side_effect_policy": "read_only",
         "slot": "derivatives",
         "title": "derivatives.structure",
+        "unit_semantics": "field_defined",
+        "writes_cache": false
+      },
+      {
+        "capability_id": "watchlist.groups",
+        "compatibility_schema_versions": [],
+        "default_fields": [
+          "status",
+          "groups",
+          "total_groups",
+          "matched_count",
+          "pagination",
+          "as_of",
+          "source"
+        ],
+        "default_limit": 20,
+        "deprecated": false,
+        "description": "Discover configured US watchlist group IDs and names to select a group for ranking, coverage or Radar.",
+        "domain": "watchlist",
+        "event_time_basis": "capability_defined",
+        "fields": [
+          "status",
+          "groups",
+          "total_groups",
+          "matched_count",
+          "pagination",
+          "as_of",
+          "source"
+        ],
+        "fill_operations": {},
+        "frequency": "request",
+        "market_schema_versions": [],
+        "market_scopes": [],
+        "markets": [
+          "US"
+        ],
+        "parameter_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "offset": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "search": {
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "paths": [
+          "compact.watchlist_groups",
+          "data.watchlist_groups"
+        ],
+        "refresh_requires_market_open_scopes": [],
+        "refresh_strategies": {},
+        "replacement_capabilities": [],
+        "schema_version": "omi.capability.v1",
+        "scopes": [
+          "us_watchlist"
+        ],
+        "side_effect_policy": "read_only",
+        "slot": "watchlist_groups",
+        "title": "US watchlist directory",
         "unit_semantics": "field_defined",
         "writes_cache": false
       },
@@ -9676,6 +10086,12 @@
         "compatibility_schema_versions": [],
         "default_fields": [
           "holding_count",
+          "revision",
+          "latest_observation",
+          "unconfirmed_positions",
+          "missing_cost_count",
+          "valued_scope_count",
+          "truncated",
           "priced_holding_count",
           "missing_price_count",
           "stale_price_count",
@@ -9689,6 +10105,12 @@
         "event_time_basis": "capability_defined",
         "fields": [
           "holding_count",
+          "revision",
+          "latest_observation",
+          "unconfirmed_positions",
+          "missing_cost_count",
+          "valued_scope_count",
+          "truncated",
           "priced_holding_count",
           "missing_price_count",
           "stale_price_count",
@@ -9726,6 +10148,30 @@
         "capability_id": "portfolio.holdings",
         "compatibility_schema_versions": [],
         "default_fields": [
+          "id",
+          "position_id",
+          "account_ref",
+          "position_type",
+          "side",
+          "quantity_unit",
+          "revision",
+          "source",
+          "observed_at",
+          "reconciliation_status",
+          "confirmed",
+          "gross_exposure",
+          "signed_exposure",
+          "scope_revision",
+          "has_position_context",
+          "has_entry_price",
+          "source_as_of",
+          "confirmed_at",
+          "source_updated_at",
+          "cost_basis",
+          "broker_observation",
+          "price_facts_usable",
+          "price_research_usable",
+          "price_limitations",
           "market",
           "symbol",
           "display_name",
@@ -9748,6 +10194,29 @@
         "event_time_basis": "capability_defined",
         "fields": [
           "id",
+          "position_id",
+          "account_ref",
+          "position_type",
+          "side",
+          "quantity_unit",
+          "revision",
+          "source",
+          "observed_at",
+          "reconciliation_status",
+          "confirmed",
+          "gross_exposure",
+          "signed_exposure",
+          "scope_revision",
+          "has_position_context",
+          "has_entry_price",
+          "source_as_of",
+          "confirmed_at",
+          "source_updated_at",
+          "cost_basis",
+          "broker_observation",
+          "price_facts_usable",
+          "price_research_usable",
+          "price_limitations",
           "market",
           "symbol",
           "display_name",
@@ -9795,6 +10264,11 @@
         "capability_id": "portfolio.valuation",
         "compatibility_schema_versions": [],
         "default_fields": [
+          "revision",
+          "unconfirmed_positions",
+          "truncated",
+          "gross_exposure_by_currency",
+          "signed_exposure_by_currency",
           "cost_by_currency",
           "market_value_by_currency",
           "unrealized_pnl_by_currency",
@@ -9806,6 +10280,11 @@
         "domain": null,
         "event_time_basis": "capability_defined",
         "fields": [
+          "revision",
+          "unconfirmed_positions",
+          "truncated",
+          "gross_exposure_by_currency",
+          "signed_exposure_by_currency",
           "cost_by_currency",
           "market_value_by_currency",
           "unrealized_pnl_by_currency",
@@ -9842,8 +10321,14 @@
         "capability_id": "macro.series",
         "compatibility_schema_versions": [],
         "default_fields": [
+          "by_series",
           "series_id",
           "series_name",
+          "metadata_status",
+          "missing_fields",
+          "latest_observation_date",
+          "series_updated_at",
+          "provider_checked_at",
           "unit",
           "frequency",
           "provider"
@@ -9854,13 +10339,21 @@
         "domain": null,
         "event_time_basis": "capability_defined",
         "fields": [
+          "by_series",
           "series_id",
           "series_name",
+          "metadata_status",
+          "missing_fields",
+          "latest_observation_date",
+          "series_updated_at",
+          "provider_checked_at",
           "unit",
           "frequency",
           "provider"
         ],
-        "fill_operations": {},
+        "fill_operations": {
+          "us_macro": "us.refresh_macro_series"
+        },
         "frequency": "request",
         "market_schema_versions": [],
         "market_scopes": [],
@@ -9881,15 +10374,16 @@
           "us_macro"
         ],
         "side_effect_policy": "read_only",
-        "slot": "identity",
+        "slot": "series_metadata",
         "title": "macro.series",
         "unit_semantics": "field_defined",
-        "writes_cache": false
+        "writes_cache": true
       },
       {
         "capability_id": "macro.observations",
         "compatibility_schema_versions": [],
         "default_fields": [
+          "series_id",
           "observation_date",
           "value",
           "unit",
@@ -9910,7 +10404,9 @@
           "provider",
           "fetched_at"
         ],
-        "fill_operations": {},
+        "fill_operations": {
+          "us_macro": "us.refresh_macro_series"
+        },
         "frequency": "request",
         "market_schema_versions": [],
         "market_scopes": [],
@@ -9934,7 +10430,7 @@
         "slot": "observations",
         "title": "macro.observations",
         "unit_semantics": "field_defined",
-        "writes_cache": false
+        "writes_cache": true
       },
       {
         "capability_id": "resource.metadata",
@@ -10453,10 +10949,10 @@
         "writes_cache": false
       }
     ],
-    "x-omi-capability-registry-digest": "ed2d013c2633c4dc105e0eb22330583238cf1d4f368758c984658c30e212fd02",
+    "x-omi-capability-registry-digest": "1e818763f4052dd793a9e76bff4863cd7897278dca03d6302351e9bbc5649e05",
     "x-omi-capability-registry-version": "omi.capability.registry.v3",
     "x-omi-capability-selection-version": "omi.capability.selection.v2",
-    "x-omi-public-contract-digest": "ed2d013c2633c4dc105e0eb22330583238cf1d4f368758c984658c30e212fd02",
+    "x-omi-public-contract-digest": "1e818763f4052dd793a9e76bff4863cd7897278dca03d6302351e9bbc5649e05",
     "x-omi-targets": [
       {
         "deprecated": false,
@@ -10785,6 +11281,7 @@
     "market.volume_state",
     "derivatives.positioning",
     "derivatives.structure",
+    "watchlist.groups",
     "watchlist.ranking",
     "watchlist.radar",
     "watchlist.coverage",
@@ -10804,7 +11301,7 @@
   ],
   "capability_registry_version": "omi.capability.registry.v3",
   "contract_version": "omi.decision.v4",
-  "digest": "ed2d013c2633c4dc105e0eb22330583238cf1d4f368758c984658c30e212fd02",
+  "digest": "1e818763f4052dd793a9e76bff4863cd7897278dca03d6302351e9bbc5649e05",
   "schema_version": "omi.mcp.public_contract_snapshot.v1",
   "selection_version": "omi.capability.selection.v2",
   "target_types": [

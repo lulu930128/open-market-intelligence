@@ -120,13 +120,13 @@ class Review:
     execution_id: str | None = None
 
 
-def replay(records):
-    """Validate the entire versioned workflow stream, including old snapshots.
+def replay(records, *, initial=None):
+    """Reduce a versioned workflow stream from a validated prefix, if supplied.
 
     ExecutionRuntime supplies journal rows and owns every transaction. There is
     no mutable review table/cache, migration, connection or second order reducer.
     """
-    reviews = {}
+    reviews = {} if initial is None else dict(initial)
     for record in records:
         kind, occurred_at, payload = record
         require(kind in KINDS, "UNSUPPORTED_REVIEW_EVENT")

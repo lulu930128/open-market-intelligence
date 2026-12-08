@@ -116,6 +116,7 @@ def test_breadth_slot_blocks_single_without_consuming_recovery_probe(monkeypatch
         assert entered.wait(1)
         return set(), set(fs)
     monkeypatch.setattr(io, "wait", expired)
+    monkeypatch.setattr(single, "MIS_SINGLE_SYMBOL_MAX_WAIT_SECONDS", 0.03)
     try:
         with pytest.raises(io.AcquisitionDeadlineExceeded):
             io.bounded_fetch(busy, 8, exchange="tse")
@@ -127,7 +128,9 @@ def test_breadth_slot_blocks_single_without_consuming_recovery_probe(monkeypatch
         result = acquire(single.TwseMisRealtimeAcquisitionAdapter(clock=lambda: NOW, provider_guard=guard))
         assert result.summary.external_calls == 0
         assert result.observations == ()
-        assert result.provider_health[0].detail_code == "TWSE_MIS_PREVIOUS_TRANSPORT_IN_FLIGHT"
+        assert result.provider_health[0].detail_code == "TWSE_MIS_SLOT_WAIT_BUDGET_EXHAUSTED"
+        assert result.provider_health[0].connection.value == "unknown"
+        assert not io._IN_FLIGHT["tse"].done()
         # Recovery remains available, not falsely healthy and not left busy.
         retry = guard.before_request()
         assert retry.allowed and retry.probe
@@ -154,7 +157,9 @@ def test_late_single_retains_slot_and_runtime_owner_without_publishing(monkeypat
         assert result.summary.external_calls == 1
         assert not result.observations
         before = guard.snapshot()
-        assert not before.allowed
+        assert before.allowed
+        assert "TWSE_MIS_ACQUISITION_DEADLINE" in result.summary.limitations
+        assert result.provider_health[0].connection.value == "unknown"
         assert offline.pause_if_idle() is None
         with pytest.raises(io.AcquisitionInFlight):
             io.bounded_fetch(lambda **kw: pytest.fail("overlap"), 8, exchange="tse")
@@ -166,7 +171,7 @@ def test_late_single_retains_slot_and_runtime_owner_without_publishing(monkeypat
         io._IN_FLIGHT["tse"].result(timeout=2)
     assert adapter._cache["2330"][0].raw_text is None
     assert guard.snapshot().generation == before.generation
-    assert not guard.snapshot().allowed
+    assert guard.snapshot().allowed
 
 
 def test_runtime_pause_blocks_io_without_poisoning_slot_or_guard(monkeypatch, offline):
@@ -262,8 +267,9 @@ def test_formal_quote_route_preserves_zero_io_denial_in_summary(monkeypatch, rea
         engine.dispose()
 
 
-def test_active_in_budget_breadth_slot_also_blocks_single(monkeypatch, offline):
-    entered, release = Event(), Event()
+@pytest.mark.parametrize("retained", [True, False])
+def test_interactive_quote_waits_for_breadth_slot(monkeypatch, offline, retained):
+    entered, waiting, release = Event(), Event(), Event()
     guard = TwseMisProviderGuard()
 
     def busy(**kwargs):
@@ -271,21 +277,29 @@ def test_active_in_budget_breadth_slot_also_blocks_single(monkeypatch, offline):
         assert release.wait(2)
         return "completed"
 
-    def observe_during_wait(fs, **kwargs):
+    original_wait = io._SLOT_CHANGED.wait
+    def observe_slot_wait(timeout):
+        waiting.set()
+        return original_wait(timeout)
+    monkeypatch.setattr(io._SLOT_CHANGED, "wait", observe_slot_wait)
+    def fetch(*args, **kwargs):
+        assert release.is_set()
+        return response()
+    monkeypatch.setattr(single.twse_mis, "get_stock_response", fetch)
+    with ThreadPoolExecutor(max_workers=2) as callers:
+        active = callers.submit(io.bounded_fetch, busy, 0.02 if retained else 2, exchange="tse")
         assert entered.wait(1)
-        result = acquire(single.TwseMisRealtimeAcquisitionAdapter(
-            clock=lambda: NOW, provider_guard=guard,
-        ))
-        assert result.summary.external_calls == 0
-        assert "TWSE_MIS_PREVIOUS_TRANSPORT_IN_FLIGHT" in result.summary.limitations
-        assert offline.pause_if_idle() is None
+        if retained:
+            with pytest.raises(io.AcquisitionDeadlineExceeded):
+                active.result(1)
+        reader = callers.submit(acquire, single.TwseMisRealtimeAcquisitionAdapter(
+            clock=lambda: NOW, provider_guard=guard))
+        try:
+            assert waiting.wait(1)
+            assert offline.pause_if_idle() is None
+        finally:
+            release.set()
+        if not retained:
+            assert active.result(2) == "completed"
+        assert reader.result(2).summary.external_calls == 1
         assert guard.snapshot().allowed
-        release.set()
-        return future_wait(fs, **kwargs)
-
-    monkeypatch.setattr(single.twse_mis, "get_stock_response", lambda *a, **kw: pytest.fail("overlap"))
-    monkeypatch.setattr(io, "wait", observe_during_wait)
-    try:
-        assert io.bounded_fetch(busy, 1, exchange="tse") == "completed"
-    finally:
-        release.set()

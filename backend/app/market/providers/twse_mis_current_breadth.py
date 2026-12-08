@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from math import isfinite
+from math import ceil, isfinite
 from functools import partial
 
 from collections.abc import Callable, Iterable
@@ -30,6 +30,7 @@ from app.market.providers.twse_mis_guard import (
     response_failure_metadata,
 )
 from app.market.tw_market_breadth_contract import (
+    actual_quote_ohl,
     TW_MARKET_BREADTH_STOCK_STATE_VERSION,
     TW_MARKET_BREADTH_VERSION,
     classify_twse_mis_breadth_coverage,
@@ -47,11 +48,7 @@ _BATCH_SIZE = 100
 _BATCH_MAX_WAIT_SECONDS = 4.0
 _BATCH_SOCKET_TIMEOUT_SECONDS = twse_mis.STOCK_BATCH_TIMEOUT_SECONDS
 _MAX_CODES = 2_000
-_RESCUE_MAX_SYMBOLS = 32
-_RESCUE_MAX_BATCHES = 1
-_RESCUE_TIMEOUT_SECONDS = 4
 _RESCUE_BACKOFF_SECONDS = 60
-_RESCUE_FAILURE_BACKOFF_SECONDS = 300
 _FINALIZATION_ALLOWANCE_SECONDS = 2.0
 
 UniverseReader = Callable[[str], list[str]]
@@ -616,6 +613,9 @@ def _build_payload(
                 str(row["code"]): {
                     "trade_date": row["trade_date"], "price": row["current_price"],
                     "price_as_of": row["price_as_of"], "has_actual_trade": True,
+                    **({key: value for key, value in prior_states.get(str(row["code"]), {}).items()
+                        if key in ("open_price", "high_price", "low_price") and value is not None}
+                       if row.get("price_source") == "session_cache" else actual_quote_ohl(row)),
                     "current_price_verified": True,
                     "lineage": row.get("price_lineage"),
                     "published_bounds": (
@@ -747,7 +747,12 @@ def _rescue_missing_z(
     evidence: dict | None = None,
 ) -> tuple[dict[str, object], int]:
     """Bounded second pass within the existing refresh, using the same guard/receipt."""
-    rescue_deadline = monotonic() + min(_RESCUE_TIMEOUT_SECONDS, remaining_seconds)
+    from app.market.tw_current_market_capabilities import TWSE_MIS_CURRENT_BREADTH_DESCRIPTOR
+
+    remaining_seconds = max(0.0, remaining_seconds)
+    rescue_deadline = monotonic() + remaining_seconds
+    call_slots = max(0, TWSE_MIS_CURRENT_BREADTH_DESCRIPTOR.max_external_calls_per_attempt
+                     - int(payload.get("attempted_batch_count", 0)))
     today = datetime.now(TAIPEI_TZ).date()
     candidates = {
         str(row["code"]): row for row in payload["component_stock_rows"]
@@ -760,14 +765,15 @@ def _rescue_missing_z(
         status="not_needed", candidate_count=len(candidates), selected_count=0,
         resolved_count=0, unresolved_count=0, attempted_batch_count=0,
         failed_batch_count=0, skipped_batch_count=0, batch_failures=[],
-        max_symbols=_RESCUE_MAX_SYMBOLS, max_batches=_RESCUE_MAX_BATCHES,
-        timeout_seconds=_RESCUE_TIMEOUT_SECONDS, backoff_seconds=_RESCUE_BACKOFF_SECONDS,
+        max_symbols=max(1, min(len(codes), call_slots * _BATCH_SIZE)), max_batches=max(1, call_slots),
+        timeout_seconds=max(1, ceil(remaining_seconds)), backoff_seconds=_RESCUE_BACKOFF_SECONDS,
     )
     payload["missing_z_rescue"] = diagnostics
     rescue = dict(candidate_count=len(candidates), attempted_count=0, succeeded_count=0,
                   failed_count=0, skipped_count=len(candidates), skip_reasons={})
     if evidence is not None:
         evidence["rescue"] = rescue
+        evidence["rescue_max_budget_seconds"] = remaining_seconds
     if not candidates:
         return payload, 0
     state = _CACHE.setdefault(market, {})
@@ -777,7 +783,7 @@ def _rescue_missing_z(
         rescue["skip_reasons"] = {"RESCUE_SKIPPED_BACKOFF": len(candidates)}
         return payload, 0
     budget = rescue_deadline - monotonic()
-    if budget <= 0:
+    if budget <= 0 or not call_slots:
         diagnostics["status"] = "skipped"
         rescue["skip_reasons"] = {"RESCUE_SKIPPED_BUDGET": len(candidates)}
         return payload, 0
@@ -786,7 +792,7 @@ def _rescue_missing_z(
     cursor = str(state.get("rescue_cursor") or "")
     ordered = sorted(candidates)
     ordered = [code for code in ordered if code > cursor] + [code for code in ordered if code <= cursor]
-    selected = ordered[:min(_RESCUE_MAX_SYMBOLS, _BATCH_SIZE * _RESCUE_MAX_BATCHES)]
+    selected = ordered[:call_slots * _BATCH_SIZE]
     state.update(rescue_next_at=monotonic() + _RESCUE_BACKOFF_SECONDS, rescue_cursor=selected[-1],
                  rescue_backoff_seconds=_RESCUE_BACKOFF_SECONDS)
     batch_diagnostics: dict[str, object] = {}
@@ -809,9 +815,9 @@ def _rescue_missing_z(
             accepted[code] = message
     blocked = bool(failed or batch_diagnostics.get("skipped_batch_count"))
     if blocked:
-        state["rescue_next_at"] = monotonic() + _RESCUE_FAILURE_BACKOFF_SECONDS
-        state["rescue_backoff_seconds"] = _RESCUE_FAILURE_BACKOFF_SECONDS
-        diagnostics["backoff_seconds"] = _RESCUE_FAILURE_BACKOFF_SECONDS
+        wait = max(_RESCUE_BACKOFF_SECONDS, TWSE_MIS_PROVIDER_GUARD.snapshot().retry_after_seconds or 0)
+        state.update(rescue_next_at=monotonic() + wait, rescue_backoff_seconds=wait)
+        diagnostics["backoff_seconds"] = wait
     diagnostics.update(
         status="blocked" if blocked else "complete" if len(accepted) == len(selected) else "partial",
         selected_count=len(selected), resolved_count=len(accepted),
@@ -820,14 +826,15 @@ def _rescue_missing_z(
         skipped_batch_count=batch_diagnostics.get("skipped_batch_count", 0),
         batch_failures=batch_diagnostics.get("batch_failures", []),
     )
-    attempted = len(selected) if calls else 0
+    attempted = sum(batch["requested"] for batch in batch_diagnostics.get("batches", []) if batch["attempted"])
     rescue.update(attempted_count=attempted, succeeded_count=len(accepted),
                   failed_count=attempted - len(accepted), skipped_count=len(candidates) - attempted)
     if len(candidates) > len(selected):
         rescue["skip_reasons"]["RESCUE_SKIPPED_SYMBOL_CAP"] = len(candidates) - len(selected)
-    if not calls:
-        reason = (batch_diagnostics.get("batch_failures") or [{}])[0].get("reason", "unknown")
-        rescue["skip_reasons"][f"RESCUE_SKIPPED_{reason.upper()}"] = len(selected)
+    for batch in batch_diagnostics.get("batches", []):
+        if not batch["attempted"]:
+            key = f"RESCUE_SKIPPED_{(batch['error'] or 'unknown').upper()}"
+            rescue["skip_reasons"][key] = rescue["skip_reasons"].get(key, 0) + batch["requested"]
     if evidence is not None:
         evidence.setdefault("batches", []).extend(batch_diagnostics.get("batches", []))
         evidence.setdefault("_event_delays", []).extend(batch_diagnostics.get("_event_delays", []))
@@ -882,7 +889,7 @@ def _finish_acquisition(evidence: dict, *, market: str, codes: list[str], payloa
         event_to_receipt_seconds=distribution(evidence.get("_event_delays", [])),
         budget_total_seconds=timeout_seconds, budget_elapsed_seconds=elapsed,
         budget_remaining_seconds=max(0.0, timeout_seconds - elapsed),
-        scan_budget_seconds=timeout_seconds, rescue_max_budget_seconds=_RESCUE_TIMEOUT_SECONDS,
+        scan_budget_seconds=timeout_seconds, rescue_max_budget_seconds=evidence.get("rescue_max_budget_seconds", 0),
         total_hard_deadline_seconds=None,
         finalization_allowance_seconds=_FINALIZATION_ALLOWANCE_SECONDS,
         total_ceiling_seconds=timeout_seconds + _FINALIZATION_ALLOWANCE_SECONDS,
@@ -994,6 +1001,11 @@ def read_twse_mis_current_breadth(
             if next_code in codes:
                 offset = codes.index(next_code)
                 codes = codes[offset:] + codes[:offset]
+            # Retry skipped/failed members first; only request ordering crosses scans.
+            # The fresh payload is always built from this invocation's own receipts.
+            pending = (_CACHE.get(market) or {}).get("unreceived_codes", ())
+            if pending:
+                codes = [code for code in codes if code in pending] + [code for code in codes if code not in pending]
             evidence["phase_seconds"] = {"preparation": monotonic() - preparation_started}
             scan_started = monotonic()
             messages, failed_batches, external_calls = _fetch_messages(
@@ -1004,7 +1016,9 @@ def read_twse_mis_current_breadth(
                 deadline=started_at + timeout_seconds,
             )
             evidence["phase_seconds"]["scan"] = monotonic() - scan_started
-            _CACHE.setdefault(market, {})["scan_next_code"] = batch_diagnostics.get("scan_next_code")
+            received_codes = {str(message.get("c")) for message in messages}
+            _CACHE.setdefault(market, {}).update(scan_next_code=batch_diagnostics.get("scan_next_code"),
+                                                  unreceived_codes=set(codes) - received_codes)
             evidence["batches"] = batch_diagnostics.pop("batches", [])
             evidence["_event_delays"] = batch_diagnostics.pop("_event_delays", [])
             evidence.update({key: batch_diagnostics.get(key)

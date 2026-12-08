@@ -16,7 +16,8 @@ from app.us_market.providers import sec as sec_provider
 
 
 MANIFEST_CONTRACT_VERSION = "omi.sec.13f.manifest.v1"
-_DATASET_PATH_MARKER = "/files/structureddata/data/form-13f-data-sets/"
+_DATASET_PATHS = ("/files/structureddata/data/form-13f-data-sets/",
+                  "/files/datastandardsinnovation/data/form-13f-data-sets/")
 _RANGE_RE = re.compile(
     r"(?P<start_day>\d{2})(?P<start_month>[a-z]{3})(?P<start_year>\d{4})-"
     r"(?P<end_day>\d{2})(?P<end_month>[a-z]{3})(?P<end_year>\d{4})_form13f\.zip$",
@@ -59,7 +60,7 @@ class _DatasetLinkParser(HTMLParser):
         if tag.lower() != "a":
             return
         href = dict(attrs).get("href")
-        if href and _DATASET_PATH_MARKER in href and href.lower().endswith("_form13f.zip"):
+        if href and urlsplit(href).path.startswith(_DATASET_PATHS) and href.lower().endswith("_form13f.zip"):
             self._href = href
             self._parts = []
 
@@ -118,7 +119,7 @@ def _entry(href: str, label: str, *, base_url: str) -> Form13FManifestEntry:
     if (
         parsed.scheme != "https"
         or parsed.hostname not in {"www.sec.gov", "sec.gov"}
-        or _DATASET_PATH_MARKER not in parsed.path
+        or not parsed.path.startswith(_DATASET_PATHS)
     ):
         raise USMarketDataFetchError(f"Invalid SEC Form 13F manifest URL: {source_url}")
     filename = Path(parsed.path).name

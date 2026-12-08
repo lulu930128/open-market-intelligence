@@ -4,16 +4,20 @@ Order mapping follows manual v2.7. Callback shape is statically checked against
 SDK 2.1.0 Order.py; native behavior is deliberately NOT certified by these tests.
 """
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from threading import Event, RLock
+from uuid import uuid4
 
 from execution.contracts import ExecutionRejected
 from execution.validation import identifier, require
 from .contracts import BrokerKey, Command, Observation, QueryBatch, ReportDiagnostic, SourceRead, day, decimal, parse_stamp
-from .contracts import CancelNotSent, CANCEL_NOT_SENT_REASONS, SUBMIT_NOT_SENT_REASONS
+from .contracts import CancelNotSent, CANCEL_NOT_SENT_REASONS, SUBMIT_NOT_SENT_REASONS, TW_UNALLOCATED_ORDER_IDS, SessionTransportError
 from .us_contracts import UsAccountBinding, UsCommand, us_symbol
 from . import kgi_us
+from .inventory import (apply_cash_subtotals, resolve_cash_overlap, compare_inventory_lots, credit_inventory_evidence, fill_issue, inventory_evidence,
+                        inventory_fill_evidence, inventory_price_demands, inventory_request_evidence,
+                        selected_account_ref, sdk_identity)
 
 
 # v2.7 public_report fields plus fill identity/quantity and source channel.
@@ -120,7 +124,8 @@ def price_observation(raw, received_at, *, market="TW"):
     require(price > 0 and (market == "US" or get(raw, "odd_lot") in (True, False, 0, 1, "0", "1")), "PRICE_MAPPING_UNAVAILABLE")
     return {"symbol": symbol, "price": str(price), "odd_lot": False if market == "US" else get(raw, "odd_lot") in (True, 1, "1"),
             "observed_at": observed.isoformat(), "received_at": received_at.isoformat(),
-            "total_volume": total,
+            "total_volume": total, "age_seconds": (received_at - observed).total_seconds(),
+            "source_precision": "SECOND" if len(source_time_raw) == 14 and source_time_raw.isdigit() else "SOURCE_FORMAT",
             "time_basis": time_basis, "source_time_raw": source_time_raw, "source_symbol": get(raw, "symbol"),
             "source": "KGI.USQuote.set_cb_all" if market == "US" else "KGI.Quote.set_cb_all"}
 
@@ -149,13 +154,18 @@ def callback_observation(raw, account_id: str, trade_date: str) -> Observation:
         kind = None
     require(kind is not None, "UNSUPPORTED_CALLBACK")
     key = BrokerKey(account_id, trade_date, str(get(raw, "order_id") or ""))
-    # Pending without an order number is journaled as uncorrelated by the caller.
     action, condition, lot = labels(get(raw, "action"), get(raw, "order_cond"), get(raw, "odd_lot"))
     require(label(get(raw, "time_in_force")) in {"ROD", "0", "R"}, "UNSUPPORTED_TIF")
     price, price_type = (str(decimal(get(raw, "price"))), None) if kind == "DEAL" else order_price(get(raw, "price"))
-    return Observation(key, kind, "Order.set_event", parse_stamp(trade_date, get(raw, "ts")),
-                       str(get(raw, "symbol")), action, condition, lot, str(get(raw, "seqno") or ""),
-                       whole(get(raw, "quantity")), price, price_type=price_type)
+    stamp = get(raw, "ts")
+    # A pre-allocation refusal can carry an empty ReportTime in the SDK event.
+    source_time = ("" if kind == "REJECTED" and key.order_id in TW_UNALLOCATED_ORDER_IDS and stamp in (None, "")
+                   else parse_stamp(trade_date, stamp))
+    observation = Observation(key, kind, "Order.set_event", source_time,
+                              str(get(raw, "symbol")), action, condition, lot, str(get(raw, "seqno") or ""),
+                              whole(get(raw, "quantity")), price, price_type=price_type)
+    observation.validate_order_identity()
+    return observation
 
 
 def report_day(row: dict) -> str:
@@ -179,7 +189,7 @@ def report_observation(row: dict, account_id: str, *, deal: bool, native=False) 
     trade_date = report_day(row)
     order_id = row.get("OrderNo")
     # 0000 is present in the v2.7 rejected history; it is not an allocated ID.
-    require(type(order_id) is str and order_id not in {"", "0000"}, "BROKER_ORDER_ID_UNAVAILABLE")
+    require(type(order_id) is str and order_id not in TW_UNALLOCATED_ORDER_IDS, "BROKER_ORDER_ID_UNAVAILABLE")
     key = BrokerKey(account_id, trade_date, order_id)
     key.validate()
     symbol = row.get("StockID")
@@ -321,6 +331,7 @@ class SessionBinding:
     us: UsAccountBinding | None = None
     us_reason: str = "US_DISABLED"
     native_session: bool = False
+    disconnect_latch: Event | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -329,15 +340,19 @@ class Submission:
     rejected: bool
     not_sent: str | None = None
     original_id: str | None = None
+    order_sequences: tuple[tuple[str, str], ...] = ()  # Exact SDK (CNT, RequestId) pairs.
 
 
 def submission(trade):
     # v2.7 checks NewOrder operations, including the SDK invalid-order bucket.
-    require(get(trade, "order") is not None and get(trade, "order_status") is not None,
-            "INVALID_TRADE_RESPONSE")
+    order = get(trade, "order")
+    require(order is not None and get(trade, "order_status") is not None, "INVALID_TRADE_RESPONSE")
+    order_id = str(get(order, "order_id") or "")
     rejected = any(label(get(op, "task")) == "NewOrder" and label(get(op, "status")) == "Failed"
                    for op in get(trade, "operations", []))
-    return Submission(str(get(get(trade, "order"), "order_id") or ""), rejected)
+    # SDK callbacks mutate the returned Trade in place. 0000 conveys no order
+    # identity even if the matching Failed operation has yet to be written.
+    return Submission("" if order_id in TW_UNALLOCATED_ORDER_IDS else order_id, rejected)
 
 
 class KgiSessionOwner:
@@ -347,7 +362,7 @@ class KgiSessionOwner:
     the old session before creating the next; it never resubmits an order.
     """
 
-    def __init__(self, factory, account_id, trade_date, on_event, on_price=None, on_binding=None):
+    def __init__(self, factory, account_id, trade_date, on_event, on_price=None, on_binding=None, *, startup_id=None):
         self._factory = factory
         self.account_id, self.trade_date = account_id, day(trade_date)
         self._on_event = on_event
@@ -357,12 +372,19 @@ class KgiSessionOwner:
         self._price_priorities = []
         self._price_subscriptions = {}
         self._us_price_symbols = set()
+        self._us_observers = {}
+        self._us_quote_generation = None
         self._us_on_price = None
         self.callback_counts = {"order": 0, "deal": 0, "other": 0}
         self._lock = RLock()
         self._binding = None
         self._pending = {}
+        self.tw_session_ref = None
         self.generation = 0
+        self.startup_id = startup_id or uuid4().hex
+        self.startup_started_at = datetime.now(timezone.utc).isoformat()
+        self.inventory_receipt = None  # Replace once under the SDK lock. Readers never acquire that lock.
+        self._inventory_reports = None
         self.disconnected = Event()
         self.disconnect_callback_registered = False
         self.order_callback_registered = False
@@ -388,21 +410,26 @@ class KgiSessionOwner:
                 require(type(binding) is SessionBinding and self.account_id in {None, binding.account_id}
                         and binding.trade_date == self.trade_date, "SESSION_BINDING_MISMATCH")
                 self.account_id = binding.account_id
-                if self._on_binding is not None:
-                    self._on_binding(binding)
                 self.generation += 1
                 generation = self.generation
-                self.disconnected.clear()
+                self.tw_session_ref = uuid4().hex if binding.native_session else None
+                self.disconnected = binding.disconnect_latch if binding.disconnect_latch is not None else Event()
                 # The installed SDK calls this synchronously with no arguments.
                 # Never login, wait, take the SDK lock or touch Journal here.
                 def disconnected():
                     if generation == self.generation:
                         self.disconnected.set()
                 register = getattr(binding.api, "set_disconnect_cb", None)
-                self.disconnect_callback_registered = False
-                if callable(register):
+                self.disconnect_callback_registered = binding.disconnect_latch is not None
+                if not self.disconnect_callback_registered and callable(register):
                     register(disconnected)
                     self.disconnect_callback_registered = True
+                if self.disconnected.is_set():
+                    raise SessionTransportError("KGI_CONNECT_FAILED")
+                if self._on_binding is not None:
+                    self._on_binding(binding)
+                if self.disconnected.is_set():
+                    raise SessionTransportError("KGI_CONNECT_FAILED")
                 # Freeze vendor values before the SDK can mutate a Trade/Event.
                 def callback(event):
                     if generation != self.generation:
@@ -711,7 +738,186 @@ class KgiSessionOwner:
             return {"source": "Account.BalanceStatement(D)", "trade_date": selected, "rows": items,
                     "complete": False, "broker_order_link": None}
 
-    def cash_inventory(self, clock, *, partial=False):
+    def _inventory_scope_matches(self, binding, receipt, owner, broker):
+        return bool(broker and self.connected and self.date_matches() and self._binding is binding
+                    and self.generation == receipt["session_generation"] and self.trade_date == receipt["trade_date"]
+                    and getattr(owner, "_account", None) == binding.account_id
+                    and str(getattr(owner, "_broker_id", "")) == broker
+                    and selected_account_ref(broker, binding.account_id) == receipt["account_ref"])
+
+    def _read_inventory_lots(self, binding, receipt, clock):
+        """Independent 4310 A comparison. Never feed lot assumptions into execution or B."""
+        started = clock()
+        mode = "A"
+        result = {"source": "Account.InventorySum(A)", "requested_ftype": mode, "account_ref": receipt["account_ref"],
+                  "session_generation": receipt["session_generation"], "trade_date": receipt["trade_date"],
+                  "acquisition_started_at": started.isoformat(), "received_at": None, "source_as_of": None,
+                  "complete": False, "status": "unavailable", "bound": False, "positions": [], "evidence": {}}
+        try:
+            query = binding.api.Account.InventorySum
+            owner = getattr(query, "__self__", None)
+            account = binding.account_id
+            broker = str(getattr(owner, "_broker_id", "") or "")
+            if not self._inventory_scope_matches(binding, receipt, owner, broker):
+                return {**result, "reason_codes": ["LOT_INVENTORY_SCOPE_UNVERIFIED"]}
+            old_buffer = getattr(owner, "_p", None)
+            failure = []
+            try:
+                frame = query(mode)
+                received = clock()
+                rows, columns = records(frame, {"Symbol"}), frame.columns
+            except Exception:
+                received, rows, columns = clock(), [], ()
+                failure.append("LOT_INVENTORY_READ_FAILED")
+            result["received_at"] = received.isoformat()
+            buffer = getattr(owner, "_p", None)
+            packets = tuple(buffer) if isinstance(buffer, list) and buffer is not old_buffer else None
+            result["bound"] = bool(self._inventory_scope_matches(binding, receipt, owner, broker)
+                                   and packets and received >= started and received.utcoffset() is not None)
+            positions, evidence, reasons = inventory_evidence(
+                rows, columns, packets, broker=broker, account=account, bound=result["bound"], mode=mode)
+            evidence.update(inventory_request_evidence(query, mode))
+            compare_inventory_lots(receipt, positions)
+            return {**result, "status": "partial" if not failure and result["bound"] else "unavailable",
+                    "positions": positions, "evidence": evidence, "reason_codes": failure + reasons}
+        except Exception:
+            return {**result, "reason_codes": ["LOT_INVENTORY_PROJECTION_FAILED"]}
+
+    def _read_credit_inventory(self, binding, receipt, mode, clock):
+        """Keep the 4316 observation independent of 4310 and execution inventory."""
+        started = clock()
+        result = {"source": f"Account.Inventory({mode})", "requested_ftype": mode,
+                  "account_ref": receipt["account_ref"], "session_generation": receipt["session_generation"],
+                  "trade_date": receipt["trade_date"], "acquisition_started_at": started.isoformat(),
+                  "source_as_of": None, "received_at": None, "bound": False, "complete": False,
+                  "status": "unavailable", "rows": [], "packets": [], "packet_correlation": "unverified"}
+        try:
+            query = getattr(binding.api.Account, "Inventory", None)
+            if not callable(query):
+                return {**result, "reason_codes": ["CREDIT_INVENTORY_UNAVAILABLE"]}
+            owner = getattr(query, "__self__", None)
+            account = binding.account_id
+            broker = str(getattr(owner, "_broker_id", "") or "")
+            if not self._inventory_scope_matches(binding, receipt, owner, broker):
+                return {**result, "reason_codes": ["CREDIT_INVENTORY_SCOPE_UNVERIFIED"]}
+            result["sdk"] = sdk_identity(query)
+            old_buffer = getattr(owner, "_px", None)
+            failure = []
+            try:
+                frame = query(mode)
+                received = clock()
+                rows = records(frame, {"STOCK"})
+            except Exception:
+                received, rows = clock(), []
+                failure.append("CREDIT_INVENTORY_READ_FAILED")
+            result["received_at"] = received.isoformat()
+            buffer = getattr(owner, "_px", None)
+            packets = tuple(buffer) if isinstance(buffer, list) and buffer is not old_buffer else ()
+            if not packets:
+                failure.append("SDK_BUFFER_UNAVAILABLE")
+            result["bound"] = (self._inventory_scope_matches(binding, receipt, owner, broker)
+                               and received >= started and received.utcoffset() is not None)
+            projected, raw, reasons = credit_inventory_evidence(
+                rows, packets, account=account, broker=broker, bound=result["bound"], mode=mode)
+            return {**result, "status": "partial" if not failure and result["bound"] else "unavailable",
+                    "account_basis": "SELECTED_SDK_SESSION_BINDING" if result["bound"] else "UNVERIFIED",
+                    "rows": projected, "packets": raw, "reason_codes": failure + reasons}
+        except Exception:
+            return {**result, "reason_codes": ["CREDIT_INVENTORY_PROJECTION_FAILED"]}
+
+    def _read_inventory(self, binding, clock, *, cross_check=False, credit_subtotal=False):
+        """Publish a fixed receipt. Only explicit inventory refresh requests the full comparison."""
+        query = getattr(binding.api.Account, "InventorySum", None)
+        owner = getattr(query, "__self__", binding.api.Account)
+        broker = str(getattr(owner, "_broker_id", "") or "")
+        account = binding.account_id
+        previous = self.inventory_receipt
+        seq = previous["snapshot_seq"] + 1 if previous else 1
+        started = clock()
+        receipt = {"contract_version": "omi.native.inventory.v1", "source": "Account.InventorySum(B)",
+                   "requested_ftype": "B", "market": "tw", "trade_date": self.trade_date,
+                   "startup_id": self.startup_id, "startup_started_at": self.startup_started_at,
+                   "session_generation": self.generation, "snapshot_seq": seq,
+                   "snapshot_id": f"{self.startup_id}:{self.generation}:{seq}",
+                   "account_ref": selected_account_ref(broker, account) if broker or not binding.native_session else None,
+                   "acquisition_started_at": started.isoformat(), "source_as_of": None,
+                   "complete": False, "status": "unavailable", "positions": [], "evidence": {},
+                   "reason_codes": ["INVENTORY_UNAVAILABLE"]}
+        old_buffer = getattr(owner, "_p", None)
+        rows, columns, received = [], (), None
+        try:
+            require(callable(query), "CASH_INVENTORY_UNAVAILABLE")
+            frame = query(receipt["requested_ftype"])
+            received = clock()
+            columns = getattr(frame, "columns", ())
+            rows = records(frame, {"Symbol"})
+            receipt["status"] = "partial"
+            return frame, rows, started.isoformat(), received.isoformat()
+        finally:
+            received = received or clock()
+            receipt["inventory_sum_received_at"] = received.isoformat()
+            # The wrapper resets its shared buffer at entry. Never associate a retained
+            # previous buffer with this call, even when the SDK raised before sending.
+            try:
+                buffer = getattr(owner, "_p", None)
+                packets = tuple(buffer) if isinstance(buffer, list) and buffer is not old_buffer else None
+                bound = (getattr(owner, "_account", None if binding.native_session else account) == account and
+                         (bool(broker) or not binding.native_session) and self.connected and self.date_matches()
+                         and (not binding.native_session or packets is not None)
+                         and received >= started and received.utcoffset() is not None)
+                positions, evidence, reasons = inventory_evidence(
+                    rows, columns, packets, broker=broker, account=account, bound=bound)
+                evidence.update(inventory_request_evidence(query, receipt["requested_ftype"]))
+                if receipt["status"] == "unavailable":
+                    reasons.append("INVENTORY_UNAVAILABLE")
+                receipt.update(positions=positions, evidence=evidence, reason_codes=reasons)
+            except Exception:
+                # A research projection failure must not change the trading guard's result.
+                receipt.update(status="unavailable", positions=[], reason_codes=["INVENTORY_PROJECTION_FAILED"])
+            try:
+                reports = self._inventory_reports if receipt["status"] == "partial" and bound else None
+                fills, limitations, issues = inventory_fill_evidence(receipt, reports, broker)
+            except Exception:
+                # A malformed supporting report does not invalidate an independent inventory row.
+                fills, limitations = [], ["FILL_PROJECTION_FAILED"]
+                issues = [fill_issue("FILL_PROJECTION_FAILED")]
+            receipt.update(fill_evidence=fills, fill_reason_codes=limitations, fill_issues=issues)
+            resolve_cash_overlap(receipt)
+            receipt["lot_cross_check"] = self._read_inventory_lots(binding, receipt, clock) if (
+                cross_check and receipt["status"] == "partial") else None
+            modes = ("M1", "D1", "M", "D") if cross_check else ()
+            if not modes and any(row["account_verified"] and row["positive_observed"] and (
+                    (credit_subtotal and "CREDIT_QUANTITY_UNIT_UNVERIFIED" in row["reason_codes"])
+                    or "CASH_ODD_OVERLAP_UNKNOWN" in row["reason_codes"]
+                    or row.get("supporting_fill_ids")) for row in receipt["positions"]):
+                modes = ("M",)
+            receipt["inventory_cross_check"] = [
+                self._read_credit_inventory(binding, receipt, mode, clock) for mode in modes]
+            apply_cash_subtotals(receipt)
+            receipt["price_demands"] = inventory_price_demands(receipt, previous)
+            # The trading guard receives the original B timestamp returned above.
+            # Only the combined research receipt spans the additional SDK calls.
+            finished = clock() if modes else received
+            receipt["received_at"] = finished.isoformat()
+            checks = [receipt["lot_cross_check"], *receipt["inventory_cross_check"]]
+            if finished < received or any(finished < datetime.fromisoformat(check["received_at"])
+                                          for check in checks if check and check.get("received_at")):
+                receipt["status"] = "unavailable"
+                receipt["reason_codes"].append("INVENTORY_RECEIPT_CLOCK_REVERSED")
+            self.inventory_receipt = receipt
+
+    def refresh_inventory(self, clock):
+        with self._lock:
+            binding = self._active()
+            previous = self.inventory_receipt
+            try:
+                self._read_inventory(binding, clock, cross_check=True)
+            except Exception:
+                if self.inventory_receipt is previous:
+                    raise
+            return self.inventory_receipt
+
+    def cash_inventory(self, clock, *, partial=False, credit_subtotal=False, cross_check=False):
         """One serialized InventorySum(B) read for all categories.
 
         The legacy execution ceiling remains separate from broker-reported
@@ -719,12 +925,7 @@ class KgiSessionOwner:
         """
         with self._lock:
             b = self._active()
-            query = getattr(b.api.Account, "InventorySum", None)
-            require(callable(query), "CASH_INVENTORY_UNAVAILABLE")
-            started = clock().isoformat()
-            frame = query("B")
-            rows = records(frame, {"Symbol"})
-            inventory_received = clock().isoformat()
+            frame, rows, started, inventory_received = self._read_inventory(b, clock, credit_subtotal=credit_subtotal, cross_check=cross_check)
             categories = inventory_categories(rows, frame.columns, account_id=b.account_id, queried_at=started,
                 received_at=inventory_received, date_matches=self.date_matches())
             holdings, reported = {}, []
@@ -763,6 +964,9 @@ class KgiSessionOwner:
             return {"source": "Account.InventorySum(B)+Account.OrderReport", "holdings": holdings,
                     "reported": reported,
                     "categories": categories,
+                    # Only the readback projection needs the matching research
+                    # evidence. Capture it under the SDK lock, never from a later read.
+                    **({"credit_receipt": self.inventory_receipt} if partial else {}),
                     "orders": tuple(orders), "diagnostics": tuple(diagnostics),
                     "queried_at": started, "received_at": clock().isoformat(),
                     "generation": self.generation, "sellable_status": "UNVERIFIED",
@@ -835,10 +1039,46 @@ class KgiSessionOwner:
                     and callable(getattr(quote, "set_cb_all", None)), "NATIVE_US_PRICE_SOURCE_UNAVAILABLE")
             key = (self.generation, symbol)
             if key not in self._us_price_symbols:
-                generation = self.generation
-                quote.set_cb_all(lambda event: self._us_on_price(event, generation))
-                quote.subscribe_all(symbol)
+                self._attach_us_quotes(quote)
                 self._us_price_symbols.add(key)
+                try:
+                    if key in self._us_observers:
+                        from .us_quote_observation import matches
+                        if any(matches(x, symbol) for x in quote.get_subscriptions()):
+                            return
+                    quote.subscribe_all(symbol)
+                except Exception:
+                    self._us_price_symbols.discard(key)
+                    raise
+
+    def _attach_us_quotes(self, quote):
+        generation = self.generation
+        if self._us_quote_generation == generation:
+            return
+
+        def tick(batch):
+            if generation != self.generation:
+                return
+            for event in batch if isinstance(batch, (list, tuple)) else (batch,):
+                key = generation, get(event, "symbol")
+                # Never wait on the SDK lock from a synchronous callback. Deliver
+                # each strategy tick first, including a transient crossing in a batch.
+                if key in self._us_price_symbols:
+                    self._us_on_price(event, generation)
+                observer = self._us_observers.get(key)
+                if observer is not None:
+                    observer.tick(event, self.connected and generation == self.generation)
+
+        def status(event):
+            if generation == self.generation:
+                for (g, _), observer in self._us_observers.copy().items():
+                    if g == generation:
+                        observer.event(event)
+
+        quote.set_cb_all(tick)
+        if callable(getattr(quote, "set_cb_event", None)):
+            quote.set_cb_event(status)
+        self._us_quote_generation = generation
 
     def _attach_prices(self, quote, generation):
         require(callable(getattr(quote, "set_cb_all", None)) and callable(getattr(quote, "subscribe_all", None)),
@@ -868,7 +1108,7 @@ class KgiSessionOwner:
                 args = dict(action=getattr(b.sdk.Action, command.action), symbol=command.symbol,
                     qty=command.quantity // command.shares_per_unit, price=native_price,
                     time_in_force=b.sdk.TimeInForce.ROD, order_cond=getattr(b.sdk.OrderCond, command.condition),
-                    odd_lot=getattr(b.sdk.OddLot, command.lot), name="omi_execution")
+                    odd_lot=getattr(b.sdk.OddLot, command.lot), name="omiexecution")
             except Exception as exc:
                 code = exc.code if isinstance(exc, ExecutionRejected) else None
                 return Submission("", False, code if code in SUBMIT_NOT_SENT_REASONS else "PRE_EFFECT_CHECK_FAILED")
@@ -880,8 +1120,34 @@ class KgiSessionOwner:
 
     def pending_returns(self):
         with self._lock:
-            return {execution_id: submission(trade)
-                    for execution_id, trade in self._pending.items()}
+            order_api = self._binding.api.Order if self.tw_session_ref and self._binding else None
+            # The SDK facade holds bound methods; its underlying Order owns
+            # both maps. A fixture or SDK without a shared owner has no proof.
+            sdk_order = getattr(getattr(order_api, "create_order", None), "__self__", None)
+            same_sdk_order = sdk_order is not None and all(
+                getattr(getattr(order_api, name, None), "__self__", None) is sdk_order
+                for name in ("get_trades", "set_event"))
+            requests = getattr(sdk_order, "_rid", None) if same_sdk_order else None
+            sequences = getattr(sdk_order, "_cnt", None) if same_sdk_order else None
+            supported = type(requests) is dict and type(sequences) is dict
+            results = {}
+            for execution_id, trade in self._pending.items():
+                returned = submission(trade)
+                if supported:
+                    # In SDK 2.1.0 _OnOrderPending stores CNT -> RequestId
+                    # before the event. Require the original Trade object,
+                    # and an explicit NewOrder operation for the same CNT.
+                    proven = []
+                    for op in get(trade, "operations", []):
+                        seqno = get(op, "nid")
+                        if label(get(op, "task")) != "NewOrder" or type(seqno) not in {str, int} or not seqno:
+                            continue
+                        request_id = sequences.get(seqno)
+                        if type(request_id) in {str, int} and requests.get(request_id) is trade:
+                            proven.append((str(seqno), str(request_id)))
+                    returned = replace(returned, order_sequences=tuple(proven))
+                results[execution_id] = returned
+            return results
 
     def _trade_query(self, binding):
         trade_map = binding.api.Order.get_trades(full=True)
@@ -891,12 +1157,16 @@ class KgiSessionOwner:
         for trade in [*invalid, *(t for key, t in trade_map.items() if key != "無效單")]:
             require(get(trade, "order") is not None and get(trade, "order_status") is not None,
                     "INVALID_TRADE_RESPONSE")
-        cached, snapshots = set(), []
+        cached, snapshots, invalid_count = set(), [], len(invalid)
         for order_id, trade in trade_map.items():
             if order_id == "無效單":
                 continue
             require(str(get(get(trade, "order"), "order_id")) == str(order_id), "CACHE_ID_MISMATCH")
-            key = BrokerKey(self.account_id, self.trade_date, str(order_id))
+            order_id = str(order_id)
+            if order_id in TW_UNALLOCATED_ORDER_IDS:
+                invalid_count += 1
+                continue
+            key = BrokerKey(self.account_id, self.trade_date, order_id)
             cached.add(key)
             order, status = get(trade, "order"), get(trade, "order_status")
             action, condition, lot = labels(get(order, "action"), get(order, "order_cond"), get(order, "odd_lot"))
@@ -910,11 +1180,12 @@ class KgiSessionOwner:
                     cumulative=sum(whole(get(deal, "quantity")) for deal in deals),
                     broker_status=label(get(status, "status")),
                     price_type=label(get(order, "price_type")) if get(order, "price_type") is not None else None))
-        return cached, snapshots, len(invalid)
+        return cached, snapshots, invalid_count
 
     def query(self, *, partial=False) -> QueryBatch:
         with self._lock:
             b = self._active()
+            self._inventory_reports = None
             sources = []
 
             def read(source, operation, fallback):
@@ -947,20 +1218,28 @@ class KgiSessionOwner:
                 require(callable(exec_report), "EXEC_REPORT_UNAVAILABLE")
                 return records(exec_report(), {"OrderNo", "TradeDate", "DealQty", "CNT"})
             deal_rows = read(deal_source, exec_rows, [])
+            inventory_reports, rejected_fills = [], []
             observations, diagnostics = [], []
             for deal, rows in ((False, order_rows), (True, deal_rows)):
                 for index, row in enumerate(rows):
                     try:
                         observation = report_observation(row, self.account_id, deal=deal, native=b.native_session)
                         observations.append(replace(observation, source=deal_source) if deal else observation)
+                        if deal:
+                            inventory_reports.append((observations[-1], "Account" in row,
+                                                      row.get("BrokerId", row.get("BrokerID"))))
                     except ValueError as exc:
                         # Only row normalization errors are isolated. Session IO,
                         # schema/cache errors and unexpected bugs still propagate.
+                        if deal:
+                            rejected_fills.append(fill_issue("EXEC_REPORT_ROW_INVALID", row.get("StockID"),
+                                                             row.get("OrdClass")))
                         diagnostic = report_diagnostic(row, self.account_id, deal=deal,
                                                        row_index=index, reason=str(exc))
                         diagnostics.append(replace(diagnostic, source=deal_source) if deal else diagnostic)
             sources = tuple(replace(s, status="PARTIAL") if s.status == "AVAILABLE" and
                             any(d.source == s.source for d in diagnostics) else s for s in sources)
+            self._inventory_reports = (self.generation, sources[-1].status, tuple(inventory_reports), tuple(rejected_fills))
             return QueryBatch(tuple(observations), frozenset(cached), invalid_count, tuple(snapshots),
                               diagnostics=tuple(diagnostics), sources=sources)
 

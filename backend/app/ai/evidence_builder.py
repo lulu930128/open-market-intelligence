@@ -320,7 +320,9 @@ def _market_session_from_calendar_status(
 
 def recent_volatility_evidence(chart: dict[str, Any], *, lookback: int = 5) -> dict[str, Any]:
     raw_points = chart.get("points") if isinstance(chart, dict) else []
-    points = normalize_technical_points([point for point in raw_points if isinstance(point, dict)])
+    points = normalize_technical_points([
+        point for point in (raw_points if isinstance(raw_points, (list, tuple)) else ()) if isinstance(point, dict)
+    ])
     if len(points) < 2:
         return {
             "lookback_days": lookback,

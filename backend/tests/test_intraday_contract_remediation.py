@@ -1003,6 +1003,45 @@ class IntradayContractRemediationTests(unittest.TestCase):
         result = _continuity_summary({**series, "points": [*points, points[-1], points[0]]}, market="TW")
         self.assertEqual(set(result["issues"]), {"duplicate_timestamp", "non_monotonic_timestamp"})
 
+    def test_tw_canonical_missing_buckets_include_isolated_minutes_and_cutoff_tail(self) -> None:
+        day = "2026-12-01"
+        times = [f"{day}T09:{minute:02d}:00+08:00" for minute in range(16)]
+        points = [{"time": time} for i, time in enumerate(times[:15]) if i % 2 == 0]
+        coverage = {
+            "contract_version": "tw.bar.current_session_coverage.v2", "trade_date": day,
+            "expected_from": times[0], "expected_to": times[15],
+            "expected_bucket_count": 15, "observed_bucket_count": 8,
+            "missing_bucket_count": 7, "snapshot_bar_count": 8,
+            "missing_ranges": [{"start_at": times[i], "end_at": times[i + 1],
+                                "bucket_count": 1} for i in range(1, 15, 2)],
+        }
+        series = {"interval": "1m", "points": points, "expected_trade_date": day,
+                  "series_coverage": coverage}
+        for projected in (points, points[-2:]):
+            result = _continuity_summary({"series": {"1m": {**series, "points": projected}}}, market="TW")
+            self.assertEqual(result["gap_count"], 7)
+            self.assertEqual(result["gap_reason"], "missing_expected_minutes")
+            self.assertIn("missing_interval", result["issues"])
+
+    def test_active_bucket_at_canonical_cutoff_does_not_double_count_finalized_window(self) -> None:
+        day = "2026-12-01"
+        start, end = (f"{day}T09:{minute}:00+08:00" for minute in ("00", "05"))
+        for missing in (0, 4):
+            coverage = {
+                "contract_version": "tw.bar.current_session_coverage.v2", "trade_date": day,
+                "expected_from": start, "expected_to": end, "expected_bucket_count": 5,
+                "observed_bucket_count": 5 - missing, "missing_bucket_count": missing,
+                "snapshot_bar_count": 2, "missing_ranges": ([{"start_at": f"{day}T09:01:00+08:00",
+                    "end_at": end, "bucket_count": 4}] if missing else []),
+            }
+            series = {"interval": "1m", "points": [{"time": start}, {"time": end}],
+                      "expected_trade_date": day, "series_coverage": coverage}
+            result = _continuity_summary(series, market="TW")
+            self.assertEqual(result["gap_count"], missing)
+            self.assertEqual(result["canonical_covered_gap_count"], int(not missing))
+            series["points"].append({"time": f"{day}T09:12:00+08:00"})
+            self.assertEqual(_continuity_summary(series, market="TW")["gap_count"], missing + 1)
+
     def test_taiwan_closing_auction_gap_requires_session_evidence(self) -> None:
         with_evidence = _continuity_summary(
             {

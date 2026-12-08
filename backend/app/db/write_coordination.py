@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from threading import RLock
+import logging
+import sys
+from threading import Lock, RLock, get_native_id
 import time
 from typing import TypeVar
 
 from sqlalchemy.exc import OperationalError
+from sqlalchemy import event
 from sqlalchemy.orm import Session
 
 
@@ -13,6 +16,102 @@ SQLITE_WRITE_RETRY_DELAYS_SECONDS = (0.15, 0.35, 0.75)
 
 _SQLITE_WRITE_LOCK = RLock()
 _T = TypeVar("_T")
+logger = logging.getLogger(__name__)
+
+
+def _write_call_site():
+    """Identify code only; never retain a frame, statement arguments or a payload."""
+    frame = sys._getframe(1)
+    owner = caller = job_id = None
+    while frame is not None:
+        module = frame.f_globals.get("__name__", "")
+        if module.startswith("app.") and not module.startswith("app.db."):
+            site = module + "." + frame.f_code.co_name
+            if owner is None:
+                owner = site
+            elif caller is None and site != owner:
+                caller = site
+            if job_id is None and "job_id" in frame.f_code.co_varnames:
+                value = frame.f_locals.get("job_id")
+                if type(value) is int:
+                    job_id = value
+            if caller and job_id is not None:
+                break
+        frame = frame.f_back
+    return owner or "external_caller", caller, job_id
+
+
+def observe_sqlite_writers(engine, *, busy_timeout_seconds: float):
+    """Observe successful reservations/DML on this canonical Engine only.
+
+    A completed first statement is a lower bound on SQLite's acquire time span:
+    the statement may already have been executing or waiting. Release is recorded
+    after physical commit/rollback/close. Unknown external writers stay unknown.
+    """
+    active = {}
+    observed_sites = set()
+    lock = Lock()
+
+    def released(driver, outcome):
+        with lock:
+            span = active.pop(id(driver), None)
+            if span is None:
+                return
+            site = (span["owner"], span["caller"])
+            first = site not in observed_sites
+            observed_sites.add(site)
+        held = time.monotonic() - span["confirmed"]
+        log = logger.info if first else logger.debug
+        if span["contended"] or held >= busy_timeout_seconds:
+            log = logger.warning
+        log("SQLITE_WRITER_RELEASE owner=%s caller=%s job=%s thread=%s acquired_after_ns=%d acquired_by_ns=%d "
+            "released_by_ns=%d confirmed_span_ms=%.3f outcome=%s contended=%s",
+            span["owner"], span["caller"], span["job"], span["thread"], span["attempt_ns"], span["confirmed_ns"], time.time_ns(),
+            held * 1000, outcome, span["contended"])
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def start(connection, cursor, statement, parameters, context, executemany):
+        if getattr(cursor.connection, "_write_span_finished", None) is not None:
+            return
+        if (context.isinsert or context.isupdate or context.isdelete
+                or statement.lstrip()[:20].upper().startswith((
+                    "BEGIN IMMEDIATE", "BEGIN EXCLUSIVE", "INSERT ", "UPDATE ", "DELETE ", "REPLACE "))):
+            context._omi_write_started_ns = time.time_ns()
+
+    @event.listens_for(engine, "after_cursor_execute")
+    def observe(connection, cursor, statement, parameters, context, executemany):
+        driver = cursor.connection
+        if not driver.in_transaction:
+            finish = getattr(driver, "_write_span_finished", None)
+            if finish is not None:
+                finish(driver, "sql_transaction_end")
+                driver._write_span_finished = None
+            return
+        if getattr(driver, "_write_span_finished", None) is not None:
+            return
+        attempted_ns = getattr(context, "_omi_write_started_ns", None)
+        if attempted_ns is None:
+            return
+        owner, caller, job_id = _write_call_site()
+        span = dict(owner=owner, caller=caller, job=job_id, attempt_ns=attempted_ns, confirmed=time.monotonic(),
+                    confirmed_ns=time.time_ns(), thread=get_native_id(), contended=False)
+        with lock:
+            active[id(driver)] = span
+        driver._write_span_finished = released
+
+    @event.listens_for(engine, "handle_error")
+    def busy(context):
+        if not is_sqlite_locked_error(context.original_exception):
+            return
+        with lock:
+            owners = []
+            for span in active.values():
+                span["contended"] = True
+                owners.append((span["owner"], span["caller"], span["job"], span["thread"],
+                               span["attempt_ns"], span["confirmed_ns"]))
+        started = getattr(context.execution_context, "_omi_write_started_ns", None)
+        logger.warning("SQLITE_WRITER_WAIT_FAILED waiter=%s attempt_ns=%s observed_ns=%d confirmed_local_transactions=%s",
+                       _write_call_site(), started, time.time_ns(), owners)
 
 
 class SqliteWriteBusyError(RuntimeError):

@@ -52,7 +52,7 @@ def dashboard_payload(phase):
         for i in range(3)]
     # Mixed signs, nonmonotone values: the chart must preserve owner rank.
     data["screening"]["hot_groups"]["groups"] = [
-        {"group_name": f"當時族群{i}", "mean_return_pct": change, "advance_count": 3,
+        {"group_name": f"當時族群{i}", "facts_usable_for_ranking": True, "mean_return_pct": change, "advance_count": 3,
          "decline_count": 2, "advance_ratio": .6, "last_trade_recency": "current", "coverage_ratio": .5}
         for i, change in enumerate((2, -4, 5, -1, 3, -2, 0, None))]
     for row in data["market"]["indices"]["items"]:
@@ -272,6 +272,8 @@ def test_excluded_evidence_cannot_change_png_bytes(monkeypatch, phase):
 
 
 def test_production_dry_run_uses_real_selection_render_and_attachment_without_send(monkeypatch, drawn, tmp_path):
+    # Exercise the detached chart projection without a research journal.
+    monkeypatch.setattr(report, "finalize_report", report.build_report_selection)
     from sqlalchemy import create_engine
     from sqlalchemy.orm import Session
 

@@ -14,7 +14,7 @@ from test_tw_bar_aggregation import _bar, INSTRUMENT, TAIPEI
 
 def test_rescue_timeout_degrades_transport_and_preserves_failure_backoff(clock, monkeypatch):
     calls = []
-    monkeypatch.setattr(provider.twse_mis, "fetch_stock_messages", fake_fetch(clock, calls, scan_duration=0.1, rescue_duration=5))
+    monkeypatch.setattr(provider.twse_mis, "fetch_stock_messages", fake_fetch(clock, calls, scan_duration=0.1, rescue_duration=30))
     codes = CODES
     result = provider.read_twse_mis_current_breadth("TWSE", 20, universe_reader=lambda _: codes)
     assert result.payload is not None, result.error
@@ -22,13 +22,13 @@ def test_rescue_timeout_degrades_transport_and_preserves_failure_backoff(clock, 
     assert result.operational_status is OperationalStatus.DEGRADED
     assert result.detail_code == "TWSE_MIS_BREADTH_RESCUE_FAILED"
     assert result.payload["failed_batch_count"] == 0  # Primary transport remains independently successful.
-    assert result.payload["missing_z_rescue"]["backoff_seconds"] == 300
+    assert result.payload["missing_z_rescue"]["backoff_seconds"] == 60
     assert all(row["current_price"] is None for row in result.payload["component_stock_rows"] if row["code"] in CODES[:64])
-    clock.seconds += 61
+    clock.seconds += 30
     payload, count = provider._rescue_missing_z("TWSE", codes, [], result.payload, prior_states=None, remaining_seconds=4)
     assert count == 0 and len(calls) == 12
     assert payload["missing_z_rescue"]["status"] == "backoff"
-    assert payload["missing_z_rescue"]["backoff_seconds"] == 300
+    assert payload["missing_z_rescue"]["backoff_seconds"] == 60
 
 
 def test_missing_z_without_transport_failure_does_not_degrade_provider(clock, monkeypatch):

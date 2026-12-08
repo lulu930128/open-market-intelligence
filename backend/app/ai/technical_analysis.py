@@ -672,13 +672,29 @@ def apply_technical_sufficiency_gate(
     raw_selected_score = result.get("selected_score")
     result["raw_selected_score"] = raw_selected_score
     result["selected_score"] = None
-    result["selected_title"] = "技術證據不足"
-    result["composite_score_title"] = "技術證據不足"
-    result["selected_summary"] = (
-        "日線歷史、核心指標或序列連續性不足，無法形成正式技術方向。"
-    )
+    reasons = sufficiency.get("reason_codes") or []
+    read_error = sufficiency.get("read_error") or {}
+    read_incomplete = bool(read_error) or "READ_NODE_UNAVAILABLE" in reasons or "TECHNICAL_INTERVAL_DEADLINE" in reasons
+    issues = []
+    if read_incomplete:
+        timed_out = read_error.get("status") == "timeout" or "TECHNICAL_INTERVAL_DEADLINE" in reasons
+        read_cause = "技術資料讀取逾時" if timed_out else "技術資料讀取未完成"
+        if read_error.get("phase"):
+            read_cause += f"（{read_error['phase']}）"
+        issues.append(read_cause)
+    observations = {
+        "INSUFFICIENT_DAILY_BARS": "日線根數不足",
+        "INSUFFICIENT_MAJOR_INDICATORS": "核心指標不足",
+        "DAILY_CONTINUITY_NOT_SATISFIED": "日線序列連續性不足",
+        "DAILY_VOLUME_UNIT_MISSING": "日線成交量單位缺乏來源證明",
+        "DAILY_DATA_QUALITY_NOT_USABLE": "日線品質未達使用條件",
+    }
+    issues.extend(text for code, text in observations.items() if code in reasons)
+    result["selected_title"] = issues[0] if read_incomplete else "技術證據不足"
+    result["composite_score_title"] = result["selected_title"]
+    result["selected_summary"] = ("；".join(issues) or "技術資料未達使用條件") + "，無法形成正式技術方向。"
     result["selected_confidence"] = None
-    result["composite_state"] = "insufficient_evidence"
+    result["composite_state"] = "read_incomplete" if read_incomplete and len(issues) == 1 else "insufficient_evidence"
     result["scores"] = {
         key: None for key in (result.get("scores") or {})
     }
@@ -691,7 +707,7 @@ def apply_technical_sufficiency_gate(
             {
                 "status": "partial",
                 "score": None,
-                "title": "技術證據不足",
+                "title": result["selected_title"],
                 "summary": result["selected_summary"],
                 "confidence": None,
             }

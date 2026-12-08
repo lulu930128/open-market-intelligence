@@ -50,6 +50,17 @@ HOLIDAY_SCHEDULE_ARCHIVES = {
         "closed": "01-01 02-04 02-05 02-07 02-08 02-09 02-10 02-11 02-12 02-28 02-29 04-04 04-05 05-01 05-02 06-09 06-10 09-15 09-16 10-10",
         "settlement_only": "02-04 02-05", "special_open": "01-30 06-04 09-10",
     },
+    2017: {
+        # TWSE records an index for each of the 246 actual sessions. Those
+        # dates exactly exhaust every month's published trading-day total.
+        "url": "https://www.twse.com.tw/downloads/zh/about/company/factbook/2018/2.03.html",
+        "sha256": "e687fbb9b129854893fd8de11e2e74c374ca9e55dd640ccc11977410cd14e11e",
+        "trading_day_counts_url": "https://www.twse.com.tw/downloads/zh/about/company/factbook/2018/3.01.html",
+        "trading_day_counts_sha256": "340e4e109f8b3db3aba3f4462673093c858487d46aa68e454199752b0f9c982b",
+        "publication": "TWSE Fact Book 2018, Daily TAIEX in 2017 and official monthly number of trading days",
+        "closed": "01-01 01-02 01-25 01-26 01-27 01-28 01-29 01-30 01-31 02-01 02-27 02-28 04-03 04-04 05-01 05-29 05-30 10-04 10-09 10-10",
+        "settlement_only": "", "special_open": "02-18 06-03 09-30",
+    },
     2018: {
         "url": "https://www.twse.com.tw/staticFiles/product/publication/0001002657.pdf",
         "sha256": "84b0e3129e3099d8717b2231f1e9d18f6dfe327dadc3f20e5787ee0690dbb686",
@@ -243,7 +254,7 @@ def _calendar_special_open_notices(payload: dict[str, Any], *, year: int) -> dic
 
 def fetch_twse_calendar_year(*, year: int, timeout_seconds: int = 20,
                              request: ResponseGetter | None = None) -> dict[str, Any]:
-    """Two bounded official requests, no persistence or fallback inference."""
+    """Acquire the required official annual publications and the full year's notices."""
     if not twse_calendar_history_year_supported(year):
         raise ValueError("TWSE_CALENDAR_PRE_2019_SPECIAL_OPEN_UNSUPPORTED")
     if not 0 < timeout_seconds <= 20:
@@ -265,9 +276,16 @@ def fetch_twse_calendar_year(*, year: int, timeout_seconds: int = 20,
 
     content = acquire(url)
     digest = sha256(content).hexdigest()
+    counts_receipt = {}
     if archive:
         if digest != archive["sha256"]:
             raise ValueError("TWSE_CALENDAR_ARCHIVE_CONTENT_CHANGED")
+        if "trading_day_counts_url" in archive:
+            counts_url = archive["trading_day_counts_url"]
+            counts_digest = sha256(acquire(counts_url)).hexdigest()
+            if counts_digest != archive["trading_day_counts_sha256"]:
+                raise ValueError("TWSE_CALENDAR_TRADING_DAY_COUNTS_CONTENT_CHANGED")
+            counts_receipt = {"trading_day_counts_url": counts_url, "trading_day_counts_sha256": counts_digest}
         settlements = set(archive["settlement_only"].split())
         holidays = {date.fromisoformat(f"{year}-{day}"):
                     "市場無交易，僅辦理結算交割作業" if day in settlements else "市場休市"
@@ -297,7 +315,8 @@ def fetch_twse_calendar_year(*, year: int, timeout_seconds: int = 20,
             "special_open_complete": year >= 2019 or "special_open" in (archive or {}),
             "special_open_notice_ids": {day.isoformat():notice for day,notice in special_notices.items()},
             "emergency_source_url": news_url, "emergency_content_sha256": sha256(news_content).hexdigest(),
-            "emergency_holiday_count": len(emergencies), "request_count": 2}}
+            "emergency_holiday_count": len(emergencies), **counts_receipt,
+            "request_count": 3 if counts_receipt else 2}}
 
 
 def _request_contract(url: str) -> tuple[str, str, str]:

@@ -25,24 +25,25 @@ FINAL=datetime(2026,11,3,15,20,tzinfo=TAIWAN_TZ)
 
 
 def seed_history(db):
+    from test_tw_daily_candidate_repository import _materialized_daily_row
     db.add(StockMaster(stock_id='1102',market='TWSE',instrument_type='stock',is_active=True))
     source=SourceRegistry(source_name=TWSE_RWD_DAILY_TRADING_SOURCE_NAME,source_type='api',category='market_data',reliability_level='official')
     db.add(source);db.flush()
-    raw=RawFetchResult(source_id=source.id,fetched_at=datetime(2026,11,2,8,tzinfo=timezone.utc),
-        status_code=200,content_hash='fixture-history',parser_version='twse_mi_index_allbut0999.v2',raw_text='{}')
-    db.add(raw);db.flush()
     dates=[date(2026,11,2)]
     while len(dates)<140:dates.append(previous_taiwan_trading_day(dates[-1],include_value=False))
     for i,day in enumerate(reversed(dates)):
         close=2200+math.sin(i/5)*25+i/2
-        db.add(MarketDailyPrice(source_id=source.id,raw_result_id=raw.id,stock_id='1102',trade_date=day,
+        at=datetime.combine(day, datetime.min.time(), tzinfo=timezone.utc) + timedelta(hours=8)
+        db.add(_materialized_daily_row(source=source,raw=RawFetchResult(fetched_at=at),stock_id='1102',trade_date=day,
             open_price=close-2,high_price=close+5,low_price=close-5,close_price=close,trade_volume=1000000+i))
     db.commit()
 
 
-def acquire(db, now, *, price_delta=0):
+def acquire(db, now, *, price_delta=0, full_share=False):
     body=payload()
     table=next(t for t in body['tables'] if '證券代號' in t.get('fields',[]))
+    if full_share:
+        table['notes']=['本統計資訊含一般、零股、盤後定價及鉅額交易，不含拍賣、標購。']
     table['data']=[next(r for r in table['data'] if r[0]=='2330')]
     table['data'][0][0]='1102'  # Synthetic no-action control, not a claim about 1102 prices.
     for field in ('開盤價','最高價','最低價','收盤價'):
@@ -51,6 +52,27 @@ def acquire(db, now, *, price_delta=0):
     return refresh_taiwan_official_daily_venue(db,venue='TWSE',trade_date=DAY,requested_at=now,
         refresh_published=False,max_external_calls=1,acquisition=TaiwanOfficialDailyAcquisitionExecutor(
             fetchers={'MI_INDEX_ALLBUT0999':lambda _:FakeResponse(text=json.dumps(body,ensure_ascii=False))},clock=lambda:now))
+
+
+def checked_events(cache):
+    from app.market.providers import tw_corporate_events as provider_reports
+    from test_tw_event_owner_wp1 import _reference, _save, _cash_response
+    first = DAY.replace(month=1, day=1)
+    for family in ("capital_reduction", "par_change"):
+        _save(cache, _reference(family, first, DAY, at=EARLY), at=EARLY, merge_instrument_evidence=True)
+    calls = []
+    def fetch(key, **kwargs):
+        calls.append(key)
+        if key == 'twse_ex_dividend_history':
+            start, end = kwargs['date_from'], kwargs['date_to']
+            response = _cash_response(start, end, [])
+            rows = provider_reports._ExDividendRows([], response, venue="TWSE", first=start, last=end)
+            rows.raw_receipt["fetched_at"] = EARLY.isoformat()
+            return rows
+        return []
+    events.backfill_taiwan_corporate_event_history(years=1,force=True,now=EARLY,cache_path=cache,
+        provider='twse_ex_dividend_history',fetch_provider=fetch)
+    assert calls == ['twse_ex_dividend_history']
 
 
 def test_real_early_producer_requires_history_refresh_then_final_revision_and_cold_cutoff(sessions,cache,monkeypatch):
@@ -70,10 +92,7 @@ def test_real_early_producer_requires_history_refresh_then_final_revision_and_co
         assert row.status=='partial' and not initial['structure_input_usable']
         assert str(initial['reference']['trade_date'])==str(DAY)
         assert initial['corporate_action']['coverage_status']=='partial'
-    calls=[]
-    def fetch(key,**kwargs):calls.append(key);return []  # Qualified empty official response port.
-    events.backfill_taiwan_corporate_event_history(years=1,force=False,now=EARLY,cache_path=cache,fetch_provider=fetch)
-    assert 'twse_ex_dividend_history' in calls
+    checked_events(cache)
     # Coverage advancement alone must invalidate the partial snapshot before retry_after.
     assert produce(EARLY+timedelta(seconds=1))['published']==1
     with sessions() as db:
@@ -87,7 +106,7 @@ def test_real_early_producer_requires_history_refresh_then_final_revision_and_co
         assert scan['coverage']['eligible_symbols']==1
         early_basis=early['basis_revision'];early_input=row.input_revision
         # Identical OHLC, but newly qualified final receipt must change revision.
-        acquire(db,FINAL)
+        acquire(db,FINAL,full_share=True)
     assert produce(FINAL)['published']==1
     with sessions() as db:
         row=db.get(TaiwanPriceMapSnapshot,('1102','daily'));final=json.loads(row.payload_json)
@@ -117,8 +136,7 @@ def test_research_mode_keeps_a_real_required_history_gap_partial(sessions,cache)
         db.delete(victim)
         db.commit()
         acquire(db,EARLY)
-    events.backfill_taiwan_corporate_event_history(years=1,force=True,now=EARLY,cache_path=cache,
-        fetch_provider=lambda *a,**k:[])
+    checked_events(cache)
     result=produce_taiwan_price_map_snapshots(session_factory=sessions,clock=lambda:EARLY,
         stock_ids=('1102',),batch_size=1,time_budget_seconds=45)
     assert result['published']==1
@@ -132,7 +150,11 @@ def test_cold_early_cutoff_cannot_relabel_a_different_future_final_price(session
     with sessions() as db:
         seed_history(db)
         acquire(db,EARLY)
+        # Receipt time alone cannot upgrade a delayed regular-session report.
         acquire(db,FINAL,price_delta=100)
+        pending=build_tw_stock_price_map(db=db,stock_id='1102',now=FINAL)
+        assert pending['reference']['price']==2295 and not pending['reference']['official_final']
+        acquire(db,FINAL,price_delta=100,full_share=True)
         final=build_tw_stock_price_map(db=db,stock_id='1102',now=FINAL)
         assert final['reference']['price']==2395 and final['reference']['official_final']
     with sessions() as db:
@@ -172,15 +194,15 @@ def test_qualified_final_v1_is_not_downgraded_by_late_early_v2(sessions,cache):
     from app.market.daily_ohlcv_platform import read_taiwan_official_daily
     with sessions() as db:
         seed_history(db)
-        source=db.query(SourceRegistry).filter_by(source_name=TWSE_RWD_DAILY_TRADING_SOURCE_NAME).one()
-        final_raw=RawFetchResult(source_id=source.id,fetched_at=FINAL.astimezone(timezone.utc),status_code=200,
-            parser_version='twse_mi_index_allbut0999.v1',content_hash='qualified-final-v1',raw_text='{}')
-        db.add(final_raw);db.flush()
-        row=MarketDailyPrice(source_id=source.id,raw_result_id=final_raw.id,stock_id='1102',trade_date=DAY,
-            canonical_market='TW',venue='TWSE',instrument_type='stock',authority='exchange',official=True,
-            finalization='final',release_status='released',open_price=2390,high_price=2400,low_price=2380,
-            close_price=2395,trade_volume=1000,trade_value=2395000,transaction_count=10)
-        db.add(row);db.commit()
+        from app.market.daily_price_repository import _daily_report_url
+        from app.market.providers.tw_official_daily import TWSE_RWD_DAILY_RESOURCE_ID
+        acquire(db,FINAL,price_delta=100,full_share=True)
+        row=db.query(MarketDailyPrice).filter_by(stock_id='1102',trade_date=DAY).one()
+        final_raw=db.get(RawFetchResult,row.raw_result_id)
+        final_raw.parser_version='twse_mi_index_allbut0999.v1'
+        final_raw.url=_daily_report_url(TWSE_RWD_DAILY_RESOURCE_ID,DAY)
+        prices=(row.open_price,row.high_price,row.low_price,row.close_price)
+        db.commit()
         # Establish qualification through the normal owner, not a fabricated boolean.
         final=read_taiwan_official_daily(db,stock_id='1102',from_date=DAY,to_date=DAY,requested_at=FINAL)
         assert final.resolved.bars[0].close_price==2395
@@ -188,6 +210,6 @@ def test_qualified_final_v1_is_not_downgraded_by_late_early_v2(sessions,cache):
         result=acquire(db,EARLY)
         db.refresh(row)
         assert row.raw_result_id==final_raw.id and row.release_status=='released'
-        assert (row.open_price,row.high_price,row.low_price,row.close_price)==(2390,2400,2380,2395)
+        assert (row.open_price,row.high_price,row.low_price,row.close_price)==prices
         assert db.get(TaiwanTechnicalInputRevision,'1102',populate_existing=True).generation==generation
         assert result['inserted_count']==0 and result['unchanged_observation_count']==1

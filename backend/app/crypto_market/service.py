@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sqlite3
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
-from sqlalchemy import func
+from sqlalchemy import func, tuple_
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.exc import SQLAlchemyError
@@ -762,8 +763,11 @@ def _upsert_order_book(db: Session, record: CryptoOrderBookRecord) -> CryptoOrde
     return row
 
 
-def _upsert_ohlcv_bar(db: Session, record: CryptoOhlcvBarRecord) -> CryptoOhlcvBar:
-    values = {
+_OHLCV_KEY = ("provider", "symbol", "instrument_type", "interval", "bar_time")
+
+
+def _ohlcv_values(record: CryptoOhlcvBarRecord):
+    return {
         "exchange": record.exchange,
         "provider_symbol": record.provider_symbol,
         "base_asset": record.base_asset,
@@ -779,11 +783,59 @@ def _upsert_ohlcv_bar(db: Session, record: CryptoOhlcvBarRecord) -> CryptoOhlcvB
         "fetched_at": record.fetched_at,
         "updated_at": utc_now(),
     }
-    return _upsert_latest_sample(db, CryptoOhlcvBar, {
-        "provider": record.provider, "symbol": record.symbol,
-        "instrument_type": record.instrument_type, "interval": record.interval,
-        "bar_time": record.bar_time,
-    }, values)
+
+
+def _upsert_ohlcv_bar(db: Session, record: CryptoOhlcvBarRecord) -> CryptoOhlcvBar:
+    return _upsert_latest_sample(db, CryptoOhlcvBar, {k: getattr(record, k) for k in _OHLCV_KEY},
+                                 _ohlcv_values(record))
+
+
+def _ohlcv_key(bar):
+    return (bar.provider, bar.symbol, bar.instrument_type, bar.interval, _as_utc(bar.bar_time))
+
+
+def _write_refresh_ohlcv(db: Session, records):
+    """A provider history response can repeat each natural key many times."""
+    latest = {}
+    keys = []
+    for record in records:
+        key = _ohlcv_key(record)
+        keys.append(key)
+        if key not in latest or _as_utc(record.fetched_at) >= _as_utc(latest[key].fetched_at):
+            latest[key] = record
+    if latest:
+        # Prepare payloads before taking SQLite's writer. Equal timestamps retain
+        # the provider's last observation, matching the single-record upsert.
+        rows = [{**dict(zip(_OHLCV_KEY, key)), **_ohlcv_values(bar)} for key, bar in latest.items()]
+        table = CryptoOhlcvBar.__table__
+        insert = postgresql_insert if db.get_bind().dialect.name == "postgresql" else sqlite_insert
+        statement = insert(table)
+        statement = statement.on_conflict_do_update(
+            index_elements=list(_OHLCV_KEY),
+            set_={name: getattr(statement.excluded, name) for name in rows[0] if name not in _OHLCV_KEY},
+            where=statement.excluded.fetched_at >= table.c.fetched_at,
+        )
+        db.execute(statement, rows)
+    return keys
+
+
+def _read_refresh_ohlcv(db: Session, keys):
+    if not keys:
+        return []
+    # Read after commit and preserve request order, including repeated keys and
+    # any fresher stored observation protected by the upsert predicate.
+    connection = db.connection()
+    max_binds = connection.dialect.insertmanyvalues_max_parameters
+    if connection.dialect.name == "sqlite":
+        max_binds = connection.connection.driver_connection.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER)
+    per_query = max_binds // len(_OHLCV_KEY)
+    unique = list(dict.fromkeys(keys))
+    columns = tuple_(*(getattr(CryptoOhlcvBar, k) for k in _OHLCV_KEY))
+    by_key = {}
+    for start in range(0, len(unique), per_query):
+        result = db.query(CryptoOhlcvBar).populate_existing().filter(columns.in_(unique[start:start + per_query]))
+        by_key.update((_ohlcv_key(row), row) for row in result)
+    return [by_key[key] for key in keys]
 
 
 def _upsert_derivatives_metric(
@@ -1396,11 +1448,12 @@ def refresh_crypto_ohlcv(
                         interval=normalized_interval,
                         limit=normalized_limit,
                     )
-                item_rows = []
-                for record in records:
-                    item_rows.append(_upsert_ohlcv_bar(db, record))
-                _record_event(
+                keys = _write_refresh_ohlcv(db, records)
+                record_provider_event(
                     db,
+                    market="crypto",
+                    event_type="refresh",
+                    commit=False,
                     provider=provider,
                     resource="crypto_ohlcv",
                     target=normalized_symbol,
@@ -1414,9 +1467,7 @@ def refresh_crypto_ohlcv(
                     },
                 )
                 db.commit()
-                for row in item_rows:
-                    db.refresh(row)
-                rows.extend(item_rows)
+                rows.extend(_read_refresh_ohlcv(db, keys))
             except Exception as exc:
                 db.rollback()
                 message = str(exc)

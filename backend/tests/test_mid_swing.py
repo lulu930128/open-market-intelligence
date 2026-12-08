@@ -217,7 +217,8 @@ def test_period_repository_read_is_bounded_revision_checked_and_query_only(engin
             db.add(TaiwanPriceMapSnapshot(stock_id="2330", timeframe=frame, claim_token="fixture",
                 input_revision=7, parameter_revision=item.technical.parameter_contract["parameter_revision"],
                 corporate_revision="external", methodology_version=METHODOLOGY_VERSION, status="ready",
-                basis_date=CUTOFF, claimed_at=REQUESTED_AT, published_at=REQUESTED_AT,
+                basis_date=CUTOFF, claimed_at=REQUESTED_AT.astimezone(timezone.utc),
+                published_at=REQUESTED_AT.astimezone(timezone.utc),
                 payload_json=json.dumps(period(item, frame).payload)))
     monkeypatch.setattr(repository, "snapshot_storage_available", lambda db: True)
     monkeypatch.setattr(repository, "read_price_map_external_revision", lambda: "external")

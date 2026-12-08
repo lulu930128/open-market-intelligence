@@ -86,7 +86,7 @@ def test_backend_preserves_explicit_native_rejection(monkeypatch):
         candidate_control.request_control({"operation": "readback"})
 
 
-def test_actual_asgi_not_attempted_envelope_and_exact_pin_without_revision_write(desk, pipeline):
+def test_actual_asgi_not_attempted_envelope_and_exact_durable_pin(desk, pipeline):
     stage = pipeline("POST", "/desk/draft", draft_body()).json()
     def missing(request):
         assert request == {"operation": "status"}
@@ -101,18 +101,24 @@ def test_actual_asgi_not_attempted_envelope_and_exact_pin_without_revision_write
             "contract": "omi.execution.submission-attempt.v1", "outcome": "NOT_ATTEMPTED",
             "candidate_id": stage["id"], "candidate_revision": stage["revision"], "candidate_digest": stage["digest"],
             "phase": "READINESS", "native_command_started": False}}}}
-    assert pipeline("GET", "/desk/staged/" + stage["id"]).json() == stage
+    current = pipeline("GET", "/desk/staged/" + stage["id"]).json()
+    assert current["revision"] == stage["revision"] + 1 and current["digest"] != stage["digest"]
+    assert current["manual_stage"] == {**stage["manual_stage"],
+        "submission_attempt": result.json()["error"]["detail"]["submission_attempt"]}
+    assert current["lifecycle"] == "STAGED" and desk.calls == [{"operation": "status"}]
     assert desk.sdk.broker.attempts == [] and desk.app.list() == []
 
 
+@pytest.mark.parametrize("protected", [False, True])
 @pytest.mark.parametrize("race", ["revise", "claim"])
-def test_status_failure_after_stage_changed_never_emits_not_attempted(desk, pipeline, race):
-    stage = pipeline("POST", "/desk/draft", draft_body()).json()
+def test_status_failure_after_stage_changed_never_emits_not_attempted(desk, pipeline, race, protected):
+    body = draft_body(protection={"stop_loss": "45", "exit_limit_price": "44"}) if protected else draft_body()
+    stage = pipeline("POST", "/desk/draft", body).json()
     original = desk.state["exchange"]
     def exchange(request):
         desk.state["exchange"] = original
         if race == "revise":
-            invoke(desk, "change", stage["id"], expected_revision=1, operation="revise", raw=draft_body(price="51"))
+            invoke(desk, "change", stage["id"], expected_revision=1, operation="revise", raw={**body, "price": "51"})
         else:
             # A second explicit request owns the chain before the first status fails.
             with desk.factory() as db:
@@ -124,6 +130,56 @@ def test_status_failure_after_stage_changed_never_emits_not_attempted(desk, pipe
     assert response.json()["error"]["code"] == "STALE_STAGE_SELECTION"
     assert "NOT_ATTEMPTED" not in response.text
     assert len(desk.sdk.broker.attempts) == (1 if race == "claim" else 0)
+
+
+@pytest.mark.parametrize("protected", [False, True])
+def test_not_attempted_commit_fences_another_confirm_still_in_readiness(desk, pipeline, protected):
+    body = draft_body(protection={"stop_loss": "45", "exit_limit_price": "44"}) if protected else draft_body()
+    stage = pipeline("POST", "/desk/draft", body).json()
+    original = desk.state["exchange"]
+
+    def overlapping_ready_read(request):
+        assert request == {"operation": "status"}
+        ready = original(request)
+        def refuse(other_request):
+            assert other_request == {"operation": "status"}
+            raise ControlUnavailable("EXECUTOR_UNAVAILABLE")
+        desk.state["exchange"] = refuse
+        second = pipeline("POST", "/desk/staged/" + stage["id"] + "/confirm", selection(stage))
+        assert second.status_code == 503
+        desk.state["exchange"] = original
+        return ready
+
+    desk.state["exchange"] = overlapping_ready_read
+    path = "/desk/staged/" + stage["id"]
+    assert pipeline("POST", path + "/confirm", selection(stage)).status_code == 409
+    assert desk.app.list() == [] and desk.sdk.broker.attempts == []
+    current = pipeline("GET", path).json()
+    assert current["manual_stage"]["submission_attempt"]["outcome"] == "NOT_ATTEMPTED"
+    result = pipeline("POST", path + "/confirm", selection(current))
+    assert result.status_code == 200 and result.json()["lifecycle"] == "SUBMITTED"
+    assert "submission_attempt" not in result.json()["manual_stage"]
+    assert len(desk.sdk.broker.attempts) == 1
+
+
+def test_failed_not_attempted_write_never_emits_a_durable_receipt(desk, pipeline, monkeypatch):
+    from app.research import candidate_store
+    stage = pipeline("POST", "/desk/draft", draft_body()).json()
+    live_append = candidate_store.append
+
+    def reject_after_append(*args, **kwargs):
+        live_append(*args, **kwargs)
+        raise RuntimeError("fixture rollback before commit")
+
+    def unavailable(value):
+        assert value == {"operation": "status"}
+        raise ControlUnavailable("EXECUTOR_UNAVAILABLE")
+
+    monkeypatch.setattr(candidate_store, "append", reject_after_append)
+    with desk.factory() as session, pytest.raises(RuntimeError, match="fixture rollback before commit"):
+        CandidateService(session, control=unavailable, clock=lambda: NOW).send_staged(stage["id"], **selection(stage))
+    assert pipeline("GET", "/desk/staged/" + stage["id"]).json() == stage
+    assert desk.sdk.broker.attempts == []
 
 
 @pytest.mark.parametrize("phase", ["status", "draft", "preview", "confirm"])
@@ -197,7 +253,9 @@ def test_unqualified_busy_readiness_never_stages_a_send(desk, pipeline, admissio
     assert result.json()["error"]["code"] == "EXECUTOR_NOT_READY"
     assert calls == ["status"]
     assert desk.sdk.broker.attempts == []
-    assert pipeline("GET", "/desk/staged/" + stage["id"]).json() == stage
+    current = pipeline("GET", "/desk/staged/" + stage["id"]).json()
+    assert current["manual_stage"]["submission_attempt"] == result.json()["error"]["detail"]["submission_attempt"]
+    assert current["revision"] == stage["revision"] + 1 and current["manual_stage"]["submission"] is None
 
 
 def test_real_pipe_timeout_after_broker_acceptance_stays_unknown_without_resend(desk, pipeline, tmp_path, monkeypatch):
@@ -241,6 +299,7 @@ def test_real_pipe_timeout_after_broker_acceptance_stays_unknown_without_resend(
         current = pipeline("GET", "/desk/staged/" + stage["id"]).json()
         assert current["lifecycle"] == "SUBMISSION_UNKNOWN"
         assert current["manual_stage"]["submission"]["pin"] == {"revision": stage["revision"], "digest": stage["digest"]}
+        assert current.pop("native_readback")["execution"]["submit_stage"] == "CLAIMED"
         release.set()
         eventually(lambda: desk.runtime.connection_status()["busy"] is None)
         calls = list(desk.calls)

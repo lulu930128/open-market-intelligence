@@ -307,6 +307,22 @@ class TaiwanIntradayMarketCapabilityTests(unittest.TestCase):
         self.assertEqual(semiconductor["trade_value_unit"], "TWD")
         self.assertTrue(semiconductor["trade_value_is_estimate"])
 
+    def test_unknown_numeric_industry_is_coverage_only_even_with_three_trades(self):
+        at = datetime(2026, 7, 30, 10, 0, tzinfo=TAIWAN_TZ)
+        codes = ("2330", "3711", "6488")
+        self.db.add_all([StockMaster(stock_id=c, stock_name=c, market="TWSE",
+                                    instrument_type="stock", industry="91", is_active=True) for c in codes])
+        self.db.commit()
+        persist_taiwan_intraday_stock_states(self.db, rows=[
+            self._stock_state_row(c, "TWSE", 105, 100, at) for c in codes], now=at)
+        hot = build_tw_intraday_group_snapshots(self.db, generated_at=at)["hot_groups"]
+        group = next(g for g in hot["groups"] if g["group_id"] == "tw.sector.unmapped.91")
+        self.assertEqual(group["classified_count"], 3)
+        self.assertFalse(group["ranking_eligible"])
+        self.assertFalse(group["facts_usable_for_ranking"])
+        self.assertIn("UNMAPPED_INDUSTRY_CODE", group["ranking_ineligibility_reasons"])
+        self.assertEqual(hot["coverage"]["unmapped_industry_member_count"], 3)
+
     def test_group_membership_and_observation_coverage_are_independent(self) -> None:
         self.db.add_all(
             [

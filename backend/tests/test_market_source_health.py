@@ -2,11 +2,14 @@ from __future__ import annotations
 
 from datetime import date, datetime, timezone
 import json
+import sqlite3
+from threading import Event
 import unittest
 from unittest.mock import Mock, patch
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, text
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from app.db.models import (
@@ -35,6 +38,27 @@ from app.sources.defaults import TWSE_DAILY_TRADING_SOURCE_NAME
 
 
 class TaiwanSourceHealthTests(unittest.TestCase):
+    def test_minute_health_samples_current_session_snapshot_at_the_probe_clock(self):
+        from app.market import source_health
+        from app.market.tw_bar_service import TaiwanBarService
+        audit = datetime(2026, 12, 2, 13, 12, tzinfo=ZoneInfo("Asia/Taipei"))
+        probe = audit.replace(minute=20)
+        self.db.add(StockMaster(stock_id="2330", stock_name="TSMC", market="TWSE", instrument_type="stock"))
+        self.db.commit()
+        for clock, expected in ((lambda: probe, probe), (None, audit)):
+            with patch.object(TaiwanBarService, "read_current_session_bars", autospec=True,
+                              side_effect=TaiwanBarService.read_current_session_bars) as reader:
+                health = source_health._stock_intraday_entry(
+                    self.db, stock_id="2330", calendar_status=source_health.build_taiwan_calendar_status(now=audit),
+                    current_time=audit, required=True, observation_clock=clock,
+                )
+            self.assertEqual(reader.call_args.kwargs["requested_at"], expected)
+            self.assertEqual(health.health_dimensions["sampled_at"], expected.isoformat())
+            coverage = health.health_dimensions["series_coverage"]
+            self.assertEqual(coverage["coverage_semantics"], "tw.bar.current_session_coverage.v2")
+            self.assertEqual(coverage["gap_count"], coverage["expected_point_count_approx"])
+            self.assertEqual(health.health_dimensions["missing_symbols"], ["2330"])
+
     def test_universe_reuses_single_symbol_health_without_requery_or_empty_promotion(self):
         now = datetime(2026, 9, 10, 10, 0, tzinfo=ZoneInfo("Asia/Taipei"))
         single = TaiwanSourceHealthEntry(
@@ -63,6 +87,129 @@ class TaiwanSourceHealthTests(unittest.TestCase):
         self.engine = create_engine("sqlite:///:memory:")
         Base.metadata.create_all(bind=self.engine)
         self.db = Session(self.engine)
+
+    def test_health_job_rolls_back_unpublished_snapshot_on_owned_scheduler_pause(self):
+        from app.jobs import scheduler
+
+        pause = Event()
+        native_sync = provider_health.sync_source_health_snapshots
+
+        def build(db, **kwargs):
+            return build_taiwan_source_health(db, dataset="stock_master", **kwargs)
+
+        def sync_then_pause(*args, **kwargs):
+            result = native_sync(*args, **kwargs)
+            pause.set()
+            return result
+
+        with patch.object(scheduler, "SessionLocal", return_value=self.db), \
+                patch.object(scheduler, "build_taiwan_source_health", side_effect=build):
+            with patch.object(scheduler, "sync_source_health_snapshots", side_effect=sync_then_pause):
+                scheduler.sync_taiwan_source_health(should_pause=pause.is_set)
+            self.assertEqual(self.db.query(SourceHealthSnapshot).count(), 0)
+            self.db.rollback()
+            pause.clear()
+            scheduler.sync_taiwan_source_health(should_pause=pause.is_set)
+        self.assertEqual(self.db.query(SourceHealthSnapshot).one().resource, "stock_master")
+
+    def test_pause_interrupts_a_running_sqlite_read_and_releases_the_progress_handler(self):
+        self._assert_paused_sqlite_read_does_not_publish(swallow_and_rearm=False)
+
+    def test_health_job_does_not_publish_after_breadth_swallows_interrupt_and_owner_rearms(self):
+        self._assert_paused_sqlite_read_does_not_publish(swallow_and_rearm=True)
+
+    def _assert_paused_sqlite_read_does_not_publish(self, *, swallow_and_rearm):
+        from app.jobs import scheduler
+        from app.market import source_health
+
+        pause = Event()
+        processed = 0
+        total = 200_000
+        recursive = (
+            "WITH RECURSIVE rows(i) AS (VALUES(1) UNION ALL "
+            "SELECT i+1 FROM rows WHERE i < :total) "
+        )
+
+        def mark_progress(value):
+            nonlocal processed
+            processed += 1
+            if value == 1000:
+                pause.set()
+            return value
+
+        def read(db, **kwargs):
+            try:
+                db.execute(text(recursive + "SELECT sum(mark_progress(i)) FROM rows"), {"total": total}).scalar_one()
+            except OperationalError as exc:
+                self.assertEqual(exc.orig.sqlite_errorcode, sqlite3.SQLITE_INTERRUPT)
+                if swallow_and_rearm:
+                    pause.clear()
+                raise
+            self.fail("the paused SQLite statement should have been interrupted")
+
+        def build(db, *, checkpoint):
+            if not swallow_and_rearm:
+                return read(db)
+            with patch.object(source_health, "get_market_index_summary", side_effect=read):
+                entries = source_health._market_breadth_entries(
+                    db, index_id=None, calendar_status={},
+                    current_time=datetime.now(timezone.utc), required=True,
+                )
+            self.assertEqual(entries[0].status, "error")
+            self.assertIn("interrupted", entries[0].reason)
+            self.assertFalse(pause.is_set())
+            return {"entries": entries, "generated_at": datetime.now(timezone.utc).isoformat()}
+
+        raw = self.db.connection().connection.driver_connection
+        raw.create_function("mark_progress", 1, mark_progress)
+        with patch.object(scheduler, "SessionLocal", return_value=self.db), \
+                patch.object(scheduler, "build_taiwan_source_health", side_effect=build), \
+                patch.object(scheduler, "sync_source_health_snapshots") as publish, \
+                self.assertLogs(scheduler.logger, level="INFO") as logs:
+            scheduler.sync_taiwan_source_health(should_pause=pause.is_set)
+        self.assertTrue(any("yielded to the owned restart" in message for message in logs.output))
+        self.assertTrue(1000 <= processed < total)
+        publish.assert_not_called()
+        self.assertIs(self.db.connection().connection.driver_connection, raw)
+        # The same pooled connection remains usable while the pause is still set.
+        self.assertEqual(self.db.execute(text(recursive + "SELECT sum(i) FROM rows"), {"total": total}).scalar_one(),
+                         total * (total + 1) // 2)
+
+    def test_health_job_cooperates_between_intraday_symbols_without_resizing_the_universe(self):
+        from app.jobs import scheduler
+        from app.market import source_health
+
+        pause = Event()
+        symbols_read = []
+        single_symbol_builder = source_health._stock_intraday_entry
+
+        def intraday(db, *, stock_id, **kwargs):
+            if stock_id is None:
+                return single_symbol_builder(db, stock_id=stock_id, **kwargs)
+            symbols_read.append(stock_id)
+            pause.set()
+            return TaiwanSourceHealthEntry(
+                resource="market_intraday_bar_1m", label="1m", frequency="realtime",
+                target=stock_id, status="partial", ok=False, row_count=15,
+            )
+
+        def build(db, **kwargs):
+            return build_taiwan_source_health(db, dataset="market_intraday_bar_1m", **kwargs)
+
+        owner = Mock()
+        owner.restart_pause_requested = pause.is_set
+        with patch.object(scheduler.settings, "enable_taiwan_source_health_scheduler", True):
+            self.assertTrue(scheduler._add_taiwan_source_health_sync_job(owner))
+        registered = owner.add_job.call_args
+        self.assertEqual(registered.kwargs["id"], "taiwan_source_health_snapshot_sync")
+        with patch.object(scheduler, "SessionLocal", return_value=self.db), \
+                patch.object(scheduler, "build_taiwan_source_health", side_effect=build), \
+                patch.object(source_health, "resolve_taiwan_intraday_target_universe",
+                             return_value={"symbols": ["2303", "2330"]}), \
+                patch.object(source_health, "_stock_intraday_entry", side_effect=intraday):
+            registered.args[0](**registered.kwargs["kwargs"])
+        self.assertEqual(symbols_read, ["2303"])
+        self.assertEqual(self.db.query(SourceHealthSnapshot).count(), 0)
 
     def tearDown(self) -> None:
         self.db.close()

@@ -7,8 +7,8 @@ from pydantic import Field
 from sqlalchemy.orm import Session
 
 from app.config import settings
+from app.portfolio.service import effective_holdings
 from app.db.models import (
-    PortfolioHolding,
     StockMaster,
     WatchlistGroup,
     WatchlistItem,
@@ -52,8 +52,8 @@ class TaiwanTierATargetPlan(CanonicalModel):
     scope_semantics: str = "bounded_tier_a_universe_not_all_market"
     profile_semantics: str
     source_priority: tuple[str, ...] = (
-        "configured",
         "holding",
+        "configured",
         "active_lease",
         "watchlist",
     )
@@ -76,15 +76,7 @@ def _configured_symbols() -> list[str]:
 
 
 def _holding_symbols(db: Session) -> list[str]:
-    rows = (
-        db.query(PortfolioHolding.symbol)
-        .filter(PortfolioHolding.market == "tw")
-        .filter(PortfolioHolding.is_active.is_(True))
-        .filter(PortfolioHolding.quantity != 0)
-        .order_by(PortfolioHolding.symbol.asc())
-        .all()
-    )
-    return _normalized_symbols(row[0] for row in rows)
+    return _normalized_symbols(row.symbol for row in effective_holdings(db, market="tw"))
 
 
 def _watchlist_symbols(db: Session) -> list[str]:
@@ -195,11 +187,8 @@ def resolve_taiwan_tier_a_target_plan(
         else _configured_symbols()
     )
     sources = (
-        (
-            "configured",
-            configured,
-        ),
         ("holding", _holding_symbols(db)),
+        ("configured", configured),
         (
             "active_lease",
             _normalized_symbols(

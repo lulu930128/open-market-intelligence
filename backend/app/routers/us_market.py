@@ -85,6 +85,7 @@ from app.us_market.schemas import (
     USWatchlistGroupCreate,
     USWatchlistGroupDeleteResultRead,
     USWatchlistGroupRead,
+    USWatchlistGroupRadarRead,
     USWatchlistGroupTreeRead,
     USWatchlistGroupUpdate,
     USWatchlistItemCreate,
@@ -92,7 +93,6 @@ from app.us_market.schemas import (
     USWatchlistItemUpdate,
     USWatchlistRankingRead,
 )
-from app.watchlists.schemas import WatchlistGroupRadarRead
 from app.routers import us_corporate_events
 from app.us_market.service import (
     USMarketConfigurationError,
@@ -639,7 +639,7 @@ def get_us_watchlist_ranking_api(
 
 @router.get(
     "/watchlists/groups/{group_id}/radar",
-    response_model=WatchlistGroupRadarRead,
+    response_model=USWatchlistGroupRadarRead,
 )
 def get_us_watchlist_radar_api(
     group_id: int,

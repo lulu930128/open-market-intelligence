@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 from app.ai.evidence_passport import build_evidence_passport
 from app.ai.market_payload_contract import bounded_int_param, payload_level, slot_envelope
 from app.market_data.valuation import ValuationPriceEvidence
+from app.portfolio.valuation import value_position
 
 
 @dataclass(frozen=True)
@@ -95,7 +96,7 @@ def read_portfolio_context(
             "data": {
                 "access": {"status": "blocked", "reason": "server_trust_required"},
                 "holdings": [],
-                "summary": {"holding_count": 0},
+                "summary": {},
                 "compact": {
                     "kind": "portfolio_compact_evidence",
                     "version": "market_compact_evidence.v1",
@@ -109,7 +110,7 @@ def read_portfolio_context(
             },
             "missing": ["trusted_portfolio_access"],
             "warnings": [warning],
-            "source_refs": [{"type": "user_input", "name": "portfolio_holding"}],
+            "source_refs": [],
         }
         envelope["evidence_passport"] = build_evidence_passport(
             kind=envelope["kind"],
@@ -123,51 +124,48 @@ def read_portfolio_context(
     market_filter = str(params.get("market") or "").strip().lower() or None
     if market_filter and market_filter not in dependencies.portfolio_service.SUPPORTED_MARKETS:
         raise ValueError("portfolio market filter must be one of: tw, us, jp, kr.")
+    target["market"] = market_filter.upper() if market_filter else "multi"
     holding_limit = bounded_int_param(
         params,
         ("limit", "holding_limit"),
         default=200,
         minimum=1,
         maximum=500,
-    )
-    holdings = dependencies.portfolio_service.list_holdings(
-        db,
-        market=market_filter,
-        is_active=True,
-        limit=holding_limit,
-    )
+    ) if any(key in params for key in ("limit", "holding_limit")) else None
+    filters = {"market": market_filter, "account_ref": params.get("account_ref"),
+               "position_type": params.get("position_type"), "limit": holding_limit}
+    projection = dependencies.portfolio_service.holdings_summary(db, **filters)
+    holdings = projection["holdings"]
+    unconfirmed = projection["unconfirmed_positions"]
+    truncated = projection["holding_count"] > len(holdings)
     priced_holdings: list[dict[str, Any]] = []
     missing_prices: list[str] = []
     missing_costs: list[str] = []
     as_of_values: list[date | datetime] = []
     cost_by_currency: dict[str, float] = {}
     market_value_by_currency: dict[str, float] = {}
+    signed_by_currency: dict[str, float] = {}
     pnl_by_currency: dict[str, float] = {}
+    prices: dict[tuple[str, str], ValuationPriceEvidence] = {}
     valuation_source_refs: list[dict[str, str]] = []
     compatibility_price_count = 0
 
     for holding in holdings:
         market = str(holding.get("market") or "")
         symbol = str(holding.get("symbol") or "")
-        price: ValuationPriceEvidence = dependencies.read_market_valuation(
-            db,
-            market=market,
-            symbol=symbol,
-            requested_at=now_value,
-        )
+        context = holding.get("position_context") or {}
+        if (market, symbol) not in prices:
+            prices[market, symbol] = dependencies.read_market_valuation(
+                db, market=market, symbol=symbol, requested_at=now_value,
+            )
+        price = prices[market, symbol]
         latest_price = _number(price.price)
         quantity = _number(holding.get("quantity"))
         cost_amount = _number(holding.get("cost_amount"))
-        market_value = (
-            latest_price * quantity
-            if latest_price is not None and quantity is not None
-            else None
-        )
-        unrealized_pnl = (
-            market_value - cost_amount
-            if market_value is not None and cost_amount is not None
-            else None
-        )
+        valuation = value_position(side=holding.get("side"), quantity=quantity,
+                                   price=latest_price, cost_amount=cost_amount)
+        market_value = valuation["market_value"]
+        unrealized_pnl = valuation["unrealized_pnl"]
         currency = str(
             holding.get("currency") or price.currency or "unknown"
         ).upper()
@@ -179,6 +177,8 @@ def read_portfolio_context(
             missing_costs.append(f"portfolio_cost.{market}.{symbol}")
         if market_value is not None:
             market_value_by_currency[currency] = market_value_by_currency.get(currency, 0.0) + market_value
+            if valuation["signed_exposure"] is not None:
+                signed_by_currency[currency] = signed_by_currency.get(currency, 0.0) + valuation["signed_exposure"]
             if unrealized_pnl is not None:
                 pnl_by_currency[currency] = (
                     pnl_by_currency.get(currency, 0.0) + unrealized_pnl
@@ -198,7 +198,7 @@ def read_portfolio_context(
                 **{
                     key: _json_value(value)
                     for key, value in holding.items()
-                    if key not in {"note", "position_context", "created_at", "updated_at"}
+                    if key not in {"note", "tags", "evidence", "position_context", "created_at", "updated_at"}
                 },
                 "latest_price": latest_price,
                 "price_as_of": _json_value(price.as_of),
@@ -210,21 +210,28 @@ def read_portfolio_context(
                 "price_facts_usable": price.facts_usable,
                 "price_research_usable": price.research_usable,
                 "price_limitations": list(price.limitations),
-                "market_value": market_value,
-                "unrealized_pnl": unrealized_pnl,
-                "unrealized_pnl_pct": (
-                    (unrealized_pnl / cost_amount) * 100
-                    if unrealized_pnl is not None
-                    and cost_amount is not None
-                    and cost_amount > 0
-                    else None
-                ),
+                "currency": currency,
+                "position_id": holding.get("id"),
+                "scope_revision": projection["revision"],
+                "has_position_context": True,
+                "has_entry_price": holding.get("average_cost") is not None,
+                "source_as_of": context.get("source_as_of"),
+                "broker_observation": context.get("broker_observation"),
+                "cost_basis": context.get("cost_basis"),
+                "confirmed": holding.get("id") not in unconfirmed,
+                **valuation,
             }
         )
 
     for row in priced_holdings:
         currency = str(row.get("currency") or "unknown").upper()
-        denominator = market_value_by_currency.get(currency) or 0.0
+        # A sum over only the known legs is not a currency-level total.
+        for field, totals in (("unrealized_pnl", pnl_by_currency), ("signed_exposure", signed_by_currency),
+                              ("cost_amount", cost_by_currency), ("market_value", market_value_by_currency)):
+            if row.get(field) is None:
+                totals.pop(currency, None)
+    for row in priced_holdings:
+        denominator = market_value_by_currency.get(row["currency"]) or 0.0
         market_value = row.get("market_value")
         row["weight_within_currency"] = (
             market_value / denominator
@@ -247,6 +254,10 @@ def read_portfolio_context(
     ]
     if not holdings:
         warnings.append("No active portfolio holdings match the requested filter.")
+    if unconfirmed:
+        warnings.append("Some positions require reconciliation. See each selected source and observation time.")
+    if truncated:
+        warnings.append("Portfolio valuation covers only the requested subset.")
     if stale_price_count:
         warnings.append(f"{stale_price_count} portfolio price snapshots are older than seven calendar days.")
     if missing_prices:
@@ -267,10 +278,14 @@ def read_portfolio_context(
         else "stale"
         if stale_price_count
         else "partial"
-        if missing_prices or missing_costs
+        if missing_prices or missing_costs or unconfirmed or truncated
         else "ready"
     )
-    holdings_status = "ready"
+    observation = projection.get("latest_observation") or {}
+    inventory_partial = observation.get("status") in ("unavailable", "partial", "conflict")
+    if inventory_partial:
+        warnings.append("Broker inventory is incomplete or disputed. Omitted holdings cannot be treated as zero.")
+    holdings_status = "partial" if unconfirmed or truncated or inventory_partial else "ready"
     slots = {
         "holdings": slot_envelope(
             status=holdings_status,
@@ -297,7 +312,7 @@ def read_portfolio_context(
         "data_quality": slot_envelope(
             status=(
                 "partial"
-                if missing_prices or missing_costs or stale_price_count
+                if missing_prices or missing_costs or stale_price_count or unconfirmed or truncated or inventory_partial
                 else "ready"
             ),
             capability="portfolio_coverage",
@@ -309,7 +324,16 @@ def read_portfolio_context(
         ),
     }
     summary = {
-        "holding_count": len(holdings),
+        "holding_count": projection["holding_count"],
+        "valued_scope_count": len(holdings),
+        "revision": projection["revision"],
+        "latest_observation": {
+            key: value for key, value in (projection.get("latest_observation") or {}).items()
+            if key in {"revision", "snapshot_id", "received_at", "source_as_of", "status", "complete",
+                       "observed_at", "acquisition_started_at", "reason_code", "unresolved_count", "unresolved_observations"}
+        } or None,
+        "unconfirmed_positions": unconfirmed,
+        "truncated": truncated,
         "priced_holding_count": len(holdings) - len(missing_prices),
         "missing_price_count": len(missing_prices),
         "missing_cost_count": len(missing_costs),
@@ -318,9 +342,18 @@ def read_portfolio_context(
             market: sum(1 for row in priced_holdings if row.get("market") == market)
             for market in sorted({str(row.get("market")) for row in priced_holdings})
         },
-        "currencies": sorted(
-            set(cost_by_currency) | set(market_value_by_currency)
-        ),
+        "currencies": sorted({row["currency"] for row in priced_holdings}),
+    }
+    valuation_totals = {
+        "revision": projection["revision"],
+        "unconfirmed_positions": unconfirmed,
+        "truncated": truncated,
+        "cost_by_currency": cost_by_currency,
+        "market_value_by_currency": market_value_by_currency,
+        "gross_exposure_by_currency": market_value_by_currency,
+        "signed_exposure_by_currency": signed_by_currency,
+        "unrealized_pnl_by_currency": pnl_by_currency,
+        "cross_currency_total": None,
     }
     envelope = {
         "kind": "portfolio_context",
@@ -329,14 +362,9 @@ def read_portfolio_context(
         "scope": {"target": target},
         "data": {
             "access": {"status": "ready", "trust": "server_trusted"},
-            "filters": {"market": market_filter, "limit": holding_limit},
+            "filters": filters,
             "summary": summary,
-            "valuation": {
-                "cost_by_currency": cost_by_currency,
-                "market_value_by_currency": market_value_by_currency,
-                "unrealized_pnl_by_currency": pnl_by_currency,
-                "cross_currency_total": None,
-            },
+            "valuation": valuation_totals,
             "holdings": priced_holdings,
             "compact": {
                 "kind": "portfolio_compact_evidence",
@@ -345,13 +373,14 @@ def read_portfolio_context(
                 "target": target,
                 "resources": {
                     **summary,
-                    "valuation": {
-                        "cost_by_currency": cost_by_currency,
-                        "market_value_by_currency": market_value_by_currency,
-                        "unrealized_pnl_by_currency": pnl_by_currency,
-                    },
+                    "valuation": valuation_totals,
                 },
                 "freshness_by_domain": {"valuation": valuation_status},
+                "freshness_by_capability": {
+                    "portfolio.holdings": {"status": holdings_status, "revision": projection["revision"]},
+                    "portfolio.summary": {"status": slots["data_quality"]["status"], "revision": projection["revision"]},
+                    "portfolio.valuation": {"status": valuation_status, "as_of": _json_value(latest_as_of)},
+                },
                 "slots": slots,
             },
             "slots": slots,
@@ -359,7 +388,7 @@ def read_portfolio_context(
         "missing": list(dict.fromkeys((*missing_prices, *missing_costs))),
         "warnings": list(dict.fromkeys(warnings)),
         "source_refs": [
-            {"type": "user_input", "name": "portfolio_holding"},
+            {"type": "account", "name": "portfolio_holding"},
             *valuation_source_refs,
         ],
     }

@@ -519,6 +519,30 @@ def _with_cumulative_evidence(db: Session, result: MarketDataResultV1) -> Market
     return result.model_copy(update={"resolved": result.resolved.model_copy(update={"quote": quote})})
 
 
+def read_research_last_trades(db: Session, *, symbols, requested_at: datetime):
+    """Batch the same last-trade requirements. Research does not need cumulative turnover."""
+    from sqlalchemy import select
+    from app.db.models import StockMaster
+    from app.market.tw_instrument import project_taiwan_instrument, TaiwanInstrumentResolutionError
+
+    gateway = MarketDataGateway()
+    keys = list(dict.fromkeys(symbols))
+    for start in range(0, len(keys), 100):  # Repository preload contract, not a result limit.
+        instruments = []
+        for row in db.scalars(select(StockMaster).where(StockMaster.stock_id.in_(keys[start:start + 100]))):
+            try:
+                instruments.append(project_taiwan_instrument(row.stock_id, row))
+            except TaiwanInstrumentResolutionError:
+                continue  # Missing identity stays unavailable in the caller's original roster.
+        repo = TaiwanPublicQuoteRepository(db)
+        repo.preload_quote_candidates(tuple(instruments), requested_at=requested_at)
+        reader = TaiwanPublicQuoteCandidateReader(repo)
+        for item in instruments:
+            requirement = build_taiwan_public_quote_requirement(
+                instrument=item, policy=RealtimePolicy.CACHE_ONLY, requested_at=requested_at)
+            yield item.symbol, gateway.resolve_quote(requirement, reader=reader)
+
+
 def read_taiwan_public_last_trade_quote(
     db: Session,
     *,
@@ -631,6 +655,21 @@ def _acquisition_bounds(
         timeout_seconds=max(descriptor.max_timeout_seconds for descriptor in descriptors),
         max_candidates=max(2, len(descriptors)),
         max_rows=max(1, len(descriptors)),
+    )
+
+
+def acquire_taiwan_price_limits(db: Session, *, stock_id: str, requested_at: datetime) -> MarketDataResultV1:
+    """Explicit scheduler demand for published bounds, including before the first match."""
+    catalog = (TWSE_MIS_PUBLIC_QUOTE_DESCRIPTOR,)
+    requirement = build_taiwan_public_quote_requirement(
+        instrument=_load_instrument(db, stock_id), policy=RealtimePolicy.REQUIRE_LIVE,
+        requested_at=requested_at, bounds=_acquisition_bounds(catalog),
+        require_actual_trade=False, require_price_limits=True,
+    )
+    return MarketDataGateway().resolve_quote(
+        requirement, reader=TaiwanPublicQuoteCandidateReader(TaiwanPublicQuoteRepository(db)),
+        descriptors=catalog, acquisition_port=TaiwanPublicQuoteAcquisitionExecutor(),
+        transaction_port=TaiwanPublicQuoteTransaction(db), route_resolution_gate=True,
     )
 
 

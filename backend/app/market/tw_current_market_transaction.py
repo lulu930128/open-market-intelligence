@@ -126,6 +126,26 @@ class TaiwanCurrentMarketTransaction:
             source.last_error_message = receipt.error_message
         return raw
 
+    def retain_index_history_receipt(self, receipt: RawFetchReceiptV1) -> int:
+        """Persist the original dated HTTP response once, including its real fetch clock."""
+        from app.db.write_coordination import run_with_sqlite_write_retry
+
+        def publish():
+            binding = current_source_binding(provider=receipt.provider, source=receipt.source)
+            if not binding or binding.descriptor.resource_id not in {
+                "tw.fugle.index.intraday_candles", "tw.fugle.index.historical_candles"
+            }:
+                raise ValueError("unsupported index turnover candle receipt")
+            source = self._source(receipt, binding.descriptor.capability_id)
+            prior = self._db.query(RawFetchResult.id, RawFetchResult.raw_text).filter_by(source_id=source.id, url=receipt.url,
+                parser_version=receipt.parser_version, content_hash=receipt.content_hash, method="GET", status_code=200,
+                error_message=None).order_by(RawFetchResult.id.desc()).first()
+            equivalent = prior and prior.raw_text == receipt.raw_text and receipt.error_message is None
+            rid = prior.id if equivalent else self._raw(source, receipt).id
+            self._db.commit()
+            return rid
+        return run_with_sqlite_write_retry(self._db, publish, reserve_writer=True, reset_session_before_attempt=True)
+
     @staticmethod
     def _validate_identity(
         requirement: DataRequirementV2,

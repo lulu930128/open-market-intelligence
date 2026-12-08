@@ -60,6 +60,51 @@ class OrderIncidentTests(unittest.TestCase):
         self.assertEqual(len(self.sdk.broker.attempts), 1)
         self.assertTrue(self.runtime.verify())
 
+    def test_same_day_0000_rejections_before_and_after_mutable_return(self):
+        early = command()
+        late = command(request_id="late", intent_id="late")
+        self.sdk.submit_mode = "reject"
+        create = self.sdk.create_order
+
+        def create_rejected_trade(**args):
+            trade = create(**args)
+            if len(self.sdk.broker.attempts) == 1:
+                trade.order.order_id = "0000"
+                trade.order.quantity = 0
+            else:
+                trade.operations.clear()
+            return trade
+
+        with patch.object(self.sdk, "create_order", side_effect=create_rejected_trade):
+            self.assertEqual(self.runtime._submit_engine(early)["state"], "REJECTED")
+            self.assertEqual(self.runtime._submit_engine(late)["state"], "UNKNOWN")
+        trade = self.sdk.invalid[-1]
+        trade.order.order_id = "0000"
+        trade.order.quantity = 0
+        self.assertEqual(self.runtime.query()["status"], "AVAILABLE")
+        self.assertEqual(self.runtime.status(late.execution_id)["state"], "UNKNOWN")
+        trade.operations.append(NS(task="NewOrder", status="Failed"))
+        order = trade.order
+        self.sdk.event(NS(task="NewOrder", status="Failed", order_id=order.order_id,
+                          seqno="late-cnt", symbol=order.symbol, action=order.action,
+                          quantity=order.quantity, price=order.price, odd_lot=order.odd_lot,
+                          order_cond=order.order_cond, time_in_force=order.time_in_force, ts="100001"))
+        self.assertTrue(self.runtime._strategy_idle.wait(2))
+        self.assertIsNone(self.runtime.strategy_error)
+        self.assertEqual(self.runtime.status(late.execution_id)["state"], "REJECTED")
+        for _ in range(2):
+            self.assertEqual(self.runtime.query()["status"], "AVAILABLE")
+        for cmd in (early, late):
+            result = self.runtime.status(cmd.execution_id)
+            self.assertEqual((result["state"], result["broker_order_id"]), ("REJECTED", None))
+        self.assertEqual(self.runtime.external_orders(), [])
+        self.assertEqual(len(self.sdk.broker.attempts), 2)
+        with self.runtime._journal.connection(readonly=True) as con:
+            counts = dict(con.execute("SELECT kind,count(*) FROM journal GROUP BY kind"))
+        self.assertEqual(counts.get("BROKER_BOUND", 0), 0)
+        self.assertEqual(counts["SUBMIT_REJECTED"], 2)
+        self.assertTrue(self.runtime.verify())
+
     def test_late_failed_return_wakes_existing_pump_without_strategy_or_broker_read(self):
         self.sdk.submit_mode = "pending"
         self.runtime._submit_engine(command())

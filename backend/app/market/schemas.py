@@ -746,6 +746,7 @@ class TaiwanMarketVolumeBaselineRead(BaseModel):
     remaining_sample_days: int | None = Field(default=None, ge=0)
     expected_ready_after_sessions: int | None = Field(default=None, ge=0)
     next_fill: str | None = None
+    backfill_status: str | None = None
     sample_status: str = "empty"
     authority_status: str = "unavailable"
     decision_usable: bool = False
@@ -821,6 +822,7 @@ class TaiwanMarketVolumeStateRead(BaseModel):
     expected_5d_ready_after_sessions: int | None = Field(default=None, ge=0)
     expected_20d_ready_after_sessions: int | None = Field(default=None, ge=0)
     next_fill: str | None = None
+    missing: list[str] = Field(default_factory=list)
     field_status: dict[str, Any] = Field(default_factory=dict)
     currency: str = "TWD"
     trade_value_unit: str = "TWD"

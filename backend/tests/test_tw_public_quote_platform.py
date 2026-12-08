@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import base64
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import hashlib
 import inspect
@@ -638,7 +638,25 @@ def test_missing_z_retains_original_trade_across_many_receipts(db: Session) -> N
     payload = _build_payload("TWSE", ["2330"], [{"c":"2330", "d":"20260825", "t":"10:03:00", "z":"-", "y":"2390", "ts":"0", "tv":"0", "v":"10"}], 0, prior_states=states)
     assert payload["price_states"]["2330"]["price"] == original.last_trade_price
     assert payload["price_states"]["2330"]["lineage"]["raw_receipt_id"] == original.lineage.raw_receipt_id
+    assert original.open_price is not None
+    assert payload["price_states"]["2330"]["open_price"] == original.open_price
     assert read_current_stock_price_states(db, venue="TWSE", requested_at=now + timedelta(days=1)) == {}
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_public_quote_projects_actual_ohl_from_same_breadth_receipt(db, legacy):
+    from app.market.providers.twse_mis_current_breadth import _build_payload
+    from test_tw_breadth_semantics import acquire
+    from test_tw_breadth_convergence import NOW, message
+
+    payload = _build_payload("TWSE", ["2330"], [message(z="92.9", o="97.4", h="98.3", l="91.4")], 0)
+    if legacy:
+        for key in ("open_price", "high_price", "low_price"):
+            payload["price_states"]["2330"].pop(key)
+    acquire(db, payload, NOW)
+    result = read_taiwan_quote_evidence_projection(db=db, stock_id="2330", requested_at=NOW)
+    assert tuple(float(result[key]) for key in ("open_price", "high_price", "low_price")) == (97.4, 98.3, 91.4)
+    assert float(result["ohlc_summary"]["open"]) == 97.4
 
 
 def test_recorded_breadth_receipt_delivers_session_bounds_through_native_scheduler(db, tmp_path):
@@ -697,7 +715,7 @@ def test_recorded_breadth_receipt_delivers_session_bounds_through_native_schedul
         now += timedelta(seconds=30)
         renewed = run_exit_plan_cycle(lambda: nullcontext(db), lambda session: ExitPlanService(session, control=control), clock=lambda: now)
         assert renewed["protection"][0]["status"] == "DELIVERED"
-        assert runtime.strategy_status(sid)["market_evidence"]["evaluated_at"] == now.isoformat()
+        assert runtime.strategy_status(sid)["market_evidence"] == market  # identical validity and provenance
         assert runtime.verify()
         assert len(sdk.broker.attempts) == 1
 
@@ -1292,3 +1310,64 @@ def test_public_quote_get_route_handler_returns_persisted_actual_data_without_io
     assert payload["resolved"]["health"]["status"] == "selected"
     assert payload["resolved"]["quote"]["last_trade_price"] == "2400.0"
     assert payload["resolved"]["quote"]["lineage"]["cache_hit"] is True
+
+def test_cold_preopen_limits_demand_persists_without_last_trade(db, monkeypatch):
+    from app.market import public_quote_platform as platform
+    from app.research.exit_plan_service import protection_market_evidence
+
+    now = datetime(2026, 8, 21, 8, 59, 25, tzinfo=TAIWAN_TZ)
+    executor = _executor(_raw(_records()["6173"]), now.astimezone(timezone.utc))
+    monkeypatch.setattr(platform, "TaiwanPublicQuoteAcquisitionExecutor", lambda: executor)
+    result = platform.acquire_taiwan_price_limits(db, stock_id="6173", requested_at=now)
+    assert result.persistence.committed
+    assert db.query(TaiwanStockQuoteSnapshot).one().last_price is None
+    snapshot = platform.read_taiwan_quote_snapshot(db, stock_id="6173", requested_at=now, require_price_limits=True)
+    quote = snapshot.resolved.quote
+    assert quote is not None and quote.price_limits is not None
+    value = str(quote.price_limits.lower)
+    evidence = protection_market_evidence(dict(symbol="6173", targets=[value]), now, quote)
+    assert not evidence["reasons"]
+    assert evidence["targets"][value]
+
+
+def test_scheduler_cold_trial_reaches_native_once_without_watchlist(db, tmp_path, monkeypatch):
+    from contextlib import nullcontext
+    from app.market import public_quote_platform as platform
+    from app.jobs.exit_plan_scheduler import run_exit_plan_cycle
+    from app.research.exit_plan_service import ExitPlanService
+    from execution_runtime.headless import dispatch
+    from execution_runtime.tests.test_exit_plan import ExitHarness
+    from execution_runtime.tests.test_strategy import idle
+
+    now = datetime(2026, 8, 21, 8, 59, 25, tzinfo=TAIWAN_TZ)
+    completed = now + timedelta(seconds=1)
+    calls = []
+    def executor():
+        calls.append(now)
+        h.now = completed.astimezone(timezone.utc)
+        return _executor(_raw(_records()["6173"]), completed.astimezone(timezone.utc))
+    monkeypatch.setattr(platform,"TaiwanPublicQuoteAcquisitionExecutor",executor)
+    h = ExitHarness(tmp_path / "cold.sqlite", enabled=False)
+    try:
+        h.now = now.astimezone(timezone.utc)
+        h.open()
+        service = ExitPlanService(db, control=lambda v: dispatch(h.app, v["request"], selected_account=h.runtime.account_id),
+                                  clock=lambda:h.now)
+        spec = dict(plan_id="cold", symbol="6173", venue="TPEX", lot="Common", quantity=1000,
+                    entry_limit="220", valid_from=h.day, position_type="cash", account_ref=service.trade_status()["account_ref"])
+        draft = service.trade_change("cold","create",spec)
+        service.trade_change("cold","arm",dict(request_id="once",expected_revision=1,expected_digest=draft["digest"]))
+        second = service.trade_change("other","create",dict(spec,plan_id="other"))
+        service.trade_change("other","arm",dict(request_id="other",expected_revision=1,expected_digest=second["digest"]))
+        for _ in range(2):
+            cycle = run_exit_plan_cycle(lambda:nullcontext(db),lambda _:service,clock=lambda:h.now)
+            assert len(cycle["protection"]) == 2
+            assert all(r["status"] == "DELIVERED" and not r["reasons"] for r in cycle["protection"])
+            idle(h.runtime)
+            assert len(h.broker.attempts) == 2
+        assert calls == [now]
+        assert db.query(TaiwanStockQuoteSnapshot).one().last_price is None
+        assert len(h.broker.attempts) == 2
+        assert h.broker.attempts[0]["price"] == 220
+    finally:
+        h.close()

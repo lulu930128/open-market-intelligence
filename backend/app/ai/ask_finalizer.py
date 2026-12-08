@@ -79,6 +79,8 @@ _DATA_ONLY_ANALYSIS_KEYS = (
     "source",
     "question_intent",
     "question_understanding",
+    "position_context",
+    "position_math",
     "price_level_validation",
 )
 

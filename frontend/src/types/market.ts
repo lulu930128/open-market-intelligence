@@ -230,6 +230,15 @@ export type TaiwanEtfOverviewRead = {
 export type PortfolioMarket = "tw" | "us" | "jp" | "kr";
 
 export type PortfolioHoldingRead = {
+  account_ref: string;
+  position_type: "cash" | "margin" | "short_selling" | "legacy_unclassified";
+  side: "long" | "short";
+  quantity_unit: "SHARES";
+  revision: number;
+  reconciliation_status: string;
+  observed_at: string | null;
+  confirmed_at: string | null;
+  evidence: { broker_observation?: { quantity: number | null; reported_quantity?: number; quantity_basis?: string; source?: string } };
   id: number;
   market: PortfolioMarket;
   symbol: string;
@@ -252,15 +261,19 @@ export type PortfolioHoldingRead = {
 
 export type KgiPortfolioSyncRead = {
   market: "tw" | "us";
-  status: "synced";
-  source: "kgi_superpy";
+  status: "synced" | "applied" | "no_change" | "partial" | "conflict" | "unavailable";
+  source: "kgi_superpy" | "kgi_native";
+  closed_count: number;
+  unresolved_count: number;
+  account_ref: string | null;
+  revision: number | null;
   holding_count: number;
   created_count: number;
   updated_count: number;
   removed_count: number;
   missing_cost_basis_count: number;
   warnings: string[];
-  source_updated_at: string;
+  source_updated_at: string | null;
 };
 
 export type WatchlistBackfillStockResult = {

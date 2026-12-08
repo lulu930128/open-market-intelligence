@@ -60,7 +60,7 @@ def clock(monkeypatch):
 
 def fake_fetch(clock, calls, *, scan_duration=1.744, rescue_duration=0.5):
     def fetch(codes, *, timeout_seconds, **kwargs):
-        rescue = len(codes) == 32
+        rescue = len(codes) == 64
         duration = rescue_duration if rescue else scan_duration
         calls.append((list(codes), timeout_seconds))
         if duration > timeout_seconds + 1e-8:
@@ -94,24 +94,24 @@ def test_11_batches_19184ms_preserves_primary_coverage_and_uses_fractional_rescu
     assert len(result.payload["component_stock_rows"]) == len(baseline)
     assert evidence.requested_symbol_count == evidence.returned_row_count == evidence.eligible_stock_row_count == 1100
     assert evidence.batch_count == 12
-    assert evidence.actual_trade_price_count == 1048
+    assert evidence.actual_trade_price_count == 1080
     assert evidence.missing_z_count == 84  # Original scan: 64 traded missing + 20 no-trade.
     assert evidence.scan_start_code == evidence.scan_next_code == CODES[0]
     assert evidence.verified_no_trade_count == 20
     assert evidence.rescue.candidate_count == 64
-    assert evidence.rescue.attempted_count == evidence.rescue.succeeded_count == 32
-    assert evidence.rescue.skipped_count == 32
-    assert evidence.rescue.skip_reasons == {"RESCUE_SKIPPED_SYMBOL_CAP": 32}
+    assert evidence.rescue.attempted_count == evidence.rescue.succeeded_count == 64
+    assert evidence.rescue.skipped_count == 0
+    assert evidence.rescue.skip_reasons == {}
     assert calls[-1][1] == pytest.approx(0.816)
     assert evidence.budget_elapsed_seconds == pytest.approx(19.684)
     assert evidence.scan_budget_seconds == 20
     assert evidence.total_hard_deadline_seconds is None
     assert evidence.total_ceiling_seconds == 22
     assert evidence.finalization_allowance_seconds == 2
-    assert evidence.rescue_max_budget_seconds == 4
+    assert evidence.rescue_max_budget_seconds == pytest.approx(0.816)
     assert not evidence.deadline_exceeded
     assert evidence.batches[0].missing_examples[0]["z"] == "-"
-    assert evidence.batches[-1].actual_z == 32
+    assert evidence.batches[-1].actual_z == 64
     assert sum(len(batch.missing_examples) for batch in evidence.batches) <= 36
     assert "msgArray" not in evidence.model_dump_json()
     assert evidence.batches[0].receipt_at == NOW + timedelta(seconds=1.744)
@@ -133,7 +133,7 @@ def test_near_deadline_rescue_timeout_never_reduces_primary_coverage(clock, monk
     evidence = result.payload["acquisition_diagnostics"]
     assert evidence["eligible_stock_row_count"] == 1100
     assert evidence["budget_elapsed_seconds"] == pytest.approx(20)
-    assert evidence["rescue"]["failed_count"] == 32
+    assert evidence["rescue"]["failed_count"] == 64
     assert evidence["batches"][-1]["timeout"]
     assert result.payload["component_stock_rows"][0]["current_price"] is None
     assert len(calls) == 12
@@ -150,7 +150,7 @@ def test_exhausted_budget_skip_is_explicit_and_partial_scan_still_can_rescue(clo
     monkeypatch.setattr(provider.twse_mis, "fetch_stock_messages", lambda codes, **kw: [message(c) for c in codes])
     result, calls = provider._rescue_missing_z("TWSE", CODES, [], raw, prior_states=None,
                                                remaining_seconds=0.8, evidence=evidence)
-    assert calls == 1 and evidence["rescue"]["succeeded_count"] == 32
+    assert calls == 11 and evidence["rescue"]["succeeded_count"] == 1100
     assert result["failed_batch_count"] == result["skipped_batch_count"] == 1
     assert result["status"] == "partial" and not result["decision_usable"]
 
@@ -177,7 +177,7 @@ def test_fractional_rescue_failure_has_one_attempt_then_backoff(clock, monkeypat
     assert clock.seconds <= 0.8
     assert result["missing_z_rescue"]["status"] == "blocked"
     assert result["missing_z_rescue"]["batch_failures"][0]["reason"] == ("timeout" if failure == "timeout" else "rate_limited")
-    assert evidence["rescue"]["failed_count"] == 32
+    assert evidence["rescue"]["failed_count"] == 100
     assert evidence["rescue"]["succeeded_count"] == 0
     repeated = {}
     _, count = provider._rescue_missing_z("TWSE", CODES[:100], [], raw, prior_states=None,
@@ -199,13 +199,19 @@ def test_receipt_persistence_inspect_and_outward_reference_are_read_only(clock, 
         outward = result.resolved.breadth.acquisition_diagnostics.model_dump()
         assert outward["receipt_evidence_id"] == stored["acquisition_id"]
         assert "batches" not in outward
+        ready_read = acquire(db, produced.payload, NOW + timedelta(seconds=21), status="cached")
+        assert ready_read.persistence.receipts_written == 0 and not ready_read.persistence.raw_result_ids
+        assert "PRE_RESOLUTION_SATISFIED" in str(ready_read.acquisition)
+
+        # With the observation outside the freshness window, the provider
+        # returns the same cached receipt. Persistence must recover its ID.
         plans = []
         def capture_plan(conn, cursor, stmt, params, *_):
             if stmt.startswith("WITH digest_receipts"):
                 plans.extend(row[3] for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + stmt, params))
         event.listen(engine, "before_cursor_execute", capture_plan)
         try:
-            repeated = acquire(db, produced.payload, NOW + timedelta(seconds=21), status="cached")
+            repeated = acquire(db, produced.payload, NOW + timedelta(minutes=3), status="cached")
         finally:
             event.remove(engine, "before_cursor_execute", capture_plan)
         assert repeated.persistence.receipts_written == 0

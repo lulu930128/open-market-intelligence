@@ -20,6 +20,10 @@ from app.jobs import scheduler as job_scheduler
 from app.market import index_parsers, indices
 from app.market.official_index_contract import TWSE_INDEX_SOURCE_NAME
 from app.market.providers import twse_mis_current_breadth, twse_mis_current_index
+from app.market.providers.tw_official_daily import (
+    TPEX_DAILY_CLOSE_PARSER_VERSION,
+    TWSE_DAILY_PARSER_VERSION,
+)
 from app.market.schemas import MarketIndexContributionRead, MarketOhlcChartRead
 
 
@@ -1580,7 +1584,10 @@ class MarketIndexDailyStatTests(unittest.TestCase):
         )
         self.db.add(source)
         self.db.flush()
-        raw_result = RawFetchResult(source_id=source.id, status_code=200)
+        raw_result = RawFetchResult(
+            source_id=source.id, status_code=200, parser_version=TWSE_DAILY_PARSER_VERSION,
+            fetched_at=datetime(2026, 6, 15, 8, tzinfo=timezone.utc), content_hash="a" * 64,
+        )
         self.db.add(raw_result)
         self.db.flush()
         self.db.add_all(
@@ -1614,6 +1621,7 @@ class MarketIndexDailyStatTests(unittest.TestCase):
                     close_price=100.0,
                     price_change=10.0,
                     trade_value=1000,
+                    trade_volume=10,
                     authority="exchange",
                     finalization="final",
                     official=True,
@@ -1634,6 +1642,7 @@ class MarketIndexDailyStatTests(unittest.TestCase):
                     close_price=50.0,
                     price_change=-5.0,
                     trade_value=800,
+                    trade_volume=16,
                     authority="exchange",
                     finalization="final",
                     official=True,
@@ -1720,7 +1729,7 @@ class MarketIndexDailyStatTests(unittest.TestCase):
         self,
     ) -> None:
         source = SourceRegistry(
-            source_name="TPEx Mainboard Daily Quotes",
+            source_name="TPEx Mainboard Daily Close Quotes",
             source_type="api",
             category="market_data",
             reliability_level="official",
@@ -1731,6 +1740,8 @@ class MarketIndexDailyStatTests(unittest.TestCase):
             source_id=source.id,
             status_code=200,
             fetched_at=datetime(2026, 9, 4, 8, 0, tzinfo=timezone.utc),
+            parser_version=TPEX_DAILY_CLOSE_PARSER_VERSION,
+            content_hash="b" * 64,
         )
         self.db.add(raw)
         self.db.flush()
@@ -1772,6 +1783,13 @@ class MarketIndexDailyStatTests(unittest.TestCase):
                     issued_shares=478_113_725,
                     authority="exchange",
                 ),
+                # A later row without an official receipt must not advance
+                # the date selected by the descending session lookup.
+                MarketDailyPrice(
+                    source_id=source.id, stock_id="6488", trade_date=date(2026, 9, 7),
+                    canonical_market="TW", venue="TPEX", instrument_type="stock",
+                    close_price=1010, official=True, finalization="final", release_status="released",
+                ),
                 MarketIndexDailyStat(
                     index_id="TPEX",
                     market="TPEX",
@@ -1796,12 +1814,24 @@ class MarketIndexDailyStatTests(unittest.TestCase):
             )
 
         self.assertEqual(payload["covered_component_count"], 1)
+        self.assertEqual(payload["trade_date"], date(2026, 9, 4))
         self.assertEqual(payload["components_missing_issued_shares"], 0)
         self.assertEqual(
             payload["issued_shares_evidence_source"],
             "taiwan_issued_shares_daily",
         )
         self.assertEqual(payload["positive"][0]["stock_id"], "6488")
+
+    def test_cache_only_contributions_without_session_remain_unavailable(self) -> None:
+        with (
+            patch.object(indices, "_CONTRIBUTION_CACHE", {}),
+            patch.object(indices, "_source_contribution_quote_rows") as quotes,
+            patch.object(indices, "_market_index_item_for_contribution") as current_index,
+        ):
+            payload = indices.get_market_index_contributions("TAIEX")
+            self.assertEqual(payload["availability_status"], "unavailable")
+            quotes.assert_not_called()
+            current_index.assert_not_called()
 
     def test_index_get_surfaces_do_not_call_provider_acquisition(self) -> None:
         indices._INDEX_OHLC_CACHE.clear()

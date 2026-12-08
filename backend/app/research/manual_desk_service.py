@@ -47,6 +47,13 @@ class ManualDeskService:
                         state = {"ACCEPTED": "SUBMITTED", "PARTIALLY_FILLED": "SUBMITTED", "FILLED": "SUBMITTED",
                             "PENDING": "SUBMISSION_PENDING", "REJECTED": "SUBMISSION_REJECTED",
                             "CANCELLED": "SUBMISSION_CANCELLED"}.get(order.get("state"), "SUBMISSION_UNKNOWN")
+                        # A claim can be visible while the original call is
+                        # still in the SDK. It carries no broker ack.
+                        if state == "SUBMISSION_PENDING" and stage["state"] == "SUBMISSION_UNKNOWN" and (
+                                order.get("submit_stage") in {None, "CLAIMED"} and not order.get("broker_order_id")):
+                            state = "SUBMISSION_UNKNOWN"
+                        if state == stage["state"]:
+                            continue
                         record["manual_stage"] = {**stage, "recorded_state": stage["state"], "state": state}
                         if record["state"] == "ACTIVE":
                             record["lifecycle"] = state

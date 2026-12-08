@@ -967,6 +967,7 @@ def _compose_us_market_truth_snapshot(
     *,
     components: _USMarketTruthComponents,
     evaluated_at: datetime,
+    latest_completed_session: bool = False,
 ) -> USMarketTruthSnapshot:
     """Compose one deterministic snapshot from one read generation.
 
@@ -994,7 +995,8 @@ def _compose_us_market_truth_snapshot(
 
     expected_daily = expected_us_completed_daily_state(now=evaluated_at)
     local_date = evaluated_at.astimezone(US_MARKET_TIMEZONE).date()
-    latest_target = latest_completed_us_intraday_trade_date(now=evaluated_at)
+    latest_target = (expected_daily.expected_trade_date if latest_completed_session
+                     else latest_completed_us_intraday_trade_date(now=evaluated_at))
     prior_target = previous_us_trading_day(latest_target, include_value=False)
     target_dates = {latest_target, prior_target, expected_daily.expected_trade_date}
 
@@ -1027,8 +1029,13 @@ def _compose_us_market_truth_snapshot(
     if hint is not None:
         evidence += (hint,)
 
-    latest_close = _resolve_role(evidence, trade_date=latest_target)
-    prior_close = _resolve_role(evidence, trade_date=prior_target)
+    closing_candidates = evidence
+    if latest_completed_session:
+        closing_candidates = tuple(item for item in evidence if item.evidence_kind in {
+            USCloseEvidenceKind.COMPLETED_DAILY, USCloseEvidenceKind.OFFICIAL_CLOSING_EVENT,
+        })
+    latest_close = _resolve_role(closing_candidates, trade_date=latest_target)
+    prior_close = _resolve_role(closing_candidates, trade_date=prior_target)
     close_roles = USCloseRoles(
         latest_completed_id=(latest_close.evidence_id if latest_close else None),
         prior_completed_id=(prior_close.evidence_id if prior_close else None),
@@ -1090,7 +1097,7 @@ def _compose_us_market_truth_snapshot(
         market_phase=market_phase,
         expected_trade_date=expected_intraday_trade_date,
     )
-    if market_phase in {"pre_market_pending", "market_closed"}:
+    if latest_completed_session or market_phase in {"pre_market_pending", "market_closed"}:
         headline_observation = close_observation
     elif current_observation is not None:
         headline_observation = current_observation
@@ -1398,6 +1405,7 @@ def read_us_market_truth_snapshot(
     *,
     symbol: str,
     evaluated_at: datetime,
+    latest_completed_session: bool = False,
 ) -> USMarketTruthSnapshot:
     _ensure_sqlite_read_snapshot(db)
     components = _read_components(
@@ -1408,6 +1416,7 @@ def read_us_market_truth_snapshot(
     return _compose_us_market_truth_snapshot(
         components=components,
         evaluated_at=evaluated_at,
+        latest_completed_session=latest_completed_session,
     )
 
 

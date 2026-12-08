@@ -108,6 +108,14 @@ def parser():
             route.add_argument("--symbol", required=True)
             route.add_argument("--price", required=True)
     routes.add_parser("protection-catalog")
+    routes.add_parser("trade-status").add_argument("plan_id", nargs="?")
+    change = routes.add_parser("trade-change")
+    change.add_argument("plan_id")
+    change.add_argument("action")
+    change.add_argument("--value", required=True)
+    market = routes.add_parser("trade-market")
+    market.add_argument("plan_id")
+    market.add_argument("--evidence-json", required=True)
     protection = routes.add_parser("protection-market")
     protection.add_argument("strategy_id")
     protection.add_argument("--evidence-json", required=True)
@@ -128,6 +136,12 @@ def parser():
 
 def run(application, argv, *, selected_account=None):
     args = parser().parse_args(argv)
+    if args.route == "trade-status":
+        return application.trade_status(args.plan_id)
+    if args.route == "trade-change":
+        return application.trade_change(args.plan_id, args.action, json_value(args.value))
+    if args.route == "trade-market":
+        return application.trade_market(args.plan_id, json_value(args.evidence_json))
     if args.route == "strategy-management":
         return application.strategy_management(args.identity, args.request_id)
     if args.route == "strategy-manage-daily":

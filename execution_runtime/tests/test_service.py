@@ -242,17 +242,29 @@ class ServiceTests(unittest.TestCase):
                 with patch.object(service, "ADDRESS", address), patch.object(control, "ADDRESS", address), \
                      patch.object(service, "source_identity", return_value="loaded-fixture") as identity:
                     errors = []
+                    listening = Event()
                     def worker():
                         try:
-                            service.serve_runtime(runtime, app, True, path)
+                            service.serve_runtime(runtime, app, True, path,
+                                                  startup=lambda _: listening.set())
                         except BaseException as exc:
                             errors.append(type(exc).__name__)
                     thread = Thread(target=worker, daemon=True)
                     thread.start()
-                    # The Win32 Client waits for the pipe; no fixed sleep/racy file read.
+                    # STARTING is published inside the listener context. Windows
+                    # cannot wait on a pipe that has not yet been created.
+                    self.assertTrue(listening.wait(5), errors)
                     status = control.request_control({"operation": "status"})
                     self.assertTrue(status["ok"], status)
                     self.assertEqual(status["result"]["pid"], os.getpid())
+                    sdk.Account.InventorySum = Mock(return_value=None)
+                    inventory = control.request_control({"operation": "inventory-refresh"})
+                    self.assertTrue(inventory["ok"], inventory)
+                    self.assertEqual(inventory["result"]["status"], "unavailable")
+                    self.assertTrue(inventory["result"]["snapshot_id"])
+                    cached = control.request_control({"operation": "inventory-snapshot"})
+                    self.assertEqual(cached["result"]["snapshot_id"], inventory["result"]["snapshot_id"])
+                    sdk.Account.InventorySum.assert_called_once_with("B")
                     identity.return_value = "edited-source"
                     status = control.request_control({"operation": "status"})
                     self.assertFalse(status["result"]["source_matches"])

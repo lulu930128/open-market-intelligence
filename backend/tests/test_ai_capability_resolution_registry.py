@@ -262,7 +262,7 @@ class CapabilityResolutionRegistryTest(unittest.TestCase):
             set(blocked_providers),
             {
                 "news_events",
-                "us_options_flow_earnings",
+                "us_options_flow",
                 "jp_tdnet_disclosures",
                 "kr_opendart_disclosures",
                 "hk_market",
@@ -536,7 +536,10 @@ class CapabilityResolutionRegistryTest(unittest.TestCase):
                 ]
                 self.assertEqual(len(memberships), 1)
                 self.assertTrue(plan["partition"]["complete"])
-                if resolution.operation is not None:
+                if capability_id == "market.volume_state":
+                    # This empty fixture supplies neither a qualifying receipt pair nor a current amount to refresh.
+                    self.assertEqual(memberships, ["deferred"])
+                elif resolution.operation is not None:
                     self.assertEqual(memberships, ["actions"])
                     self.assertEqual(
                         plan["actions"][0]["operation"],

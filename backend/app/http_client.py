@@ -23,8 +23,18 @@ def _verified_compatibility_tls_context() -> ssl.SSLContext:
 class _VerifiedCompatibilityTlsAdapter(HTTPAdapter):
     """Keep normal TLS verification while tolerating an older official CA chain."""
 
+    def __init__(self, *, advertise_rsa_gcm: bool = False):
+        self.advertise_rsa_gcm = advertise_rsa_gcm
+        super().__init__()
+
     def init_poolmanager(self, connections, maxsize, block=False, **pool_kwargs):
-        pool_kwargs["ssl_context"] = _verified_compatibility_tls_context()
+        context = _verified_compatibility_tls_context()
+        if self.advertise_rsa_gcm:
+            # The MOPS iXBRL host rejects the default ClientHello even when it
+            # negotiates TLS 1.3. Keep the default suites and certificate checks.
+            suites = [c["name"] for c in context.get_ciphers() if c["protocol"] != "TLSv1.3"]
+            context.set_ciphers(":".join([*suites, "AES128-GCM-SHA256", "AES256-GCM-SHA384"]))
+        pool_kwargs["ssl_context"] = context
         self.poolmanager = PoolManager(
             num_pools=connections,
             maxsize=maxsize,
@@ -42,6 +52,7 @@ def new_session() -> requests.Session:
     session = requests.Session()
     session.trust_env = trust_environment_proxy()
     session.mount(TPEX_COMPAT_TLS_PREFIX, _VerifiedCompatibilityTlsAdapter())
+    session.mount("https://mopsov.twse.com.tw/", _VerifiedCompatibilityTlsAdapter(advertise_rsa_gcm=True))
     return session
 
 

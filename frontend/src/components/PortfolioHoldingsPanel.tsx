@@ -6,6 +6,12 @@ import { deleteRequest, fetchJson, requestJson, requireJsonArray } from "@/lib/a
 import { emitDataStatusEvent } from "@/lib/dataStatusEvents";
 import type { KgiPortfolioSyncRead, PortfolioHoldingRead, PortfolioMarket } from "@/types/market";
 
+const positionLabels = { cash: "現股多單", margin: "融資多單", short_selling: "融券空單", legacy_unclassified: "舊資料，類別待確認" };
+const statusLabels: Record<string, string> = {
+  user_confirmed: "人工確認", observed: "券商觀測", unconfirmed: "待確認",
+  not_observed: "本次未回報，保留前值", conflict: "券商與人工資料不一致",
+};
+
 type Message = { type: "success" | "error"; text: string } | null;
 
 type Props = {
@@ -74,6 +80,10 @@ function isPortfolioHolding(value: unknown): value is PortfolioHoldingRead {
 
   return (
     typeof value.id === "number" &&
+    typeof value.revision === "number" &&
+    typeof value.account_ref === "string" &&
+    value.quantity_unit === "SHARES" &&
+    Object.hasOwn(positionLabels, String(value.position_type)) &&
     ["tw", "us", "jp", "kr"].includes(String(value.market)) &&
     typeof value.symbol === "string" &&
     value.symbol.length > 0 &&
@@ -114,7 +124,40 @@ export default function PortfolioHoldingsPanel({
   const [quantityInput, setQuantityInput] = useState("");
   const [amountInput, setAmountInput] = useState("");
   const [noteInput, setNoteInput] = useState("");
+  const [editing, setEditing] = useState<PortfolioHoldingRead | null>(null);
+  const [kind, setKind] = useState<PortfolioHoldingRead["position_type"]>("cash");
+  const [account, setAccount] = useState("unbound");
+  const [observedAccount, setObservedAccount] = useState<string | null>(null);
   const loadHadErrorRef = useRef(false);
+  const pendingWrites = useRef(new Map<string, string>());
+  const awaitingSync = useRef<{ market: string; revision: number | null; message: NonNullable<Message> } | null>(null);
+  const awaitingRead = useRef<{ market: string; id: number; revision: number; closed: boolean } | null>(null);
+
+  async function operationFor(payload: string) {
+    // Keep only a fingerprint and the operation id across reloads in this tab.
+    const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(payload));
+    const key = "omi:portfolio:" + Array.from(new Uint8Array(bytes), (v) => v.toString(16).padStart(2, "0")).join("");
+    let id = pendingWrites.current.get(key);
+    try {
+      id ??= sessionStorage.getItem(key) ?? undefined;
+      id ??= crypto.randomUUID();
+      sessionStorage.setItem(key, id);
+    } catch {
+      // Storage can be disabled. In that case retain retries for this mounted editor.
+      id ??= crypto.randomUUID();
+    }
+    pendingWrites.current.set(key, id);
+    return { id, key };
+  }
+
+  function confirmOperation(key: string) {
+    pendingWrites.current.delete(key);
+    try {
+      sessionStorage.removeItem(key);
+    } catch {
+      // A confirmed write remains successful if tab storage is unavailable.
+    }
+  }
 
   const selectedSymbolKey = useMemo(
     () => (selectedSymbol ? normalizeSymbol(selectedSymbol) : null),
@@ -124,14 +167,34 @@ export default function PortfolioHoldingsPanel({
   const reloadHoldings = useCallback(async () => {
     setLoading(true);
     try {
-      const payload = await fetchJson<unknown>("/api/portfolio/holdings", {
-        market,
-        is_active: true,
-        limit: 500,
-        offset: 0,
-      });
-      const rows = requireJsonArray(payload, "持股", isPortfolioHolding);
+      const payload = await fetchJson<unknown>("/api/portfolio/holdings/summary", { market });
+      const rows = requireJsonArray(isRecord(payload) ? payload.holdings : null, "持股", isPortfolioHolding);
+      const latest = isRecord(payload) ? payload.latest_observation : null;
+      setObservedAccount(isRecord(latest) && typeof latest.account_ref === "string" ? latest.account_ref : null);
       setHoldings(rows);
+      const saved = awaitingRead.current;
+      const sync = awaitingSync.current;
+      if (sync?.market === market) {
+        if (sync.revision == null || (isRecord(payload) && typeof payload.revision === "number" && payload.revision >= sync.revision)) {
+          awaitingSync.current = null;
+          setMessage(sync.message);
+        } else {
+          setMessage({ type: "error", text: sync.message.text + " · 清單版本尚未更新，請重載" });
+        }
+      } else if (saved?.market === market) {
+        const current = rows.find((row) => row.id === saved.id);
+        if (saved.closed && !current) {
+          awaitingRead.current = null;
+          setMessage({ type: "success", text: "研究部位已關閉。" });
+        } else if (!saved.closed && current && current.revision >= saved.revision) {
+          awaitingRead.current = null;
+          const conflict = current.reconciliation_status === "conflict";
+          setMessage({ type: conflict ? "error" : "success",
+            text: `已儲存版本 ${saved.revision}，目前顯示版本 ${current.revision}。${conflict ? "券商回報仍有衝突，請核對。" : ""}` });
+        }
+      } else if (loadHadErrorRef.current) {
+        setMessage((old) => old?.text === "持股讀取失敗，詳情請看更新狀態。" ? null : old);
+      }
       if (loadHadErrorRef.current) {
         emitDataStatusEvent({
           market,
@@ -145,6 +208,7 @@ export default function PortfolioHoldingsPanel({
         });
         loadHadErrorRef.current = false;
       }
+      return rows;
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : "持股讀取失敗";
       loadHadErrorRef.current = true;
@@ -160,8 +224,13 @@ export default function PortfolioHoldingsPanel({
       });
       setMessage({
         type: "error",
-        text: "持股讀取失敗，詳情請看更新狀態。",
+        text: awaitingSync.current?.market === market
+          ? awaitingSync.current.message.text + " · 清單讀回失敗，請重載"
+          : awaitingRead.current?.market === market
+          ? (awaitingRead.current.closed ? "已送回關閉結果" : `已儲存版本 ${awaitingRead.current.revision}`) + "，清單尚未確認，請重載。"
+          : "持股讀取失敗，詳情請看更新狀態。",
       });
+      return null;
     } finally {
       setLoading(false);
     }
@@ -172,57 +241,74 @@ export default function PortfolioHoldingsPanel({
     void reloadHoldings();
   }, [reloadHoldings]);
 
+  function edit(row: PortfolioHoldingRead | null) {
+    setEditing(row);
+    setKind(row?.position_type ?? "cash");
+    setAccount(row?.account_ref ?? "unbound");
+    setSymbolInput(row?.symbol ?? "");
+    setQuantityInput(row ? String(row.quantity) : "");
+    setAmountInput(row?.cost_amount == null ? "" : String(row.cost_amount));
+    setNoteInput(row?.note ?? "");
+  }
+
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setMessage(null);
-
     const symbol = normalizeSymbol(symbolInput);
     const quantity = parsePositiveNumber(quantityInput);
     const costAmount = parsePositiveNumber(amountInput);
-    if (!symbol || quantity === null || costAmount === null) {
-      setMessage({ type: "error", text: "請輸入股票、持股數量與持股金額。" });
+    if (!symbol || quantity === null || (market === "tw" && !Number.isSafeInteger(quantity)) ||
+        (amountInput.trim() && costAmount === null)) {
+      setMessage({ type: "error", text: "請確認代號與正數股數。台股須填整數股，總成本未知可留空。" });
       return;
     }
-
     setLoading(true);
     try {
-      const created = await requestJson<PortfolioHoldingRead>("/api/portfolio/holdings", {
-        method: "POST",
-        body: JSON.stringify({
-          market,
-          symbol,
-          quantity,
-          cost_amount: costAmount,
-          currency: defaultCurrency,
-          note: noteInput.trim() || null,
-        }),
+      const changes = {
+        ...(kind === "legacy_unclassified" ? {} : { position_type: kind, side: kind === "short_selling" ? "short" : "long" }),
+        quantity: quantityInput.replaceAll(",", "").trim(),
+        cost_amount: costAmount === null ? null : amountInput.replaceAll(",", "").trim(),
+        note: noteInput.trim() || null,
+      };
+      const path = "/api/portfolio/holdings";
+      const url = editing ? `${path}/${editing.id}` : path;
+      const method = editing ? "PATCH" : "POST";
+      const payload = editing
+        ? { ...changes, expected_revision: editing.revision }
+        : { ...changes, market, symbol, currency: defaultCurrency, account_ref: account };
+      const operation = await operationFor(JSON.stringify([method, url, payload]));
+      const saved = await requestJson<PortfolioHoldingRead>(url, {
+        method, body: JSON.stringify({ ...payload, operation_id: operation.id }),
       });
-      setSymbolInput("");
-      setQuantityInput("");
-      setAmountInput("");
-      setNoteInput("");
-      setMessage({ type: "success", text: "已加入持股。" });
+      confirmOperation(operation.key);
+      awaitingSync.current = null;
+      awaitingRead.current = { market, id: saved.id, revision: saved.revision, closed: false };
+      setMessage({ type: "error", text: `已儲存版本 ${saved.revision}，清單尚未確認，請重載。` });
+      edit(null);
       await reloadHoldings();
-      onSelectSymbol(created.symbol, created.symbol_name);
+      onSelectSymbol(saved.symbol, saved.symbol_name);
       onChanged?.();
     } catch (error) {
-      setMessage({
-        type: "error",
-        text: error instanceof Error ? error.message : "加入持股失敗",
-      });
+      setMessage({ type: "error", text: error instanceof Error ? error.message : "持倉儲存失敗" });
     } finally {
       setLoading(false);
     }
   }
 
   async function deleteHolding(holding: PortfolioHoldingRead) {
-    if (!window.confirm(`刪除持股 ${holding.symbol}?`)) return;
+    if (!window.confirm(`關閉研究部位 ${holding.symbol} ${positionLabels[holding.position_type]}？`)) return;
 
     setLoading(true);
     setMessage(null);
     try {
-      await deleteRequest(`/api/portfolio/holdings/${holding.id}`);
-      setMessage({ type: "success", text: "已刪除持股。" });
+      const key = `/api/portfolio/holdings/${holding.id}?expected_revision=${holding.revision}`;
+      const operation = await operationFor(key);
+      await deleteRequest(`${key}&operation_id=${operation.id}`);
+      confirmOperation(operation.key);
+      awaitingSync.current = null;
+      awaitingRead.current = { market, id: holding.id, revision: holding.revision, closed: true };
+      setMessage({ type: "error", text: "已送回關閉結果，請重載確認最新清單。" });
+      if (editing?.id === holding.id) edit(null);
       await reloadHoldings();
       onChanged?.();
     } catch (error) {
@@ -237,7 +323,7 @@ export default function PortfolioHoldingsPanel({
 
   async function syncKgiHoldings() {
     const marketLabel = market === "tw" ? "台股" : "美股";
-    if (!window.confirm(`將以凱基 API 的${marketLabel}持股覆蓋目前清單，是否繼續？`)) return;
+    if (market === "us" && !window.confirm(`將同步凱基 API 的${marketLabel}券商部位，保留獨立人工部位，是否繼續？`)) return;
 
     setSyncing(true);
     setMessage(null);
@@ -246,26 +332,21 @@ export default function PortfolioHoldingsPanel({
         method: "POST",
         body: JSON.stringify({ market }),
       });
-      const missingCost = result.missing_cost_basis_count
-        ? `；${result.missing_cost_basis_count} 檔未提供成本`
-        : "";
-      setMessage({
-        type: "success",
-        text: `已同步凱基 ${result.holding_count} 檔（新增 ${result.created_count}、更新 ${result.updated_count}、移除 ${result.removed_count}）${missingCost}。`,
-      });
+      const detail = market === "tw"
+        ? `更新 ${result.updated_count}，關閉 ${result.closed_count}，待核對 ${result.unresolved_count}`
+        : `已同步 ${result.holding_count} 檔，成本未知 ${result.missing_cost_basis_count} 檔`;
+      const label = { partial: "部分回報，缺列保留", conflict: "持倉有衝突", unavailable: "未取得庫存",
+        applied: "已更新", no_change: "無異動", synced: "同步完成" }[result.status];
+      const warning = ["partial", "conflict", "unavailable"].includes(result.status);
+      const text = [label, detail, ...result.warnings].filter(Boolean).join(" · ");
+      awaitingRead.current = null;
+      awaitingSync.current = { market, revision: result.revision, message: { type: warning ? "error" : "success", text } };
+      const rows = await reloadHoldings();
       emitDataStatusEvent({
-        market,
-        level: result.warnings.length ? "warning" : "success",
-        title: result.warnings.length ? "凱基持股同步完成但有資料限制" : "凱基持股同步完成",
-        message: result.warnings.length
-          ? result.warnings.join(" ")
-          : `已同步 ${result.holding_count} 檔持股。`,
-        source: "kgi_superpy_portfolio",
-        contextKey: `portfolio:${market}`,
-        contextLabel: marketLabel,
+        market, level: warning || !rows ? "warning" : "success", title: label, message: text,
+        source: result.source, contextKey: `portfolio:${market}`, contextLabel: marketLabel,
         dedupeKey: `portfolio-kgi-sync:${market}`,
       });
-      await reloadHoldings();
       onChanged?.();
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : "凱基持股同步失敗";
@@ -281,7 +362,7 @@ export default function PortfolioHoldingsPanel({
       });
       setMessage({
         type: "error",
-        text: "同步失敗，詳情請看更新狀態。",
+        text: errorMessage,
       });
     } finally {
       setSyncing(false);
@@ -327,24 +408,30 @@ export default function PortfolioHoldingsPanel({
                       {holding.symbol} {holding.symbol_name ?? ""}
                     </div>
                     <div className={selected ? "truncate text-omi-text-muted" : "truncate text-omi-text-subtle"}>
-                      {holding.currency} 成本 {formatNumber(holding.average_cost)} / {formatNumber(holding.quantity, 4)}
-                      {holding.source === "kgi_superpy" ? (
-                        <span
-                          title={holding.source_updated_at ? `凱基同步：${new Date(holding.source_updated_at).toLocaleString()}` : "凱基同步"}
-                        >
-                          {" · 凱基"}
-                        </span>
-                      ) : null}
+                      {positionLabels[holding.position_type]} · {formatNumber(holding.quantity, 8)} 股
                     </div>
+                    <div>均價 {holding.average_cost == null ? "未知" : `${holding.currency} ${formatNumber(holding.average_cost, 4)}`}</div>
+                    <div title={holding.account_ref}>
+                      {holding.account_ref === "unbound" ? "未綁定" : holding.account_ref.slice(-8)}
+                      {" · "}{statusLabels[holding.reconciliation_status] ?? holding.reconciliation_status}
+                    </div>
+                    {holding.evidence?.broker_observation?.quantity_basis === "Inventory.RQTY" && (
+                      <div className="break-words">
+                        {holding.evidence.broker_observation.source} 今日剩餘股數
+                        {holding.evidence.broker_observation.reported_quantity != null &&
+                          ` · 彙總 B 原值 ${holding.evidence.broker_observation.reported_quantity}，該欄單位待核對`}
+                      </div>
+                    )}
+                    {holding.reconciliation_status === "conflict" && holding.evidence?.broker_observation && (
+                      <div>{holding.evidence.broker_observation.quantity == null
+                        ? `券商原值 ${holding.evidence.broker_observation.reported_quantity ?? "未知"}，股數單位待核對`
+                        : `券商回報 ${formatNumber(holding.evidence.broker_observation.quantity)} 股，待核對`}</div>
+                    )}
+                    {holding.source_updated_at && <div>{holding.source === "manual" ? "人工更正" : "觀測時間"} {new Date(holding.source_updated_at).toLocaleString()}</div>}
                   </button>
-                  <button
-                    type="button"
-                    className="hidden bg-omi-danger-soft px-1.5 py-0.5 text-[10px] font-semibold text-omi-danger group-hover:block"
-                    disabled={loading}
-                    onClick={() => void deleteHolding(holding)}
-                  >
-                    x
-                  </button>
+                  <button type="button" className={buttonClass()} disabled={loading || syncing} onClick={() => edit(holding)}>修改</button>
+                  <button type="button" className={buttonClass("danger")} disabled={loading || syncing}
+                    onClick={() => void deleteHolding(holding)}>關閉</button>
                 </div>
               );
             })}
@@ -357,6 +444,8 @@ export default function PortfolioHoldingsPanel({
             <div className="grid grid-cols-2 gap-2">
               <input
                 className={`${inputClass()} col-span-2`}
+                disabled={!!editing}
+                aria-label="股票代號"
                 placeholder={symbolPlaceholder}
                 value={symbolInput}
                 onChange={(event) => setSymbolInput(event.target.value)}
@@ -364,18 +453,32 @@ export default function PortfolioHoldingsPanel({
               <input
                 className={inputClass()}
                 inputMode="decimal"
-                placeholder="數量"
+                aria-label="數量（股）"
+                placeholder="數量（股）"
                 value={quantityInput}
                 onChange={(event) => setQuantityInput(event.target.value)}
               />
               <input
                 className={inputClass()}
                 inputMode="decimal"
-                placeholder={`金額 ${defaultCurrency}`}
+                aria-label="總成本"
+                placeholder={`總成本 ${defaultCurrency}（可留空）`}
                 value={amountInput}
                 onChange={(event) => setAmountInput(event.target.value)}
               />
             </div>
+            {market === "tw" && <>
+              <select aria-label="持倉帳戶" className={inputClass()} value={account} disabled={!!editing}
+                onChange={(event) => setAccount(event.target.value)}>
+                {Array.from(new Set(["unbound", ...holdings.map((h) => h.account_ref), ...(observedAccount ? [observedAccount] : [])]))
+                  .map((ref) => <option key={ref} value={ref}>{ref === "unbound" ? "未綁定帳戶" : ref.slice(-8)}</option>)}
+              </select>
+              <select aria-label="部位類別與方向" className={inputClass()} value={kind}
+                onChange={(event) => setKind(event.target.value as PortfolioHoldingRead["position_type"])}>
+                {Object.entries(positionLabels).filter(([key]) => key !== "legacy_unclassified" || editing?.position_type === key)
+                  .map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+              </select>
+            </>}
             <input
               className={inputClass()}
               placeholder="備註"
@@ -385,8 +488,9 @@ export default function PortfolioHoldingsPanel({
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-1">
                 <button type="submit" className={buttonClass("primary")} disabled={loading || syncing}>
-                  + 持股
+                  {editing ? "儲存修改" : "+ 持股"}
                 </button>
+                {editing && <button type="button" className={buttonClass()} onClick={() => edit(null)}>取消</button>}
                 {market === "tw" || market === "us" ? (
                   <button type="button" className={buttonClass("ghost")} disabled={loading || syncing} onClick={() => void syncKgiHoldings()}>
                     {syncing ? "同步中" : "同步凱基"}

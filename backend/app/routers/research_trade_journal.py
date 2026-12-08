@@ -5,9 +5,10 @@
                        prefix="/api/research/trade-proposals", tags=["research"])
 """
 from datetime import date
+import time
 from typing import Callable, TypeVar, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import AwareDatetime
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
@@ -53,7 +54,8 @@ def post_proposal(request: ProposalCreate, db: Session = Depends(get_db)):
 
 
 @router.get("", response_model=ProposalListRead | ProposalSummaryListRead | StockProposalGroupListRead)
-def get_proposals(limit: int = Query(default=20, ge=1, le=100), offset: int = Query(default=0, ge=0),
+def get_proposals(request: Request, response: Response,
+                  limit: int = Query(default=20, ge=1, le=100), offset: int = Query(default=0, ge=0),
                   market: Literal["TW", "US"] | None = None,
                   origin: Literal["USER_NOMINATION", "AI_NOMINATION", "PROGRAM_NOMINATION", "OMI_SCREEN"] | None = None,
                   direction: Literal["long", "short", "neutral"] | None = None,
@@ -62,12 +64,32 @@ def get_proposals(limit: int = Query(default=20, ge=1, le=100), offset: int = Qu
                   event_subtype: ScreeningSubtype | None = None,
                   latest_events: bool = False,
                   view: Literal["full", "summary", "stock_grouped_summary"] = "full",
+                  watchlist: Literal["fixed"] | None = None,
                   as_of: AwareDatetime | None = None,
                   db: Session = Depends(get_db)):
     if view == "stock_grouped_summary":
-        return _call(service.read_stock_grouped_list, db, limit, offset, market=market, origin=origin,
+        # pre includes admission, dependency creation and worker dispatch. CPU is
+        # local to this synchronous worker, excluding other concurrent requests.
+        wall, cpu = time.perf_counter(), time.thread_time()
+        start = getattr(request.state, "request_started_at", wall)
+        timings = [f"pre;dur={(wall - start) * 1000:.2f}"]
+
+        def mark(name):
+            nonlocal wall, cpu
+            end, used = time.perf_counter(), time.thread_time()
+            timings.extend((f"{name};dur={(end - wall) * 1000:.2f}",
+                            f"{name}_cpu;dur={(used - cpu) * 1000:.2f}"))
+            wall, cpu = end, used
+
+        result = _call(service.read_stock_grouped_list, db, limit, offset, market=market, origin=origin,
                      direction=direction, screening_family=screening_family, research_category=research_category,
-                     event_subtype=event_subtype, latest_events=latest_events, as_of=as_of)
+                     event_subtype=event_subtype, latest_events=latest_events, as_of=as_of, watchlist=watchlist,
+                     mark=mark)
+        mark("projection")
+        response.headers["Server-Timing"] = ", ".join(timings)
+        return result
+    if watchlist is not None:
+        raise HTTPException(422, detail="watchlist requires view=stock_grouped_summary")
     return _call(service.read_list, db, limit, offset, market=market, origin=origin, direction=direction, view=view,
                  screening_family=screening_family, research_category=research_category, event_subtype=event_subtype, latest_events=latest_events, as_of=as_of)
 

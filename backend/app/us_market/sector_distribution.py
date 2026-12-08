@@ -87,6 +87,9 @@ class USSectorDistributionRead(BaseModel):
     sectors: list[USDistributionGroup]
     industries: list[USDistributionGroup]
     hot_groups: list[USDistributionGroup]
+    # Sibling projections share this read but retain their own public capabilities.
+    screening: dict = Field(default_factory=dict, exclude=True)
+    volume_state: dict = Field(default_factory=dict, exclude=True)
     provenance: dict
     limitations: list[str]
     intraday: dict = Field(default_factory=lambda: {
@@ -197,6 +200,8 @@ def build_us_sector_distribution(db: Session, *, now: datetime | None = None, co
                 actions_by_symbol[symbol].append(announcement)
         resolved_pairs = USDailyOhlcvPlatform(db).read_market_pair(expected_date=expected, now=evaluated_at, members=coverage.members)
         rows = []
+        receipt_pairs = {}
+        source_totals = defaultdict(lambda: {"shares": 0, "symbols": 0})
         yahoo_receipt_at = None
         for symbol in classification["symbols"]:
             profile = profiles.get(symbol)
@@ -229,6 +234,11 @@ def build_us_sector_distribution(db: Session, *, now: datetime | None = None, co
                     if latest.lineage.provider == "yahoo_chart":
                         received = latest.lineage.fetched_at
                         yahoo_receipt_at = min(yahoo_receipt_at, received) if yahoo_receipt_at else received
+                    if (latest.volume is not None and latest.volume.unit.value == "share"
+                            and latest.finalization in {BarFinalization.FINAL, BarFinalization.CORRECTED}):
+                        totals = source_totals[latest.lineage.source]
+                        totals["shares"] += int(latest.volume.value)
+                        totals["symbols"] += 1
                     if latest.volume is not None and latest.volume.value == 0:
                         row["direction"] = "no_trade"
                         row["reason"] = "PROVIDER_REPORTED_ZERO_SHARES"
@@ -253,6 +263,7 @@ def build_us_sector_distribution(db: Session, *, now: datetime | None = None, co
                                 rows.append(row)
                                 continue
                         value = (latest.close_price / reference_close - 1) * 100
+                        receipt_pairs[symbol] = (latest.lineage.raw_receipt_id, previous.lineage.raw_receipt_id)
                         row["return_pct"] = value
                         row["direction"] = "up" if value > 0 else "down" if value < 0 else "flat"
                         row["reason"] = ("COMPLETED_SAME_SOURCE_SPLIT_NORMALIZED_PRICE_RETURN" if actions
@@ -283,6 +294,24 @@ def build_us_sector_distribution(db: Session, *, now: datetime | None = None, co
                      for row in rows)
     complete = (price_accounted and counts.comparable + counts.no_trade + len(halted_without_price) == total
                 and classified and len(action_proofs) == total and counts.comparable > 0)
+    ranked = sorted((row for row in rows if row["return_pct"] is not None),
+                    key=lambda row: (-row["return_pct"], row["symbol"]))
+    screen_rows = [{"symbol": row["symbol"], "value": float(row["return_pct"]), "reason": row["reason"],
+                    "source": row["price_lineage"][0]["source"],
+                    "raw_receipt_ids": list(receipt_pairs[row["symbol"]])} for row in ranked]
+    screen_status = "missing" if not ranked else "ready" if len(ranked) == total and dated_membership else "partial"
+    screen = {"status": screen_status, "as_of": expected.isoformat(), "metric": "price_return_pct",
+              "unit": "percent", "universe": coverage.universe_source, "warnings": limits,
+              "window": {"trade_sessions": 1, "reference_trade_date": reference.isoformat()}}
+    covered_volume = sum(item["symbols"] for item in source_totals.values())
+    volume_state = {
+        "status": "missing" if not covered_volume else "ready" if covered_volume == total and dated_membership else "partial",
+        "trade_date": expected.isoformat(), "as_of": expected.isoformat(),
+        "calculation_basis": "completed_session_sum_of_selected_provider_reported_stock_volume",
+        "unit": "shares", "observed_volume_shares": sum(item["shares"] for item in source_totals.values()) if covered_volume else None,
+        "source_totals": dict(source_totals), "covered_count": covered_volume, "universe_count": total,
+        "limitations": ["COMPLETED_SESSION_NOT_INTRADAY", "PROVIDER_REPORTED_SHARES_NOT_CONSOLIDATED_TAPE_OR_DOLLAR_TURNOVER"],
+    }
     return USSectorDistributionRead(
         status="complete" if complete else "partial" if counts.comparable else "unavailable",
         as_of=expected.isoformat() if counts.observed_price else None,
@@ -319,7 +348,10 @@ def build_us_sector_distribution(db: Session, *, now: datetime | None = None, co
                 "unknown_symbols": len(selected.difference(action_proofs)),
                 "raw_result_ids": sorted({raw for refs in action_proofs.values() for raw in refs})},
         },
-        classification_coverage=classification["coverage"], counts=counts,
+        classification_coverage=classification["coverage"], counts=counts, volume_state=volume_state,
+        screening={"ranking": {**screen, "rows": screen_rows, "sort_order": "desc", "tie_policy": "symbol_ascending"},
+                   "coverage": {**screen, "covered_count": len(ranked), "universe_count": total,
+                                "missing_count": total - len(ranked), "coverage_ratio": len(ranked) / total if total else None}},
         avg_return_pct=market_mean, median_return_pct=float(median(returns)) if returns else None,
         sectors=sectors, industries=industries,
         hot_groups=[group for group in industries if group.avg_return_pct is not None and group.classification_status == "known"],
@@ -352,10 +384,13 @@ def read_us_sector_distribution(db: Session, *, now: datetime | None = None) -> 
                        MarketDatasetCoverageCheckpoint.expected_trade_date <= expected)
                .order_by(MarketDatasetCoverageCheckpoint.expected_trade_date.desc(),
                          MarketDatasetCoverageCheckpoint.checked_at.desc()).first())
-    payload = json.loads(row.detail_json).get("us_sector_distribution") if row else None
+    detail = json.loads(row.detail_json) if row else {}
+    payload = detail.get("us_sector_distribution")
     if payload is not None:
-        snapshot = USSectorDistributionRead.model_validate(payload).model_copy(
-            update={"schema_version": "us.market.sector_distribution.v2"})
+        snapshot = USSectorDistributionRead.model_validate({
+            **payload, "screening": detail.get("us_eod_screening", {}),
+            "volume_state": detail.get("us_eod_volume_state", {}),
+        }).model_copy(update={"schema_version": "us.market.sector_distribution.v2"})
         if not snapshot.coverage.get("listing_directory"):
             snapshot = snapshot.model_copy(update={
                 "coverage": {**snapshot.coverage, "universe_complete": False,

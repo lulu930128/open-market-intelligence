@@ -535,11 +535,9 @@ def test_public_continuation_runs_existing_job_persists_rereads_and_replay_dedup
 def test_http_failures_are_typed_and_429_does_not_retry(monkeypatch, status, reason):
     from app.market.providers import fugle_http as http
     from types import SimpleNamespace
-    from collections import deque
     from threading import Lock
     monkeypatch.setattr(http.settings, "fugle_api_key", "offline-fixture")
-    monkeypatch.setattr(http, "_calls", deque())
-    monkeypatch.setattr(http, "_cooldown_until", 0.0)
+    monkeypatch.setattr(http, "_windows", http.defaultdict(http._RateWindow))
     monkeypatch.setattr(http, "_transport", Lock())
     calls = []
     monkeypatch.setattr(http, "get", lambda *a, **kw: calls.append(a) or SimpleNamespace(status_code=status, text="do not expose provider body"))
@@ -553,13 +551,11 @@ def test_http_failures_are_typed_and_429_does_not_retry(monkeypatch, status, rea
 
 def test_timed_out_http_retains_single_flight_without_waiting_or_late_persistence(monkeypatch):
     from app.market.providers import fugle_http as http
-    from collections import deque
     from threading import Lock, Event
     from types import SimpleNamespace
     release, finished = Event(), Event()
     monkeypatch.setattr(http.settings, "fugle_api_key", "offline-fixture")
-    monkeypatch.setattr(http, "_calls", deque())
-    monkeypatch.setattr(http, "_cooldown_until", 0.0)
+    monkeypatch.setattr(http, "_windows", http.defaultdict(http._RateWindow))
     monkeypatch.setattr(http, "_transport", Lock())
     def delayed(*a, **kw):
         try:

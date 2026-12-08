@@ -46,7 +46,8 @@ def main() -> int:
             with SessionLocal() as db:
                 preparation = prepare_discord_market_report_history(
                     db, args.phase, local_now, evidence_time_mode=args.evidence_time_mode)
-            kwargs.update(now=local_now, selection=preparation.pop("selection"))
+            selection = preparation.pop("selection")
+            kwargs.update(now=getattr(selection, "local_now", local_now), selection=selection)
             print(json.dumps({"history_preparation": preparation}, ensure_ascii=False, default=str))
             if args.prepare_only:
                 return 0 if preparation["status"] == "ready" else 2

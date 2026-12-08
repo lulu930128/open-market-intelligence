@@ -254,7 +254,7 @@ def _event(
             raw_contract_version=binding.parser_version,
             index_id=index_id,
             venue="TWSE" if index_id == "TAIEX" else "TPEX",
-            trade_date=TRADE_DATE,
+            trade_date=event_at.astimezone(TAIWAN_TZ).date(),
             event_at=event_at,
             received_at=event_at.astimezone(timezone.utc),
             fetched_at=event_at.astimezone(timezone.utc),
@@ -475,6 +475,76 @@ def test_tpex_uses_same_materialization_persistence_and_bar_service() -> None:
         assert float(outward.bars[0].open_price) == 300.0
         assert float(outward.bars[0].close_price) == 301.5
         assert outward.bars[0].volume_status == "not_applicable"
+    finally:
+        db.close()
+        engine.dispose()
+
+
+@pytest.mark.parametrize(("day", "after_release"), [(1, False), (2, False), (1, True)])
+def test_index_context_keeps_provisional_periods_cache_only(monkeypatch, day, after_release):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from app.ai import tools as ai_tools
+    from app.market import indices
+    from app.market.providers.tw_index_daily_bars import TaiwanIndexDailyBarAcquisitionExecutor
+    from app.market.tw_chart_service import TaiwanChartService
+    from app.market.tw_index_daily_platform import refresh_taiex_official_daily_bar
+
+    now = datetime(2026, 12, day, 16 if after_release else 11, 40, tzinfo=TAIWAN_TZ)
+    finalized = date(2026, 11, 30) if day == 1 else date(2026, 12, 1)
+    db, engine = _db()
+
+    def persist_official(trade_date, close):
+        published = datetime.combine(trade_date, datetime.min.time(), TAIWAN_TZ).replace(hour=16)
+        acquired = refresh_taiex_official_daily_bar(
+            db, trade_date=trade_date, requested_at=published,
+            acquisition=TaiwanIndexDailyBarAcquisitionExecutor(
+                fetcher=lambda route: SimpleNamespace(
+                    text=json.dumps({"stat": "OK", "data": [
+                        [f"115/{trade_date:%m/%d}", "44500", "45200", "44000", str(close)]]}),
+                    status_code=200, headers={"content-type": "application/json"},
+                    url="https://www.twse.com.tw/indicesReport/MI_5MINS_HIST",
+                ),
+                clock=lambda: published,
+            ),
+        )
+        assert acquired.postcondition_satisfied
+
+    try:
+        persist_official(finalized, 44800)
+        if after_release:
+            persist_official(now.date(), 45100)
+        _event(db, provider="twse_mis", source_name="twse_mis_index_snapshot",
+               event_at=now.replace(hour=9, minute=0, second=15), close=45000)
+        db.commit()
+        batch = materialize_index_minute_candidates(
+            db, index_id="TAIEX", trade_date=now.date(), as_of=now,
+        )
+        assert TaiwanBarMaterializationTransaction(db).persist_materialized_bars(batch.candidates).committed
+        bundles, request_clocks = {}, []
+
+        def read_chart(*, db, **kwargs):
+            request_clocks.append(kwargs.get("requested_at"))
+            bundle = TaiwanChartService(db).read(**kwargs)
+            bundles[kwargs["interval"]] = bundle
+            return bundle
+
+        provider = Mock(side_effect=AssertionError("cache-only index reader attempted acquisition"))
+        monkeypatch.setattr(ai_tools, "_now", lambda: now)
+        monkeypatch.setattr(ai_tools, "_read_taiwan_chart", read_chart)
+        monkeypatch.setattr(indices, "_source_contribution_quote_rows", provider)
+        monkeypatch.setattr(indices, "_market_index_item_for_contribution", provider)
+        monkeypatch.setattr(indices, "_CONTRIBUTION_CACHE", {})
+        result = ai_tools.read_tw_index_context(db, "TAIEX", bars=20)
+        assert set(result["data"]["charts"]) == {"daily", "weekly", "monthly"}
+        assert request_clocks == [now] * 3
+        provider.assert_not_called()
+        assert bundles["1d"].bars.bars[-2].start_at.date() == finalized
+        for bundle in bundles.values():
+            assert bundle.bars.bars[-1].close_price == (45100 if after_release else 45000)
+            assert bundle.bars.bars[-1].finalization.value == ("final" if after_release else "provisional")
+        assert bundles["1mo"].bars.bar_states[-1].component_missing_trading_day_count == 0
     finally:
         db.close()
         engine.dispose()

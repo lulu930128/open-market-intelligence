@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from calendar import monthrange
 from contextlib import contextmanager
+from copy import deepcopy
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 import hashlib
@@ -316,6 +317,11 @@ def _daily_report_url(resource: str, trade_date: date) -> str:
     if resource == TPEX_DATED_DAILY_RESOURCE_ID:
         return url + "?" + urlencode({"date": trade_date.strftime("%Y/%m/%d"), "response": "json"})
     return url
+
+
+def _daily_replay_key(raw, source, symbol, trade_date):
+    period = trade_date.replace(day=1) if raw.parser_version in {"twse_stock_day_v1", "tpex_trading_stock_v1"} else trade_date
+    return raw.id, raw.content_hash, raw.parser_version, source.source_name, symbol, period
 
 
 def _replay_daily_receipt(raw, source_name, symbol, day):
@@ -661,7 +667,7 @@ class TaiwanOfficialDailyBarRepository:
                 and row.reconciliation_status != "mismatched"
                 and raw_result.parser_version in _REPLAYABLE_DAILY_PARSERS
                 and _as_aware_utc(raw_result.fetched_at) >= taiwan_daily_price_release_at(row.trade_date)):
-            receipt_key = (raw_result.id, raw_result.content_hash, raw_result.parser_version, source.source_name, instrument.symbol)
+            receipt_key = _daily_replay_key(raw_result, source, instrument.symbol, row.trade_date)
             if receipt_key not in replayed_receipts:
                 replayed_receipts[receipt_key] = _replay_daily_receipt(
                     raw_result, source.source_name, instrument.symbol, row.trade_date)
@@ -899,13 +905,11 @@ class TaiwanOfficialDailyBarRepository:
         # Request-local only. Many daily rows point to the same monthly receipt.
         replayed_receipts = self._receipt_replays if self._receipt_replays is not None else {}
 
-        def replay_key(raw, source):
-            return (raw.id, raw.content_hash, raw.parser_version, source.source_name, instrument.symbol)
         # Load legacy payloads by their referenced primary keys. Fetching each
         # deferred URL and body separately issued hundreds of SELECTs per stock.
         replay_ids = {
             raw.id for row, raw, source, _ in rows if raw is not None
-            and replay_key(raw, source) not in replayed_receipts
+            and _daily_replay_key(raw, source, instrument.symbol, row.trade_date) not in replayed_receipts
             and (instrument.venue == "TWSE" or self._price_only_research)
             and instrument.instrument_type in {InstrumentType.STOCK, InstrumentType.ETF}
             and raw.source_id == row.source_id and raw.status_code == 200 and raw.content_hash
@@ -1234,17 +1238,65 @@ class TaiwanOfficialDailyBarRepository:
                     observation_id=f"market_daily_price:{row.id}", cache_hit=True)))
         return activity
 
+    def _event_day_activity(self, instrument, day, available):
+        """Replay an exact official full-share report for a known event day."""
+        from app.market.providers.tw_official_daily import (
+            FULL_SHARE_ACTIVITY_DESCRIPTORS, TPEX_DATED_DAILY_RESOURCE_ID, TWSE_RWD_DAILY_RESOURCE_ID,
+            parse_tpex_dated_daily_payload, parse_twse_rwd_official_daily_payload, source_name_for_resource,
+        )
+        from app.market.tw_daily_day_state import TaiwanDailyEvidence
+
+        resource = {"TWSE": TWSE_RWD_DAILY_RESOURCE_ID, "TPEX": TPEX_DATED_DAILY_RESOURCE_ID}.get(instrument.venue)
+        if resource is None or instrument.instrument_type not in {InstrumentType.STOCK, InstrumentType.ETF}:
+            return ()
+        raw = self._stored_daily_report_rows(resource, day, since=taiwan_daily_price_release_at(day), as_of=available).first()
+        if raw is None or not self.verifies_report(raw, resource, day):
+            return ()
+        try:
+            if instrument.venue == "TWSE":
+                report = parse_twse_rwd_official_daily_payload(raw.raw_text)
+                if not report.records or any(item.trading_scope for item in report.records):
+                    return ()
+            else:
+                report = parse_tpex_dated_daily_payload(raw.raw_text, expected_date=day)
+        except (TypeError, ValueError):
+            return ()
+        if any(item.symbol == instrument.symbol for item in report.records):
+            return ()
+        rejected = [item for item in report.rejected_rows if item.symbol == instrument.symbol and item.trade_date == day]
+        if len(rejected) != 1 or rejected[0].activity is None:
+            return ()
+        volume, value, count = rejected[0].activity
+        descriptor = FULL_SHARE_ACTIVITY_DESCRIPTORS[resource]
+        return (TaiwanDailyEvidence(trade_date=day, all_prices_missing=True, volume=volume, trade_value=value,
+            transaction_count=count, lineage=SourceLineage(provider=descriptor.provider_key,
+                source=source_name_for_resource(resource), authority=AuthorityClass.EXCHANGE,
+                fetched_at=_as_aware_utc(raw.fetched_at), raw_contract_version=raw.parser_version,
+                raw_receipt_id=f"raw_fetch_result:{raw.id}", content_hash=raw.content_hash,
+                observation_id=f"official_daily_activity:{raw.id}:{instrument.symbol}:{day}", cache_hit=True)),)
+
+
     def resolve_daily_days(self, *, instrument, start_date, end_date, resolved_bars, max_rows: int = 5000):
         """Read official activity and event evidence; resolve one state per date."""
         from datetime import timedelta
         from app.market.trading_calendar import has_taiwan_calendar_year, is_taiwan_trading_day
         from app.market.tw_corporate_events import (
             read_taiwan_instrument_event_evidence, resolve_taiwan_historical_status,
-            resolve_taiwan_price_basis,
+            resolve_taiwan_price_basis, taiwan_historical_status_inputs,
         )
         from app.market.tw_daily_day_state import resolve_taiwan_daily_day_state
         available = (_as_aware_utc(self._available_at) if self._available_at else datetime.now(timezone.utc))
-        events = read_taiwan_instrument_event_evidence(instrument=instrument, available_at=available)
+        # Reports and indicators read overlapping daily windows. Keep detached
+        # instrument-day evidence under the same request, database and PIT cutoff.
+        cache = self._request_reads
+        evidence_key = ("instrument_day_evidence", self._db.get_bind(), instrument, available) if cache is not None else None
+        if cache is not None and evidence_key in cache:
+            events, day_cache = cache[evidence_key]
+        else:
+            events = read_taiwan_instrument_event_evidence(instrument=instrument, available_at=available)
+            day_cache = {}
+            if cache is not None:
+                cache[evidence_key] = (events, day_cache)
         query = DailyBarCandidateQuery(
             instrument=instrument, start_date=start_date, end_date=end_date, max_rows=max_rows)
         captured = self._daily_candidate_handoff
@@ -1261,18 +1313,45 @@ class TaiwanOfficialDailyBarRepository:
         for bar in resolved_bars:
             prices.setdefault(bar.start_at.astimezone(TAIWAN_TZ).date(), []).append(bar)
         states = []
+        def detach_inputs(state):
+            # All other fields are frozen scalars/models. These dictionaries
+            # are public diagnostic data and may be annotated by a caller.
+            if not state.status_missing_inputs and not state.price_basis.missing_inputs:
+                return state
+            return state.model_copy(update={
+                "status_missing_inputs": deepcopy(state.status_missing_inputs),
+                "price_basis": state.price_basis.model_copy(update={"missing_inputs": deepcopy(state.price_basis.missing_inputs)}),
+            })
         day = start_date
         while day <= end_date:
+            day_prices = tuple(prices.get(day, ()))
+            day_activity = tuple(activity.get(day, ()))
+            # Changes to either canonical input invalidate the earlier result.
+            # Empty days can require a separate event/activity read; always resolve those.
+            state_key = (day, day_prices, day_activity) if cache is not None and (day_prices or day_activity) else None
+            if state_key is not None and state_key in day_cache:
+                states.append(detach_inputs(day_cache[state_key]))
+                day += timedelta(days=1)
+                continue
             prior = day - timedelta(days=1)
             while prior > day - timedelta(days=14) and not is_taiwan_trading_day(prior):
                 prior -= timedelta(days=1)
+            basis = resolve_taiwan_price_basis(events, prior_date=prior, trade_date=day)
+            market_open = is_taiwan_trading_day(day) if has_taiwan_calendar_year(day.year) else None
+            if market_open and basis.status == "changed" and not day_prices and not day_activity:
+                day_activity = self._event_day_activity(instrument, day, available)
             states.append(resolve_taiwan_daily_day_state(
                 instrument=instrument, trade_date=day,
-                market_open=is_taiwan_trading_day(day) if has_taiwan_calendar_year(day.year) else None,
+                market_open=market_open,
                 statuses=resolve_taiwan_historical_status(events, instrument=instrument, trade_date=day),
-                prices=tuple(prices.get(day, ())), daily=tuple(activity.get(day, ())),
-                price_basis=resolve_taiwan_price_basis(events, prior_date=prior, trade_date=day),
-                limitations=events["limitations"]))
+                prices=day_prices, daily=day_activity,
+                price_basis=basis,
+                status_missing_inputs=tuple(taiwan_historical_status_inputs(events, start=day, end=day)),
+                limitations=tuple(dict.fromkeys(issue["reason"] for issue in events.get("scoped_issues", ())
+                    if (not issue["from_date"] or issue["from_date"] <= str(day))
+                    and (not issue["to_date"] or issue["to_date"] >= str(day))))))
+            if state_key is not None:
+                day_cache[state_key] = detach_inputs(states[-1])
             day += timedelta(days=1)
         return tuple(states)
 
@@ -1292,33 +1371,51 @@ class TaiwanOfficialDailyBarRepository:
             if state.state is TaiwanDailyState.VERIFIED_NO_TRADE and day not in output:
                 blockers = list(state.blockers)
                 prior = output.get(prior_session)
-                if (prior is None or prior.price_basis != "raw" or
-                    prior.finalization not in {BarFinalization.FINAL, BarFinalization.CORRECTED}):
-                    blockers.append("PRIOR_CANONICAL_CLOSE_MISSING")
-                elif not prior.lineage.content_hash or not state.lineage or not all(item.content_hash for item in state.lineage):
-                    blockers.append("PRIOR_CANONICAL_LINEAGE_MISSING")
-                if not blockers:
-                    hashes = tuple(dict.fromkeys((prior.lineage.content_hash, *(item.content_hash for item in state.lineage))))
-                    activity = next(item for item in state.lineage if (item.observation_id or "").startswith("market_daily_price:"))
-                    lineage = SourceLineage(provider="omi", source="tw.daily.zero_trade_carry",
+                reference = state.price_basis.reference_price
+                canonical_prior = (prior is not None and prior.price_basis == "raw" and
+                    prior.finalization in {BarFinalization.FINAL, BarFinalization.CORRECTED})
+                activity = next(iter(state.zero_activity_lineage), None)
+                components = state.lineage
+                if reference is not None:
+                    if (canonical_prior and state.price_basis.reference_preclose is not None
+                            and prior.close_price != state.price_basis.reference_preclose):
+                        blockers.append("OFFICIAL_PRECLOSE_CONFLICT")
+                    value = reference
+                    method = "tw.daily.zero_trade_event_reference.v1"
+                    kind = "official_zero_trade_event_reference"
+                    limitations = ("DERIVED_OFFICIAL_REFERENCE_NOT_AN_EXECUTED_PRICE",)
+                else:
+                    if not canonical_prior:
+                        blockers.append("PRIOR_CANONICAL_CLOSE_MISSING")
+                    value = prior.close_price if canonical_prior else None
+                    if canonical_prior:
+                        components = (*components, prior.lineage)
+                    method = "tw.daily.zero_trade_carry.v1"
+                    kind = "official_zero_trade_carry_forward"
+                    limitations = ("DERIVED_PREVIOUS_CLOSE_NOT_AN_EXECUTED_PRICE",
+                                   f"PRIOR_CANONICAL_OBSERVATION:{prior.lineage.observation_id}" if prior else "")
+                if activity is None or not all(item.content_hash for item in components):
+                    blockers.append("ZERO_TRADE_LINEAGE_MISSING" if reference is not None else "PRIOR_CANONICAL_LINEAGE_MISSING")
+                if not blockers and value is not None:
+                    hashes = tuple(dict.fromkeys(item.content_hash for item in components))
+                    lineage = SourceLineage(provider="omi",
+                        source="tw.daily.zero_trade_event_reference" if reference is not None else "tw.daily.zero_trade_carry",
                         authority=AuthorityClass.DERIVED,
                         event_at=datetime.combine(day, time(13, 30), tzinfo=TAIWAN_TZ),
-                        fetched_at=max(item.fetched_at for item in (*state.lineage, prior.lineage) if item.fetched_at),
+                        fetched_at=max((item.fetched_at for item in components if item.fetched_at), default=None),
                         cache_hit=True, observation_id=f"zero_trade:{activity.observation_id}",
                         raw_receipt_id=activity.raw_receipt_id,
-                        content_hash=sha256("|".join(hashes).encode()).hexdigest(),
-                        component_content_hashes=hashes, materialization_version="tw.daily.zero_trade_carry.v1")
+                        content_hash=sha256("|".join((method, str(value), *hashes)).encode()).hexdigest(),
+                        component_content_hashes=hashes, materialization_version=method)
+                    currency = prior.turnover_currency if prior else None
                     output[day] = BarObservation(instrument=state.instrument, lineage=lineage, interval="1d",
                         start_at=datetime.combine(day, time(9), tzinfo=TAIWAN_TZ), end_at=lineage.event_at,
-                        open_price=prior.close_price, high_price=prior.close_price,
-                        low_price=prior.close_price, close_price=prior.close_price,
+                        open_price=value, high_price=value, low_price=value, close_price=value,
                         volume=Quantity(value=Decimal(0), unit=QuantityUnit.SHARE), volume_status="observed",
-                        turnover_value=Decimal(0) if prior.turnover_currency else None,
-                        turnover_currency=prior.turnover_currency, trade_count=0, price_change=Decimal(0),
+                        turnover_value=Decimal(0) if currency else None, turnover_currency=currency,
+                        trade_count=0, price_change=None if reference is not None else Decimal(0),
                         price_basis="raw", finalization=BarFinalization.FINAL,
-                        derivation_kind="official_zero_trade_carry_forward",
-                        limitations=("DERIVED_PREVIOUS_CLOSE_NOT_AN_EXECUTED_PRICE",
-                                     f"PRIOR_CANONICAL_OBSERVATION:{prior.lineage.observation_id}"))
+                        derivation_kind=kind, limitations=limitations)
                 state = state.model_copy(update={"blockers": tuple(dict.fromkeys(blockers))})
             states.append(state)
             # Even a suspension can carry a basis-changing event. Never jump it.
@@ -1462,7 +1559,13 @@ class TaiwanOfficialDailyBarRepository:
             return {day: TaiwanOfficialDailyUniverseRead(
                 trade_date=day, limitations=("ACTIVE_STOCK_UNIVERSE_EMPTY",),
             ) for day in trade_dates}
-        price = self._price_rows(symbols=universe_symbols, end_date=trade_dates[-1], trade_dates=trade_dates)
+        # For an explicit subset, keep symbol and date bounds in the PIT arms.
+        # The exact session set below is also a partition-key predicate. Repeating
+        # its IN-list inside both arms made SQLite scan the whole venue per day.
+        price = self._price_rows(
+            symbols=universe_symbols, start_date=trade_dates[0], end_date=trade_dates[-1],
+            trade_dates=None if normalized_symbols else trade_dates,
+        )
         # Many stocks share the same large raw receipt. SQLite must otherwise
         # decode its trailing lineage columns once per joined price row, even
         # though raw_text is deferred. Keep the exact PIT rows, then materialize
@@ -1842,12 +1945,13 @@ class TaiwanOfficialDailyBarRepository:
         available_at = self._available_at or datetime.now(timezone.utc).replace(
             tzinfo=None
         )
-        row = (
-            self._db.query(MarketDailyPrice.trade_date)
+        session_day = aliased(MarketDailyPrice)
+        qualifying_row = (
+            self._db.query(MarketDailyPrice.id)
             .join(RawFetchResult, RawFetchResult.id == MarketDailyPrice.raw_result_id)
             .join(SourceRegistry, SourceRegistry.id == MarketDailyPrice.source_id)
             .join(StockMaster, StockMaster.stock_id == MarketDailyPrice.stock_id)
-            .filter(MarketDailyPrice.trade_date <= expected_date)
+            .filter(MarketDailyPrice.trade_date == session_day.trade_date)
             .filter(MarketDailyPrice.canonical_market == Market.TW.value)
             .filter(MarketDailyPrice.venue == normalized_venue)
             .filter(MarketDailyPrice.instrument_type == InstrumentType.STOCK.value)
@@ -1874,7 +1978,17 @@ class TaiwanOfficialDailyBarRepository:
             .filter(func.lower(StockMaster.instrument_type) == "stock")
             .filter(RawFetchResult.fetched_at <= available_at)
             .filter(taiwan_official_daily_release_qualified_filter())
-            .order_by(MarketDailyPrice.trade_date.desc())
+            .correlate(session_day)
+            .exists()
+        )
+        # Stream distinct dates newest first. The existence probe uses the
+        # date/venue/stock index and stops at one qualified receipt for a day.
+        row = (
+            self._db.query(session_day.trade_date)
+            .filter(session_day.trade_date <= expected_date)
+            .group_by(session_day.trade_date)
+            .having(qualifying_row)
+            .order_by(session_day.trade_date.desc())
             .first()
         )
         return row.trade_date if row is not None else None

@@ -60,6 +60,8 @@ def _unreleased_daily_backfill_result(
     start_date: date,
     end_date: date,
 ) -> dict:
+    from app.market.taiwan_rules import taiwan_daily_price_release_at
+
     return {
         "stock_id": stock_id,
         "stock_name": None,
@@ -75,6 +77,8 @@ def _unreleased_daily_backfill_result(
         "inserted_count": 0,
         "skipped_count": 0,
         "status": "skipped_unreleased",
+        "retry_at": taiwan_daily_price_release_at(start_date).isoformat(),
+        "external_call_count": 0,
         "message": (
             "Taiwan official daily backfill skipped because the requested range "
             "has not reached the canonical release window."
@@ -672,6 +676,38 @@ def _repair_rows_to_write(db, rows, repair_dates):
         "preserved_count": len(scoped) - len(selected)}
 
 
+def _reuse_twse_month(db, *, stock_id, stock_name, source, days, month, start, end):
+    evidence = twse_monthly_repair_evidence(db, [stock_id], max(days)).get(stock_id)
+    if evidence is None:
+        return None
+    raw = db.get(RawFetchResult, evidence["raw_result_id"])
+    rows, skipped = parse_twse_stock_day_raw(raw_text=raw.raw_text, stock_id=stock_id,
+        stock_name=stock_name, source_id=source.id, raw_result_id=raw.id, start_date=start, end_date=end)
+    writable, counts = _repair_rows_to_write(db, rows, days)
+    inserted = _write_twse_monthly_rows(db, writable, source, raw)
+    result = {"month": month, "fetch_log_id": raw.fetch_log_id, "raw_result_id": raw.id,
+              "url": raw.url, "resource_id": "twse_stock_day", "http_status_code": raw.status_code,
+              "data_quality_status": "valid", "row_count": len(rows), "status": "success",
+              "parsed_count": len(rows), "inserted_count": inserted, "skipped_count": skipped,
+              "external_call_count": 0, "error_message": None, **counts}
+    db.commit()
+    return result
+
+
+def _checkpoint_twse_missing_month(db, *, row, stock_id, start, end, repair_dates, month_dates,
+                                   plan, after_month):
+    row.update(requested_dates=plan["requested_dates"], repair_dates=[day.isoformat() for day in month_dates])
+    if after_month is not None:
+        after_month(row)
+    post = _missing_price_plan(db, stock_id, start, end, repair_dates)
+    row.update(actual_missing_dates=[day.isoformat() for day in month_dates],
+        remaining_dates=[day.isoformat() for day in post["dates"]],
+        blocked=post["blocked"], listing_boundary=post["listing_boundary"],
+        canonical_qualified=not post["dates"] and not post["blocked"],
+        next_action="REVIEW_CANONICAL_BLOCKERS" if post["dates"] or post["blocked"] else "COMPLETE")
+    db.rollback()
+
+
 def backfill_twse_stock_day(
     db: Session,
     stock_id: str,
@@ -775,6 +811,18 @@ def backfill_twse_stock_day(
                 if type(admission) in (int, float):
                     month_timeout_seconds = min(timeout_seconds, admission)
             fetched_this_dispatch += 1
+            retained = _reuse_twse_month(db, stock_id=stock_id, stock_name=stock_name, source=source,
+                days=month_repair_dates, month=month_label, start=effective_start, end=effective_end)
+            if retained is not None:
+                month_results.append(retained)
+                for name in ("parsed_count", "inserted_count", "skipped_count"):
+                    state.totals["total_" + name] += retained[name]
+                _checkpoint_twse_missing_month(db, row=retained, stock_id=stock_id,
+                    start=effective_start, end=effective_end, repair_dates=repair_dates, month_dates=month_repair_dates,
+                    plan=plan, after_month=after_month)
+                state.advance()
+                continue
+            db.rollback()
 
         if skip_existing_months and not missing_only:
             existing_count, latest_existing_date = _existing_market_row_stats(
@@ -826,6 +874,8 @@ def backfill_twse_stock_day(
             stock_id=stock_id,
             month_start=month_start,
         )
+        fetch_log_id, source_id = fetch_log.id, source.id
+        db.rollback()  # The fetch-log reservation has committed; HTTP owns no transaction.
 
         raw_result: RawFetchResult | None = None
         totals_before = state.totals.copy()
@@ -837,8 +887,8 @@ def backfill_twse_stock_day(
             content_type = response.headers.get("content-type")
 
             raw_result = RawFetchResult(
-                source_id=source.id,
-                fetch_log_id=fetch_log.id,
+                source_id=source_id,
+                fetch_log_id=fetch_log_id,
                 fetched_at=datetime.now(timezone.utc),
                 url=url,
                 method="GET",
@@ -948,9 +998,11 @@ def backfill_twse_stock_day(
                     "fetch_log_id": fetch_log_id,
                     "raw_result_id": raw_result_id,
                     "http_status_code": response.status_code,
+                    "resource_id": "twse_stock_day",
+                    "external_call_count": 1,
+                    "data_quality_status": quality_status,
                     **({"retry_after_seconds": retry_after_seconds(response.headers.get("Retry-After"))}
                        if not response.ok and response.headers.get("Retry-After") else {}),
-                    "data_quality_status": quality_status,
                     "data_quality_message": quality_message,
                     "row_count": row_count,
                     "parsed_count": parsed_count,
@@ -980,7 +1032,6 @@ def backfill_twse_stock_day(
             db.add(fetch_log)
             db.add(source)
             fetch_log_id = fetch_log.id
-            raw_result_id = raw_result.id if raw_result else None
             fetch_error = fetch_log.error_message
             db.commit()
             state.checkpoint()  # Error log durable; failed month remains pending.
@@ -990,8 +1041,10 @@ def backfill_twse_stock_day(
                     "month": month_label,
                     "url": url,
                     "fetch_log_id": fetch_log_id,
-                    "raw_result_id": raw_result_id,
+                    "raw_result_id": None,
                     "http_status_code": None,
+                    "resource_id": "twse_stock_day",
+                    "external_call_count": 1,
                     "data_quality_status": "error",
                     "data_quality_message": str(exc),
                     "error_type": type(exc).__name__,
@@ -1005,17 +1058,9 @@ def backfill_twse_stock_day(
             )
 
         if missing_only:
-            month_results[-1]["requested_dates"] = plan["requested_dates"]
-            if after_month is not None:
-                after_month(month_results[-1])
-            post = _missing_price_plan(db, stock_id, effective_start, effective_end, repair_dates)
-            row = month_results[-1]
-            row.update(actual_missing_dates=[day.isoformat() for day in month_repair_dates],
-                remaining_dates=[day.isoformat() for day in post["dates"]],
-                blocked=post["blocked"], listing_boundary=post["listing_boundary"],
-                canonical_qualified=not post["dates"] and not post["blocked"],
-                next_action="REVIEW_CANONICAL_BLOCKERS" if post["dates"] or post["blocked"] else "COMPLETE")
-            db.rollback()
+            _checkpoint_twse_missing_month(db, row=month_results[-1], stock_id=stock_id,
+                start=effective_start, end=effective_end, repair_dates=repair_dates, month_dates=month_repair_dates,
+                plan=plan, after_month=after_month)
         state.advance()
 
         if index < len(state.items) - 1 and sleep_seconds > 0:
@@ -1222,12 +1267,25 @@ def backfill_tpex_trading_stock(
                 "raw_result_ids": list(daily.persistence.raw_result_ids),
                 "inserted_count": daily.persistence.observations_written,
                 "limitations": list(daily.limitations),
-                "source_exhausted": "DATED_REPORT_NO_QUALIFIED_TARGET" in daily.acquisition.limitations}
+                "resource_attempts": [item.model_dump(mode="json")
+                                      for item in getattr(daily.acquisition, "resource_attempts", ())]}
+            if "DATED_REPORT_NO_QUALIFIED_TARGET" in daily.acquisition.limitations:
+                from app.market.providers.tw_official_daily import TPEX_DATED_DAILY_RESOURCE_ID
+
+                receipt["route_exhaustion"] = {"resource_id": TPEX_DATED_DAILY_RESOURCE_ID,
+                    "venue": "TPEX", "stock_id": stock_id, "trade_date": str(day),
+                    "raw_result_ids": receipt["raw_result_ids"]}
+            receipt["source_exhausted"] = bool(receipt.get("route_exhaustion") and receipt["raw_result_ids"])
             if receipt["status"] == "error" and _retryable_daily_transport(receipt["limitations"]):
                 from app.config import settings
-                delay = max([settings.scheduler_market_daily_repair_base_backoff_seconds] + [
-                    health.retry_after_seconds or 0 for health in daily.result.provider_health])
+                retry_after = max((health.retry_after_seconds for health in daily.result.provider_health
+                                   if health.retry_after_seconds is not None), default=None)
+                if retry_after is not None:
+                    receipt["retry_after_seconds"] = retry_after
+                delay = (retry_after if retry_after is not None
+                         else settings.scheduler_market_daily_repair_base_backoff_seconds)
                 receipt["retry_at"] = (utc_now() + timedelta(seconds=delay)).timestamp()
+                receipt["retry_at_source"] = "retry_after" if retry_after is not None else "local_backoff"
             row["daily_receipts"].append(receipt)
             row["raw_result_ids"].extend(receipt["raw_result_ids"])
             row["repair_dates"].append(day.isoformat())

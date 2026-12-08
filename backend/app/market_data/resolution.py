@@ -249,6 +249,10 @@ def _evaluate(
             return _EvaluatedCandidate(
                 candidate, freshness, False, "SESSION_NOT_COMPLETED", quality
             )
+        if isinstance(observation, MarketIndexObservation) and (
+            observation.provisional or observation.finalization not in {BarFinalization.FINAL, BarFinalization.CORRECTED}
+        ):
+            return _EvaluatedCandidate(candidate, freshness, False, "INDEX_NOT_FINALIZED", quality)
     if freshness in {
         EvidenceFreshness.MISSING,
         EvidenceFreshness.NOT_APPLICABLE,

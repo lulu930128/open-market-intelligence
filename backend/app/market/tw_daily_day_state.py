@@ -29,6 +29,9 @@ class TaiwanPriceBasis(CanonicalModel):
     coverage: Literal["complete", "partial", "missing"] = "missing"
     lineage: tuple[SourceLineage, ...] = ()
     limitations: tuple[str, ...] = ("PRICE_BASIS_EVENT_COVERAGE_MISSING",)
+    reference_price: Decimal | None = None
+    reference_preclose: Decimal | None = None
+    missing_inputs: tuple[dict, ...] = ()
 
 
 class TaiwanDailyEvidence(CanonicalModel):
@@ -61,6 +64,8 @@ class TaiwanDailyDayState(CanonicalModel):
     expected_session: bool
     price_basis: TaiwanPriceBasis = TaiwanPriceBasis()
     lineage: tuple[SourceLineage, ...] = ()
+    zero_activity_lineage: tuple[SourceLineage, ...] = ()
+    status_missing_inputs: tuple[dict, ...] = ()
     blockers: tuple[str, ...] = ()
     limitations: tuple[str, ...] = ()
 
@@ -77,6 +82,7 @@ def resolve_taiwan_daily_day_state(
     daily: tuple[TaiwanDailyEvidence, ...] = (),
     price_basis: TaiwanPriceBasis | None = None,
     limitations: tuple[str, ...] = (),
+    status_missing_inputs: tuple[dict, ...] = (),
 ) -> TaiwanDailyDayState:
     """Resolve qualified evidence for one exact identity/date, conservatively."""
     basis = price_basis or TaiwanPriceBasis()
@@ -100,6 +106,10 @@ def resolve_taiwan_daily_day_state(
     elif market_open is None:
         state = TaiwanDailyState.MISSING_EVIDENCE
         blockers = ("MARKET_CALENDAR_COVERAGE_UNKNOWN",)
+    elif status_missing_inputs and not prices and not activity:
+        state = TaiwanDailyState.MISSING_EVIDENCE
+        status = InstrumentTradability.UNKNOWN
+        blockers = ("HISTORICAL_INSTRUMENT_STATUS_EVIDENCE_INVALID",)
     elif suspended:
         state = TaiwanDailyState.INSTRUMENT_SUSPENDED
     elif prices:
@@ -109,7 +119,7 @@ def resolve_taiwan_daily_day_state(
         blockers = ("ALTERNATE_OFFICIAL_PRICE_REQUIRED",)
     elif zero:
         state = TaiwanDailyState.VERIFIED_NO_TRADE
-        if basis.status != "unchanged" or basis.coverage != "complete":
+        if basis.reference_price is None and (basis.status != "unchanged" or basis.coverage != "complete"):
             blockers = ("PRICE_BASIS_CHANGED" if basis.status == "changed"
                         else "PRICE_BASIS_EVENT_COVERAGE_REQUIRED",)
     else:
@@ -125,5 +135,6 @@ def resolve_taiwan_daily_day_state(
         market_open=market_open, instrument_status=status,
         expected_session=state not in {TaiwanDailyState.MARKET_CLOSED, TaiwanDailyState.INSTRUMENT_SUSPENDED},
         price_basis=basis, lineage=tuple(SourceLineage.model_validate_json(item) for item in lineage),
-        blockers=blockers, limitations=limitations,
+        zero_activity_lineage=tuple(item.lineage for item in daily if item.zero_activity and item.all_prices_missing),
+        status_missing_inputs=status_missing_inputs, blockers=blockers, limitations=limitations,
     )

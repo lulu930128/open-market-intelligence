@@ -7,7 +7,9 @@ import pytest
 
 from app.jobs import scheduler
 from app.market import technical_report as report_owner
-from app.market.technical_evidence import build_tw_stock_period_price_map_evidence
+from app.market.technical_evidence import (
+    MAP_INDICATOR_METHOD_IDS, PERIOD_SCORE_METHOD_IDS, build_tw_stock_period_price_map_evidence,
+)
 from app.market.technical_parameters import get_technical_analysis_parameters
 from app.market.stock_price_map import build_tw_stock_price_map
 from app.market.stock_price_map_schemas import StockPriceMapRead
@@ -37,20 +39,27 @@ def test_research_score_matches_structure_window_and_preserves_basis_failure(tim
     with patch("app.market.technical_evidence.TaiwanBarService") as evidence_service, patch.object(report_owner, "TaiwanBarService") as report_service:
         evidence_service.return_value.read_bars.side_effect = read
         report_service.return_value.read_bars.side_effect = read
-        kwargs = dict(db=object(), stock_id="2330", timeframe=timeframe,
-                      to_date=date(2026, 11, 10), parameters=get_technical_analysis_parameters())
+        basis = date(2026, 11, 10)
+        cutoff = datetime(2026, 11, 10, 19, tzinfo=TAIWAN_TZ)
+        kwargs = dict(db=object(), stock_id="2330", timeframe=timeframe, to_date=basis, requested_at=cutoff,
+                      parameters=get_technical_analysis_parameters())
         evidence = build_tw_stock_period_price_map_evidence(**kwargs, corporate_event_history=history)
         indicator, chart = report_owner._aggregated_indicator(**kwargs, period_input_scope="research")
         legacy, _ = report_owner._aggregated_indicator(**kwargs)
     assert calls[0] == calls[1]
+    assert calls[0]["to_time"].date() == basis
+    assert calls[0]["requested_at"] == cutoff
     assert calls[1]["include_partial"] is False
     assert calls[2]["include_partial"] is True
     assert legacy["decision_usable"] is False
     assert indicator["decision_usable"] is (not missing_inside_window)
-    structure = evidence["indicators"]["timeframes"][timeframe]["completed"]
-    for key in ("ma", "rsi", "macd", "atr"):
-        assert indicator[key] == structure[key]
-    assert indicator["time"] == structure["time"]
+    assert set(indicator["input_quality"]["score_method_ids"]) == PERIOD_SCORE_METHOD_IDS
+    snapshot = evidence["indicators"]["timeframes"][timeframe]
+    assert snapshot["research_usable"] is (not missing_inside_window)
+    assert set(snapshot["input_quality"]["availability"]["methods"]) == MAP_INDICATOR_METHOD_IDS
+    assert indicator["time"] == snapshot["completed"]["time"]
+    for key in ("donchian", "bollinger"):
+        assert indicator[key] == snapshot["completed"][key]
     assert chart["research_input_requirement"]["required_bars"] == 60
     if missing_inside_window:
         assert "TW_ANALYSIS_PRICE_BASIS_UNRESOLVED" in indicator["input_quality"]["reason_codes"]
@@ -60,14 +69,18 @@ def test_research_score_matches_structure_window_and_preserves_basis_failure(tim
                                                 (3, False, False), (float("nan"), True, False), (True, True, False)])
 def test_period_map_cannot_publish_ready_without_usable_direction(score, quality, usable):
     from app.market import stock_price_map as owner
-    from test_stock_price_map import level
+    series = period_series("weekly")
     plan = {"status": "ready", "as_of_close": 100, "as_of_trade_date": "2026-11-10",
             "official_final": True, "readiness": {"decision_usable": True}}
-    evidence = {"status": "ready", "indicators": {"decision_usable": True,
-                "corporate_action": {"coverage_status": "complete"}}}
+    history = {"cache_status": "current", "coverage_start": "2010-01-01",
+               "coverage_end": "2030-12-31", "results": []}
     report = {"score": score, "data": {"input_quality": {"decision_usable": quality},
               "period_input_scope": "research", "research_input_requirement": {"required_bars": 60, "read_limit": 65}}}
-    with patch.object(owner, "build_tw_stock_next_session_plan", return_value=plan), patch.object(owner, "build_stock_technical_report", return_value=report) as report_call, patch.object(owner, "get_taiwan_stock_event_history", return_value={}), patch.object(owner, "build_tw_stock_period_price_map_evidence", return_value=evidence), patch.object(owner, "_collect_levels", return_value=[dict(level("weekly-ma", 105), raw_price=105, role="resistance", confirmation="completed", timeframe="weekly")]):
+    with (patch.object(owner, "build_tw_stock_next_session_plan", return_value=plan),
+          patch.object(owner, "build_stock_technical_report", return_value=report) as report_call,
+          patch.object(owner, "get_taiwan_stock_event_history", return_value=history),
+          patch("app.market.technical_evidence.TaiwanBarService") as service):
+        service.return_value.read_bars.return_value = series
         result = build_tw_stock_price_map(db=object(), stock_id="2330", timeframe="weekly",
                     now=datetime(2026, 11, 11, 9, tzinfo=TAIWAN_TZ))
     assert result["decision_usable"] is usable
@@ -92,7 +105,9 @@ def test_progress_separates_legacy_preparation_failure_stale_research_and_old_da
         "pending": dict(reason="TICK_TIME_BUDGET", research_attempts=0, detail_pending=True),
     }
     jobs = [
-        {"repair_scope": "mid_swing", "observed_at": "2026-11-10T20:00:00+08:00", "domain_observation_status": "observed"},
+        {"repair_scope": "mid_swing", "observed_at": "2026-11-11T20:00:00+08:00", "domain_observation_status": "observed",
+         "requirement_identity": "demand", "dependency_fingerprint": "inputs",
+         "input_receipt": {"basis": "2026-11-10", "requirement_identity": "demand", "dependency_fingerprint": "inputs"}},
         {"repair_scope": "daily", "observed_at": "2026-11-10T20:00:00+08:00", "domain_observation_status": "observed"},
         {"repair_scope": "mid_swing", "observed_at": "2026-11-09T20:00:00+08:00", "domain_observation_status": "observed"},
         {},

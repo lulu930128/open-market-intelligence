@@ -18,6 +18,56 @@ from app.ai.schemas import AiAskRequest
 
 
 class AiCapabilityContractTests(unittest.TestCase):
+    def test_tw_structure_projects_report_fields_with_their_own_read_qualification(self):
+        capability = "technical.structure"
+        canonical = {"kind": "tw_technical_current_state_v2", "latest_price": 722,
+                     "decision_usable": False, "limitations": ["RAW_PRICE_BASIS"]}
+        report = {"analysis": {"selected_title": "Daily assessment", "decision_usable": False},
+                  "reports": {"daily": {"status": "ready"}}, "canonical_structure_independent": True}
+        compact = {"technical": report, "technical_advanced": {"structure_v2": canonical}}
+        response = {"target": {"type": "tw_stock", "id": "3711"}, "result": {"data": {"compact": compact}}}
+        def project(fields):
+            data, missing = capability_contract.project_selected_data(response=response,
+                selection={"required": [capability], "fields": {capability: fields}})
+            self.assertEqual(missing, [])
+            return data[capability]
+        value = project(["analysis", "reports", "latest_price"])
+        self.assertEqual(value["reports"], report["reports"])
+        self.assertEqual(value["analysis"], report["analysis"])
+        self.assertEqual(value["latest_price"], 722)
+        self.assertEqual(value["limitations"], ["RAW_PRICE_BASIS"])
+        self.assertNotIn("reports", project(["latest_price"]))
+        report["report_read_status"] = {"node": "technical_reports", "status": "timeout", "reason_code": "READ_NODE_TIMEOUT"}
+        report["reports"] = {}
+        canonical["decision_usable"] = True
+        constrained = project(["reports", "latest_price"])
+        self.assertEqual(constrained["latest_price"], 722)
+        self.assertTrue(constrained["decision_usable"])
+        self.assertEqual(constrained["quality"]["report_read_status"], report["report_read_status"])
+        self.assertFalse(constrained.get("reports"))
+
+    def test_tw_structure_uses_the_qualified_graph_fallback_for_invalid_v2_lineage(self):
+        capability = "technical.structure"
+        primary = {"kind": "tw_technical_current_state_v2", "latest_price": 722,
+                   "decision_usable": True, "lineage": {}, "limitations": ["V2_LINEAGE_UNVERIFIED"]}
+        fallback = {"canonical_structure_independent": False, "reports": {"daily": {"status": "ready"}},
+                    "decision_usable": False, "analysis": {"sufficiency": {"decision_usable": False}}}
+        data = {"compact": {"technical": fallback, "technical_advanced": {"structure_v2": primary}}}
+        selection = {"required": [capability], "fields": {capability: ["reports", "analysis", "latest_price"]}}
+        value, missing = capability_contract.project_selected_data(
+            response={"target": {"type": "tw_stock", "id": "3711"}, "result": {"data": data}}, selection=selection)
+        value = value[capability]
+        self.assertFalse(missing)
+        self.assertEqual(value["reports"], fallback["reports"])
+        self.assertNotIn("latest_price", value)
+        self.assertFalse(value["decision_usable"])
+        self.assertIn("V2_LINEAGE_UNVERIFIED", value["limitations"])
+        data["resolved_research"] = {"technical_structure": {"market": "US", "latest_price": 123, "decision_usable": True}}
+        us, _ = capability_contract.project_selected_data(response={"target": {"type":"us_stock"},
+            "result": {"data":data}}, selection=selection)
+        self.assertEqual(us[capability]["latest_price"], 123)
+        self.assertNotIn("reports", us[capability])
+
     def test_market_volume_qualification_survives_capability_field_selection(self):
         from copy import deepcopy
         from app.market.taiwan_market_state import compose_taiwan_market_volume_state, _volume_comparison_identity

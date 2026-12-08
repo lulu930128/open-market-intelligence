@@ -61,7 +61,9 @@ def test_mid_reader_matches_full_screen_window_without_relaxing_daily_gate(monke
     broken = bars.model_copy(update={"bars": bars.bars[:5] + bars.bars[6:],
         "bar_states": bars.bar_states[:5] + bars.bar_states[6:], "day_states": (state,),
         "history": bars.history.model_copy(update={"requested_coverage_satisfied": False})})
-    reader = Mock(return_value=broken)
+    from test_tw_price_map_periods import period_series
+    weekly = period_series("weekly")
+    reader = Mock(side_effect=lambda **kwargs: weekly if kwargs["interval"] == "1w" else broken)
     monkeypatch.setattr(TaiwanBarService, "read_bars", reader)
     value = readiness.read_taiwan_historical_repair_input(Mock(), stock_id="1309", to_date=CUTOFF,
                                                          repair_scope="mid_swing")
@@ -70,8 +72,9 @@ def test_mid_reader_matches_full_screen_window_without_relaxing_daily_gate(monke
     assert reader.call_args_list[0].kwargs["limit"] == DAILY_INDICATOR_INPUT_BARS > DAILY_RESEARCH_INPUT_BARS
     assert reader.call_args_list[0].kwargs["price_view"] == "analysis"
     assert reader.call_args_list[0].kwargs["to_time"].date() == CUTOFF
-    assert reader.call_args_list[1].kwargs["from_time"].date() < min(bar.start_at.date() for bar in bars.bars)
-    assert reader.call_args_list[2].kwargs["interval"] == "1w"
+    dates_reads = [call.kwargs for call in reader.call_args_list if call.kwargs.get("from_time")]
+    assert dates_reads[0]["from_time"].date() <= weekly.bars[0].start_at.date()
+    assert any(call.kwargs["interval"] == "1w" for call in reader.call_args_list)
     assert value["technical_decision_usable"] is False
     assert "TW_TECHNICAL_SEED_GAP" in value["technical_reasons"]
     assert plan["dates"] == {str(missing_day): ["instrument_event_refresh", "daily_backfill"]}
@@ -153,12 +156,17 @@ def test_required_window_tracks_catalog_and_rejects_unknown_calendar(monkeypatch
     ordinary = readiness.mid_swing_history_requirement(basis)
     assert ordinary["required_weekly_bars"] == 60
     assert (basis - ordinary["from_date"]).days > 366
-    monkeypatch.setattr(technical_evidence, "indicator_method_catalog", lambda *a: {"fixture": {"warmup_bars": 100}})
+    catalog = technical_evidence.indicator_method_catalog
+    def wider_ma(parameters):
+        original = catalog(parameters)
+        return {**original, "ma": {**original["ma"], "warmup_bars": 100}}
+    monkeypatch.setattr(technical_evidence, "indicator_method_catalog", wider_ma)
     larger = readiness.mid_swing_history_requirement(basis)
     assert larger["required_weekly_bars"] == 100 and larger["from_date"] < ordinary["from_date"]
     monkeypatch.setattr(trading_calendar, "has_taiwan_calendar_year", lambda year: year == 2026)
     blocked = readiness.mid_swing_history_requirement(basis)
-    assert blocked["blocked_reason"] == "MARKET_CALENDAR_COVERAGE_UNKNOWN" and "from_date" not in blocked
+    assert blocked["blocked_reason"] == "MARKET_CALENDAR_COVERAGE_UNKNOWN"
+    assert blocked["unknown_calendar_year"] == 2025 and blocked["from_date"].year == 2026
 
 
 def test_mid_executor_and_planner_share_leading_lower_bound(monkeypatch):

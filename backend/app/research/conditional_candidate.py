@@ -223,6 +223,16 @@ class ManualStageOrder(Model):
         return {**self.model_dump(mode="json"), "price": price.rstrip("0").rstrip(".") if "." in price else price}
 
 
+class StageSubmissionAttempt(Model):
+    contract: Literal["omi.execution.submission-attempt.v1"]
+    outcome: Literal["NOT_ATTEMPTED"]
+    candidate_id: str = Field(pattern=r"^[a-f0-9]{64}$")
+    candidate_revision: int = Field(ge=1, strict=True)
+    candidate_digest: str = Field(pattern=r"^[a-f0-9]{64}$")
+    phase: Literal["READINESS"]
+    native_command_started: Literal[False]
+
+
 class ManualStageMetadata(Model):
     client_intent_id: str
     original_digest: str = Field(pattern=r"^[a-f0-9]{64}$")
@@ -231,6 +241,7 @@ class ManualStageMetadata(Model):
     state: Literal["STAGED", "SUBMITTING", "SUBMITTED", "SUBMISSION_PENDING", "SUBMISSION_CANCELLED",
                    "SUBMISSION_UNKNOWN", "SUBMISSION_REJECTED"] = "STAGED"
     submission: dict | None = None
+    submission_attempt: StageSubmissionAttempt | None = Field(default=None, exclude_if=lambda v: v is None)
     management_delivery: dict | None = Field(default=None, exclude_if=lambda v: v is None)
 
 
@@ -238,7 +249,7 @@ class CandidateBody(Model):
     raw: dict
     owner_id: str = Field(min_length=1, max_length=128)
     state: Literal["ACTIVE", "PAUSED", "CANCELLED"]
-    event: Literal["CREATED", "REVISE", "PAUSE", "RESUME", "CANCEL", "MANUAL_SUBMIT_CLAIMED", "MANUAL_SUBMIT_PROGRESS", "MANUAL_SUBMIT_RESULT", "MANAGEMENT_DELIVERY_CLAIMED", "MANAGEMENT_DELIVERY_RESULT"]
+    event: Literal["CREATED", "REVISE", "PAUSE", "RESUME", "CANCEL", "MANUAL_SUBMIT_CLAIMED", "MANUAL_SUBMIT_PROGRESS", "MANUAL_SUBMIT_RESULT", "MANUAL_SUBMIT_NOT_ATTEMPTED", "MANAGEMENT_DELIVERY_CLAIMED", "MANAGEMENT_DELIVERY_RESULT"]
     kind: Literal["conditional", "manual_stage"] = "conditional"
     manual_stage: ManualStageMetadata | None = None
 

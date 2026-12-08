@@ -6,6 +6,7 @@ The additive migration owns the table and SQLite immutability triggers.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from dataclasses import dataclass
 import json
 from uuid import uuid4
 
@@ -185,6 +186,46 @@ def _compact_head_field(columns, path):
     return func.json_extract(columns.fields, _HEAD_FIELD_PATHS[path])
 
 
+@dataclass(frozen=True)
+class JournalHead:
+    creation_id: str
+    revision_id: str
+    payload_hash: str
+    market: str
+    symbol: str
+    contract_version: str
+    deleted_at: str | None
+    basis: str
+    cutoff: str
+    evidence_hash: str
+
+
+def read_journal_head(db: Session, *, creation_id: str, as_of: datetime) -> JournalHead | None:
+    """Exact latest recorded revision, including tombstones and inactive historical heads."""
+    v, p = proposal_versions.c, projection.c
+    row = db.execute(select(v.creation_id, v.revision_id, v.payload_hash, p.market, p.symbol,
+        _compact_head_field(p, "$.contract_version"), _compact_head_field(p, "$.deleted_at"),
+        _compact_head_field(p, "$.evidence.as_of_trade_date"), func.json_extract(p.summary_json, "$.cutoff"),
+        func.json_extract(p.summary_json, "$.evidence_hash")).select_from(
+            proposal_versions.outerjoin(projection, v.revision_id == p.revision_id))
+        .where(v.creation_id == creation_id, v.recorded_at <= utc_text(as_of)).order_by(v.revision.desc()).limit(1)).first()
+    if row is None:
+        return None
+    if row.market is None:
+        raise ValueError("Journal head is missing its revision-local projection.")
+    return JournalHead(*row)
+
+
+def materialize_journal_head(db: Session, head: JournalHead) -> ProposalVersion:
+    """Decode the exact immutable live revision through the original integrity checks."""
+    if head.deleted_at is not None:
+        raise ProposalDeletedError("The research proposal was deleted.")
+    v = proposal_versions.c
+    row = db.execute(select(v.creation_id, v.revision_id, v.supersedes, v.payload_hash, v.payload_json).where(
+        v.creation_id == head.creation_id, v.revision_id == head.revision_id, v.payload_hash == head.payload_hash)).one()
+    return _decode(row)
+
+
 def _proposal_heads_query(*, as_of: datetime,
                         market: ResearchMarket | None = None, origin: str | None = None,
                         direction: str | None = None, ai_scope: bool = False,
@@ -194,7 +235,8 @@ def _proposal_heads_query(*, as_of: datetime,
                         screening_family: str | None = None, research_category: str | None = None, before_basis=None,
                         event_subtype: str | None = None,
                         screening_settings_revision: str | None = None,
-                        observations_only: bool = False, latest_events: bool = False):
+                        observations_only: bool = False, latest_events: bool = False,
+                        stock_page: tuple[str, ...] | None = None):
     """Latest-known eligible revisions and their existing proposal priority."""
     source = projection
     filters = [source.c.recorded_at <= utc_text(as_of)]
@@ -202,45 +244,63 @@ def _proposal_heads_query(*, as_of: datetime,
         filters.append(source.c.market == market)
     if symbol:
         filters.append(source.c.symbol == symbol)
+    if stock_page is not None:
+        filters.append(source.c.symbol.in_(stock_page))
     if creation_ids is not None:
         filters.append(source.c.creation_id.in_(creation_ids))
     if after_creation_id is not None:
         filters.append(source.c.creation_id > after_creation_id)
-    heads = select(source.c.creation_id, func.max(source.c.revision).label("revision")).where(
-        *filters).group_by(source.c.creation_id).subquery()
-    query = select(source).join(heads, (source.c.creation_id == heads.c.creation_id)
-        & (source.c.revision == heads.c.revision))
+    if latest_events:
+        # Keep only compact columns through both ranking steps. Fetch the full
+        # projection after event collapse, never by random lookup for every head.
+        compact = select(source.c.creation_id, source.c.revision_id, source.c.recorded_at,
+            source.c.fields, func.row_number().over(partition_by=source.c.creation_id,
+                order_by=source.c.revision.desc()).label("head_rank")).where(*filters).subquery()
+        source = compact
+        query = select(source).where(source.c.head_rank == 1)
+    else:
+        heads = select(source.c.creation_id, func.max(source.c.revision).label("revision")).where(
+            *filters).group_by(source.c.creation_id).subquery()
+        query = select(source).join(heads, (source.c.creation_id == heads.c.creation_id)
+            & (source.c.revision == heads.c.revision))
 
     def field(path):
         return _compact_head_field(source.c, path)
 
-    right = field("$.strategy.screening.right_trend.version").is_not(None)
-    unadopted_right = right & (field("$.workflow_origin") == "OMI_SCREEN")
+    def screen_right():
+        return field("$.strategy.screening.right_trend.version").is_not(None) & (field("$.workflow_origin") == "OMI_SCREEN")
+
+    unadopted_right = screen_right()
     # Filter after choosing the head, before pagination. An older visible
     # revision must never replace its terminal deletion event.
     if latest_events:
         # Collapse an event before direction filters and pagination: a newer
         # neutral/failed state must not expose an older directional trigger.
         # Non-screening rows remain separate. Observation and plan are distinct.
-        event = case((unadopted_right, field("$.strategy.screening.metrics.entry_mode")),
-            else_=func.coalesce(field("$.strategy.screening.event_id"), source.c.creation_id))
+        event = func.coalesce(field("$.strategy.screening.event_id"), source.c.creation_id)
         keys = [field(path) for path in (
             "$.market", "$.symbol", "$.contract_version", "$.workflow_origin",
             "$.strategy.screening.policy", "$.strategy.screening.family")]
-        keys.extend([case((unadopted_right, field("$.strategy.direction")), else_=None),
-            case((unadopted_right, None), else_=field("$.strategy.screening.settings_revision"))])
+        if stock_page is None:
+            event = case((unadopted_right, field("$.strategy.screening.metrics.entry_mode")), else_=event)
+            keys.extend([case((unadopted_right, field("$.strategy.direction")), else_=None),
+                case((unadopted_right, None), else_=field("$.strategy.screening.settings_revision"))])
+        else:
+            keys.append(field("$.strategy.screening.settings_revision"))
         ranked = query.with_only_columns(source.c.revision_id,
             func.row_number().over(partition_by=[*keys, event], order_by=[
                 field("$.evidence.as_of_trade_date").desc(),
                 source.c.recorded_at.desc(), source.c.creation_id]).label("event_rank")).subquery()
-        query = query.where(source.c.revision_id.in_(
+        source = projection
+        unadopted_right = screen_right()
+        query = select(source).where(source.c.revision_id.in_(
             select(ranked.c.revision_id).where(ranked.c.event_rank == 1)))
         from app.market.trading_calendar import has_taiwan_calendar_year, latest_completed_taiwan_session_date, TAIWAN_TZ
         # Expected completed session is a view boundary, not an assertion that
         # today's official data arrived. No replacement means an empty active
         # view for this stock; old frozen evidence remains in the history API.
         current_basis = latest_completed_taiwan_session_date(as_of)
-        if has_taiwan_calendar_year(current_basis.year) and has_taiwan_calendar_year(as_of.astimezone(TAIWAN_TZ).year):
+        if stock_page is None and has_taiwan_calendar_year(current_basis.year) and has_taiwan_calendar_year(as_of.astimezone(TAIWAN_TZ).year):
             query = query.where(or_(~unadopted_right,
                 field("$.evidence.as_of_trade_date") == str(current_basis)))
     query = query.where(field("$.deleted_at").is_(None))
@@ -280,7 +340,7 @@ def _proposal_heads_query(*, as_of: datetime,
         # past unseen heads. Public list ordering remains unchanged.
         query = query.where(source.c.creation_id > after_creation_id)
         priority = [(source.c.creation_id, asc)]
-    elif before_basis:
+    elif before_basis or stock_page is not None:
         priority = [(field("$.evidence.as_of_trade_date"), desc), (source.c.recorded_at, desc), (source.c.creation_id, asc)]
     else:
         priority = []
@@ -321,8 +381,32 @@ def list_proposal_heads(db: Session, *, as_of: datetime, limit: int, offset: int
     return tuple(by_id[identity] for identity in ids)
 
 
+def read_frozen_proposals(db, revision_ids, as_of):
+    """Verify exact selected non-deleted revisions in batches, never substitute a later head."""
+    ids = list(dict.fromkeys(revision_ids))
+    v = proposal_versions.c
+    for start in range(0, len(ids), 100):
+        query = select(proposal_versions).where(v.revision_id.in_(ids[start:start + 100]),
+                                                  v.recorded_at <= utc_text(as_of))
+        for row in db.execute(query):
+            yield _decode(row)
+
+
+def first_screening_basis(db, *, market, as_of):
+    """Earliest saved basis by event and side, bounded by journal knowledge time."""
+    fields = projection.c.fields
+    event = func.json_extract(fields, "$[11]")
+    side = func.json_extract(fields, "$[6]")
+    basis = func.json_extract(fields, "$[5]")
+    query = select(projection.c.symbol, event, side, func.min(basis)).where(
+        projection.c.market == market, projection.c.recorded_at <= utc_text(as_of),
+        event.is_not(None)).group_by(projection.c.symbol, event, side)
+    directions = {1: "long", -1: "short", 0: "neutral"}
+    return {(symbol, identity, directions[direction]): first for symbol, identity, direction, first in db.execute(query)}
+
+
 def list_stock_proposal_heads(
-    db: Session, *, as_of: datetime, limit: int, offset: int,
+    db: Session, *, as_of: datetime, limit: int | None, offset: int,
     market: ResearchMarket | None = None, origin: str | None = None, direction: str | None = None,
     screening_family: str | None = None, research_category: str | None = None,
     event_subtype: str | None = None, latest_events: bool = False, summaries: bool = False,
@@ -350,7 +434,7 @@ def list_stock_proposal_heads(
     stock_order = [*ordering(ranked.c), ranked.c.market, ranked.c.symbol]
     stock_page = select(ranked).where(ranked.c.stock_candidate == 1).order_by(
         *stock_order,
-    ).limit(limit + 1).offset(offset).cte("stock_page")
+    ).limit(limit + 1 if limit is not None else None).offset(offset).cte("stock_page")
     # Apply the lookahead to stock keys before retrieving any frozen payload.
     page = select(stock_page, func.count().over().label("page_count")).order_by(
         *ordering(stock_page.c), stock_page.c.market, stock_page.c.symbol,
@@ -367,8 +451,25 @@ def list_stock_proposal_heads(
     has_more = False
     for row in rows:
         groups.setdefault((row.market, row.symbol), []).append(read_summary(row.summary_json, as_of) if summaries else _decode(row))
-        has_more = row.page_count > limit
+        has_more = limit is not None and row.page_count > limit
     return tuple(tuple(group) for group in groups.values()), has_more
+
+
+def read_stock_page_summaries(db: Session, *, stock_page: tuple[str, ...], as_of: datetime, **filters):
+    """Return every matching head for stocks on the already-paged fixed Taiwan roster."""
+    query, priority = _proposal_heads_query(as_of=as_of, stock_page=stock_page, market="TW", **filters)
+    rows = db.scalars(query.with_only_columns(projection.c.summary_json).order_by(
+        *(order(column) for column, order in priority)))
+    groups = {}
+    for raw in rows:
+        summary = read_summary(raw, as_of)
+        groups.setdefault(summary.symbol, []).append(summary)
+    missing = tuple(symbol for symbol in stock_page if symbol not in groups)
+    saved = set()
+    if missing and any(filters.values()):
+        unfiltered, _ = _proposal_heads_query(as_of=as_of, stock_page=missing, market="TW")
+        saved.update(db.scalars(unfiltered.with_only_columns(projection.c.symbol).distinct()))
+    return groups, saved
 
 
 def proposal_at(db: Session, *, creation_id: str, decision_at: datetime) -> ProposalVersion:

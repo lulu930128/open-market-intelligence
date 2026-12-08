@@ -1575,8 +1575,8 @@ class KgiSuperPyQuoteManager:
 
     def fetch_portfolio_holdings(self, market: str) -> dict[str, Any]:
         normalized_market = str(market or "").strip().lower()
-        if normalized_market not in {"tw", "us"}:
-            raise ValueError("KGI portfolio market must be tw or us.")
+        if normalized_market != "us":
+            raise ValueError("TW portfolio inventory is owned by Native.")
         if not self.enabled:
             return {
                 "market": normalized_market,

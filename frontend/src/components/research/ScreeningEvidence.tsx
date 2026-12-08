@@ -8,7 +8,7 @@ import ConsolidationEvidence, { consolidationPhases } from "./ConsolidationEvide
 export const screeningFamilies = { reversal: "左側", trend: "右側", range: "整理突破", volume: "量價特殊事件（含異常爆量）" };
 export const researchCategories = { LEFT_LONG: "左側做多", LEFT_SHORT: "左側做空", RIGHT_LONG: "右側做多", RIGHT_SHORT: "右側做空",
   CONSOLIDATION_LONG: "整理帶量突破做多", CONSOLIDATION_SHORT: "整理帶量突破做空", CONSOLIDATION_UNDECIDED: "整理方向未定" };
-export const screeningStates = { watching: "研究觀察中", near_trigger: "接近觸發", triggered: "觀察條件成立", confirmed: "方向已確認",
+export const screeningStates = { watching: "研究觀察中", near_trigger: "接近區間邊界", triggered: "觀察條件成立", confirmed: "方向已確認",
   retest_held: "回測守住", invalidated: "條件失效", expired: "追蹤到期" };
 const metricLabels: Record<string, string> = {
   move_pct: "累積漲跌幅（%）", deviation_atr: "均線偏離（ATR）", atr: "ATR", structure_price: "已確認結構價位",
@@ -31,23 +31,37 @@ const modes: Record<string, string> = { structure_probe: "結構附近試單", r
   preparation: "提前蓄勢觀察", launch_triggered: "第一根拉升已觸發", price_volume_confirmed: "價格與量能確認",
   upper_wick_rejection: "上影回吐", giveback: "拉升後回吐", invalidated: "失效", expired: "追蹤到期" };
 
+const primaryMetricKeys = new Set(["close", "latest_close", "structure_price", "breakout_level", "confirmation_level",
+  "upper", "lower", "launch_level", "entry_mode", "volume", "rvol"]);
+
 export default function ScreeningEvidence({ signal, proposal = false }: { signal: ScreeningSignal; proposal?: boolean }) {
+  const metrics = Object.entries(signal.metrics).filter(([key]) => !signal.consolidation || !(key in signal.consolidation.measurements));
+  const primaryMetrics = metrics.filter(([key]) => primaryMetricKeys.has(key));
+  const otherMetrics = metrics.filter(([key]) => !primaryMetricKeys.has(key));
+  const metric = ([key, value]: [string, number | string | null]) => <div key={key}>
+    <dt>{metricLabels[key] ?? key}</dt><dd data-value-kind={typeof value === "number" ? "number" : "text"}>
+      {value === null ? "未提供" : typeof value === "number" ? value.toLocaleString("zh-TW", { maximumFractionDigits: 4 }) : modes[value] ?? value}</dd>
+  </div>;
   return <div>
-    <p><strong>{signal.event_subtype ? "蓄勢後放量啟動" : signal.research_category ? researchCategories[signal.research_category] : screeningFamilies[signal.family]} · {signal.label}</strong> · {signal.consolidation ? consolidationPhases[signal.consolidation.phase] : screeningStates[signal.state]}</p>
+    <div className={styles.evidenceHeading}><h3>{signal.label}</h3>
+      <span className={styles.badge}>{signal.event_subtype ? "蓄勢後放量啟動" : signal.research_category ? researchCategories[signal.research_category] : screeningFamilies[signal.family]}</span>
+      <span className={styles.badge}>{signal.consolidation ? consolidationPhases[signal.consolidation.phase] : screeningStates[signal.state]}</span>
+    </div>
     {signal.research_category === "CONSOLIDATION_UNDECIDED" && <p>整理已成立，等待有效量價突破；這是觀察類別，沒有多空交易方案。</p>}
-    <p>參考結構 {signal.anchor_start} ～ {signal.anchor_end}{signal.trigger_date ? `；觸發日 ${signal.trigger_date}` : ""}</p>
+    <p className={styles.muted}>參考結構 {signal.anchor_start} ～ {signal.anchor_end}{signal.trigger_date ? `；觸發日 ${signal.trigger_date}` : ""}</p>
     <p>{signal.event_subtype ? "特殊量價事件已保留供研究；不建立實際倉位、委託或可成交訊號。" : proposal ? "已保存研究方案；目前是否仍有效，另由下方監看判斷。" : signal.plan_ready ? "可進一步檢查進場、結構停損與 R；尚未代表交易方案合格。" : signal.right_trend ? "已有多空研究方向，等待收盤量價確認；先檢視價格情境。" : "目前保留為觀察，尚未形成可分析的方向與進場條件。"}</p>
-    <dl className={styles.metrics}>{Object.entries(signal.metrics).filter(([key]) => !signal.consolidation || !(key in signal.consolidation.measurements)).map(([key, value]) => <div key={key}>
-      <dt>{metricLabels[key] ?? key}</dt><dd>{value === null ? "未提供" : typeof value === "number"
-        ? value.toLocaleString("zh-TW", { maximumFractionDigits: 4 }) : modes[value] ?? value}</dd>
-    </div>)}</dl>
     {signal.counter_evidence.map(reason => <p key={reason} className={styles.caveat}>{reason}</p>)}
+    {!!primaryMetrics.length && <dl className={`${styles.metrics} ${styles.keyMetrics}`}>{primaryMetrics.map(metric)}</dl>}
+    {!!otherMetrics.length && <details><summary>其他技術指標（{otherMetrics.length}）</summary>
+      <dl className={styles.metrics}>{otherMetrics.map(metric)}</dl>
+    </details>}
     {signal.event_subtype && <AccumulationHistory history={signal.event_history} />}
     {signal.reversal_evidence && <LeftReversalEvidence value={signal.reversal_evidence} />}
     {signal.right_trend && <RightTrendEvidence value={signal.right_trend} />}
     {signal.consolidation && <ConsolidationEvidence signal={signal} />}
     {!!signal.market_structure?.related_event_ids.length && <p className={styles.caveat}>與其他策略共享重疊市場結構；相關事件及突破／回測方案不可合計成獨立成功樣本。</p>}
-    {signal.price_research && <PriceResearchView value={signal.price_research} />}
+    {signal.price_research && <section aria-label="觀察當時的價格研究"><h3>觀察當時的價格研究</h3>
+      <PriceResearchView value={signal.price_research} /></section>}
     <details><summary>事件與參數版本</summary><p className={styles.muted}>同一事件跨日保留此識別碼，每筆觀察各自保存當日證據。</p>
       <pre>{JSON.stringify({ event_id: signal.event_id, settings_revision: signal.settings_revision, reason_codes: signal.reason_codes,
         market_structure: signal.market_structure }, null, 2)}</pre></details>

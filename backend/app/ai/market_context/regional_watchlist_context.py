@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from typing import Any
 
 from sqlalchemy.orm import Session
@@ -43,6 +43,31 @@ def _ranking_status(ranking: dict[str, Any]) -> str:
     if is_current is False:
         return "stale"
     return "ready"
+
+
+def read_us_watchlist_directory(db: Session, *, search: str | None = None, enabled_only: bool = True,
+                               offset: int = 0, limit: int | None = None) -> dict:
+    from app.ai.capability_contract import CAPABILITIES
+    from app.us_market.watchlist_store import list_us_watchlist_groups
+    groups = list_us_watchlist_groups(db, is_active=True if enabled_only else None)
+    term = (search or "").strip().casefold()
+    items = [{"group_id": group.id, "name": group.group_name, "parent_id": group.parent_id,
+              "is_active": group.is_active, "target": {"type": "us_watchlist", "market": "US", "id": str(group.id)}}
+             for group in groups if not term or term in group.group_name.casefold()]
+    stamp = datetime.now(timezone.utc).isoformat()
+    offset = max(0, offset)
+    page_size = CAPABILITIES["watchlist.groups"].default_limit if limit is None else limit
+    if page_size < 1:
+        raise ValueError("watchlist.groups limit must be positive.")
+    page = items[offset:offset + page_size]
+    end = offset + len(page)
+    directory = {"status": "ready", "groups": page, "total_groups": len(groups),
+                 "matched_count": len(items), "pagination": {"offset": offset, "returned": len(page),
+                 "next_offset": end if end < len(items) else None}, "as_of": stamp, "source": "us_watchlist_group"}
+    target = {"type": "us_watchlist", "id": None, "market": "US"}
+    return {"kind": "us_watchlist_directory", "as_of": stamp, "generated_at": stamp, "scope": {"target": target},
+            "data": {"watchlist_groups": directory, "compact": {"target": target, "watchlist_groups": directory}},
+            "source_refs": [{"type": "table", "name": "us_watchlist_group"}], "warnings": [], "missing": []}
 
 
 def read_regional_watchlist_context(

@@ -1,5 +1,9 @@
 # Current Implementation State
 
+## 2026-12-04 台股交易生命週期
+
+Native、行情寫排程、Portfolio 與工作台的實作及正式讀回見 [分層驗收](../exec-plans/active/broker-owned-trade-lifecycle-20261204/Evidence.md)。真實下單 L01 未驗。
+
 <!-- phase4-post-adoption -->
 ## 最新狀態：WP6–WP9 Runtime adopted／Product PARTIAL（20:18:50唯讀收斂）
 

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from app.portfolio.valuation import value_position
+
 
 SUMMARY_LIMIT_DEFAULT = 3
 
@@ -766,25 +768,35 @@ def build_position_math(
     if not position_context.get("has_position_context"):
         return {}
 
-    entry_price = numeric_data_value(position_context.get("entry_price"))
     latest_snapshot = latest_price_snapshot(result, target=target)
     latest_price = numeric_data_value(latest_snapshot.get("value"))
-    pnl_pct = (
-        ((latest_price - entry_price) / entry_price) * 100
-        if entry_price and latest_price
-        else None
-    )
-    pnl_points = latest_price - entry_price if entry_price and latest_price else None
+
+    def leg(position: dict[str, Any]) -> dict[str, Any]:
+        side = (None if position.get("multiple_positions")
+                else position.get("side") or position.get("position_side") or "long")
+        entry = numeric_data_value(position.get("entry_price"))
+        quantity = numeric_data_value(position.get("quantity"))
+        cost = numeric_data_value(position.get("cost_amount"))
+        if cost is None and quantity and entry:
+            cost = quantity * entry
+        valuation = value_position(side=side, quantity=quantity, price=latest_price, cost_amount=cost)
+        unit_value = value_position(side=side, quantity=1, price=latest_price, cost_amount=entry)
+        points = unit_value["unrealized_pnl"]
+        pct = unit_value["unrealized_pnl_pct"]
+        return {**valuation, "side": side, "entry_price": entry,
+                "unrealized_return_pct": round(pct, 4) if pct is not None else None,
+                "unrealized_points": round(points, 4) if points is not None else None,
+                "ready": pct is not None}
+
+    positions = [{**row, **leg(row)} for row in position_context.get("positions") or []]
     return {
         "kind": "position_math",
-        "entry_price": entry_price,
+        **leg(position_context),
+        "positions": positions,
         "latest_price": latest_price,
         "latest_price_source": latest_snapshot.get("source"),
         "latest_price_as_of": latest_snapshot.get("as_of"),
-        "execution_usable": latest_snapshot.get("execution_usable") is True,
-        "unrealized_return_pct": round(pnl_pct, 4) if pnl_pct is not None else None,
-        "unrealized_points": round(pnl_points, 4) if pnl_points is not None else None,
-        "ready": entry_price is not None and latest_price is not None,
+        "execution_usable": not positions and latest_snapshot.get("execution_usable") is True,
     }
 
 

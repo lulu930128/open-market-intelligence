@@ -86,14 +86,14 @@ PUBLIC_SCOPE_TYPES = tuple(
 def market_resolution(base: CapabilityResolutionSpec | None, *, target_market: str | None):
     """Keep one capability while dispatching its market-owned read contract."""
     if base is not None and base.scope_type == "market" and str(target_market or "").upper() == "US" and base.capability_id in {
-        "market.sectors", "market.hot_groups", "market.breadth",
+        "market.sectors", "market.hot_groups", "market.breadth", "market.volume_state", "screening.coverage", "screening.ranking",
     }:
         return replace(
             base, resolution_mode="cache_only", operation=None, produces=(), depends_on=(),
             provider_contract_ids=(),
             freshness_owner="us_completed_daily_state", side_effect_policy="read_only",
             trust_requirement="canonical_completed_bars_and_provider_reported_classification",
-            market_session_policy="latest_completed_session_sample_only", backgroundable=False,
+            market_session_policy="latest_completed_session_materialized_universe", backgroundable=False,
         )
     return base
 
@@ -190,6 +190,9 @@ DERIVED_DEPENDENCIES: dict[str, tuple[str, ...]] = {
 # it must not expand a US daily technical fill into quote/intraday acquisition.
 SCOPED_DERIVED_DEPENDENCIES: dict[tuple[str, str], tuple[str, ...]] = {
     ("us_stock", "technical.structure"): ("daily.ohlcv",),
+    ("us_stock", "technical.breakout"): ("daily.ohlcv", "corporate.actions"),
+    ("us_stock", "technical.relative_strength"): ("daily.ohlcv", "corporate.actions"),
+    ("us_stock", "technical.anchored_vwap"): ("daily.ohlcv", "corporate.actions"),
 }
 
 
@@ -321,7 +324,9 @@ TW_CAPABILITY_READ_NODES: dict[str, tuple[str, ...]] = {
 }
 
 
-def compile_tw_stock_read_plan(capability_ids: Iterable[str]) -> tuple[str, ...]:
+def compile_tw_stock_read_plan(
+    capability_ids: Iterable[str], *, defer_structure_reports: bool = False,
+) -> tuple[str, ...]:
     """Deterministic dependency closure; each canonical read group runs once."""
     ordered: list[str] = []
     visiting: set[str] = set()
@@ -339,6 +344,8 @@ def compile_tw_stock_read_plan(capability_ids: Iterable[str]) -> tuple[str, ...]
 
     for capability_id in sorted(set(capability_ids) | {"target.identity", "data.freshness"}):
         for node_id in TW_CAPABILITY_READ_NODES.get(capability_id, ()):
+            if defer_structure_reports and capability_id == "technical.structure" and node_id == "technical_reports":
+                continue
             visit(node_id)
     # Registry declaration order is the stable topological execution order.
     return tuple(node_id for node_id in TW_STOCK_READ_NODES if node_id in ordered)
@@ -359,7 +366,7 @@ SCHEDULER_OWNED_CAPABILITIES = frozenset(
     }
 )
 PRIVATE_SCOPES = frozenset({"portfolio"})
-KEY_REQUIRED_RESOLUTIONS = frozenset({("us_macro", "macro.observations")})
+KEY_REQUIRED_RESOLUTIONS = frozenset({("us_macro", "macro.observations"), ("us_macro", "macro.series")})
 READER_FETCH_OVERRIDES: frozenset[tuple[str, str]] = frozenset()
 
 
@@ -388,6 +395,7 @@ PROVIDER_CONTRACTS_BY_SCOPE_CAPABILITY: dict[
     ("portfolio", "portfolio.holdings"): ("portfolio_context",),
     ("portfolio", "portfolio.valuation"): ("portfolio_context",),
     ("us_macro", "macro.series"): ("fred_macro",),
+    ("us_stock", "events.upcoming"): ("us_earnings_calendar",),
     ("us_macro", "macro.observations"): ("fred_macro",),
     ("stock", "news.events"): ("news_events",),
     ("stock", "news.company_documents"): ("company_news_documents",),
@@ -594,8 +602,8 @@ def build_capability_resolution_registry(
                     scope_type=scope_type,
                     resolution_mode=resolution_mode,
                 ),
-                backgroundable=resolution_mode
-                in {"granular_fill", "composite_fill"},
+                backgroundable=(resolution_mode in {"granular_fill", "composite_fill"}
+                                or operation == "us.refresh_macro_series"),
                 blocking_reason=blocking_reason,
                 next_fill=next_fill,
                 deprecated=bool(spec.deprecated),

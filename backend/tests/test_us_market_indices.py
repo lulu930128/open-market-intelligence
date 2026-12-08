@@ -256,6 +256,19 @@ def test_us_market_indices_reader_uses_one_clock_and_six_canonical_truth_reads()
     assert aggregate.count == 6
 
 
+def test_completed_session_question_requests_close_without_changing_general_market_question():
+    payload = AiAskRequest(question="美股最新已完成交易日的主要指數與市場廣度",
+                           target={"type": "market", "market": "US"},
+                           selection={"include": ["market.indices"]})
+    aggregate = SimpleNamespace(model_dump=lambda **_kwargs: {"items": []})
+    with patch.object(ask_execution, "read_us_market_indices", return_value=aggregate) as reader:
+        ask_execution._read_market_context(object(), payload, tool_runs=[], policy={})
+        assert reader.call_args.kwargs.get("latest_completed_session") is True
+        ask_execution._read_market_context(object(), payload.model_copy(update={"question": "美股目前主要指數如何？"}),
+                                           tool_runs=[], policy={})
+        assert not reader.call_args.kwargs.get("latest_completed_session")
+
+
 def test_us_market_indices_reader_coalesces_repeated_same_phase_reads() -> None:
     db = object()
     snapshots = {
@@ -378,7 +391,7 @@ def test_us_market_context_projects_backend_owned_index_aggregate() -> None:
         patch.object(
             ask_execution.agentic_tools,
             "read_us_stock_context",
-            return_value=representative,
+            side_effect=AssertionError("An indices-only selection has no representative stock dependency."),
         ),
         patch.object(
             ask_execution,

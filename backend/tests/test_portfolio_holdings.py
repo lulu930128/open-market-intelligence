@@ -144,74 +144,14 @@ class PortfolioHoldingServiceTests(unittest.TestCase):
         self.assertEqual(holding["symbol"], "MSFT")
         self.assertIsNone(holding["symbol_name"])
 
-    def test_kgi_sync_replaces_only_selected_market_and_preserves_user_metadata(self) -> None:
-        tw = service.create_holding(
-            self.db,
-            PortfolioHoldingCreate(
-                market="tw",
-                symbol="2330",
-                quantity=1,
-                cost_amount=10,
-                note="核心部位",
-                tags="long-term",
-            ),
-        )
-        us = service.create_holding(
-            self.db,
-            PortfolioHoldingCreate(
-                market="us",
-                symbol="AAPL",
-                quantity=2,
-                cost_amount=200,
-            ),
-        )
-        self.db.add(
-            PortfolioHolding(
-                market="tw",
-                symbol="2317",
-                symbol_name="Hon Hai",
-                quantity=1,
-                cost_amount=100,
-                currency="TWD",
-                source="manual",
-            )
-        )
-        self.db.commit()
-
-        result = kgi_sync.sync_kgi_holdings(
-            self.db,
-            market="tw",
-            fetcher=lambda _market: {
-                "market": "tw",
-                "source": "kgi_superpy",
-                "report_complete": True,
-                "status": "available",
-                "holding_count": 1,
-                "records": [
-                    {
-                        "symbol": "2330",
-                        "symbol_name": "台積電",
-                        "quantity": 2000,
-                        "cost_amount": 1_200_000,
-                        "currency": "TWD",
-                    }
-                ],
-                "warnings": [],
-                "observed_at": "2026-08-19T02:00:00Z",
-            },
-        )
-
-        holdings = service.list_holdings(self.db, market="tw")
-        self.assertEqual(result["created_count"], 0)
-        self.assertEqual(result["updated_count"], 1)
-        self.assertEqual(result["removed_count"], 1)
-        self.assertEqual(len(holdings), 1)
-        self.assertEqual(holdings[0]["id"], tw["id"])
-        self.assertEqual(holdings[0]["quantity"], 2000)
-        self.assertEqual(holdings[0]["note"], "核心部位")
-        self.assertEqual(holdings[0]["tags"], "long-term")
-        self.assertEqual(holdings[0]["source"], "kgi_superpy")
-        self.assertEqual(service.list_holdings(self.db, market="us")[0]["id"], us["id"])
+    def test_tw_sync_uses_inventory_only_native_action(self):
+        with patch("app.portfolio.native.read_native_snapshot", return_value={
+            "status": "unavailable", "reason_code": "OFFLINE",
+        }) as native, patch("app.portfolio.kgi_sync.fetch_kgi_superpy_portfolio_holdings") as legacy:
+            result = kgi_sync.sync_kgi_holdings(self.db, market="tw")
+        self.assertEqual(result["status"], "unavailable")
+        native.assert_called_once_with(refresh=True)
+        legacy.assert_not_called()
 
     def test_kgi_us_sync_keeps_missing_cost_truthful_and_maps_exchange_suffix(self) -> None:
         result = kgi_sync.sync_kgi_holdings(
@@ -242,14 +182,15 @@ class PortfolioHoldingServiceTests(unittest.TestCase):
         self.assertEqual(holding["symbol"], "AAPL")
         self.assertIsNone(holding["cost_amount"])
         self.assertIsNone(holding["average_cost"])
-        self.assertFalse(holding["position_context"]["has_position_context"])
+        self.assertTrue(holding["position_context"]["has_position_context"])
+        self.assertFalse(holding["position_context"]["has_entry_price"])
 
     def test_kgi_failure_does_not_clear_existing_holdings(self) -> None:
         original = service.create_holding(
             self.db,
             PortfolioHoldingCreate(
-                market="tw",
-                symbol="2330",
+                market="us",
+                symbol="AAPL",
                 quantity=10,
                 cost_amount=1000,
             ),
@@ -258,39 +199,39 @@ class PortfolioHoldingServiceTests(unittest.TestCase):
         with self.assertRaises(kgi_sync.KgiPortfolioUnavailableError):
             kgi_sync.sync_kgi_holdings(
                 self.db,
-                market="tw",
+                market="us",
                 fetcher=lambda _market: {
-                    "market": "tw",
+                    "market": "us",
                     "status": "failed",
                     "error": "provider unavailable",
                 },
             )
 
-        remaining = service.list_holdings(self.db, market="tw")
+        remaining = service.list_holdings(self.db, market="us")
         self.assertEqual(len(remaining), 1)
         self.assertEqual(remaining[0]["id"], original["id"])
         self.assertEqual(remaining[0]["quantity"], 10)
 
     def test_partial_or_unverified_inventory_never_replaces_holdings(self) -> None:
         original = service.create_holding(self.db, PortfolioHoldingCreate(
-            market="tw", symbol="2330", quantity=10, cost_amount=1000))
+            market="us", symbol="AAPL", quantity=10, cost_amount=1000))
         for status, complete in (("partial", False), ("empty", False),
                                  ("available", None), ("empty", "true")):
             with self.subTest(status=status, complete=complete):
-                payload = {"market": "tw", "source": "kgi_superpy", "status": status,
+                payload = {"market": "us", "source": "kgi_superpy", "status": status,
                     "report_complete": complete, "holding_count": 0, "records": [],
                     "warnings": [], "observed_at": "2026-11-10T02:00:00Z"}
                 with self.assertRaises(kgi_sync.KgiPortfolioUnavailableError):
-                    kgi_sync.sync_kgi_holdings(self.db, market="tw", fetcher=lambda _: payload)
-                remaining = service.list_holdings(self.db, market="tw")
+                    kgi_sync.sync_kgi_holdings(self.db, market="us", fetcher=lambda _: payload)
+                remaining = service.list_holdings(self.db, market="us")
                 self.assertEqual([(row["id"], row["quantity"]) for row in remaining], [(original["id"], 10)])
 
     def test_malformed_kgi_payload_does_not_clear_existing_holdings(self) -> None:
         service.create_holding(
             self.db,
             PortfolioHoldingCreate(
-                market="tw",
-                symbol="2330",
+                market="us",
+                symbol="AAPL",
                 quantity=10,
                 cost_amount=1000,
             ),
@@ -299,27 +240,27 @@ class PortfolioHoldingServiceTests(unittest.TestCase):
         with self.assertRaises(kgi_sync.KgiPortfolioPayloadError):
             kgi_sync.sync_kgi_holdings(
                 self.db,
-                market="tw",
+                market="us",
                 fetcher=lambda _market: {
-                    "market": "tw",
+                    "market": "us",
                     "source": "kgi_superpy",
                     "report_complete": True,
                     "status": "available",
                     "holding_count": 1,
-                    "records": [{"symbol": "2330", "quantity": "bad"}],
+                    "records": [{"symbol": "AAPL", "quantity": "bad"}],
                     "warnings": [],
                     "observed_at": "2026-08-19T02:00:00Z",
                 },
             )
 
-        self.assertEqual(len(service.list_holdings(self.db, market="tw")), 1)
+        self.assertEqual(len(service.list_holdings(self.db, market="us")), 1)
 
-    def test_successful_empty_kgi_result_clears_only_selected_market(self) -> None:
+    def test_successful_empty_kgi_result_preserves_independent_manual_positions(self) -> None:
         service.create_holding(
             self.db,
             PortfolioHoldingCreate(
-                market="tw",
-                symbol="2330",
+                market="us",
+                symbol="AAPL",
                 quantity=10,
                 cost_amount=1000,
             ),
@@ -327,8 +268,8 @@ class PortfolioHoldingServiceTests(unittest.TestCase):
         service.create_holding(
             self.db,
             PortfolioHoldingCreate(
-                market="us",
-                symbol="AAPL",
+                market="tw",
+                symbol="2330",
                 quantity=2,
                 cost_amount=200,
             ),
@@ -336,9 +277,9 @@ class PortfolioHoldingServiceTests(unittest.TestCase):
 
         result = kgi_sync.sync_kgi_holdings(
             self.db,
-            market="tw",
+            market="us",
             fetcher=lambda _market: {
-                "market": "tw",
+                "market": "us",
                 "source": "kgi_superpy",
                 "report_complete": True,
                 "status": "empty",
@@ -349,24 +290,28 @@ class PortfolioHoldingServiceTests(unittest.TestCase):
             },
         )
 
-        self.assertEqual(result["removed_count"], 1)
-        self.assertEqual(service.list_holdings(self.db, market="tw"), [])
-        self.assertEqual(len(service.list_holdings(self.db, market="us")), 1)
+        self.assertEqual(result["removed_count"], 0)
+        self.assertEqual(service.list_holdings(self.db, market="us")[0]["quantity"], 10)
+        self.assertEqual(len(service.list_holdings(self.db, market="tw")), 1)
 
     def test_database_commit_failure_rolls_back_replacement(self) -> None:
         original = service.create_holding(
             self.db,
             PortfolioHoldingCreate(
-                market="tw",
-                symbol="2330",
+                market="us",
+                symbol="AAPL",
                 quantity=10,
                 cost_amount=1000,
             ),
         )
+        owned = service.get_holding(self.db, original["id"])
+        owned.source = "kgi_superpy"
+        owned.position_type = "legacy_unclassified"
+        self.db.commit()
         records = [
             {
-                "symbol": "2330",
-                "symbol_name": "台積電",
+                "symbol": "AAPL",
+                "symbol_name": "Apple",
                 "quantity": 99,
                 "cost_amount": 9900,
                 "currency": "TWD",
@@ -377,13 +322,13 @@ class PortfolioHoldingServiceTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "commit failed"):
                 kgi_sync.replace_kgi_holdings(
                     self.db,
-                    market="tw",
+                    market="us",
                     records=records,
                     source_updated_at=datetime(2026, 8, 19, tzinfo=timezone.utc),
                     warnings=[],
                 )
 
-        remaining = service.list_holdings(self.db, market="tw")
+        remaining = service.list_holdings(self.db, market="us")
         self.assertEqual(remaining[0]["id"], original["id"])
         self.assertEqual(remaining[0]["quantity"], 10)
 

@@ -129,29 +129,7 @@ def list_ai_tools(*, include_internal: bool = False) -> dict[str, Any]:
                             "default": "prefer_live",
                         },
                         "selection": CAPABILITY_SELECTION_SCHEMA,
-                        "continuation": {
-                            "type": "object",
-                            "description": (
-                                "Optional prior fill plan id and selected action ids. "
-                                "Backend revalidates each action."
-                            ),
-                            "properties": {
-                                "plan_id": {"type": "string"},
-                                "plan_action_ids": {
-                                    "type": "array",
-                                    "items": {"type": "string"},
-                                    "maxItems": 32,
-                                    "uniqueItems": True,
-                                },
-                                "selected_action_ids": {
-                                    "type": "array",
-                                    "items": {"type": "string"},
-                                    "maxItems": 8,
-                                    "uniqueItems": True,
-                                },
-                            },
-                            "additionalProperties": False,
-                        },
+                        "continuation": public_contract.CONTINUATION_SCHEMA,
                         "target": {
                             "type": "object",
                             "properties": {
@@ -216,6 +194,10 @@ def list_ai_tools(*, include_internal: bool = False) -> dict[str, Any]:
                             "type": "boolean",
                             "default": False,
                             "description": "Required only for persisted report mode.",
+                        },
+                        "refresh_if_missing": {
+                            "type": "boolean",
+                            "description": "Explicit request for bounded market-cache acquisition, subject to server policy. Alias of allow_external_fetch; supply only one.",
                         },
                         "allow_external_fetch": {
                             "type": "boolean",
@@ -334,6 +316,10 @@ def list_ai_tools(*, include_internal: bool = False) -> dict[str, Any]:
                                 },
                                 "observations": {"type": "integer", "minimum": 1, "maximum": 240},
                                 "holding_limit": {"type": "integer", "minimum": 1, "maximum": 500},
+                                "account_ref": {"type": "string", "minLength": 1, "maxLength": 128,
+                                                "description": "Opaque research portfolio account reference."},
+                                "position_type": {"type": "string",
+                                                  "enum": ["cash", "margin", "short_selling", "legacy_unclassified"]},
                                 "health_limit": {"type": "integer", "minimum": 1, "maximum": 500},
                                 "problems_only": {"type": "boolean", "default": False},
                                 "include_healthy": {"type": "boolean", "default": True},
@@ -393,8 +379,9 @@ def list_ai_tools(*, include_internal: bool = False) -> dict[str, Any]:
                 "title": "Read OMI Refresh Status",
                 "description": (
                     "Read one redacted AI refresh or allowlisted Taiwan intraday consumer job. Operation "
-                    "completion never implies fresh evidence; completed jobs return a "
-                    "cache-only omi.ask resume template."
+                    "completion requires a cache-only evidence reread. Use resume when available. "
+                    "If resume is null, use the original caller's job.resume or rebuild the "
+                    "read with the original target and the parameters named in resume_requirements."
                 ),
                 "input_schema": {
                     "type": "object",

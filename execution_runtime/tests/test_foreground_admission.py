@@ -4,6 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -168,6 +169,47 @@ class ForegroundAdmissionTests(unittest.TestCase):
             self.runtime._actual = "ONLINE"
             self.runtime.request_offline()
             self.assertEqual(self.runtime.connection_status()["foreground_admission"]["state"], "BLOCKED")
+
+    def test_strategy_pump_yields_to_a_queued_manual_read_between_strategies(self):
+        self.assertTrue(self.runtime._strategy_idle.wait(2))
+        plan = [SimpleNamespace(rules=SimpleNamespace(enabled=True), exit_reason=None, market=None)
+                for _ in range(2)]
+        remaining, order = list(plan), []
+        entered, release = Event(), Event()
+
+        def coordinate(strategy, *, priority_stop=False):
+            self.assertIs(strategy, remaining.pop(0))
+            order.append("strategy")
+            if strategy is plan[0]:
+                entered.set()
+                release.wait(3)
+            return False
+
+        actual_readback = self.app.readback
+        with patch.object(self.runtime, "_coordinatable_strategies", side_effect=lambda con: list(remaining)), \
+                patch.object(self.runtime, "_try_protection_strategy", side_effect=coordinate), \
+                patch.object(self.app, "readback", side_effect=lambda: (order.append("manual"), actual_readback())[1]):
+            self.runtime._wake_strategies()
+            try:
+                self.assertTrue(entered.wait(2))
+                admission = self.runtime.connection_status()["foreground_admission"]
+                self.assertEqual(admission["state"], "WAITABLE")
+                worker, done, values = self.start_request("readback")
+                eventually(lambda: self.runtime.connection_status()["foreground_admission"]["pending"] == 1)
+            finally:
+                release.set()
+            self.assertTrue(done.wait(3))
+            worker.join(2)
+            self.assertEqual(values[0][0]["trade_date"], DAY)
+            self.assertTrue(self.runtime._strategy_idle.wait(3))
+        self.assertEqual(order, ["strategy", "manual", "strategy"])
+
+    def test_disabled_tw_legacy_effects_never_enter_inventory_or_strategy_reads(self):
+        with patch.object(self.runtime, "_refresh_cash_inventory") as inventory, \
+                patch.object(self.runtime, "_strategies") as strategies:
+            self.runtime._coordinate_legacy_strategies()
+        inventory.assert_not_called()
+        strategies.assert_not_called()
 
 
 if __name__ == "__main__":

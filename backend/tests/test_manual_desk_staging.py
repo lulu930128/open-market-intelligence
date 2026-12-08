@@ -76,8 +76,15 @@ def test_unavailable_confirm_keeps_exact_stage_pending(desk, monkeypatch, mode):
             "trade_date": "2000-01-01" if mode == "wrong_date" else NOW.date().isoformat(),
             "session_date_matches": mode != "expired"}
     monkeypatch.setitem(desk.state, "exchange", exchange)
-    assert confirm(desk.client, stage).status_code == 503
-    assert desk.client.get("/desk/staged/" + stage["id"]).body == stage
+    response = confirm(desk.client, stage)
+    assert response.status_code == 503
+    current = desk.client.get("/desk/staged/" + stage["id"]).body
+    assert current["lifecycle"] == "STAGED" and current["raw"] == stage["raw"]
+    assert current["revision"] == stage["revision"] + 1 and current["digest"] != stage["digest"]
+    assert current["manual_stage"]["submission"] is None
+    assert current["manual_stage"]["submission_attempt"]["candidate_digest"] == stage["digest"]
+    assert confirm(desk.client, stage).status_code == 409
+    assert len(desk.calls) == 1
     assert desk.app.list() == [] and desk.sdk.broker.attempts == []
 
 

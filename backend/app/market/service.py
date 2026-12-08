@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
@@ -11,6 +11,7 @@ from app.db.models import (
     InstitutionalTradeDaily,
     MarginTradingDaily,
     MonthlyRevenue,
+    RawFetchResult,
     ShareholdingDistributionWeekly,
     StockMaster,
 )
@@ -534,8 +535,11 @@ def get_latest_stock_institutional_trade(db: Session, stock_id: str, *, to_date:
     return query.order_by(InstitutionalTradeDaily.trade_date.desc()).first()
 
 
-def list_stock_institutional_trade_history(db: Session, stock_id: str, from_date: date | None = None, to_date: date | None = None, limit: int = 250, ascending: bool = True) -> list[InstitutionalTradeDaily]:
+def list_stock_institutional_trade_history(db: Session, stock_id: str, from_date: date | None = None, to_date: date | None = None, limit: int = 250, ascending: bool = True, *, requested_at: datetime | None = None) -> list[InstitutionalTradeDaily]:
     query = db.query(InstitutionalTradeDaily).filter(InstitutionalTradeDaily.stock_id == stock_id)
+    if requested_at is not None:
+        query = query.join(RawFetchResult, RawFetchResult.id == InstitutionalTradeDaily.raw_result_id).filter(
+            RawFetchResult.fetched_at <= requested_at.astimezone(timezone.utc), RawFetchResult.error_message.is_(None))
     if from_date is not None:
         query = query.filter(InstitutionalTradeDaily.trade_date >= from_date)
     if to_date is not None:
@@ -608,8 +612,13 @@ def list_stock_margin_trade_history(
     to_date: date | None = None,
     limit: int = 250,
     ascending: bool = True,
+    *,
+    requested_at: datetime | None = None,
 ) -> list[MarginTradingDaily]:
     query = db.query(MarginTradingDaily).filter(MarginTradingDaily.stock_id == stock_id)
+    if requested_at is not None:
+        query = query.join(RawFetchResult, RawFetchResult.id == MarginTradingDaily.raw_result_id).filter(
+            RawFetchResult.fetched_at <= requested_at.astimezone(timezone.utc), RawFetchResult.error_message.is_(None))
 
     if from_date is not None:
         query = query.filter(MarginTradingDaily.trade_date >= from_date)

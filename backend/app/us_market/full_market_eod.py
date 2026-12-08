@@ -239,7 +239,7 @@ class USFullMarketEodLifecycle:
         from app.us_market.daily_price_repository import _aware_utc
 
         snapshot = read_us_sector_distribution(db, now=now)
-        if snapshot.freshness_status != "current" or not snapshot.evaluated_at:
+        if snapshot.freshness_status != "current" or not snapshot.evaluated_at or not snapshot.screening or not snapshot.volume_state:
             return True
         if (snapshot.coverage.get("listing_directory", {}).get("status") != "source_dated"
                 and directory_receipts(db, self.expected_trade_date(now=now), now)):
@@ -300,7 +300,11 @@ class USFullMarketEodLifecycle:
         def publish():
             if input_revision() != revision:
                 raise RuntimeError("US_EOD_INPUT_REVISED_DURING_PUBLICATION")
-            return persist_eod_coverage(db, coverage, detail_extra={"us_sector_distribution": snapshot.model_dump(mode="json")})
+            # Keep the strict v2 distribution readable by already-loaded consumers.
+            return persist_eod_coverage(db, coverage, detail_extra={
+                "us_sector_distribution": snapshot.model_dump(mode="json", exclude={"screening", "volume_state"}),
+                "us_eod_screening": snapshot.screening, "us_eod_volume_state": snapshot.volume_state,
+            })
         row = run_with_sqlite_write_retry(db, publish, reset_session_before_attempt=True, reserve_writer=True)
         return {"checkpoint_id": row.id, "status": snapshot.status, "coverage": snapshot.coverage}
 

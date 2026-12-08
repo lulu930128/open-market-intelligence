@@ -20,6 +20,17 @@ from app.market.tw_universe import list_taiwan_stock_ids
 
 
 class TaiwanScreeningTests(unittest.TestCase):
+    def test_public_screening_coverage_preserves_expected_and_missing_dates(self):
+        from app.ai.decision_envelope_v4 import _brief_capability_summary
+
+        spec = capability_contract.CAPABILITIES["screening.coverage"]
+        fields = {"expected_window_start": "2026-07-22", "expected_window_end": "2026-07-24",
+                  "missing_trade_dates": ["2026-07-23"]}
+        self.assertTrue(fields.keys() <= set(spec.fields))
+        self.assertTrue(fields.keys() <= set(spec.default_fields))
+        summary = _brief_capability_summary("screening.coverage", fields)
+        self.assertEqual({key: summary.get(key) for key in fields}, fields)
+
     def setUp(self) -> None:
         self.engine = create_engine("sqlite:///:memory:")
         Base.metadata.create_all(bind=self.engine)
@@ -83,9 +94,10 @@ class TaiwanScreeningTests(unittest.TestCase):
             ]
         )
         self.db.flush()
-        self.day_minus_four = date(2026, 7, 24)
-        self.day_minus_three = date(2026, 7, 25)
-        self.day_minus_two = date(2026, 7, 26)
+        self.day_minus_four = date(2026, 7, 22)
+        self.day_minus_three = date(2026, 7, 23)
+        self.day_minus_two = date(2026, 7, 24)
+        self.probe_clock = datetime(2026, 7, 29, tzinfo=timezone.utc)
         self.day_one = date(2026, 7, 27)
         self.day_two = date(2026, 7, 28)
         for trade_date in (
@@ -262,7 +274,7 @@ class TaiwanScreeningTests(unittest.TestCase):
                 "window": 5,
                 "limit": 2,
             },
-            generated_at=datetime(2026, 7, 30, tzinfo=timezone.utc),
+            generated_at=self.probe_clock.replace(hour=1),
         )
 
         self.assertEqual(first["snapshot_id"], second["snapshot_id"])
@@ -301,9 +313,27 @@ class TaiwanScreeningTests(unittest.TestCase):
             before_counts,
         )
 
+    def test_cache_cannot_backfill_an_unpublished_or_missing_session_with_an_older_date(self):
+        params = {"metric": "foreign_investor_net_shares", "window": 5, "universe": {"stock_ids": ["2330"]}}
+        self._add_institutional("2330", date(2026, 7, 21), foreign=999, trust=999)
+        self.db.query(InstitutionalTradeDaily).filter_by(trade_date=self.day_minus_three).delete()
+        self.db.commit()
+        missing_middle = build_tw_screening_snapshot(self.db, parameters=params, generated_at=self.probe_clock)
+        self.assertFalse(missing_middle["freshness_by_capability"]["screening.ranking"]["is_current"])
+        self.assertEqual(missing_middle["ranking"]["rows"], [])
+        self.assertEqual(missing_middle["coverage"]["missing_trade_dates"], ["2026-07-23"])
+    def test_old_last_single_stock_trade_date_is_not_current_for_released_day(self):
+        params = {"metric": "foreign_investor_net_shares", "window": 1, "universe": {"stock_ids": ["2330"]}}
+        missing_end = build_tw_screening_snapshot(self.db, parameters=params,
+            generated_at=datetime(2026, 7, 30, tzinfo=timezone.utc))
+        self.assertFalse(missing_end["freshness_by_capability"]["screening.ranking"]["is_current"])
+        self.assertEqual(missing_end["freshness_by_capability"]["screening.ranking"]["expected"], "2026-07-29")
+        self.assertEqual(missing_end["ranking"]["rows"], [])
+
     def test_margin_window_uses_first_previous_and_latest_current(self) -> None:
         snapshot = build_tw_screening_snapshot(
             self.db,
+            generated_at=self.probe_clock,
             parameters={
                 "metric": "margin_balance_change_pct",
                 "window": 5,
@@ -364,6 +394,7 @@ class TaiwanScreeningTests(unittest.TestCase):
 
         coverage = build_tw_screening_snapshot(
             self.db,
+            generated_at=self.probe_clock,
             parameters={
                 "metric": "foreign_investor_net_shares",
                 "window": 1,
@@ -390,6 +421,7 @@ class TaiwanScreeningTests(unittest.TestCase):
     def test_incomplete_window_rows_require_explicit_opt_in(self) -> None:
         snapshot = build_tw_screening_snapshot(
             self.db,
+            generated_at=self.probe_clock,
             parameters={
                 "metric": "foreign_investor_net_shares",
                 "window": 5,

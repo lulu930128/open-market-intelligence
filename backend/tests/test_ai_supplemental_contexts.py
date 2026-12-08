@@ -44,6 +44,7 @@ from app.resource_market import service as resource_service
 from app.observability.provider_health import record_provider_event
 from app.us_market import service as us_market_service
 from app.us_market.trading_calendar import US_MARKET_TIMEZONE, us_session_close_time
+from test_us_sector_distribution import bar as us_bar, stock as us_stock
 
 
 NOW = datetime(2026, 7, 18, 4, 0, tzinfo=timezone.utc)
@@ -336,7 +337,7 @@ class AiSupplementalContextTests(unittest.TestCase):
         self.assertEqual(result["data"]["slots"]["release_calendar"]["status"], "partial")
 
     def test_portfolio_context_requires_trust_and_values_native_currency(self) -> None:
-        self.db.add(USStockMaster(symbol="AAPL", security_name="Apple Inc."))
+        us_stock(self.db, "AAPL", security_name="Apple Inc.")
         self.db.commit()
         portfolio_service.create_holding(
             self.db,
@@ -347,16 +348,7 @@ class AiSupplementalContextTests(unittest.TestCase):
                 cost_amount=300,
             ),
         )
-        self.db.add(
-            USDailyPrice(
-                provider="alphavantage",
-                symbol="AAPL",
-                trade_date=date(2026, 7, 17),
-                currency="USD",
-                adjusted_close=200,
-                fetched_at=NOW,
-            )
-        )
+        us_bar(self.db, "AAPL", date(2026, 7, 17), close=200, received=NOW, provider="alpaca")
         self.db.commit()
         dependencies = portfolio_context.PortfolioContextDependencies(
             portfolio_service=portfolio_service,
@@ -383,7 +375,7 @@ class AiSupplementalContextTests(unittest.TestCase):
         self.assertIsNone(ready["data"]["valuation"]["cross_currency_total"])
 
     def test_portfolio_context_keeps_unknown_cost_and_pnl_unknown(self) -> None:
-        self.db.add(USStockMaster(symbol="AAPL", security_name="Apple Inc."))
+        us_stock(self.db, "AAPL", security_name="Apple Inc.")
         self.db.commit()
         created = portfolio_service.create_holding(
             self.db,
@@ -397,18 +389,9 @@ class AiSupplementalContextTests(unittest.TestCase):
         portfolio_service.update_holding(
             self.db,
             created["id"],
-            PortfolioHoldingUpdate(cost_amount=None),
+            PortfolioHoldingUpdate(cost_amount=None, expected_revision=created["revision"]),
         )
-        self.db.add(
-            USDailyPrice(
-                provider="alphavantage",
-                symbol="AAPL",
-                trade_date=date(2026, 7, 17),
-                currency="USD",
-                adjusted_close=200,
-                fetched_at=NOW,
-            )
-        )
+        us_bar(self.db, "AAPL", date(2026, 7, 17), close=200, received=NOW, provider="alpaca")
         self.db.commit()
 
         result = portfolio_context.read_portfolio_context(
@@ -433,6 +416,65 @@ class AiSupplementalContextTests(unittest.TestCase):
         self.assertEqual(result["data"]["summary"]["currencies"], ["USD"])
         self.assertEqual(result["data"]["slots"]["valuation"]["status"], "partial")
         self.assertIn("portfolio_cost.us.AAPL", result["missing"])
+
+    def test_health_filter_does_not_remove_snapshot_identity(self) -> None:
+        for provider, status in (("twse", "current"), ("tpex", "partial")):
+            self.db.add(SourceHealthSnapshot(
+                market="tw", resource="daily", target="all", provider=provider,
+                status=status, ok=status == "current", checked_at=NOW,
+            ))
+        self.db.commit()
+        read = source_health_context.read_unified_source_health_context
+        empty = read(self.db, market_data_params={"market": "tw", "status_filter": "timeout"}, now=lambda: NOW)
+        self.assertEqual(empty["data"]["entries"], [])
+        self.assertEqual(empty["missing"], [])
+        self.assertEqual(empty["data"]["freshness"]["status"], "current")
+        self.assertEqual(empty["data"]["summary"]["matched_entry_count"], 0)
+        matched = read(self.db, market_data_params={"market": "tw", "problems_only": True}, now=lambda: NOW)
+        self.assertEqual([r["status"] for r in matched["data"]["entries"]], ["partial"])
+        self.assertEqual(matched["data"]["summary"]["returned_problem_count"], 1)
+        for view in (empty, matched):
+            self.assertEqual(view["data"]["slots"]["data_quality"]["status"], "ready")
+            self.assertTrue(view["warnings"])
+        missing = read(self.db, market_data_params={"market": "jp"}, now=lambda: NOW)
+        self.assertIn("source_health_snapshot", missing["missing"])
+
+    def test_health_event_clock_excludes_nested_provider_history(self) -> None:
+        from app.ai.data_quality_contract import _quality_for_capability
+
+        capability = "diagnostics.source_health"
+        checked_at = "2026-12-02T04:00:00+00:00"
+        old_event = "2026-08-26T04:03:46+00:00"
+        result = _quality_for_capability(
+            {"capability": capability, "domain": "source_health", "status": "ready"},
+            canonical={},
+            projected_data={capability: {"entries": [{"event_time": old_event, "release_status": "pending_release"}],
+                "freshness": {"newest_checked_at": checked_at, "status": "current"}}},
+            realtime_assessments={}, market="TW",
+        )
+        self.assertEqual(result["event_time"], checked_at)
+        self.assertEqual(result["release_status"], "released")
+        self.assertEqual(result["as_of"], checked_at)
+        self.assertIsNone(result["trade_date"])
+
+    def test_financial_filing_clock_excludes_earlier_quarters_release(self) -> None:
+        from app.ai.data_quality_contract import _quality_for_capability
+
+        capability = "fundamentals.financials"
+        fetched_at = "2026-12-02T05:31:06Z"
+        data = {
+            "financial_history": [{"period": "2026Q2", "released_at": "2026-07-27"}],
+            "latest_financial": {"period": "2026Q3", "released_at": None},
+            "financial_contract": {"as_reported": {"official_filing": {
+                "period": "2026Q3", "filed_at": "2026-11-09T10:15:58Z", "fetched_at": fetched_at,
+            }}},
+        }
+        result = _quality_for_capability(
+            {"capability": capability, "domain": "financials", "status": "ready"},
+            canonical={}, projected_data={capability: data}, realtime_assessments={}, market="TW",
+        )
+        self.assertIsNone(result["release_at"])
+        self.assertEqual(result["fetched_at"], fetched_at)
 
     def test_unified_source_health_reads_latest_persisted_snapshots_without_refresh(self) -> None:
         self.db.add_all(
@@ -941,6 +983,10 @@ class AiSupplementalContextTests(unittest.TestCase):
             },
             now=lambda: NOW,
         )
+        self.assertEqual(audited["missing"], [])
+        self.assertEqual(audited["data"]["freshness"]["status"], "missing")
+        self.assertIsNone(audited["as_of"])
+        self.assertEqual(audited["data"]["slots"]["health_entries"]["status"], "partial")
         self.assertEqual(
             audited["data"]["entries"][0]["snapshot_lifecycle"],
             "historical_expired_target",
@@ -1136,6 +1182,22 @@ class AiSupplementalContextTests(unittest.TestCase):
         one_minute = result["data"]["compact"]["intraday_bars"]["series"]["1m"]
         self.assertEqual(one_minute["returned_point_count"], 1)
         self.assertEqual(one_minute["latest"]["price"], 3210.0)
+
+    def test_korean_index_observed_before_release_stays_provisional(self) -> None:
+        from app.db.models import KRIndexDailyPrice
+        from app.kr_market.trading_calendar import expected_kr_daily_price_date, previous_kr_trading_day
+
+        receipt = datetime(2026, 12, 2, 4, tzinfo=timezone.utc)
+        self.db.add(KRIndexDailyPrice(index_id="KOSPI", provider="naver_sise_index",
+            trade_date=receipt.date(), fetched_at=receipt, close_value=100))
+        self.db.commit()
+        for clock in (receipt, receipt + timedelta(hours=7)):
+            asset = tw_cross_market._daily_asset(self.db, model=KRIndexDailyPrice,
+                identity_field="index_id", identity="KOSPI", label="KOSPI",
+                close_field="close_value", now=clock,
+                expected_date_for=expected_kr_daily_price_date, previous_session=previous_kr_trading_day)
+            self.assertEqual(asset["status"], "provisional")
+            self.assertFalse(asset["research_usable"])
 
     def test_tw_cross_market_context_reads_bounded_local_cache(self) -> None:
         self.db.add(

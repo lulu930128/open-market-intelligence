@@ -183,6 +183,33 @@ def test_formal_nomination_keeps_event_modes_distinct_and_reruns_idempotent(engi
                 assert not row["proposal"]["promotion_supported"]
                 assert identity == identities.setdefault(mode, identity)
                 if run == 0:
+                    if sign == 1 and mode == "breakout":
+                        import json
+                        from app.research.screening_contract import current_screening_observation
+                        replayed_at = REQUESTED_AT + timedelta(days=40)
+                        replay_map = item.price_map.model_copy(update={"published_at": None,
+                            "knowledge_cutoff": REQUESTED_AT, "computed_at": replayed_at})
+                        prepared = nomination.PreparedObservationInputs(source.creation_id, "", 7, "ext", replay_map)
+                        with monkeypatch.context() as reconstruction:
+                            reconstruction.setattr(nomination, "utc_now", lambda: replayed_at)
+                            reconstruction.setattr(nomination, "read_tw_swing_evidence",
+                                lambda db, request, include_published_map: (item,) if not include_published_map else ())
+                            for attempt in range(2):
+                                replay = nomination.create_nominations(db, request, automatic=True,
+                                    prepared_inputs=prepared,
+                                    observation_source={"creation_id": source.creation_id, "evidence_hash": source.evidence_hash})
+                                scenario = replay["scenarios"][0]
+                                assert scenario["status"] == "HISTORICAL_RESEARCH" and scenario["proposal"] is None
+                                assert scenario["deduplicated"] is bool(attempt)
+                                ref = scenario["historical_ref"]
+                                historical = trade_journal.list_versions(db, creation_id=ref["creation_id"], as_of=replayed_at)
+                                assert len(historical) == 1 and historical[0].evidence.as_of_trade_date == CUTOFF
+                                assert not historical[0].planned_trade_dates and not current_screening_observation(historical[0])
+                                saved = json.loads(historical[0].evidence.items[0].snapshot_json)
+                                assert saved["price_map"]["payload"]["basis_revision"] == payload["basis_revision"]
+                                assert saved["historical_research"]["entry_trade_date"] < replayed_at.date().isoformat()
+                                assert not saved["historical_research"]["execution_ready"] and saved["selected_zones"]
+                                db.rollback()
                     # Same owner transition as 6901: re-evaluation must retain
                     # the adopted head and the original PROGRAM_NOMINATION.
                     trade_journal.move_proposal(db, creation_id=identity,

@@ -1,18 +1,21 @@
 from collections.abc import Callable
 from datetime import date
 
-from sqlalchemy import func
+from sqlalchemy import func, or_, text
 from sqlalchemy.orm import Session
 
+from app.dispatch.schedule_time import ensure_utc
 from app.db.models import (
     FinancialMetricQuarterly,
     InstitutionalTradeDaily,
     MarginTradingDaily,
     MarketDailyPrice,
     MonthlyRevenue,
+    RawFetchResult,
     ShareholdingDistributionWeekly,
     StockMaster,
     StockProfile,
+    TaiwanTechnicalInputRevision,
     utc_now,
 )
 from app.parsers.financial_metrics import parse_financial_metrics_raw
@@ -30,7 +33,7 @@ from app.parsers.tpex_company_profile import (
     parse_tpex_company_profile_raw,
 )
 from app.parsers.tpex_daily_quotes import parse_tpex_daily_quotes_raw
-from app.parsers.tpex_institutional_trade import parse_tpex_institutional_trade_raw
+from app.parsers.tpex_institutional_trade import TPEX_DAILY_SHARES_VERSION, parse_tpex_institutional_trade_report
 from app.parsers.tpex_margin_trading import parse_tpex_margin_trading_raw
 from app.sources.service import get_raw_result
 
@@ -364,26 +367,86 @@ def parse_tpex_company_profile_raw_result(db: Session, raw_result_id: int) -> di
 
 
 
+def _replace_trade_context_rows(db: Session, model, raw: RawFetchResult, parsed_rows: list[dict], dates: list[date],
+                                *, tpex_detail: bool | None = None) -> dict:
+    """Replace one venue report atomically, retaining identical facts and their first receipt."""
+    from app.db.write_coordination import run_with_sqlite_write_retry
+    raw_id, source = raw.id, raw.source_id
+    keys = ("source_id", "stock_id", "trade_date")
+    fields = tuple(column.name for column in model.__table__.columns
+                   if column.name not in (*keys, "id", "raw_result_id", "created_at", "updated_at"))
+    incoming = {tuple(row[k] for k in keys): row for row in parsed_rows}
+    if len(incoming) != len(parsed_rows):
+        raise ValueError("Duplicate symbol/date identity in trade context report")
+
+    def persist():
+        source_column = model.source_id if tpex_detail is None else RawFetchResult.source_id
+        columns = (model, RawFetchResult.error_message)
+        if tpex_detail is not None:
+            columns += (RawFetchResult.parser_version, RawFetchResult.fetched_at)
+        query = db.query(*columns).outerjoin(
+            RawFetchResult, RawFetchResult.id == model.raw_result_id).filter(or_(
+                model.raw_result_id == raw_id, (source_column == source) & model.trade_date.in_(dates)))
+        existing = {}
+        incoming_receipt = (ensure_utc(raw.fetched_at), raw_id) if tpex_detail else None
+        for row, error, *receipt in query:
+            if receipt and receipt[0] == TPEX_DAILY_SHARES_VERSION and (
+                    incoming_receipt is None or (ensure_utc(receipt[1]), row.raw_result_id) > incoming_receipt):
+                raise ValueError(f"TPEX_INSTITUTIONAL_EXACT_RECEIPT_SUPERSEDES_REPLAY: {row.raw_result_id}")
+            existing[row.source_id, row.stock_id, row.trade_date] = row, error
+        if tpex_detail:
+            raw.parser_version = TPEX_DAILY_SHARES_VERSION
+        dirty = set()
+        removed = existing.keys() - incoming.keys()
+        for key in removed:
+            db.delete(existing[key][0])
+            dirty.add(key[1])
+        new_rows = []
+        updated = 0
+        for key, values in incoming.items():
+            old, error = existing.get(key, (None, None))
+            if old is None:
+                new_rows.append(values)
+                dirty.add(key[1])
+                continue
+            if error is not None or any(getattr(old, field) != values.get(field) for field in fields):
+                for field in fields:
+                    setattr(old, field, values.get(field))
+                old.raw_result_id = raw_id
+                dirty.add(key[1])
+                updated += 1
+        if new_rows:
+            db.execute(model.__table__.insert(), new_rows)
+        if dirty:
+            # Same revision and increment convention as the daily input triggers.
+            # Issued in this transaction for both the pre- and post-report identity.
+            revisions = TaiwanTechnicalInputRevision.__tablename__
+            db.execute(text(f"INSERT INTO {revisions} (stock_id, generation) VALUES (:symbol, 1) "
+                f"ON CONFLICT (stock_id) DO UPDATE SET generation = {revisions}.generation + 1"),
+                [{"symbol": symbol} for symbol in sorted(dirty)])
+        db.commit()
+        return {"inserted_count": len(new_rows), "updated_count": updated, "deleted_count": len(removed),
+                "unchanged_count": len(incoming) - len(new_rows) - updated,
+                "input_revision_changed_count": len(dirty)}
+
+    try:
+        # Existing callers can have already flushed the raw receipt. A second
+        # BEGIN or a retry from rollback would discard that enclosing write.
+        if db.get_bind().dialect.name == "sqlite" and db.connection().connection.driver_connection.in_transaction:
+            return persist()
+        return run_with_sqlite_write_retry(db, persist, reserve_writer=True)
+    except Exception:
+        db.rollback()
+        raise
+
+
 def parse_twse_institutional_trade_raw_result(db: Session, raw_result_id: int) -> dict:
     raw_result = get_raw_result(db, raw_result_id)
     parsed_rows, skipped_count = parse_twse_institutional_trade_raw(raw_result)
     if not parsed_rows:
         raise ValueError("No valid rows parsed from raw result.")
     trade_dates = sorted({row["trade_date"] for row in parsed_rows})
-    (
-        db.query(InstitutionalTradeDaily)
-        .filter(InstitutionalTradeDaily.raw_result_id == raw_result.id)
-        .delete(synchronize_session=False)
-    )
-    for trade_date in trade_dates:
-        (
-            db.query(InstitutionalTradeDaily)
-            .filter(InstitutionalTradeDaily.source_id == raw_result.source_id)
-            .filter(InstitutionalTradeDaily.trade_date == trade_date)
-            .delete(synchronize_session=False)
-        )
-    db.add_all([InstitutionalTradeDaily(**row) for row in parsed_rows])
-    db.commit()
+    persistence = _replace_trade_context_rows(db, InstitutionalTradeDaily, raw_result, parsed_rows, trade_dates)
     return {
         "raw_result_id": raw_result.id,
         "source_id": raw_result.source_id,
@@ -391,7 +454,7 @@ def parse_twse_institutional_trade_raw_result(db: Session, raw_result_id: int) -
         "status": "success",
         "parsed_count": len(parsed_rows),
         "skipped_count": skipped_count,
-        "inserted_count": len(parsed_rows),
+        **persistence,
         "replaced_trade_dates": trade_dates,
         "message": "TWSE institutional trade raw result parsed successfully.",
     }
@@ -399,38 +462,25 @@ def parse_twse_institutional_trade_raw_result(db: Session, raw_result_id: int) -
 
 def parse_tpex_institutional_trade_raw_result(db: Session, raw_result_id: int) -> dict:
     raw_result = get_raw_result(db, raw_result_id)
-    parsed_rows, skipped_count = parse_tpex_institutional_trade_raw(raw_result)
+    parsed_rows, skipped_count, detail_count = parse_tpex_institutional_trade_report(raw_result)
 
     if not parsed_rows:
         raise ValueError("No valid rows parsed from raw result.")
 
     trade_dates = sorted({row["trade_date"] for row in parsed_rows})
 
-    (
-        db.query(InstitutionalTradeDaily)
-        .filter(InstitutionalTradeDaily.raw_result_id == raw_result.id)
-        .delete(synchronize_session=False)
-    )
-
-    for trade_date in trade_dates:
-        (
-            db.query(InstitutionalTradeDaily)
-            .filter(InstitutionalTradeDaily.source_id == raw_result.source_id)
-            .filter(InstitutionalTradeDaily.trade_date == trade_date)
-            .delete(synchronize_session=False)
-        )
-
-    db.add_all([InstitutionalTradeDaily(**row) for row in parsed_rows])
-    db.commit()
+    persistence = _replace_trade_context_rows(db, InstitutionalTradeDaily, raw_result, parsed_rows, trade_dates,
+                                             tpex_detail=detail_count is not None)
 
     return {
         "raw_result_id": raw_result.id,
         "source_id": raw_result.source_id,
         "parser_type": "tpex_institutional_trade",
+        "official_share_rows": detail_count,
         "status": "success",
         "parsed_count": len(parsed_rows),
         "skipped_count": skipped_count,
-        "inserted_count": len(parsed_rows),
+        **persistence,
         "replaced_trade_dates": trade_dates,
         "message": "TPEx institutional trade raw result parsed successfully.",
     }
@@ -445,22 +495,7 @@ def parse_twse_margin_trading_raw_result(db: Session, raw_result_id: int) -> dic
 
     trade_dates = sorted({row["trade_date"] for row in parsed_rows})
 
-    (
-        db.query(MarginTradingDaily)
-        .filter(MarginTradingDaily.raw_result_id == raw_result.id)
-        .delete(synchronize_session=False)
-    )
-
-    for trade_date in trade_dates:
-        (
-            db.query(MarginTradingDaily)
-            .filter(MarginTradingDaily.source_id == raw_result.source_id)
-            .filter(MarginTradingDaily.trade_date == trade_date)
-            .delete(synchronize_session=False)
-        )
-
-    db.add_all([MarginTradingDaily(**row) for row in parsed_rows])
-    db.commit()
+    persistence = _replace_trade_context_rows(db, MarginTradingDaily, raw_result, parsed_rows, trade_dates)
 
     return {
         "raw_result_id": raw_result.id,
@@ -469,7 +504,7 @@ def parse_twse_margin_trading_raw_result(db: Session, raw_result_id: int) -> dic
         "status": "success",
         "parsed_count": len(parsed_rows),
         "skipped_count": skipped_count,
-        "inserted_count": len(parsed_rows),
+        **persistence,
         "replaced_trade_dates": trade_dates,
         "message": "TWSE margin trading raw result parsed successfully.",
     }
@@ -484,22 +519,7 @@ def parse_tpex_margin_trading_raw_result(db: Session, raw_result_id: int) -> dic
 
     trade_dates = sorted({row["trade_date"] for row in parsed_rows})
 
-    (
-        db.query(MarginTradingDaily)
-        .filter(MarginTradingDaily.raw_result_id == raw_result.id)
-        .delete(synchronize_session=False)
-    )
-
-    for trade_date in trade_dates:
-        (
-            db.query(MarginTradingDaily)
-            .filter(MarginTradingDaily.source_id == raw_result.source_id)
-            .filter(MarginTradingDaily.trade_date == trade_date)
-            .delete(synchronize_session=False)
-        )
-
-    db.add_all([MarginTradingDaily(**row) for row in parsed_rows])
-    db.commit()
+    persistence = _replace_trade_context_rows(db, MarginTradingDaily, raw_result, parsed_rows, trade_dates)
 
     return {
         "raw_result_id": raw_result.id,
@@ -508,7 +528,7 @@ def parse_tpex_margin_trading_raw_result(db: Session, raw_result_id: int) -> dic
         "status": "success",
         "parsed_count": len(parsed_rows),
         "skipped_count": skipped_count,
-        "inserted_count": len(parsed_rows),
+        **persistence,
         "replaced_trade_dates": trade_dates,
         "message": "TPEx margin trading raw result parsed successfully.",
     }

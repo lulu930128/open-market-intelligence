@@ -212,6 +212,7 @@ def get_us_watchlist_ranking(
             "volume_trade_date": _parse_us_row_trade_date(latest.get("start_at")) if latest else None,
             "volume_semantics": "completed_daily",
             "volume_unit": latest.get("volume_unit") if latest else None,
+            "volume_source": latest.get("source") if latest and volume is not None else None,
             "status": "ready" if close is not None else "no_data",
             "source": resolved_daily.get("selected_source"),
             "selected_provider": resolved_daily.get("selected_provider"),

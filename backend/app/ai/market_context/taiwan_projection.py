@@ -591,17 +591,9 @@ def _build_tw_market_slots(
             payload_level=payload_level,
             priority="core",
             as_of=volume_state.get("as_of"),
-            missing=(
-                ["market_volume.same_time_baseline_20d"]
-                if volume_state.get("status") != "ready"
-                else []
-            ),
+            missing=list(volume_state.get("missing") or []),
             warnings=list(volume_state.get("warnings") or []),
-            next_fill=(
-                "Minute history accumulates from the existing Taiwan index scheduler without extra provider calls."
-                if volume_state.get("status") != "ready"
-                else None
-            ),
+            next_fill=volume_state.get("next_fill"),
         ),
         "cross_market": _slot_envelope(
             status=str(cross_market.get("status") or "missing"),
@@ -2613,13 +2605,14 @@ def _compact_technical_report(
 
 
 def _neutralize_insufficient_technical_report(
-    report: dict[str, Any],
+    report: dict[str, Any], *, analysis: dict[str, Any],
 ) -> dict[str, Any]:
     result = dict(report)
+    gated = analysis.get("composite_state") in {"insufficient_evidence", "read_incomplete"} and analysis.get("selected_score") is None
     result.update(
         {
-            "title": "技術證據不足",
-            "summary": "歷史或核心指標不足，僅保留非方向性的觀測值。",
+            "title": (analysis.get("selected_title") if gated else None) or "技術證據不足",
+            "summary": (analysis.get("selected_summary") if gated else None) or "技術資料未達使用條件，僅保留非方向性的觀測值。",
             "score": None,
             "confidence": None,
             "value": None,
@@ -2698,7 +2691,7 @@ def _compact_technical_evidence(
     }
     if not decision_usable:
         compact_reports = {
-            timeframe: _neutralize_insufficient_technical_report(report)
+            timeframe: _neutralize_insufficient_technical_report(report, analysis=analysis)
             for timeframe, report in compact_reports.items()
         }
     insufficient_reason_codes = list(
@@ -3876,14 +3869,26 @@ def _compact_index_quote(
         and snapshot.get("estimated_trade_value") is not None
         else None
     )
-    trade_value_status = (
-        "official"
-        if trade_value is not None and snapshot.get("trade_value") is not None
-        else "estimated"
-        if trade_value is not None
-        and snapshot.get("estimated_trade_value") is not None
-        else "not_provided"
+    amount = snapshot.get("trade_value_observation") or {}
+    amount_matches_snapshot = (
+        amount.get("status") == "available"
+        and amount.get("trade_value") == snapshot.get("trade_value")
+        and amount.get("trade_value") is not None
+        and snapshot_session_date is not None
+        and amount.get("trade_date") == snapshot_session_date.isoformat()
     )
+    if amount_matches_snapshot:
+        snapshot_amount_status = (
+            "estimated" if amount.get("trade_value_is_estimate") else
+            "official" if amount.get("official_flag") else "vendor_reported"
+        )
+    elif snapshot.get("trade_value") is not None:
+        snapshot_amount_status = "official"
+    elif snapshot.get("estimated_trade_value") is not None:
+        snapshot_amount_status = "estimated"
+    else:
+        snapshot_amount_status = "not_provided"
+    trade_value_status = snapshot_amount_status if trade_value is not None else "not_provided"
     previous_session = (
         {
             "trade_date": snapshot_session_date.isoformat(),
@@ -3903,13 +3908,7 @@ def _compact_index_quote(
                 or snapshot.get("estimated_trade_value") is not None
                 else None
             ),
-            "trade_value_status": (
-                "official"
-                if snapshot.get("trade_value") is not None
-                else "estimated"
-                if snapshot.get("estimated_trade_value") is not None
-                else "not_provided"
-            ),
+            "trade_value_status": snapshot_amount_status,
         }
         if snapshot_session_date is not None
         and selected_session_date is not None
@@ -4015,8 +4014,10 @@ def _compact_index_quote(
         "trade_value_unit": "TWD" if trade_value is not None else None,
         "trade_value_status": trade_value_status,
         "trade_value_source": (
-            snapshot.get("source") if trade_value is not None else None
+            (amount.get("source") if amount_matches_snapshot else snapshot.get("source"))
+            if trade_value is not None else None
         ),
+        "trade_value_as_of": amount.get("as_of") if trade_value is not None and amount_matches_snapshot else None,
         "trade_value_source_trade_date": (
             snapshot_session_date.isoformat()
             if trade_value is not None and snapshot_session_date is not None
@@ -4709,6 +4710,11 @@ def _build_stock_compact_evidence(
         if isinstance(event_context.get("slots"), dict)
         else {}
     )
+    if selected_capabilities is not None:
+        from app.ai.capability_contract import CAPABILITIES
+
+        selected_slots = {CAPABILITIES[key].slot for key in selected_capabilities if key in CAPABILITIES}
+        slots = {name: value for name, value in slots.items() if name in selected_slots}
     return {
         "kind": "stock_compact_evidence",
         "version": "stock_compact_evidence.v1",

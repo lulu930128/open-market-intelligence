@@ -10,6 +10,8 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from app.db.models import InstitutionalTradeDaily, MarginTradingDaily, StockMaster
+from app.market.taiwan_rules import expected_date_for_dataset
+from app.market.trading_calendar import previous_taiwan_trading_day
 from app.market.tw_universe import (
     TAIWAN_STOCK_MARKETS,
     list_taiwan_stock_universe,
@@ -181,32 +183,18 @@ def _latest_rows_by_stock_and_date(
     *,
     metric: MetricSpec,
     stock_ids: list[str],
-    window: int,
+    dates: list[date],
 ) -> tuple[list[date], dict[str, list[Any]]]:
     if not stock_ids:
         return [], {}
     model = metric.model
-    trade_dates = [
-        row[0]
-        for row in (
-            db.query(model.trade_date)
-            .filter(model.stock_id.in_(stock_ids))
-            .distinct()
-            .order_by(model.trade_date.desc())
-            .limit(window)
-            .all()
-        )
-    ]
-    if not trade_dates:
-        return [], {}
-
     latest_by_key: dict[tuple[str, date], Any] = {}
     for chunk_start in range(0, len(stock_ids), 500):
         chunk = stock_ids[chunk_start : chunk_start + 500]
         rows = (
             db.query(model)
             .filter(model.stock_id.in_(chunk))
-            .filter(model.trade_date.in_(trade_dates))
+            .filter(model.trade_date.in_(dates))
             .order_by(
                 model.stock_id.asc(),
                 model.trade_date.asc(),
@@ -222,7 +210,7 @@ def _latest_rows_by_stock_and_date(
         by_stock[stock_id].append(row)
     for rows in by_stock.values():
         rows.sort(key=lambda row: (row.trade_date, row.id))
-    return sorted(trade_dates), dict(by_stock)
+    return sorted({day for _, day in latest_by_key}), dict(by_stock)
 
 
 def _metric_value(metric: MetricSpec, rows: list[Any]) -> float | int | None:
@@ -294,6 +282,7 @@ def build_tw_screening_snapshot(
     *,
     parameters: dict[str, Any] | None = None,
     generated_at: datetime | None = None,
+    requested_trade_date: date | None = None,
 ) -> dict[str, Any]:
     """Build a deterministic, cache-only Taiwan stock screening snapshot."""
 
@@ -310,11 +299,20 @@ def build_tw_screening_snapshot(
     }
     universe_ids = list(universe_by_id)
     metric = METRICS[normalized["metric"]]
+    generated = generated_at or datetime.now(timezone.utc)
+    released = expected_date_for_dataset(metric.dataset, now=generated)
+    if released is None:
+        raise ValueError(f"No release calendar for screening dataset {metric.dataset}")
+    endpoint = min(released, previous_taiwan_trading_day(requested_trade_date)) if requested_trade_date else released
+    dates = [endpoint]
+    for _ in range(normalized["window"] - 1):
+        dates.append(previous_taiwan_trading_day(dates[-1], include_value=False))
+    dates.reverse()
     trade_dates, rows_by_stock = _latest_rows_by_stock_and_date(
         db,
         metric=metric,
         stock_ids=universe_ids,
-        window=normalized["window"],
+        dates=dates,
     )
 
     values: list[tuple[str, float | int]] = []
@@ -333,6 +331,10 @@ def build_tw_screening_snapshot(
             if metric.model is InstitutionalTradeDaily
             and getattr(row, str(metric.value_field), None) is None
         ]
+        if metric.model is MarginTradingDaily and rows and (
+            rows[0].trade_date != dates[0] or rows[-1].trade_date != dates[-1]
+        ):
+            continue
         value = _metric_value(metric, rows)
         if value is None:
             continue
@@ -359,7 +361,7 @@ def build_tw_screening_snapshot(
     ]
 
     snapshot_id = _snapshot_id(
-        query=normalized,
+        query={**normalized, "expected_trade_date": endpoint.isoformat()},
         dates=trade_dates,
         ranked_values=eligible_values,
         universe_ids=universe_ids,
@@ -538,7 +540,6 @@ def build_tw_screening_snapshot(
             "cached observations than the requested window."
         )
 
-    generated = generated_at or datetime.now(timezone.utc)
     coverage = {
         "kind": "tw_screening_coverage",
         "version": SCREENING_SNAPSHOT_VERSION,
@@ -552,6 +553,9 @@ def build_tw_screening_snapshot(
         "available_window_trade_days": available_dates,
         "window_start": earliest_date,
         "window_end": latest_date,
+        "expected_window_start": dates[0].isoformat(),
+        "expected_window_end": endpoint.isoformat(),
+        "missing_trade_dates": [day.isoformat() for day in dates if day not in trade_dates],
         "universe_count": universe_count,
         "eligible_count": universe_count,
         "covered_count": covered_count,
@@ -615,6 +619,8 @@ def build_tw_screening_snapshot(
             "available_trade_days": available_dates,
             "start": earliest_date,
             "end": latest_date,
+            "expected_start": dates[0].isoformat(),
+            "expected_end": endpoint.isoformat(),
         },
         "universe": {
             **universe_params,
@@ -661,6 +667,8 @@ def build_tw_screening_snapshot(
         "status": status,
         "dataset": metric.dataset,
         "latest": latest_date,
+        "expected": endpoint.isoformat(),
+        "requested_trade_date": requested_trade_date.isoformat() if requested_trade_date else None,
         "as_of": latest_date,
         "event_time_basis": "taiwan_completed_trade_date",
         "frequency": metric.frequency,

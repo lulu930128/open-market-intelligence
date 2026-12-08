@@ -8,6 +8,7 @@ import json
 from typing import Any
 
 from app.ai import capability_resolution_registry, public_contract
+from app.observability.provider_health import SOURCE_HEALTH_PROBLEM_STATUSES
 from app.ai.projection_temporal import series_point_sort_key, series_point_time
 from app.ai.market_context import taiwan_swing_research
 from app.market.tw_workspace_research import project_technical_input_quality, project_technical_snapshot
@@ -67,7 +68,9 @@ LIMITED_STATUSES = {
 }
 NEUTRAL_STATUSES = {"not_applicable", "not_requested"}
 EXECUTABLE_FILL_OPERATIONS = {
+    "us.refresh_macro_series",
     "tw.refresh_index_intraday_bars",
+    "market.index_summary_refresh",
     "tw.refresh_intraday_bars",
     "tw.refresh_daily_price",
     "tw.refresh_institutional",
@@ -94,6 +97,7 @@ EXECUTABLE_FILL_OPERATIONS = {
 }
 FILL_OPERATION_PRODUCED_CAPABILITIES: dict[str, tuple[str, ...]] = {
     "tw.refresh_index_intraday_bars": ("intraday.bars",),
+    "market.index_summary_refresh": ("market.volume_state",),
     "tw.refresh_intraday_bars": ("intraday.bars",),
     "tw.refresh_daily_price": ("daily.ohlcv",),
     "tw.refresh_institutional": ("chips.institutional",),
@@ -106,6 +110,7 @@ FILL_OPERATION_PRODUCED_CAPABILITIES: dict[str, tuple[str, ...]] = {
     "us.refresh_intraday_bars": ("intraday.bars",),
     "us.refresh_daily_price": ("daily.ohlcv",),
     "us.refresh_sec_facts": ("fundamentals.financials",),
+    "us.refresh_macro_series": ("macro.series", "macro.observations"),
     "us.refresh_insider_transactions": ("ownership.insider_transactions",),
     "jp.refresh_intraday_trend": ("quote.snapshot", "intraday.bars"),
     "jp.refresh_daily_price": ("daily.ohlcv",),
@@ -119,7 +124,9 @@ FILL_OPERATION_PRODUCED_CAPABILITIES: dict[str, tuple[str, ...]] = {
     "crypto.refresh_derivatives": ("crypto.derivatives",),
 }
 FILL_OPERATIONS_WRITING_CACHE = {
+    "us.refresh_macro_series",
     "tw.refresh_index_intraday_bars",
+    "market.index_summary_refresh",
     "tw.refresh_intraday_bars",
     "tw.refresh_daily_price",
     "tw.refresh_institutional",
@@ -158,6 +165,7 @@ class CapabilitySpec:
     schema_version: str = "omi.capability.v1"
     market_schema_versions: tuple[tuple[str, str], ...] = ()
     market_scopes: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    market_contracts: tuple[tuple[str, dict[str, Any]], ...] = ()
     compatibility_schema_versions: tuple[str, ...] = ()
     fill_operations: tuple[tuple[str, str], ...] = ()
     writes_cache: bool = False
@@ -177,7 +185,7 @@ class CapabilitySpec:
     def schema_version_for_market(self, market: str | None) -> str:
         return dict(self.market_schema_versions).get(str(market or "").upper(), self.schema_version)
 
-    def as_public_dict(self) -> dict[str, Any]:
+    def as_public_dict(self, *, target_market: str | None = None) -> dict[str, Any]:
         payload = asdict(self)
         payload["title"] = self.title or self.capability_id
         payload["description"] = (
@@ -199,6 +207,12 @@ class CapabilitySpec:
         payload["refresh_strategies"] = {
             scope: strategy for scope, strategy in self.refresh_strategies
         }
+        if self.market_contracts:
+            payload["market_contracts"] = dict(self.market_contracts)
+            payload.update(payload["market_contracts"].get(str(target_market or "").upper(), {}))
+        else:
+            payload.pop("market_contracts")
+        payload["schema_version"] = self.schema_version_for_market(target_market)
         return payload
 
     def fill_operation_for_scope(self, scope_type: str) -> str | None:
@@ -414,7 +428,6 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
             "provider",
             "primary_provider",
             "selected_provider",
-            "fallback_used",
             "fallback_provider",
             "fallback_reason",
             "provider_attempts",
@@ -422,8 +435,6 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
             "source_grade",
             "cache_hit",
             "cache_written",
-            "currency",
-            "price_unit",
             "score_unit",
             "market_status",
             "session_phase",
@@ -627,8 +638,6 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
             "source_grade",
             "cache_hit",
             "cache_written",
-            "currency",
-            "price_unit",
             "score_unit",
             "market_status",
             "session_phase",
@@ -1167,7 +1176,6 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
             "provider",
             "freshness",
             "warnings",
-            "is_partial",
             "continuity",
             "volume_semantics",
             "volume_status",
@@ -1226,7 +1234,6 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
             "bar_type",
             "synthetic",
             "indicator_eligible",
-            "session_phase",
             "market_event",
             "source_event_type",
             "gap_reason",
@@ -1348,7 +1355,6 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
             "provider",
             "freshness",
             "warnings",
-            "is_partial",
             "continuity",
             "volume_semantics",
             "volume_status",
@@ -1955,8 +1961,8 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
         capability_id="technical.breakout",
         domain="technical",
         slot="technical",
-        scopes=("stock",),
-        markets=("TW",),
+        scopes=("stock", "us_stock"),
+        markets=("TW", "US"),
         paths=(
             "compact.technical_advanced.breakout",
             "data.technical_advanced.breakout",
@@ -1981,6 +1987,10 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
         ),
         default_limit=20,
         schema_version="tw.technical.breakout.v2",
+        market_schema_versions=(("US", "us.technical.breakout.v1"),),
+        market_contracts=(("US", {"title": "US completed-bar breakout quality",
+            "description": "Completed daily breakout state machine with resistance, volume and PVO confirmation.",
+            "event_time_basis": "us_completed_trade_date"}),),
         frequency="daily",
         event_time_basis="completed_daily_bar",
         title="Taiwan breakout quality state",
@@ -2017,8 +2027,8 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
         capability_id="technical.anchored_vwap",
         domain="technical",
         slot="technical",
-        scopes=("stock",),
-        markets=("TW",),
+        scopes=("stock", "us_stock"),
+        markets=("TW", "US"),
         paths=(
             "compact.technical_advanced.anchored_vwap",
             "data.technical_advanced.anchored_vwap",
@@ -2037,6 +2047,10 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
         ),
         default_limit=20,
         schema_version="tw.technical.anchored_vwap.v1",
+        market_schema_versions=(("US", "us.technical.anchored_vwap.v1"),),
+        market_contracts=(("US", {"title": "US daily anchored VWAP approximation",
+            "description": "Daily typical prices weighted by share volume from a confirmed swing on adjusted US bars.",
+            "event_time_basis": "us_confirmed_swing_anchor"}),),
         frequency="daily",
         event_time_basis="confirmed_swing_anchor",
         title="Taiwan anchored VWAP approximation",
@@ -2045,8 +2059,8 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
         capability_id="technical.relative_strength",
         domain="technical",
         slot="technical",
-        scopes=("stock",),
-        markets=("TW",),
+        scopes=("stock", "us_stock"),
+        markets=("TW", "US"),
         paths=(
             "compact.technical_advanced.relative_strength",
             "data.technical_advanced.relative_strength",
@@ -2065,9 +2079,13 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
         ),
         default_limit=20,
         schema_version="tw.technical.relative_strength.v1",
+        market_schema_versions=(("US", "us.technical.relative_strength.v1"),),
+        market_contracts=(("US", {"title": "US matched-benchmark relative strength",
+            "description": "Twenty-session excess price return against the configured US equity benchmark.",
+            "unit_semantics": "percentage_points", "event_time_basis": "aligned_us_completed_trade_dates"}),),
         frequency="daily",
         event_time_basis="aligned_completed_trade_dates",
-        title="Taiwan stock relative strength versus TAIEX",
+        title="Equity relative strength versus the market-specific benchmark",
     ),
     CapabilitySpec(
         capability_id="technical.price_map",
@@ -2293,10 +2311,12 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
         capability_id="ownership.distribution",
         domain="chips",
         slot="chips_flows",
-        scopes=("stock",),
-        paths=("compact.chips.shareholding", "data.shareholding_distribution"),
-        fields=("trade_date", "distribution", "history", "source", "freshness"),
-        default_fields=("trade_date", "distribution", "source", "freshness"),
+        scopes=("stock", "us_stock"),
+        paths=("compact.ownership.institutional_holdings", "data.institutional_holdings", "compact.chips.shareholding", "data.shareholding_distribution"),
+        fields=("trade_date", "distribution", "history", "source", "freshness", "contract_version", "symbol",
+                "cik", "status", "as_of", "summary", "quarters", "managers", "quality", "coverage", "source_refs"),
+        default_fields=("trade_date", "distribution", "source", "freshness", "contract_version", "symbol", "cik",
+                        "status", "as_of", "summary", "quarters", "quality", "coverage", "source_refs"),
         default_limit=10,
         fill_operations=(("stock", "tw.refresh_shareholding"),),
         writes_cache=True,
@@ -2915,7 +2935,7 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
         domain=None,
         slot="flows_liquidity",
         scopes=("us_stock",),
-        paths=("data.short_volume",),
+        paths=("data.short_volume", "compact.short_volume"),
         fields=(
             "provider",
             "symbol",
@@ -2925,6 +2945,7 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
             "total_volume",
             "short_ratio",
             "fetched_at",
+            "volume_unit", "freshness", "coverage", "source_url",
         ),
         default_fields=(
             "provider",
@@ -2934,6 +2955,7 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
             "short_volume",
             "total_volume",
             "short_ratio",
+            "volume_unit", "freshness", "coverage",
         ),
         default_limit=20,
     ),
@@ -3163,6 +3185,11 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
         default_limit=10,
         markets=("TW", "US"),
         market_schema_versions=(("US", "us.market.breadth.v2"),),
+        market_contracts=(("US", {"title": "US completed-session market breadth",
+            "description": "Advancing, declining and unchanged listings with comparable daily closes, against the dated US equity universe.",
+            "frequency": "daily", "unit_semantics": "counts_and_ratio",
+            "event_time_basis": "us_completed_trade_date",
+            "side_effect_policy": "scheduler_owned_cache_read_only"}),),
         market_scopes=(("US", ("market",)),),
     ),
     CapabilitySpec(
@@ -3756,6 +3783,11 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
         ),
         markets=("TW", "US"),
         market_schema_versions=(("US", "us.market.sectors.v2"),),
+        market_contracts=(("US", {"title": "US completed-session sector and industry performance",
+            "description": "Classified US listings with comparable closes, group returns, member counts and classification coverage.",
+            "frequency": "daily", "unit_semantics": "percent_counts_and_ratios",
+            "event_time_basis": "us_completed_trade_date",
+            "side_effect_policy": "scheduler_owned_cache_read_only"}),),
         market_scopes=(("US", ("market",)),),
         frequency="intraday_or_daily",
         unit_semantics="percent_counts_and_twd",
@@ -4129,6 +4161,15 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
     CapabilitySpec(
         capability_id="screening.ranking",
         schema_version="tw.screening.ranking.v2",
+        market_schema_versions=(("US", "us.screening.ranking.v2"),),
+        market_contracts=(("US", {"title": "US completed-session equity ranking",
+            "description": "Ranks comparable constituents by one-session price return from the dated US EOD universe.",
+            "frequency": "daily", "event_time_basis": "us_completed_trade_date", "unit_semantics": "percent_price_return",
+            "fill_operations": {}, "refresh_strategies": {"market": "cache_only"},
+            "parameter_schema": {"type": "object", "additionalProperties": False, "properties": {
+                "metric": {"type": "string", "enum": ["price_return_pct"]},
+                "window": {"type": "integer", "minimum": 1, "maximum": 1}, "offset": {"type": "integer", "minimum": 0},
+                "sort_order": {"type": "string", "enum": ["asc", "desc"]}}}}),),
         domain="screening",
         slot="screening_ranking",
         scopes=("market",),
@@ -4177,13 +4218,13 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
             "warnings",
         ),
         default_limit=200,
-        title="Taiwan stock screening ranking",
+        title="Completed-session stock screening ranking",
         description=(
             "Deterministic ranking over the cached active TWSE/TPEx ordinary-stock "
             "universe. Reads only local normalized data and never triggers an "
             "implicit full-market refresh."
         ),
-        markets=("TW",),
+        markets=("TW", "US"),
         parameter_schema={
             "type": "object",
             "properties": {
@@ -4271,6 +4312,11 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
     ),
     CapabilitySpec(
         capability_id="screening.coverage",
+        market_schema_versions=(("US", "us.screening.coverage.v2"),),
+        market_contracts=(("US", {"title": "US completed-session screening coverage",
+            "description": "Eligible same-source price returns and the full dated US listed-equity denominator.",
+            "frequency": "daily", "event_time_basis": "us_completed_trade_date", "unit_semantics": "counts_and_ratio",
+            "fill_operations": {}, "refresh_strategies": {"market": "cache_only"}}),),
         domain="screening",
         slot="screening_coverage",
         scopes=("market",),
@@ -4288,6 +4334,9 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
             "available_window_trade_days",
             "window_start",
             "window_end",
+            "expected_window_start",
+            "expected_window_end",
+            "missing_trade_dates",
             "universe_count",
             "eligible_count",
             "covered_count",
@@ -4316,6 +4365,9 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
             "available_window_trade_days",
             "window_start",
             "window_end",
+            "expected_window_start",
+            "expected_window_end",
+            "missing_trade_dates",
             "universe_count",
             "covered_count",
             "complete_window_count",
@@ -4334,12 +4386,12 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
             "warnings",
         ),
         default_limit=20,
-        title="Taiwan stock screening coverage",
+        title="Completed-session stock screening coverage",
         description=(
             "Coverage and provenance for the screening snapshot returned by "
             "screening.ranking, including universe, window, and cache policy."
         ),
-        markets=("TW",),
+        markets=("TW", "US"),
         frequency="daily",
         unit_semantics="counts_and_ratio",
         event_time_basis="taiwan_completed_trade_date",
@@ -4676,6 +4728,11 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
         ),
         markets=("TW", "US"),
         market_schema_versions=(("US", "us.market.hot_groups.v2"),),
+        market_contracts=(("US", {"title": "US completed-session leading industry groups",
+            "description": "Ranked groups from the materialized US daily sector and industry distribution; member coverage and dispersion qualify each group.",
+            "frequency": "daily", "unit_semantics": "percent_counts_and_ratios",
+            "event_time_basis": "us_completed_trade_date",
+            "parameter_schema": {"type": "object", "properties": {}, "additionalProperties": False}}),),
         market_scopes=(("US", ("market",)),),
         parameter_schema={
             "type": "object",
@@ -4698,11 +4755,18 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
     ),
     CapabilitySpec(
         capability_id="market.volume_state",
+        market_schema_versions=(("US", "us.market.volume_state.v2"),),
+        market_contracts=(("US", {"title": "US completed-session stock volume",
+            "description": "Sum of selected providers' reported share volumes for the dated US equity universe, with per-source totals and coverage.",
+            "frequency": "daily", "event_time_basis": "us_completed_trade_date",
+            "unit_semantics": "provider_reported_shares", "fill_operations": {},
+            "refresh_strategies": {"market": "cache_only"}, "side_effect_policy": "read_only"}),),
         domain="volume",
         slot="market_volume",
         scopes=("market",),
         paths=("compact.volume_state", "data.volume_state"),
         fields=(
+            "unit", "observed_volume_shares", "covered_count", "universe_count", "source_totals",
             "kind",
             "as_of",
             "trade_date",
@@ -4746,6 +4810,7 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
             "source_refs",
         ),
         default_fields=(
+            "unit", "observed_volume_shares", "covered_count", "universe_count", "source_totals",
             "as_of",
             "trade_date",
             "status",
@@ -4784,12 +4849,13 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
             "limitations",
         ),
         default_limit=20,
-        title="Taiwan market volume state",
+        title="Market volume state by market and measurement basis",
+        fill_operations=(("market", "market.index_summary_refresh"),),
         description=(
             "Taiwan same-time cumulative market trade-value state and historical "
             "pace baselines."
         ),
-        markets=("TW",),
+        markets=("TW", "US"),
         frequency="intraday",
         unit_semantics="TWD",
         event_time_basis="taiwan_market_event_time",
@@ -4847,6 +4913,19 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
             "warnings",
         ),
         default_limit=20,
+    ),
+    CapabilitySpec(
+        capability_id="watchlist.groups", domain="watchlist", slot="watchlist_groups",
+        scopes=("us_watchlist",), markets=("US",),
+        paths=("compact.watchlist_groups", "data.watchlist_groups"),
+        fields=("status", "groups", "total_groups", "matched_count", "pagination", "as_of", "source"),
+        default_fields=("status", "groups", "total_groups", "matched_count", "pagination", "as_of", "source"),
+        default_limit=20, title="US watchlist directory",
+        description="Discover configured US watchlist group IDs and names to select a group for ranking, coverage or Radar.",
+        parameter_schema={"type": "object", "properties": {"search": {"type": "string"},
+                          "offset": {"type": "integer", "minimum": 0}},
+                          "additionalProperties": False},
+        side_effect_policy="read_only",
     ),
     CapabilitySpec(
         capability_id="watchlist.ranking",
@@ -4994,6 +5073,7 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
         paths=("data.summary", "compact.resources"),
         fields=(
             "holding_count",
+            "revision", "latest_observation", "unconfirmed_positions", "missing_cost_count", "valued_scope_count", "truncated",
             "priced_holding_count",
             "missing_price_count",
             "stale_price_count",
@@ -5002,6 +5082,7 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
         ),
         default_fields=(
             "holding_count",
+            "revision", "latest_observation", "unconfirmed_positions", "missing_cost_count", "valued_scope_count", "truncated",
             "priced_holding_count",
             "missing_price_count",
             "stale_price_count",
@@ -5018,6 +5099,10 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
         paths=("data.holdings",),
         fields=(
             "id",
+            "position_id", "account_ref", "position_type", "side", "quantity_unit", "revision", "source",
+            "observed_at", "reconciliation_status", "confirmed", "gross_exposure", "signed_exposure",
+            "scope_revision", "has_position_context", "has_entry_price", "source_as_of", "confirmed_at",
+            "source_updated_at", "cost_basis", "broker_observation", "price_facts_usable", "price_research_usable", "price_limitations",
             "market",
             "symbol",
             "display_name",
@@ -5036,6 +5121,10 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
             "weight_within_currency",
         ),
         default_fields=(
+            "id", "position_id", "account_ref", "position_type", "side", "quantity_unit", "revision", "source",
+            "observed_at", "reconciliation_status", "confirmed", "gross_exposure", "signed_exposure",
+            "scope_revision", "has_position_context", "has_entry_price", "source_as_of", "confirmed_at",
+            "source_updated_at", "cost_basis", "broker_observation", "price_facts_usable", "price_research_usable", "price_limitations",
             "market",
             "symbol",
             "display_name",
@@ -5060,12 +5149,14 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
         scopes=("portfolio",),
         paths=("data.valuation", "compact.resources.valuation"),
         fields=(
+            "revision", "unconfirmed_positions", "truncated", "gross_exposure_by_currency", "signed_exposure_by_currency",
             "cost_by_currency",
             "market_value_by_currency",
             "unrealized_pnl_by_currency",
             "cross_currency_total",
         ),
         default_fields=(
+            "revision", "unconfirmed_positions", "truncated", "gross_exposure_by_currency", "signed_exposure_by_currency",
             "cost_by_currency",
             "market_value_by_currency",
             "unrealized_pnl_by_currency",
@@ -5075,20 +5166,30 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
     ),
     CapabilitySpec(
         capability_id="macro.series",
+        fill_operations=(("us_macro", "us.refresh_macro_series"),),
+        writes_cache=True,
         domain=None,
-        slot="identity",
+        slot="series_metadata",
         scopes=("us_macro",),
         paths=("data.series",),
         fields=(
+            "by_series",
             "series_id",
             "series_name",
+            "metadata_status",
+            "missing_fields",
+            "latest_observation_date", "series_updated_at", "provider_checked_at",
             "unit",
             "frequency",
             "provider",
         ),
         default_fields=(
+            "by_series",
             "series_id",
             "series_name",
+            "metadata_status",
+            "missing_fields",
+            "latest_observation_date", "series_updated_at", "provider_checked_at",
             "unit",
             "frequency",
             "provider",
@@ -5097,6 +5198,8 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
     ),
     CapabilitySpec(
         capability_id="macro.observations",
+        fill_operations=(("us_macro", "us.refresh_macro_series"),),
+        writes_cache=True,
         domain=None,
         slot="observations",
         scopes=("us_macro",),
@@ -5111,6 +5214,7 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
             "fetched_at",
         ),
         default_fields=(
+            "series_id",
             "observation_date",
             "value",
             "unit",
@@ -5626,7 +5730,7 @@ def capability_supported_for_target(
     )
 
 
-def _default_capabilities(scope_type: str, question_intent: str) -> tuple[str, ...]:
+def _default_capabilities(scope_type: str, question_intent: str, target_market: str | None = None) -> tuple[str, ...]:
     if scope_type == "capability_status":
         return ("target.identity", "diagnostics.capabilities")
     if scope_type == "source_health":
@@ -5672,6 +5776,8 @@ def _default_capabilities(scope_type: str, question_intent: str) -> tuple[str, .
             "data.freshness",
         )
     if scope_type == "market":
+        if str(target_market or "").upper() == "US":
+            return ("target.identity", "market.indices", "market.breadth", "market.sectors", "data.freshness")
         return (
             "target.identity",
             "market.breadth",
@@ -5998,6 +6104,7 @@ def _normalized_parameters(
     raw_parameters: Any,
     *,
     selected: tuple[str, ...],
+    target_market: str | None = None,
     ignored_capabilities: frozenset[str] = frozenset(),
 ) -> dict[str, dict[str, Any]]:
     if raw_parameters is None:
@@ -6025,7 +6132,8 @@ def _normalized_parameters(
             raise ValueError(
                 f"selection.parameters.{normalized_id} must be an object."
             )
-        if not spec.parameter_schema:
+        schema = dict(spec.market_contracts).get(str(target_market or "").upper(), {}).get("parameter_schema", spec.parameter_schema)
+        if not schema:
             if raw_value:
                 raise ValueError(
                     f"{normalized_id} does not accept parameters."
@@ -6034,7 +6142,7 @@ def _normalized_parameters(
             continue
         normalized_parameters = _validate_parameter_value(
             raw_value,
-            schema=spec.parameter_schema,
+            schema=schema,
             path=f"selection.parameters.{normalized_id}",
         )
         if normalized_id in {"technical.indicators", "technical.structure"}:
@@ -6214,6 +6322,7 @@ def normalize_selection(
                 for capability_id in _default_capabilities(
                     scope_type,
                     question_intent,
+                    target_market,
                 )
                 if _compatible(
                     CAPABILITIES[capability_id],
@@ -6395,6 +6504,7 @@ def normalize_selection(
     parameters = _normalized_parameters(
         raw.get("parameters"),
         selected=selected,
+        target_market=_target_market(scope_type, target_market),
         ignored_capabilities=unsupported_ids,
     )
 
@@ -6518,11 +6628,12 @@ def capability_catalog(
     scope_type: str | None = None,
     target_market: str | None = None,
 ) -> list[dict[str, Any]]:
+    market = _target_market(scope_type or "", target_market)
     return [
-        spec.as_public_dict()
+        spec.as_public_dict(target_market=market)
         for spec in CAPABILITY_SPECS
-        if scope_type is None
-        or _compatible(spec, scope_type, target_market)
+        if (not market or not spec.markets or market in spec.markets)
+        and (not scope_type or _compatible(spec, scope_type, market))
     ]
 
 
@@ -6897,15 +7008,6 @@ def _reconcile_projected_series_counts(
                 if original_entries
                 else len(entries)
             )
-        problem_statuses = {
-            "missing",
-            "empty",
-            "stale",
-            "delayed",
-            "error",
-            "blocked",
-            "disabled",
-        }
         total_problem_count = summary.get("total_problem_count")
         if not isinstance(total_problem_count, int):
             total_problem_count = summary.get("problem_count")
@@ -6914,31 +7016,31 @@ def _reconcile_projected_series_counts(
                 1
                 for entry in original_entries
                 if isinstance(entry, dict)
-                and str(entry.get("status") or "") in problem_statuses
+                and str(entry.get("status") or "") in SOURCE_HEALTH_PROBLEM_STATUSES
             )
         returned_problem_count = sum(
             1
             for entry in entries
             if isinstance(entry, dict)
-            and str(entry.get("status") or "") in problem_statuses
+            and str(entry.get("status") or "") in SOURCE_HEALTH_PROBLEM_STATUSES
         )
-        summary["entry_count"] = entry_count
+        summary.setdefault("entry_count", entry_count)
         summary["total_entry_count"] = entry_count
         summary.setdefault("matched_entry_count", entry_count)
         summary["returned_entry_count"] = len(entries)
-        summary["problem_count"] = total_problem_count
+        summary.setdefault("problem_count", total_problem_count)
         summary["total_problem_count"] = total_problem_count
         summary["returned_problem_count"] = returned_problem_count
         problem_entries = [
             entry
             for entry in original_entries
             if isinstance(entry, dict)
-            and str(entry.get("status") or "") in problem_statuses
+            and str(entry.get("status") or "") in SOURCE_HEALTH_PROBLEM_STATUSES
         ]
         value["problems_preview"] = problem_entries[:5]
         value["summary"] = summary
         value["returned_count"] = len(entries)
-        value["truncated"] = entry_count > len(entries)
+        value["truncated"] = summary.get("returnable_entry_count", entry_count) > len(entries)
         value["is_partial"] = value["truncated"]
         return value
     if capability_id not in {"intraday.bars", "daily.ohlcv"}:
@@ -7051,6 +7153,35 @@ def _project_technical_evidence(value: dict[str, Any], *, fields: tuple[str, ...
     return output
 
 
+def _tw_stock_structure_view(value: dict, report: dict, requested_fields: tuple[str, ...]) -> dict:
+    """Consume the TW stock graph's authority and its separately qualified report fields."""
+    independent = report.get("canonical_structure_independent")
+    if not isinstance(independent, bool):
+        return value
+    selected_report_fields = [key for key in ("analysis", "reports") if key in requested_fields]
+    if independent:
+        if not selected_report_fields:
+            return value
+        result = {**value, **{key: report[key] for key in selected_report_fields if key in report}}
+    else:
+        result = dict(report)
+        # The report carries its own qualification. Retain the rejected
+        # primary's evidence limits without projecting its unqualified levels.
+        for key in ("warnings", "limitations", "missing"):
+            constraints = list(result.get(key) or [])
+            for constraint in value.get(key) or []:
+                if constraint not in constraints:
+                    constraints.append(constraint)
+            if constraints:
+                result[key] = constraints
+        quality = dict(result.get("quality") or {})
+        quality["canonical_structure_independent"] = False
+        result["quality"] = quality
+    if report.get("report_read_status"):
+        result["quality"] = {**(result.get("quality") or {}), "report_read_status": report["report_read_status"]}
+    return result
+
+
 def project_selected_data(
     *,
     response: dict[str, Any],
@@ -7101,6 +7232,9 @@ def project_selected_data(
             unavailable.append(capability_id)
             continue
         raw_value = _canonical_capability_value(capability_id, raw_value)
+        if (capability_id == "technical.structure" and (path.endswith(".structure_v2") or path == "compact.technical")
+                and isinstance(raw_value, dict) and isinstance(compact.get("technical"), dict)):
+            raw_value = _tw_stock_structure_view(raw_value, compact["technical"], tuple(field_map.get(capability_id) or ()))
         fields = tuple(field_map.get(capability_id) or spec.default_fields)
         if capability_id == "intraday.bars" and isinstance(raw_value, dict):
             # Coverage qualifies the canonical series, independently of the
@@ -7126,6 +7260,32 @@ def project_selected_data(
         )
         if capability_id in {"technical.indicators", "technical.structure"} and isinstance(raw_value, dict):
             projected[capability_id] = _project_technical_evidence(raw_value, fields=fields)
+            continue
+        if capability_id == "ownership.insider_transactions" and isinstance(raw_value, dict):
+            value = {key: raw_value[key] for key in fields if key in raw_value}
+            transactions = raw_value.get("transactions") or []
+            page = transactions[:int(raw_limit)]
+            if "transactions" in value:
+                value["transactions"] = page
+            if page and "source_refs" in value:
+                accessions = {row["accession_number"] for row in page if row.get("accession_number")}
+                value["source_refs"] = [ref for ref in value["source_refs"] if ref.get("accession_number") in accessions]
+            value["truncated"] = len(transactions) > len(page) or bool((raw_value.get("pagination") or {}).get("next_cursor"))
+            projected[capability_id] = value
+            continue
+        if capability_id == "market.short_volume" and isinstance(raw_value, list):
+            # The FINRA owner supplies latest first. Chronological bars take their tail.
+            fields = tuple(dict.fromkeys((*fields, "volume_unit", "freshness", "coverage")))
+            projected[capability_id] = _project_fields(raw_value[:int(raw_limit)], fields=fields, limit=int(raw_limit))
+            continue
+        if capability_id == "ownership.distribution" and isinstance(raw_value, dict) and "quarters" in raw_value:
+            fields = tuple(dict.fromkeys((*fields, "contract_version", "quarters", "quality", "coverage", "freshness")))
+            value = {key: raw_value[key] for key in fields if key in raw_value}
+            if "quarters" in value:
+                value["quarters"] = value["quarters"][-int(raw_limit):]
+            if "managers" in value:
+                value["managers"] = value["managers"][:int(raw_limit)]
+            projected[capability_id] = value
             continue
         if capability_id in {"research.trade_setup", "research.trade_eligibility"}:
             projected[capability_id] = taiwan_swing_research.project_research_payload(
@@ -7455,6 +7615,7 @@ def build_manifest(
     projected_data: dict[str, Any],
     realtime_assessments: dict[str, dict[str, Any]] | None = None,
     now: datetime | None = None,
+    macro_context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     evidence = canonical.get("evidence") if isinstance(canonical.get("evidence"), dict) else {}
     target = canonical.get("target") if isinstance(canonical.get("target"), dict) else {}
@@ -7552,6 +7713,8 @@ def build_manifest(
             projected_value,
             included=included,
         )
+        if capability_id == "ownership.insider_transactions" and isinstance(projected_value, dict) and isinstance(projected_value.get("transactions"), list):
+            returned_count = len(projected_value["transactions"])
         canonical_available_count = _canonical_available_count(
             projected_value,
             included=included,
@@ -7560,6 +7723,11 @@ def build_manifest(
             isinstance(projected_value, dict)
             and projected_value.get("truncated") is True
         )
+        if capability_id == "market.short_volume" and isinstance(capability_freshness, dict):
+            observed = capability_freshness.get("observed_row_count")
+            if isinstance(observed, int) and observed > (returned_count or 0):
+                payload_truncated = True
+                canonical_available_count = None  # The extra row proves a next page, not the full inventory.
         realtime = (realtime_assessments or {}).get(capability_id)
         if realtime is None and isinstance(projected_data.get(capability_id), dict):
             realtime = projected_data[capability_id].get("realtime")
@@ -7709,11 +7877,52 @@ def build_manifest(
             current_state=capabilities[-1],
             now=now,
         )
+        if scope_type == "us_macro" and macro_context and capability_id in {"macro.series", "macro.observations"}:
+            series = macro_context.get("series") or {}
+            series_rows = series.get("by_series") or ({series["series_id"]: {
+                **series, "freshness": macro_context.get("freshness") or {},
+            }} if series.get("series_id") else {})
+            pending = [sid for sid, row in series_rows.items() if not
+                       ((row.get("freshness") or {}).get("latest_period_verified") and row.get("metadata_status") == "ready")]
+            if series_rows:
+                fill_state = {"satisfied": not pending, "refresh_possible_now": bool(pending),
+                              "refresh_required": bool(pending), "coverage_status": "partial" if pending else "ready",
+                              "reason_code": "fred_series_latest_evidence",
+                              "market_data_params": {"macro_series_ids": list(series_rows), "macro_pending_series": pending,
+                                                     "observations": macro_context.get("requested_observations", 120)}}
+        if capability_id == "market.volume_state" and isinstance(projected_value, dict):
+            diagnostics = projected_value.get("baseline_diagnostics") or {}
+            volume_params = {}
+            if diagnostics.get("replay_candidates") and diagnostics.get("replay_checked_at"):
+                volume_params["volume_baseline_replay"] = {
+                    "checked_at": diagnostics["replay_checked_at"], "candidates": diagnostics["replay_candidates"],
+                }
+            history = diagnostics.get("historical_acquisition") or {}
+            if history.get("trade_dates"):
+                volume_params["volume_history_acquisition"] = history
+            if projected_value.get("next_fill") == "refresh_current_market_trade_value":
+                volume_params["volume_current_trade_date"] = projected_value.get("trade_date")
+            if volume_params:
+                reason = ("refresh_current_market_trade_value" if "volume_current_trade_date" in volume_params
+                          else "historical_volume_provider_acquisition" if history.get("trade_dates")
+                          else "historical_volume_receipts_available")
+                fill_state = {
+                    "satisfied": False, "refresh_possible_now": True, "refresh_required": True,
+                    "coverage_status": capabilities[-1].get("coverage_status"), "reason_code": reason,
+                    "market_data_params": volume_params,
+                }
+                if "volume_current_trade_date" in volume_params:
+                    from app.market.trading_calendar import taiwan_market_session_phase
+                    fill_state["session_phase"] = taiwan_market_session_phase(now or datetime.now(timezone.utc))
         if fill_state is not None:
             capabilities[-1].update(
                 fill_state=fill_state,
                 coverage_status=fill_state["coverage_status"],
-                historical_fill_required=fill_state["refresh_required"] and fill_state["reason_code"] != "current_session_intraday",
+                historical_fill_required=fill_state["refresh_required"] and (
+                    fill_state["reason_code"] not in {
+                        "current_session_intraday", "refresh_current_market_trade_value", "fred_series_latest_evidence"}
+                    or any(key in fill_state.get("market_data_params", {}) for key in
+                           ("volume_baseline_replay", "volume_history_acquisition"))),
                 refresh_recommended=fill_state["refresh_required"],
                 refresh_possible_now=fill_state["refresh_possible_now"],
                 refresh_requires_market_open=(capabilities[-1].get("refresh_requires_market_open", False)
@@ -7892,6 +8101,7 @@ def build_fill_plan(
     scope_type: str,
     tool_runs: list[dict[str, Any]] | None = None,
     primary_reader_acquisitions: dict[str, dict[str, Any]] | None = None,
+    original_question: str | None = None,
 ) -> dict[str, Any]:
     target = canonical.get("target") if isinstance(canonical.get("target"), dict) else {}
     actions: list[dict[str, Any]] = []
@@ -7966,12 +8176,13 @@ def build_fill_plan(
         job_id = job.get("job_id")
         if isinstance(job_id, bool) or not isinstance(job_id, int) or job_id < 1:
             continue
-        tw_quantity_jobs = (
+        native_jobs = (
             (run.get("result_summary") or {}).get("jobs", [])
-            if run.get("tool") == "tw.refresh_daily_price" and (run.get("arguments") or {}).get("quantity_repair")
+            if run.get("tool") == "market.index_summary_refresh" or
+            (run.get("tool") == "tw.refresh_daily_price" and (run.get("arguments") or {}).get("quantity_repair"))
             else []
         )
-        if job.get("status") not in {"queued", "running"} and not tw_quantity_jobs:
+        if job.get("status") not in {"queued", "running"} and not native_jobs:
             continue
         for capability_id in _capabilities_for_tool_run(
             run=run,
@@ -7990,7 +8201,7 @@ def build_fill_plan(
                     run.get("evidence_status") or "pending"
                 ),
                 "deduplicated": bool(job.get("deduplicated")),
-                **({"quantity_jobs": tw_quantity_jobs} if tw_quantity_jobs else {}),
+                **({"native_jobs": native_jobs} if native_jobs else {}),
                 **({"resume": job["resume"]} if isinstance(job.get("resume"), dict) else {}),
                 "status_url": str(
                     job.get("status_url")
@@ -8040,7 +8251,7 @@ def build_fill_plan(
         # the original request cannot currently satisfy require_live.
         if capability_id in background_jobs_by_capability:
             background = background_jobs_by_capability[capability_id].copy()
-            native_jobs = background.pop("quantity_jobs", [])
+            native_jobs = background.pop("native_jobs", [])
             for native_job in native_jobs or [{}]:
                 terminal = bool(native_jobs and native_job.get("status") not in {"queued", "running", "paused"})
                 jobs.append({
@@ -8065,6 +8276,10 @@ def build_fill_plan(
             )
             continue
         fill_state = item.get("fill_state") or {}
+        if capability_id == "market.volume_state" and not fill_state.get("market_data_params"):
+            deferred_actions.append({"capability": capability_id, "status": item.get("status"),
+                                     "resolution_type": "deferred_action", "reason": "history_accumulation_required"})
+            continue
         if fill_state and not fill_state.get("refresh_possible_now"):
             unfillable_actions.append({
                 "capability": capability_id, "status": item.get("status"),
@@ -8075,6 +8290,7 @@ def build_fill_plan(
         if (
             capability_id in attempted_capabilities
             and item.get("payload_included") is True
+            and fill_state.get("reason_code") != "fred_series_latest_evidence"
         ):
             already_attempted_actions.append(
                 {
@@ -8238,6 +8454,10 @@ def build_fill_plan(
         action_params = fill_state.get("market_data_params") if fill_state else None
         if scope_type in {"stock", "tw_stock", "tw_index"} and capability_id == "intraday.bars":
             action_params = _taiwan_fill_window(action_params)
+        volume_fetches = None
+        if operation == "market.index_summary_refresh" and capability_id == "market.volume_state" and action_params:
+            volume_fetches = ((action_params.get("volume_history_acquisition") or {}).get("required_external_calls", 0)
+                              + (2 if "volume_current_trade_date" in action_params else 0))
         action_id = fill_action_id(
             capability_id=capability_id,
             target=target,
@@ -8270,7 +8490,7 @@ def build_fill_plan(
                     capability_id in attempted_capabilities
                 ),
                 "auto_retry_eligible": False,
-                "estimated_calls": 1,
+                "estimated_calls": volume_fetches if volume_fetches is not None else (2 if operation == "us.refresh_macro_series" else 1),
                 "estimated_timeout_seconds": 8,
                 "refresh_possible_now": bool(
                     item.get("refresh_possible_now", True)
@@ -8282,7 +8502,7 @@ def build_fill_plan(
                     spec.writes_cache
                     or operation in canonical_fill_operations_writing_cache()
                 ),
-                "requires_external_fetch": True,
+                "requires_external_fetch": bool(volume_fetches) if volume_fetches is not None else True,
                 **({"market_data_params": action_params} if action_params else {}),
             }
         )
@@ -8305,11 +8525,12 @@ def build_fill_plan(
     )
     plan_action_ids = [str(action["action_id"]) for action in actions]
     for action in actions:
+        macro_action = action["operation"] == "us.refresh_macro_series"
         action["invoke"] = {
             "tool": "omi.ask",
             "arguments": {
                 "contract_version": "omi.decision.v4",
-                "question": (
+                "question": original_question if macro_action and original_question else (
                     "Fill selected capability "
                     f"{action['capability']} for target "
                     f"{target.get('id') or target.get('type') or 'unknown'}."
@@ -8327,16 +8548,25 @@ def build_fill_plan(
                     }
                     if action.get("limit")
                     else {},
-                    "max_response_bytes": selection.get("max_response_bytes"),
+                    **({"max_response_bytes": selection["max_response_bytes"]}
+                       if selection.get("max_response_bytes") is not None else {}),
+                    **({"include": list(dict.fromkeys([*selection.get("required", []), *selection.get("optional", [])])),
+                        **{key: selection[key] for key in ("required", "optional", "fields", "limits", "parameters")
+                           if selection.get(key)}}
+                       if macro_action else {}),
                 },
-                "output": selection.get("output"),
+                **({"output": selection["output"]} if selection.get("output") else {}),
                 "realtime_policy": "prefer_live",
                 **({"analysis_horizon": "intraday"}
                    if scope_type in {"stock", "tw_stock", "tw_index"} and action["capability"] == "intraday.bars" else {}),
-                "allow_external_fetch": True,
+                "refresh_if_missing": True,
+                **({"tool_budget": {key: value for key, value in
+                                     ((canonical.get("execution") or {}).get("policy") or {}).get("tool_budget", {}).items()
+                                     if key in {"max_external_fetches", "max_calls", "max_total_seconds"}}} if macro_action else {}),
                 **({"market_data_params": action["market_data_params"]} if action.get("market_data_params") else {}),
-                **({"tool_budget": {"max_calls": 1, "max_external_fetches": 1, "max_total_seconds": 30}}
-                   if action.get("market_data_params") else {}),
+                **({"tool_budget": {"max_calls": 1, "max_external_fetches":
+                       action["estimated_calls"] if action["capability"] == "market.volume_state" else 1, "max_total_seconds": 30}}
+                   if action.get("market_data_params") and action.get("requires_external_fetch") and not macro_action else {}),
                 "continuation": {
                     "plan_id": plan_id,
                     "plan_action_ids": plan_action_ids,
@@ -8840,6 +9070,12 @@ def fill_action_id(
             "capability": capability_id,
             "target": _fill_target_identity(target),
             "selection_version": selection_version,
+            **({"macro_fill": {key: (market_data_params or {}).get(key)
+                               for key in ("macro_series_ids", "macro_pending_series", "observations")}}
+               if target.get("type") == "us_macro" and capability_id in {"macro.series", "macro.observations"} else {}),
+            **({"volume_fill": {key: value for key, value in (market_data_params or {}).items()
+                                if key in {"volume_baseline_replay", "volume_current_trade_date", "volume_history_acquisition"}}}
+               if capability_id == "market.volume_state" else {}),
             **({"historical_window": {
                 "trade_date": market_data_params["trade_date"],
                 "session_scope": market_data_params.get("session_scope") or "regular",
@@ -8877,7 +9113,7 @@ def selected_fill_capabilities(
     market_data_params: dict[str, Any] | None = None,
 ) -> tuple[str, ...]:
     # Bind completed-session continuations to their exact market-owned window.
-    if scope_type not in {"us_stock", "stock", "tw_stock", "tw_index"}:
+    if scope_type not in {"us_stock", "stock", "tw_stock", "tw_index", "market", "us_macro"}:
         market_data_params = None
     selected_action_ids = {
         str(value).strip()

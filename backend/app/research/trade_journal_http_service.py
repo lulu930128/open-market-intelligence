@@ -14,6 +14,7 @@ import json
 from fastapi.encoders import jsonable_encoder
 
 from pydantic import ValidationError
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -64,6 +65,7 @@ def _proposal_read(version: ProposalVersion, as_of: datetime) -> ProposalRead:
             eligibility={"research_eligible": True, "execution_ready": False,
                          "trade_structure_status": "pending_confirmation"})
     horizon = None
+    warnings = ()
     eligibility = None
     if version.market == "US":
         from app.us_market.watchlist_research import proposal_eligibility
@@ -77,6 +79,7 @@ def _proposal_read(version: ProposalVersion, as_of: datetime) -> ProposalRead:
             try:
                 if not isinstance(snapshot, dict) or not isinstance(snapshot.get("request"), dict):
                     raise ValueError("NOMINATION_SNAPSHOT_INVALID")
+                warnings = tuple(snapshot.get("research_warnings", ()))
                 candidate_horizon = snapshot["request"].get("horizon_sessions")
                 if type(candidate_horizon) is not int or not 1 <= candidate_horizon <= len(version.planned_trade_dates):
                     raise ValueError("NOMINATION_HORIZON_INVALID")
@@ -101,7 +104,7 @@ def _proposal_read(version: ProposalVersion, as_of: datetime) -> ProposalRead:
                         workflow_origin=trade_journal.workflow_origin(version),
                         currency="USD" if version.market == "US" else "TWD",
                         promotion_supported=version.market == "TW" and version.mid_swing is None,
-                        setup_evaluation=math,
+                        setup_evaluation=math, research_warnings=warnings,
                         valid_from_date=version.planned_trade_dates[0].isoformat() if horizon else None,
                         valid_until_date=version.planned_trade_dates[
                             (version.mid_swing.entry_validity_sessions if version.mid_swing else horizon) - 1].isoformat() if horizon else None,
@@ -366,15 +369,37 @@ def _proposal_summary(version: ProposalVersion, as_of: datetime) -> ProposalSumm
 def read_stock_grouped_list(
     db: Session, limit: int, offset: int, *, market=None, origin=None, direction=None,
     screening_family=None, research_category=None, event_subtype=None, latest_events=False,
-    as_of: datetime | None = None,
+    as_of: datetime | None = None, watchlist=None, mark=None,
+) -> StockProposalGroupListRead:
+    from .observation_summary import enrich_groups
+    page = read_stock_groups(db, limit, offset, market=market, origin=origin, direction=direction,
+                             screening_family=screening_family, research_category=research_category,
+                             event_subtype=event_subtype, latest_events=latest_events, as_of=as_of, watchlist=watchlist)
+    if mark:
+        mark("heads")
+    return page.model_copy(update={"items": enrich_groups(db, page.items, page.as_of, mark=mark)})
+
+
+def read_stock_groups(
+    db: Session, limit: int, offset: int, *, market=None, origin=None, direction=None,
+    screening_family=None, research_category=None, event_subtype=None, latest_events=False,
+    as_of: datetime | None = None, watchlist=None,
 ) -> StockProposalGroupListRead:
     now = utc_now()
     at = _known_time(as_of or now, now)
+    if watchlist == "fixed":
+        return _fixed_stock_grouped_list(db, at, limit, offset, pinned=as_of is not None, market=market, origin=origin, direction=direction,
+            screening_family=screening_family, research_category=research_category, event_subtype=event_subtype,
+            latest_events=latest_events)
     groups, has_more = trade_journal.list_stock_proposal_heads(
         db, as_of=at, limit=limit, offset=offset, market=market, origin=origin, direction=direction,
         screening_family=screening_family, research_category=research_category,
         event_subtype=event_subtype, latest_events=latest_events, summaries=True,
     )
+    return StockProposalGroupListRead(as_of=at, items=tuple(stock_groups(groups)), limit=limit, offset=offset, has_more=has_more)
+
+
+def stock_groups(groups):
     items = []
     for group in groups:
         scenarios = group
@@ -382,7 +407,55 @@ def read_stock_grouped_list(
             market=scenarios[0].market, symbol=scenarios[0].symbol, scenarios=scenarios,
             stock_name=next((item.stock_name for item in scenarios if item.stock_name), None),
         ))
-    return StockProposalGroupListRead(as_of=at, items=tuple(items), limit=limit, offset=offset, has_more=has_more)
+    return items
+
+
+def _fixed_stock_grouped_list(db, at, limit, offset, *, pinned, market, **filters):
+    from app.db.models import FixedResearchResult as Result, StockMaster
+    from app.market.trading_calendar import latest_completed_taiwan_session_date
+    from app.research import fixed_roster
+
+    roster = fixed_roster.roster_on(fixed_roster.read_timeline(db))
+    enabled = [member.stock_id for member in roster.stocks if member.enabled and market in (None, "TW")]
+    symbols = tuple(enabled[offset:offset + limit])
+    items = []
+    if symbols:
+        groups, saved = trade_journal.read_stock_page_summaries(db, stock_page=symbols, as_of=at, **filters)
+        names = dict(db.execute(select(StockMaster.stock_id, StockMaster.stock_name)
+                                .where(StockMaster.stock_id.in_(symbols))).all())
+        basis = latest_completed_taiwan_session_date(at)
+        # The current ledger can report a block before it has a complete cutoff.
+        # A historical read only uses a result with evidence already known by its cutoff.
+        cutoff = func.julianday(func.json_extract(Result.summary_json, "$.cutoff"))
+        known_at = cutoff <= func.julianday(at.isoformat())
+        fixed = {row.stock_id: row for row in db.execute(select(Result.stock_id, Result.status, cutoff.label("cutoff"),
+            func.json_extract(Result.summary_json, "$.reason_codes").label("reasons")).where(
+                Result.basis == basis, Result.stock_id.in_(symbols), (known_at | cutoff.is_(None)) if pinned else True))}
+        empty = tuple(symbol for symbol in symbols if symbol not in groups and symbol not in saved)
+        if empty:
+            saved.update(db.scalars(select(Result.stock_id).distinct().where(Result.basis <= basis,
+                Result.stock_id.in_(empty), Result.result_json.is_not(None), known_at if pinned else True)))
+        for symbol in symbols:
+            scenarios = groups.get(symbol, ())
+            status = fixed.get(symbol)
+            unknown = pinned and status is not None and status.cutoff is None
+            if unknown:
+                status = None
+            reason = None
+            if not scenarios:
+                if unknown:
+                    reason = "research_state_unknown"
+                elif status and status.status == "DATA_BLOCKED":
+                    reason = "data_blocked"
+                else:
+                    reason = "no_matching_scenarios" if symbol in saved else "no_saved_research"
+            items.append(StockProposalGroupRead(market="TW", symbol=symbol, stock_name=names.get(symbol)
+                or next((item.stock_name for item in scenarios if item.stock_name), None),
+                scenarios=scenarios, empty_reason=reason, fixed_basis=basis if status else None,
+                fixed_status=status.status if status else None,
+                fixed_reason_codes=json.loads(status.reasons) if status and status.reasons else ()))
+    return StockProposalGroupListRead(as_of=at, items=tuple(items), limit=limit, offset=offset,
+                                     has_more=offset + limit < len(enabled), watchlist="fixed")
 
 
 def read_list(db: Session, limit: int = 20, offset: int = 0, *, market=None, origin=None, direction=None, ai_scope=False,

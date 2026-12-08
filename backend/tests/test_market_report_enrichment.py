@@ -69,6 +69,8 @@ def test_evidence_time_mode_threads_bounded_owner_arguments(monkeypatch, mode):
         return {"status": "missing", "decision_usable": False}
 
     monkeypatch.setattr(report.templates, "build_market_overview_preview", overview)
+    # Exercise the detached chart projection without a research journal.
+    monkeypatch.setattr(report, "finalize_report", report.build_report_selection)
     monkeypatch.setattr(report, "read_taiwan_latest_daily_evidence", daily)
     monkeypatch.setattr(report, "list_stock_ohlc_chart_data", chart)
     monkeypatch.setattr(report, "build_stock_technical_report", technical)
@@ -78,7 +80,7 @@ def test_evidence_time_mode_threads_bounded_owner_arguments(monkeypatch, mode):
     model, _, _ = report.build_readonly_presentation(
         db, phase="postclose", local_now=now, evidence_time_mode=mode)
     replay = mode == "replay"
-    assert calls["overview"] == {"market": "tw", "trade_date": DAY, "report_phase": "postclose"}
+    assert calls["overview"] == {"market": "tw", "trade_date": DAY, "requested_session_date": DAY, "evidence_cutoff": now, "report_phase": "postclose"}
     assert len(calls["price_map"]) == len(model.stock_radar) == 8
     assert all(kw == {"to_date": DAY, "requested_at": None if replay else now}
                for kw in calls["daily"])
@@ -135,6 +137,8 @@ def test_replay_daily_release_cap_is_shared_by_all_daily_owners(monkeypatch, hou
         return reader
 
     monkeypatch.setattr(report.templates, "build_market_overview_preview", overview)
+    # Exercise the detached chart projection without a research journal.
+    monkeypatch.setattr(report, "finalize_report", report.build_report_selection)
     monkeypatch.setattr(report, "read_taiwan_latest_daily_evidence", daily)
     monkeypatch.setattr(report, "list_stock_ohlc_chart_data", capture("chart"))
     monkeypatch.setattr(report, "build_stock_technical_report", capture("technical"))
@@ -157,7 +161,7 @@ def test_replay_daily_release_cap_is_shared_by_all_daily_owners(monkeypatch, hou
 
     # Live uses the same daily release cap and keeps strict availability.
     report.build_readonly_presentation(db, phase=phase, local_now=now)
-    assert calls["preview"] == {"market": "tw", "trade_date": cap, "report_phase": phase}
+    assert calls["preview"] == {"market": "tw", "trade_date": cap, "requested_session_date": now.date(), "evidence_cutoff": now, "report_phase": phase}
     if phase != "intraday":
         assert calls["daily"] == {"to_date": cap, "requested_at": now}
         assert calls["chart"]["to_date"] == calls["technical"]["to_date"] == cap
@@ -186,6 +190,8 @@ def test_bounded_orchestration_enriches_all_ids_through_existing_owners(monkeypa
     calls = []
     canonical = preview()
     monkeypatch.setattr(report.templates, "build_market_overview_preview", lambda db, **kw: canonical)
+    # Exercise the detached chart projection without a research journal.
+    monkeypatch.setattr(report, "finalize_report", report.build_report_selection)
     def chart(**kw):
         assert kw["ensure_history"] is False and kw["include_intraday"] is False
         assert kw["bars"] == 90 and kw["to_date"] == NOW.date()

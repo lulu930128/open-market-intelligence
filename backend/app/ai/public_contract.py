@@ -7,6 +7,29 @@ from typing import Any
 CAPABILITY_REGISTRY_VERSION = "omi.capability.registry.v3"
 CAPABILITY_SELECTION_VERSION = "omi.capability.selection.v2"
 
+CONTINUATION_SCHEMA = {
+    "type": "object",
+    "description": (
+        "Omit for a new request. To execute a fill plan supply all three fields from "
+        "the original invoke. The backend binds their identity to the target."
+    ),
+    "properties": {
+        "plan_id": {"type": "string", "minLength": 1, "description": "Original fill plan id."},
+        "plan_action_ids": {
+            "type": "array", "items": {"type": "string", "minLength": 1},
+            "minItems": 1, "maxItems": 32, "uniqueItems": True,
+            "description": "Complete ordered action id list from the original plan.",
+        },
+        "selected_action_ids": {
+            "type": "array", "items": {"type": "string", "minLength": 1},
+            "minItems": 1, "maxItems": 8, "uniqueItems": True,
+            "description": "Nonempty subset of plan_action_ids to execute.",
+        },
+    },
+    "anyOf": [{"maxProperties": 0}, {"required": ["plan_id", "plan_action_ids", "selected_action_ids"]}],
+    "additionalProperties": False,
+}
+
 
 @dataclass(frozen=True)
 class TargetSpec:

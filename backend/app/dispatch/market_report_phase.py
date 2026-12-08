@@ -64,10 +64,13 @@ def select_phase_preview(preview: dict, *, phase: str, now: datetime, daily_cap:
 
     raw_indices = _map(_map(data.get("market")).get("indices"))
     index_rows = []
-    for row in _rows(raw_indices.get("items")):
+    delayed_references = []
+    rows = raw_indices.get("daily_references", raw_indices.get("items")) if phase == "preopen" else raw_indices.get("items")
+    for row in _rows(rows):
         if phase == "preopen":
             reference = _map(row.get("official_close"))
             if (_in_report(reference, now, day=daily_cap.isoformat())
+                    and (not reference.get("available_at") or _available_by(reference["available_at"], now))
                     and daily_cap < now.date() and reference.get("value") is not None):
                 index_rows.append({**reference, "index_id": row.get("index_id"),
                                    "quote_semantics": "historical_official_close_reference"})
@@ -82,14 +85,44 @@ def select_phase_preview(preview: dict, *, phase: str, now: datetime, daily_cap:
                     and row.get("finalization") == "intraday"
                     and _map(row.get("freshness")).get("status") in {"current", "delayed"}):
                 index_rows.append(row)
+            else:
+                reference = _map(row.get("delayed_reference"))
+                if (reference.get("display_usable") is True and reference.get("facts_usable") is True
+                        and reference.get("index_id") == row.get("index_id")
+                        and _in_report(reference, now, day=day)
+                        and _available_by(reference.get("event_time"), now)
+                        and _available_by(reference.get("available_at"), now)
+                        and _available_by(reference.get("cutoff"), now)):
+                    delayed_references.append(reference)
         elif (_in_report(row, now, day=day) and row.get("official_close_confirmed") is True
               and row.get("official_source") is True and row.get("provisional") is False
               and row.get("finalization") == "final"):
             index_rows.append(row)
+    if phase == "preopen":
+        missing_indices = [k for k in ("TAIEX", "TPEX") if not any(r["index_id"] == k for r in index_rows)]
+        raw_indices = dict(scope="historical_official_close_reference", trade_date=daily_cap.isoformat(),
+            count=len(index_rows), is_complete=not missing_indices, missing=missing_indices,
+            status="ready" if not missing_indices else "partial" if index_rows else absent,
+            coverage_status="complete" if not missing_indices else "partial" if index_rows else "missing",
+            as_of=max((str(r.get("as_of") or r["trade_date"]) for r in index_rows), default=None),
+            current_for_requested_session=False, decision_usable=False)
+    elif index_rows and len(index_rows) != len(_rows(raw_indices.get("items"))):
+        # The phase can exclude a provisional close even when both venues
+        # supplied a headline. Describe only the retained observations here.
+        missing_indices = [k for k in ("TAIEX", "TPEX") if not any(r["index_id"] == k for r in index_rows)]
+        clocks = [str(r.get("as_of") or r.get("event_time") or r["trade_date"]) for r in index_rows]
+        raw_indices = dict(raw_indices, count=len(index_rows), missing=missing_indices, is_complete=False,
+                           coverage_status="partial", status="partial", decision_usable=False,
+                           as_of=max(clocks), oldest_as_of=min(clocks), newest_as_of=max(clocks),
+                           mixed_as_of=len(set(clocks)) > 1,
+                           observation_mix=list(dict.fromkeys(r["quote_semantics"] for r in index_rows if r.get("quote_semantics"))))
     data["market"] = {"indices": selected("indices", {**raw_indices, "items": index_rows},
                                          bool(index_rows), "phase-qualified canonical index evidence")}
     # Preserve each missing index explicitly; one venue cannot qualify the other.
     data["market"]["indices"]["items"] = index_rows
+    if delayed_references:
+        # Keep the current-session requirement pending, including when neither venue is current.
+        data["market"]["indices"]["delayed_references"] = delayed_references
     for identity in ("TAIEX", "TPEX"):
         sections[f"index.{identity}"] = {"status": "selected" if any(
             row.get("index_id") == identity for row in index_rows) else absent}
@@ -146,10 +179,12 @@ def select_phase_preview(preview: dict, *, phase: str, now: datetime, daily_cap:
 
     candidate_rows = [row for row in _rows(candidates.get("rows"))
                       if _in_report(row, now, day=day) and row.get("lane") == lane
+                      and (not row.get("observation_received_at") or _available_by(row["observation_received_at"], now))
                       and row.get("facts_usable_for_ranking") is True][:8]
     candidates = selected("candidates", {**candidates, "rows": candidate_rows},
                           current_rank(candidates) and bool(candidate_rows), "canonical lane-qualified ranking")
-    groups = selected("groups", groups, current_rank(groups) and bool(_rows(groups.get("groups"))), "canonical lane-qualified groups")
+    ranked = [row for row in _rows(groups.get("groups")) if row.get("facts_usable_for_ranking") is True]
+    groups = selected("groups", {**groups, "groups": ranked}, current_rank(groups) and bool(ranked), "canonical lane-qualified groups")
     # Owner supplies sorted rows. Do not rerank or replace missing current rows
     # with daily leaders, chips or technical signals.
     candidates = {**candidates, "rows": _rows(candidates.get("rows"))}

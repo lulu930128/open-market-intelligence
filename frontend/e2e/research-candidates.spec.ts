@@ -30,7 +30,7 @@ function proposal(symbol = "2330", name = "台積電", direction: 1 | -1 = 1): P
   };
 }
 
-async function mockResearch(page: Page, items = [proposal(), proposal("3481", "群創", -1)], failList = false) {
+async function mockResearch(page: Page, items = [proposal(), proposal("3481", "群創", -1)], failList = false, fixedSymbols: string[] = []) {
   const writes: string[] = [];
   // Every API request is intercepted. These UI checks never write to the live journal.
   await page.route(/\/(?:api|omi-data)\//, async route => {
@@ -70,8 +70,14 @@ async function mockResearch(page: Page, items = [proposal(), proposal("3481", "�
             recorded_at: p.recorded_at, effective_at: p.effective_at, evidence_hash: p.evidence_hash,
             assessment_status: frozen.assessment?.status, reason_codes: frozen.assessment?.reason_codes ?? [] };
       }));
+      const fixed = params.get("watchlist") === "fixed";
+      const scoped = fixed ? fixedSymbols.map(symbol => groups.find(group => group.symbol === symbol) ?? {
+        market: "TW", symbol, stock_name: null, scenarios: [],
+        empty_reason: items.some(item => item.proposal.symbol === symbol) ? "no_matching_scenarios" : "no_saved_research",
+      }) : groups;
       return route.fulfill({ json: { projection: stockGroupedProjection, evidence_included: false, execution_ready: false,
-        as_of: asOf, items: groups.slice(offset, offset + 20), limit: 20, offset, has_more: groups.length > offset + 20 } });
+        watchlist: fixed ? "fixed" : null, as_of: asOf, items: scoped.slice(offset, offset + 20), limit: 20, offset,
+        has_more: scoped.length > offset + 20 } });
     }
     const item = items.find(row => path.split("/")[4] === row.proposal.creation_id);
     if (item && path.endsWith("/program-analysis")) return route.fulfill({ json: null });
@@ -135,9 +141,10 @@ for (const width of [1440, 390]) test(`one stock card keeps independently select
   await shortButton.press("Enter");
   await expect(shortButton).toHaveAttribute("aria-pressed", "true");
   await expect(page.getByRole("link", { name: "此提案連結" })).toHaveAttribute("href", /proposal_id=same-stock-short$/);
+  const readsBeforePromotion = listReads.length;
   await page.getByRole("button", { name: "採用為條件候選", exact: true }).click();
   await expect(page.getByText("此版本已有候選，保留既有候選及手動修改。")).toBeVisible();
-  await expect.poll(() => listReads.length).toBe(2);
+  await expect.poll(() => listReads.length - readsBeforePromotion).toBe(1);
   expect(promotions).toEqual([{ expected_revision_id: "short-revision", owner_id: "omi-research-ui" }]);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
   await page.screenshot({ path: testInfo.outputPath(`stock-groups-${width}.png`), fullPage: true });
@@ -148,7 +155,8 @@ for (const width of [1440, 390]) test(`one stock card keeps independently select
   await expect(list.getByRole("button", { name: /2330/ })).toHaveCount(0);
   await page.getByRole("button", { name: "上一頁", exact: true }).click();
   await scenarios.getByRole("button", { name: /方向未明/ }).click();
-  await expect(page.getByText(/方向未明觀察 · 日線基準/)).toBeVisible();
+  await expect(page.getByText("方向未明觀察", { exact: true })).toBeVisible();
+  await expect(page.getByText("日線基準 2026-11-05", { exact: true }).last()).toBeVisible();
   await shortButton.click();
   await page.getByRole("button", { name: "刪除提案", exact: true }).click();
   await page.getByRole("button", { name: "確認刪除", exact: true }).click();
@@ -231,7 +239,7 @@ for (const invalid of ["null", "{bad-json", JSON.stringify({ price_map: { payloa
 
 test("failed list read retains a visible error and reload action", async ({ page }) => {
   await mockResearch(page, [], true); await page.goto("/research");
-  await expect(page.getByRole("region", { name: "已保存候選", exact: true }).getByRole("alert")).toBeVisible();
+  await expect(page.getByRole("region", { name: "研究候選", exact: true }).getByRole("alert")).toBeVisible();
   await expect(page.getByRole("button", { name: "重新讀取清單" })).toBeEnabled();
   await expect(page.getByRole("list", { name: "已保存研究候選" })).toHaveCount(0);
 });
@@ -307,7 +315,9 @@ test("market change resets pagination and selection; US stays USD and research o
 
 test("opening US research reads scan status without starting a scan", async ({ page }) => {
   const requests: string[] = [];
-  page.on("request", request => { if (request.url().includes("us-watchlist-scan")) requests.push(request.url()); });
+  // StrictMode can abort the first mount. Count completed reads, and keep the
+  // separate assertion below against every attempted write.
+  page.on("requestfinished", request => { if (request.url().includes("us-watchlist-scan")) requests.push(request.url()); });
   const writes = await mockResearch(page, [usProposal()]);
   await page.goto("/research?market=US");
   await expect(page.getByRole("heading", { name: "NVDA", exact: true })).toBeVisible();
@@ -386,10 +396,10 @@ for (const market of ["TW", "US"] as const) {
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
     await page.screenshot({ path: testInfo.outputPath(`delete-${market}-mobile.png`), fullPage: true });
     await confirmation.getByRole("button", { name: "確認刪除", exact: true }).click();
-    await expect(page.getByText("沒有符合條件的已保存提案。", { exact: true })).toBeVisible();
+    await expect(page.getByText(/^沒有符合條件的已保存提案。/)).toBeVisible();
     await expect(page.getByRole("button", { name: "刪除提案", exact: true })).toHaveCount(0);
     await page.reload();
-    await expect(page.getByText("沒有符合條件的已保存提案。", { exact: true })).toBeVisible();
+    await expect(page.getByText(/^沒有符合條件的已保存提案。/)).toBeVisible();
     expect(deletes).toBe(1);
   });
 }
@@ -456,7 +466,7 @@ test("deleted revision read cannot fall back to a stale current proposal", async
 });
 
 
-test("observation without price map can start separate program analysis", async ({ page }) => {
+for (const fixed of [false, true]) test(`observation can open program analysis in ${fixed ? "fixed stocks" : "ordinary candidates"}`, async ({ page }) => {
   const base = proposal("2330", "台積電");
   const frozen: NominationSnapshot = {
     identity: { market: "TW", stock_id: "2330", stock_name: "台積電" },
@@ -467,30 +477,52 @@ test("observation without price map can start separate program analysis", async 
     proposal: { ...base.proposal, contract_version: "research.observation.v1", initial_risk_amount: null,
       strategy: { version: "tw.research.observation.v2", direction: 1, thesis: "整理突破研究", paper_eligibility: "ineligible", qualification_refs: [], screening: currentScreening.signals[0] as ScreeningSignal },
       evidence: { ...base.proposal.evidence, items: [{ ...base.proposal.evidence.items[0], snapshot_json: JSON.stringify(frozen) }] } } };
-  const program = proposal("2317", "鴻海"); program.workflow_origin = "PROGRAM_NOMINATION";
-  await mockResearch(page, [observation, program]);
+  const program = fixed ? proposal("2330", "台積電") : proposal("2317", "鴻海");
+  program.proposal.creation_id = "program-target"; program.workflow_origin = "PROGRAM_NOMINATION";
+  await mockResearch(page, [observation, program, proposal("1101","台泥")], false, ["2330", "2303"]);
   let started = false; let completed = false; let writes = 0;
   await page.route("**/program-analysis", route => {
     if (route.request().method() === "POST") { started = true; writes++; }
     return route.fulfill({ json: started ? completed ? { id: 73, status: "success", result: {
-      status: "nominated", reason_codes: [], proposal_refs: [{ creation_id: program.proposal.creation_id }],
+      status: "nominated", research_warnings: ["金額過大不宜作空"], reason_codes: [], proposal_refs: [{ creation_id: program.proposal.creation_id }],
     } } : { id: 73, status: "paused", result: { status: "partial", reason: "research_capacity" } } : null });
   });
   await page.goto("/research");
+  const category = page.getByRole("combobox", { name: "策略／事件" });
+  if (fixed) {
+    await category.selectOption("fixed");
+    const stocks = page.getByRole("list", { name: "已保存研究候選" });
+    await expect(stocks.locator(":scope > li")).toHaveCount(2);
+    await expect(stocks.getByRole("button", { name: /1101/ })).toHaveCount(0);
+    await stocks.getByRole("button", { name: /2303/ }).click();
+    await expect(page.getByRole("heading", { name: "2303" })).toBeVisible();
+    await expect(page.getByText("尚無已保存的研究情境。").last()).toBeVisible();
+    await stocks.getByRole("button", { name: /2330/ }).first().click();
+    await page.getByRole("combobox", { name: "來源", exact: true }).selectOption("AI_NOMINATION");
+    await expect(page.getByText("已有保存研究，目前的篩選條件沒有匹配情境。").last()).toBeVisible();
+    await page.getByRole("combobox", { name: "來源", exact: true }).selectOption("OMI_SCREEN");
+  }
   await expect(page.getByRole("combobox", { name: "來源", exact: true }).locator("option")).toHaveText([
     "全部來源", "人工提名", "AI 提名", "程式提名", "盤後自動",
   ]);
   await expect(page.getByRole("heading", { name: "台積電 2330" })).toBeVisible();
-  await expect(page.getByRole("heading", { name: "詳細進出場分析" })).toBeVisible();
+  await page.locator("summary", { hasText: "進出場分析結果" }).click();
   await expect(page.locator("dl[aria-label='已保存研究價位']")).toHaveCount(0);
   await page.getByRole("button", { name: "做詳細進出場分析", exact: true }).click();
   await expect(page.getByText("等待工作續行", { exact: true })).toBeVisible();
   completed = true;
   await page.getByRole("button", { name: "重新讀取分析狀態", exact: true }).click();
   await expect(page.getByText("已完成，列入程式提名", { exact: true })).toBeVisible();
+  await expect(page.locator('section[aria-labelledby="detail-title"] > :first-child')).toHaveText("金額過大不宜作空");
   await page.getByRole("button", { name: "查看程式提名", exact: true }).click();
-  await expect(page.getByRole("combobox", { name: "來源", exact: true })).toHaveValue("PROGRAM_NOMINATION");
-  await expect(page.getByRole("heading", { name: "鴻海 2317" })).toBeVisible();
+  await expect(page.getByRole("combobox", { name: "來源", exact: true })).toHaveValue(fixed ? "OMI_SCREEN" : "PROGRAM_NOMINATION");
+  await expect(category).toHaveValue(fixed ? "fixed" : "");
+  await expect(page.getByRole("link", { name: "此提案連結" })).toHaveAttribute("href", /proposal_id=program-target$/);
+  await expect(page.getByRole("heading", { name: fixed ? "台積電 2330" : "鴻海 2317" })).toBeVisible();
+  if (fixed) {
+    await page.getByRole("list", { name: "已保存研究候選" }).getByRole("button", { name: /台積電.*2330/ }).first().click();
+    await expect(page.getByRole("link", { name: "此提案連結" })).toHaveAttribute("href", /proposal_id=program-target$/);
+  }
   expect(writes).toBe(1);
 });
 
@@ -517,18 +549,215 @@ for (const kind of ["observation", "program"] as const) {
     });
     await page.goto("/research");
     await page.getByRole("combobox", { name: "來源", exact: true }).selectOption(kind === "program" ? "PROGRAM_NOMINATION" : "OMI_SCREEN");
+    if (kind === "observation") await page.getByText("觀察保存方式", { exact: true }).click();
     await expect(page.getByText(kind === "program"
       ? "程式提名完整保留兩個交易日，第三個交易日開盤自動移除；移至 AI 提名即可保留。"
       : "各日觀察保留當時證據。未形成交易方案時持續保留，可手動移除。", { exact: true })).toBeVisible();
     await page.getByRole("button", { name: "移至 AI 提名", exact: true }).click();
-    await expect(page.getByText("沒有符合條件的已保存提案。", { exact: true })).toBeVisible();
+    await expect(page.getByText(/^沒有符合條件的已保存提案。/)).toBeVisible();
     await page.getByRole("combobox", { name: "來源", exact: true }).selectOption("AI_NOMINATION");
     await expect(page.getByRole("heading", { name: /台積電 2330/ })).toBeVisible();
     await expect(page.getByRole("button", { name: "移回盤後自動", exact: true })).toBeVisible();
-    if (kind === "observation") await expect(page.getByText("已移至 AI 提名，不受自動到期清理。", { exact: true })).toBeVisible();
+    if (kind === "observation") {
+      await page.getByText("觀察保存方式", { exact: true }).click();
+      await expect(page.getByText("已移至 AI 提名，不受自動到期清理。", { exact: true })).toBeVisible();
+    }
     await page.reload();
     await page.getByRole("combobox", { name: "來源", exact: true }).selectOption("AI_NOMINATION");
     await expect(page.getByRole("heading", { name: /台積電 2330/ })).toBeVisible();
     expect(moves).toBe(1);
   });
 }
+
+
+test("a cited revision remains inspectable after the current proposal changes", async ({ page }) => {
+  const old = proposal();
+  const current = { ...old, proposal: { ...old.proposal, revision: 2, revision_id: "current-v2" } };
+  const writes = await mockResearch(page, [current]);
+  const id = old.proposal.creation_id;
+  await page.route(`**/${id}/revisions`, route => route.fulfill({
+    json: { creation_id: id, as_of: asOf, revisions: [old, current] },
+  }));
+  await page.goto(`/research?market=TW&proposal_id=${id}&revision_id=${old.proposal.revision_id}`);
+  const cited = page.getByRole("region", { name: "派報引用版本" });
+  await expect(cited).toContainText("派報引用與目前版本不同");
+  await expect(cited).toContainText("目前第 2 版");
+  await cited.getByText("引用版本完整證據").click();
+  await expect(cited.locator("pre")).toContainText(old.proposal.revision_id);
+  expect(writes).toEqual([]);
+});
+
+
+for (const matches of [true, false]) test(`monitor error respects list revision match=${matches}`, async ({ page }) => {
+  const base = proposal();
+  const item: ProposalRead = { ...base, workflow_origin: "OMI_SCREEN", setup_evaluation: null,
+    proposal: { ...base.proposal, contract_version: "research.observation.v1", initial_risk_amount: null,
+      strategy: { version: "tw.research.observation.v2", direction: 1, thesis: "觀察", paper_eligibility: "ineligible",
+        qualification_refs: [], screening: currentScreening.signals[0] as ScreeningSignal } } };
+  const writes = await mockResearch(page, [item]);
+  await page.route("**/trade-proposals?*", async route => {
+    await route.fulfill({ json: { projection: stockGroupedProjection, evidence_included: false, execution_ready: false,
+      as_of: asOf, limit: 20, offset: 0, has_more: false, items: [{ market: "TW", symbol: "2330", stock_name: "台積電",
+        scenarios: [{ ...item.proposal, direction: "long", status: item.status, screening: item.proposal.strategy.screening,
+          research_summary: { revision_id: matches ? item.proposal.revision_id : "other", checked_at: asOf,
+            why: "清單測試證據", position: "待確認", quote: {}, next_condition: "核對收盤", limitations: [] } }] }] } });
+  });
+  await page.route("**/monitor", route => route.fulfill({ status: 503, json: { detail: "監看暫不可用" } }));
+  await page.goto(`/research?market=TW&proposal_id=${item.proposal.creation_id}`);
+  const panel = page.getByRole("region", { name: "研究進度" });
+  await expect(panel.getByRole("alert")).toBeVisible();
+  await expect(panel).toContainText(matches ? "同版本清單快照" : "尚無可讀的監看結果");
+  await expect(panel.getByText(/清單測試證據/)).toHaveCount(matches ? 1 : 0);
+  expect(writes).toEqual([]);
+});
+
+for (const slow of ["list", "current"] as const) test(`research progress does not wait for ${slow} or scheduled history`, async ({ page }) => {
+  const base = proposal();
+  const item: ProposalRead = { ...base, workflow_origin: "OMI_SCREEN", setup_evaluation: null,
+    proposal: { ...base.proposal, contract_version: "research.observation.v1", initial_risk_amount: null,
+      strategy: { version: "tw.research.observation.v2", direction: 1, thesis: "觀察", paper_eligibility: "ineligible",
+        qualification_refs: [], screening: currentScreening.signals[0] as ScreeningSignal } } };
+  const id = item.proposal.creation_id;
+  const summary = { creation_id: id, revision_id: item.proposal.revision_id, checked_at: asOf, basis_date: "2026-12-03",
+    why: "舊入選理由", position: "有效版定位", quote: {}, next_condition: "核對收盤", limitations: [],
+    issues: [{ code: "map_pending", scope: "current", message: "現行阻礙" },
+      { code: "original_map", scope: "provenance", message: "原圖沿革" }] };
+  const writes = await mockResearch(page, [item]);
+  let unblock!: () => void, history!: () => void, refresh!: () => void;
+  const first = new Promise<void>(resolve => { unblock = resolve; });
+  const revisions = new Promise<void>(resolve => { history = resolve; });
+  const reload = new Promise<void>(resolve => { refresh = resolve; });
+  let analysis = 0, refreshing = false;
+  page.on("request", request => { if (request.url().includes("/program-analysis")) analysis++; });
+  await page.route("**/trade-proposals?*", async route => {
+    if (refreshing) await reload;
+    else if (slow === "list") await first;
+    await route.fulfill({ json: { projection: stockGroupedProjection, as_of: asOf, has_more: false,
+      items: [{ market: "TW", symbol: "2330", stock_name: "台積電", scenarios: [{ ...item.proposal,
+        direction: "long", status: item.status, screening: item.proposal.strategy.screening, research_summary: summary }] }] } });
+  });
+  await page.route(`**/trade-proposals/${id}`, async route => {
+    if (slow === "current") await first;
+    await route.fulfill({ json: item });
+  });
+  await page.route(`**/${id}/revisions`, async route => {
+    await revisions;
+    await route.fulfill({ json: { creation_id: id, revisions: [item, { ...item, status: "scheduled",
+      proposal: { ...item.proposal, revision: 2, revision_id: "future" } }] } });
+  });
+  await page.route(`**/${id}/monitor`, route => route.fulfill({ json: { ...summary,
+    research_summary: { ...summary, position: "有效版監看" } } }));
+  await page.goto(`/research?market=TW&proposal_id=${id}`, { waitUntil: "domcontentloaded" });
+  const panel = page.getByRole("region", { name: "研究進度" });
+  await expect(panel).toContainText(slow === "list" ? "有效版監看" : "有效版定位");
+  await expect(panel.getByText("現行阻礙")).toBeVisible();
+  await expect(panel.getByText("原圖沿革")).not.toBeVisible();
+  unblock();
+  await expect(panel).toContainText("有效版監看");
+  await expect(page.getByRole("list", { name: "已保存研究候選" })).toBeVisible();
+  const done = page.waitForResponse(r => r.url().endsWith("/revisions"));
+  history(); await done; refreshing = true;
+  await page.getByRole("button", { name: "重新讀取清單" }).click();
+  await expect(page.getByText(/更新中，保留上次清單/)).toBeVisible();
+  await expect(panel).toContainText("有效版監看");
+  refresh();
+  await expect(page.getByText(/更新中，保留上次清單/)).toHaveCount(0);
+  expect(analysis).toBe(0);
+  expect(writes).toEqual([]);
+});
+
+
+test("same-query refresh advances the effective revision and never promotes a scheduled list head", async ({ page }) => {
+  const base = proposal();
+  const item: ProposalRead = { ...base, workflow_origin: "OMI_SCREEN", setup_evaluation: null,
+    proposal: { ...base.proposal, contract_version: "research.observation.v1", initial_risk_amount: null,
+      strategy: { version: "tw.research.observation.v2", direction: 1, thesis: "觀察", paper_eligibility: "ineligible",
+        qualification_refs: [], screening: currentScreening.signals[0] as ScreeningSignal } } };
+  const id = item.proposal.creation_id;
+  const summary = { creation_id: id, revision_id: item.proposal.revision_id, checked_at: asOf, basis_date: "2026-12-03",
+    why: "舊入選理由", position: "有效版定位", quote: {}, next_condition: "核對收盤", limitations: [],
+    issues: [{ code: "map_pending", scope: "current", message: "現行阻礙" },
+      { code: "original_map", scope: "provenance", message: "原圖沿革" }] };
+  await mockResearch(page, [item]);
+  let step = 0, analysis = 0;
+  const effective = () => step < 2 ? item.proposal.revision_id : "effective-v2";
+  await page.route("**/trade-proposals?*", route => {
+    const revision_id = step === 3 ? "future" : effective();
+    return route.fulfill({ json: { projection: stockGroupedProjection, items: [{ market: "TW", symbol: "2330",
+      stock_name: "台積電", scenarios: [{ ...item.proposal, revision_id, direction: "long",
+        status: step === 3 ? "scheduled" : "proposed", screening: item.proposal.strategy.screening,
+        research_summary: { ...summary, revision_id, checked_at: "2030-01-01T10:00:00Z", position: "清單 " + revision_id } }] }] } });
+  });
+  await page.route(`**/trade-proposals/${id}`, route => route.fulfill({ json: { ...item,
+    proposal: { ...item.proposal, revision_id: effective(), revision: step < 2 ? 1 : 2 } } }));
+  await page.route(`**/${id}/program-analysis`, route => { analysis++; return route.fulfill({ json: null }); });
+  await page.route(`**/${id}/monitor`, route => {
+    const revision_id = step === 0 ? "mismatch" : effective();
+    return route.fulfill({ json: { creation_id: id, revision_id,
+      research_summary: { ...summary, revision_id, position: "監看 " + revision_id } } });
+  });
+  await page.goto("/research");
+  const panel = page.getByRole("region", { name: "研究進度" });
+  await page.getByText("進出場分析結果", { exact: true }).click();
+  await expect.poll(() => analysis).toBeGreaterThan(0);
+  const opened = analysis;
+  await page.getByRole("button", { name: "重新讀取有效版" }).click();
+  await expect(page.locator("details", { has: page.getByText("進出場分析結果", { exact: true }) })).not.toHaveAttribute("open", "");
+  for (step = 1; step <= 3; step++) {
+    const response = page.waitForResponse(r => r.url().endsWith("/monitor") && r.ok());
+    await page.getByRole("button", { name: "重新讀取清單" }).click();
+    await response;
+    await expect(panel).toContainText((step === 3 ? "監看 " : "清單 ") + effective());
+    await expect(panel).not.toContainText("future");
+    expect(analysis).toBe(opened);
+  }
+});
+
+
+test("late history and monitor from a different stock cannot replace the selected research", async ({ page }) => {
+  const [a, b] = [proposal(), proposal("2303", "聯電")];
+  const writes = await mockResearch(page, [a, b]);
+  let release!: () => void;
+  const waiting = new Promise<void>(resolve => { release = resolve; });
+  const started = page.waitForRequest(r => r.url().endsWith("/test-2330/monitor"));
+  await page.route("**/test-2330/monitor", async route => {
+    await waiting;
+    await route.fulfill({ status: 503, json: { detail: "先前股票監看錯誤" } });
+  });
+  await page.route("**/test-2330/revisions", async route => {
+    await waiting;
+    await route.fulfill({ status: 410, json: { detail: "先前股票已刪除" } });
+  });
+  await page.goto("/research?market=TW&proposal_id=test-2330", { waitUntil: "domcontentloaded" });
+  await started;
+  await page.getByRole("list", { name: "已保存研究候選" }).getByRole("button", { name: /2303/ }).click();
+  await expect(page.getByRole("heading", { name: /聯電 2303/ })).toBeVisible();
+  release();
+  await page.waitForLoadState("networkidle");
+  await expect(page.getByRole("heading", { name: /聯電 2303/ })).toBeVisible();
+  await expect(page.getByText(/先前股票/)).toHaveCount(0);
+  expect(writes).toEqual([]);
+});
+
+
+test("a program nomination keeps dated research progress beside independent plan qualification", async ({ page }) => {
+  const item = proposal("4571", "鈞興");
+  item.workflow_origin = "PROGRAM_NOMINATION";
+  const { creation_id, revision_id } = item.proposal;
+  const writes = await mockResearch(page, [item]);
+  await page.route(`**/${creation_id}/monitor`, route => route.fulfill({ json: {
+    creation_id, revision_id, checked_at: asOf, status: "WAITING_PRICE", valid_from_date: "2026-11-06",
+    valid_until_date: "2026-11-30", reason_codes: ["VALID_FROM_NOT_REACHED"], price_condition: "UNKNOWN",
+    confirmation: "UNKNOWN", confirmation_basis: "completed_daily_f01", quote: {}, execution_ready: false,
+    eligibility: null, limitations: [], research_summary: { creation_id, revision_id, checked_at: asOf,
+      basis_date: "2026-11-04", position: "原觀察仍可定位", next_condition: "核對後續完成日",
+      quote: { label: "13:30 延遲參考" }, limitations: [], issues: [] },
+  } }));
+  await page.goto("/research?market=TW&proposal_id=" + creation_id);
+  const progress = page.getByRole("region", { name: "研究進度" });
+  await expect(progress).toContainText("原觀察仍可定位");
+  await expect(progress).toContainText("核對後續完成日");
+  await expect(progress).toContainText("延遲參考");
+  await expect(progress.locator('[title="WAITING_PRICE"]')).toHaveText("尚未到生效日");
+  expect(writes).toEqual([]);
+});

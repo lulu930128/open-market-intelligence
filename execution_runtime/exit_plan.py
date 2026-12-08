@@ -4,13 +4,13 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime
 
 from execution.validation import identifier, integer, money, require
-from .contracts import Command, command_payload, day, decimal, digest
+from .contracts import command_from, Command, command_payload, day, decimal, digest
 from .review import stamp
 
 
 VERSION = 1
 KINDS = frozenset({"EXIT_PLAN_CREATED", "EXIT_PLAN_ARMED", "EXIT_PLAN_PAUSED",
-                   "EXIT_PLAN_MARKET", "EXIT_PLAN_CLAIMED"})
+                   "EXIT_PLAN_MARKET", "EXIT_PLAN_CLAIMED", "EXIT_PLAN_FLAT"})
 
 
 @dataclass(frozen=True)
@@ -71,9 +71,9 @@ def plan_from(value):
     return plan
 
 
-def daily_command(plan, leg, quantity, account_id, trade_date):
-    # Revision/clock/attempt count intentionally do not enter daily identity.
-    token = "exit-" + digest([account_id, plan.plan_id, leg.leg_id, trade_date])
+def daily_command(plan, leg, quantity, account_id, trade_date, attempt=0):
+    identity = [account_id, plan.plan_id, leg.leg_id, trade_date]
+    token = "exit-" + digest(identity + ([attempt] if attempt else []))
     command = Command(account_id, trade_date, token, token, plan.symbol, "Sell", quantity,
                       leg.limit_price, lot=plan.lot, shares_per_unit=1000 if plan.lot == "Common" else 1)
     command.validate()
@@ -142,7 +142,11 @@ def replay(records):
             continue
         require(pid in plans, "EXIT_PLAN_NOT_FOUND")
         plan = plans[pid]
-        if kind == "EXIT_PLAN_MARKET":
+        if kind == "EXIT_PLAN_FLAT":
+            require(plan.state == "ARMED" and payload.get("snapshot_id"), "INVALID_FLAT_PROOF")
+            plan.state = "CLOSED"
+            plan.revision += 1
+        elif kind == "EXIT_PLAN_MARKET":
             require(set(payload) == {"version", "plan_id", "evidence"}, "INVALID_EXIT_PLAN_EVENT")
             validate_market(plan.plan, payload["evidence"])
             require(stamp(payload["evidence"]["evaluated_at"]) <= stamp(at), "EXIT_MARKET_FUTURE")
@@ -164,11 +168,10 @@ def replay(records):
             leg = next((leg for leg in plan.plan.legs if leg.leg_id == payload["leg_id"]), None)
             require(leg is not None, "EXIT_PLAN_LEG_MISSING")
             raw = payload["command"]
-            expected = daily_command(plan.plan, leg, raw["quantity"], raw["account_id"], raw["trade_date"])
+            expected = daily_command(plan.plan, leg, raw["quantity"], raw["account_id"], raw["trade_date"],
+                sum(c["leg_id"] == leg.leg_id and c["command"]["trade_date"] == raw["trade_date"] for c in plan.claims))
             require(command_payload(expected) == raw and 0 < raw["quantity"] <= leg.quantity,
                     "EXIT_PLAN_COMMAND_MISMATCH")
-            require(not any(c["leg_id"] == leg.leg_id and c["command"]["trade_date"] == raw["trade_date"]
-                            for c in plan.claims), "DUPLICATE_EXIT_PLAN_DAY")
             require(plan.market is not None and digest(plan.market) == payload["market_digest"]
                 and admission(plan.plan, plan.market, stamp(at), raw["trade_date"])[0] == "ARMED"
                 and next(p for p in plan.market["legs"] if p["leg_id"] == leg.leg_id)["legal"],
@@ -185,13 +188,11 @@ def terminal(order):
 
 def leg_status(projection, leg, orders, trade_date):
     claims = [c for c in projection.claims if c["leg_id"] == leg.leg_id]
-    rows = [orders[daily_command(projection.plan, leg, c["command"]["quantity"],
-              c["command"]["account_id"], c["command"]["trade_date"]).execution_id] for c in claims]
+    rows = [orders[command_from(c["command"]).execution_id] for c in claims]
     filled = sum(row["filled_shares"] for row in rows)
     require(filled <= leg.quantity, "EXIT_PLAN_OVERFILL")
     remaining = leg.quantity - filled
     blocked = [row for row in rows if not terminal(row)]
-    today = any(row["trade_date"] == trade_date for row in rows)
     state = "FILLED" if remaining == 0 and not blocked else "ARMED"
     if blocked:
         last = blocked[-1]
@@ -200,4 +201,4 @@ def leg_status(projection, leg, orders, trade_date):
                  "PARTIALLY_FILLED" if filled else "CLAIMED"
                  if last["submit_stage"] == "CLAIMED" else "SUBMITTED")
     return {**asdict(leg), "state": state, "filled_shares": filled, "remaining_shares": remaining,
-            "claimable": remaining > 0 and not blocked and not today, "orders": rows}
+            "claimable": remaining > 0 and not blocked, "orders": rows}

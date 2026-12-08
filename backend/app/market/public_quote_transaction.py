@@ -62,6 +62,24 @@ def _stored_as_utc(value: datetime) -> datetime:
     return value.astimezone(timezone.utc)
 
 
+def native_same_event_skip(row: TaiwanStockQuoteSnapshot, tick: dict) -> str | None:
+    """Never replace a richer quote_all row with a price-only callback."""
+    try:
+        prior = json.loads(row.raw_payload_json or "{}").get("native_tick")
+    except (AttributeError, ValueError):
+        prior = None
+    if not isinstance(prior, dict):
+        return "KGI_EXISTING_SAME_EVENT_PRESERVED"
+    if prior.get("tick_id") == tick["tick_id"]:
+        return "KGI_NATIVE_TICK_ALREADY_PROJECTED"
+    old_total = prior.get("total_volume")
+    if (type(old_total) is not int or tick["total_volume"] <= old_total
+            or row.received_at is None
+            or datetime.fromisoformat(tick["received_at"]) < _stored_as_utc(row.received_at)):
+        return "KGI_NATIVE_SAME_EVENT_PROGRESS_UNPROVEN"
+    return None
+
+
 def _lots(quantity: Quantity | None) -> int | None:
     if quantity is None:
         return None
@@ -278,6 +296,14 @@ class TaiwanPublicQuoteTransaction:
             )
             self._db.add(row)
             return False, None
+        # Repeat the preflight inside the transaction in case a richer same-key
+        # observation arrived between the cache check and acquiring the writer.
+        if receipt.provider == "kgi_superpy" and '"native_tick"' in (receipt.raw_text or ""):
+            message = json.loads(receipt.raw_text)
+            if isinstance(message, dict) and isinstance(message.get("native_tick"), dict):
+                reason = native_same_event_skip(row, message["native_tick"])
+                if reason:
+                    return True, reason
         if (
             row.fetched_at is not None
             and _stored_as_utc(row.fetched_at) > incoming["fetched_at"]

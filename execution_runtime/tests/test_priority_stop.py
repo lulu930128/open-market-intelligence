@@ -15,7 +15,7 @@ from execution_runtime.protection import order_terms
 from execution_runtime.kgi import callback_observation, report_observation, KgiSessionOwner
 from execution_runtime.kgi import labels
 from .test_carryover_inventory import inventory_session
-from .fake_sdk import ACCOUNT, DAY, NOW, FakeSession, PriceType
+from .fake_sdk import ACCOUNT, DAY, NOW, FakeSession, Frame, PriceType
 from .test_strategy import idle
 
 
@@ -72,14 +72,55 @@ class PriorityStopTests(unittest.TestCase):
                 delay_time=0, volume=1, total_volume=100+i, simtrade=0, suspend=0, odd_lot=False),
                 self.runtime.session.generation)
 
-    def test_no_tp_direct_real_market_enum(self):
+    def test_one_short_lot_two_half_targets_release_only_a_whole_credit_lot(self):
+        rules = StrategyRules("110", "80", "110", enabled=True, direction=-1,
+            targets=tuple(dict(price=p, limit_price=p, fraction="0.5") for p in ("90", "80")))
+        selection = dict(candidate_id="short", candidate_revision=1, pending_id="short",
+                         pending_revision=1, pending_digest="a" * 64)
+        order = self.runtime.desk_submit(dict(symbol="TEST", action="Sell", condition="SHORT_SELLING",
+            lot="Common", quantity_shares=1000, price="100", protection=asdict(rules)), selection)["execution"]
+        self.sdk.event(self.sdk.broker.fill(order["broker_order_id"], 1, "short-entry", price="100"))
+        idle(self.runtime)
+        self.runtime.protection_market(order["strategy_id"], market(targets=("90", "80")))
+        idle(self.runtime)
+        self.assertEqual(len(self.sdk.broker.attempts), 2)
+        child = self.sdk.broker.attempts[-1]
+        self.assertEqual((child["action"], child["order_cond"], child["odd_lot"], child["qty"], child["price"]),
+                         ("Buy", "SHORT_SELLING", "Common", 1, 80))
+        self.assertTrue(self.runtime.verify())
+
+    def test_no_tp_even_continuous_uses_lower_limit(self):
         self.enter(targets=False)
         value = self.stop()
         self.assertEqual(self.sdk.broker.cancels, [])
-        self.assertIs(self.sdk.broker.attempts[-1]["price"], PriceType.MKT)
+        self.assertEqual(str(self.sdk.broker.attempts[-1]["price"]), "70")
         self.assertEqual(self.sdk.broker.attempts[-1]["qty"], 1)
         self.assertEqual(value["exit_reason"], "STOP")
         self.assertTrue(self.runtime.verify())
+
+    def test_identical_market_evidence_with_new_evaluation_time_does_not_wake(self):
+        self.enter(targets=False)
+        original = self.runtime.strategy_status(self.sid)
+        reevaluated = market(evaluated_at=(NOW - timedelta(hours=1)).isoformat())
+        with patch.object(self.runtime, "_wake_strategies") as wake:
+            repeated = self.runtime.protection_market(self.sid, reevaluated)
+            wake.assert_not_called()
+            self.assertEqual(repeated["market_evidence"], original["market_evidence"])
+            self.assertEqual(repeated["audit"], original["audit"])
+            self.runtime.protection_market(self.sid, {**reevaluated, "market_order_allowed": False})
+            wake.assert_called_once()
+
+    def test_last_stop_fill_clears_waiting_and_its_periodic_query(self):
+        self.enter(targets=False)
+        stopped = self.stop()
+        self.assertTrue(self.runtime._protection_waiting)
+        self.assertEqual(self.runtime._next_protection_wake(), 1.0)
+        oid = stopped["exits"][0]["broker_order_id"]
+        self.sdk.event(self.sdk.broker.fill(oid, 1, "stop-fill", price="76"))
+        idle(self.runtime)
+        self.assertEqual(self.runtime.strategy_status(self.sid)["state"], "CLOSED")
+        self.assertFalse(self.runtime._protection_waiting)
+        self.assertIsNone(self.runtime._next_protection_wake())
 
     def test_prehang_cancel_each_release_immediate_stop_and_restart(self):
         value = self.enter()
@@ -133,7 +174,7 @@ class PriorityStopTests(unittest.TestCase):
     def test_official_window_and_odd_lot_terms(self):
         m = market()
         common = order_terms(m, 1000, "Sell", NOW)
-        self.assertEqual((common["price_type"], common["price"]), ("MARKET", None))
+        self.assertEqual((common["price_type"], common["price"]), ("LIMIT", "70"))
         for at, quantity, lot in ((NOW.replace(hour=0, minute=30), 1000, "Common"),
                 (NOW, 500, "Odd"), (NOW.replace(hour=5, minute=25), 1000, "Common"),
                 (NOW.replace(hour=5, minute=40), 500, "Odd_AfterMarket")):
@@ -232,26 +273,21 @@ class PriorityStopTests(unittest.TestCase):
             original(self.sid, market())
             idle(self.runtime)
         self.assertEqual(len(self.sdk.broker.attempts), 2)
-        self.assertIs(self.sdk.broker.attempts[-1]["price"], PriceType.MKT)
+        self.assertEqual(str(self.sdk.broker.attempts[-1]["price"]), "70")
         self.assertEqual(len(self.runtime.strategy_status(self.sid)["not_sent_exits"]), 1)
         self.assertTrue(self.runtime.verify())
 
-    def test_market_sdk_token_roundtrip_and_terminal_fill(self):
+    def test_limit_stop_roundtrip_and_terminal_fill(self):
         self.enter(targets=False)
         value = self.stop()
         oid = value["exits"][0]["broker_order_id"]
         raw = self.sdk.event_for(oid)
-        raw.price = "市價"
-        self.assertEqual(callback_observation(raw, ACCOUNT, DAY).price_type, "MKT")
         self.sdk.event(raw)
-        for row in self.sdk.broker.order_rows:
-            if row["OrderNo"] == oid:
-                row["Price"] = "市價"
-        self.assertEqual(report_observation(self.sdk.broker.order_rows[-1], ACCOUNT, deal=False).price_type, "MKT")
         self.runtime.query()
         read = self.runtime.readback()
         projected = next(row for row in read["broker_orders"] if row["broker_key"]["order_id"] == oid)
-        self.assertEqual((projected["price_type"], projected["price"]), ("MARKET", None))
+        self.assertEqual(projected["price"], "70")
+        self.assertEqual(value["exits"][0]["price_type"], "LIMIT")
         self.sdk.event(self.sdk.broker.fill(oid, 1, "stop-fill", price="76.5"))
         idle(self.runtime)
         self.assertEqual(self.runtime.strategy_status(self.sid)["state"], "CLOSED")
@@ -280,6 +316,26 @@ class PriorityStopTests(unittest.TestCase):
             simtrade=0, suspend=0, delay_time=0, volume=1, total_volume=10, odd_lot=False), self.runtime.session.generation)
         self.assertEqual(self.runtime._price_error, "PRICE_TIME_INVALID")
         self.assertEqual(len(self.sdk.broker.attempts), 1)
+
+    def test_verified_positive_short_and_margin_exposure_request_regular_trade_ticks(self):
+        self.runtime.native_prices = True
+        rows = [{"Symbol": "2330", "NETQTY3": 1}, {"Symbol": "0050", "NETQTY3": 0},
+                {"Symbol": "2303", "NETQTY4": 1}, {"Symbol": "3711", "Account": "other", "NETQTY4": 1}]
+        self.sdk.Account.InventorySum = lambda mode: Frame(rows, {"Symbol", "NETQTY3", "NETQTY4"})
+        self.runtime.refresh_inventory()
+        with patch.object(self.runtime.session, "sync_prices", return_value=[]) as sync:
+            self.runtime._watch_strategy_prices()
+            self.assertEqual(sync.call_args.args[0], [("2330", False), ("2303", False)])
+            rows[2]["NETQTY4"] = 0
+            self.runtime.refresh_inventory()
+            self.runtime._watch_strategy_prices()
+            self.assertEqual(sync.call_args.args[0], [("2330", False)])
+            sync.reset_mock()
+            generation = self.runtime.session.generation
+            with patch.object(self.runtime.session, "generation", generation + 1):
+                self.runtime._watch_strategy_prices()
+            sync.assert_not_called()
+        self.assertEqual(self.sdk.broker.attempts, [])
 
     def test_subscription_capacity_preempts_lower_and_reconnect_preserves_order(self):
         active, calls = set(), []

@@ -1558,6 +1558,8 @@ class TechnicalReportTests(unittest.TestCase):
             )
 
         self.assertEqual(report["phase"], "waiting_intraday")
+        self.assertIn("分鐘 K 棒", report["summary"])
+        self.assertNotIn("第一筆成交", str(report["rows"]))
         self.assertEqual(report["confidence"], "low")
         self.assertIn("intraday_trend.points", report["missing"])
         self.assertIn(report["evidence_passport"]["trust_level"], {"low", "blocked"})
@@ -1940,3 +1942,37 @@ class TechnicalReportTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@pytest.mark.parametrize("missing_at, report_usable", [(1, True), (-3, False)])
+def test_full_monthly_report_uses_owned_methods_on_full_display_seed(missing_at, report_usable):
+    from app.market import technical_report as owner
+    from app.market.technical_evidence import PERIOD_REPORT_METHOD_IDS
+    from test_tw_price_map_periods import period_series
+    from test_tw_technical_service import _series
+
+    with patch("test_tw_price_map_periods._series", lambda: _series(count=120)):
+        series = period_series("monthly")
+    bars = list(series.bars)
+    bars[missing_at] = bars[missing_at].model_copy(update={"volume": None})
+    with make_session() as db, patch.object(owner, "TaiwanBarService") as service:
+        add_stock(db)
+        service.return_value.read_bars.return_value = series.model_copy(update={"bars": tuple(bars)})
+        report = build_stock_technical_report(
+            db=db, stock_id="2330", timeframe="monthly", include_intraday=False, include_volume_pace=False)
+    assert service.return_value.read_bars.call_args.kwargs["limit"] == 120
+    assert service.return_value.read_bars.call_args.kwargs["include_partial"] is True
+    data = report["data"]
+    assert data["point_count"] == 120 and data["period_input_scope"] == "report"
+    quality = data["input_quality"]
+    assert quality["decision_usable"] is report_usable
+    assert set(quality["report_method_ids"]) == PERIOD_REPORT_METHOD_IDS | {"support_resistance"}
+    methods = quality["availability"]["methods"]
+    assert methods["pvo"]["research_usable"] is False and methods["obv"]["research_usable"] is False
+    assert "TW_TECHNICAL_SEED_VOLUME_MISSING" in quality["reason_codes"]
+    assert methods["volume_ma"]["research_usable"] is report_usable
+    assert methods["mfi"]["research_usable"] is report_usable
+    assert (report["score"] is not None) is report_usable
+    assert (data["decision_state"] is not None) is report_usable
+    if not report_usable:
+        assert report["status"] == "partial" and "TW_TECHNICAL_WINDOW_VOLUME_MISSING" in report["missing"]

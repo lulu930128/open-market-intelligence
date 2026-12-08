@@ -55,18 +55,18 @@ def order_terms(market, quantity, action, now, *, target=None):
         if not market["targets"].get(target, False):
             return None  # Never lower TP to fit the daily band.
         return dict(lot=lot, shares_per_unit=unit, quantity=amount, price=target, price_type="LIMIT")
-    if lot == "Common" and market["market_order_allowed"] and in_window(market, "Continuous", now):
-        return dict(lot=lot, shares_per_unit=unit, quantity=amount, price=None, price_type="MARKET")
     return dict(lot=lot, shares_per_unit=unit, quantity=amount,
         price=market["limits"]["lower" if action == "Sell" else "upper"], price_type="LIMIT")
 
 
-def command_for(strategy, base_command, quantity, purpose, market, now):
+def command_for(strategy, base_command, quantity, purpose, market, now, *, historical_market=False):
     target = None
     if purpose.startswith("TAKE_PROFIT"):
         index = int(purpose.split(":")[1]) if ":" in purpose else 0
         target = str(strategy.rules.targets[index]["limit_price"]) if strategy.rules.targets else strategy.rules.take_profit
     terms = order_terms(market, quantity, base_command.action, now, target=target)
+    if historical_market and terms and not target and terms["lot"] == "Common" and market["market_order_allowed"] and in_window(market, "Continuous", now):
+        terms.update(price=None, price_type="MARKET")
     if terms and terms["price_type"] == "MARKET" and base_command.action == "Sell" and base_command.condition in {"SHORT_SELLING", "CASH_SELLING"}:
         terms = {**terms, "price_type": "LIMIT", "price": market["limits"]["lower"]}
     if terms and base_command.condition != "CASH" and terms["lot"] != "Common":
@@ -83,7 +83,7 @@ def occupied(command, order):
     filled = order["filled_shares"]
     if filled is None:
         filled = order.get("confirmed_filled_shares", 0)
-    if order["submit_stage"] == "NOT_SENT":
+    if order["submit_stage"] == "NOT_SENT" or order.get("rejection_proven"):
         return 0
     if order["state"] in {"CANCELLED", "FILLED"} and (
             not order["reconcile_required"] or order.get("terminal_proven", False)

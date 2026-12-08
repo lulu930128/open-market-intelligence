@@ -30,7 +30,8 @@ def _left_observation_reaction(db, version, now):
     from app.market.tw_technical_service import TaiwanTechnicalService
     from app.market.technical_parameters import get_technical_analysis_parameters
     from app.research.screening_contract import MultiStrategySettings
-    from app.research.observation_screening import _event_points, _event_context, DAILY_INDICATOR_INPUT_BARS
+    from app.market.technical_evidence import daily_research_seed_bars
+    from app.research.observation_screening import _event_points, _event_context
     from app.research.screening_left_reversal import reaction_evidence
     basis = expected_daily_price_date(now=now)
     unknown = {"status": "data_unknown", "action": "review_only", "reason_codes": ["LEFT_FROZEN_INPUT_UNKNOWN"]}
@@ -44,7 +45,7 @@ def _left_observation_reaction(db, version, now):
         return {**unknown, "reason_codes": ["LEFT_FROZEN_PARAMETER_REVISION_CHANGED"]}, str(basis)
     bars = TaiwanBarService(db).read_bars(instrument_id=version.symbol, interval="1d",
         to_time=datetime.combine(basis, time.max, TAIWAN_TZ), requested_at=now, include_partial=False,
-        limit=DAILY_INDICATOR_INPUT_BARS, price_view="analysis", analysis_anchor=basis)
+        limit=daily_research_seed_bars(parameters), price_view="analysis", analysis_anchor=basis)
     technical = TaiwanTechnicalService().calculate(bars, parameters=parameters, method_ids=frozenset({"atr_dmi_adx"}))
     context = _event_context(bars, technical)
     if not technical.decision_usable or not context["basis_ready"] or not context["atr_usable"] or not context["calendar_known"]:
@@ -52,6 +53,17 @@ def _left_observation_reaction(db, version, now):
     result = reaction_evidence(points=_event_points(bars, technical), signal=version.strategy.screening,
         parameters=parameters, settings=policy, context=context)
     return result.model_dump(mode="json"), str(basis)
+
+
+def _screening_progress(db, version, now, market):
+    from .observation_summary import describe, display_quote, frozen_nomination_map, needs_frozen_nomination, published_maps
+    from .trade_journal_http_service import _proposal_summary
+
+    item = _proposal_summary(version, now)
+    saved = frozen_nomination_map(version, now) if needs_frozen_nomination(item) else None
+    return describe(item, display_quote(market, now), now,
+                    published_maps(db, [version.symbol], now, verify_dependencies=True).get(version.symbol),
+                    frozen=saved)
 
 
 def read_proposal_monitor(db: Session, creation_id: str) -> dict:
@@ -73,6 +85,14 @@ def read_proposal_monitor(db: Session, creation_id: str) -> dict:
             reaction, basis = _left_observation_reaction(db, version, now)
             observation.update(left_reaction=reaction, reaction_basis_date=basis,
                 observation_id=digest({"revision_id": version.revision_id, "reaction": reaction, "basis": basis}))
+        if version.market == "TW":
+            from .observation_summary import observation_identity
+            summary = _screening_progress(db, version, now, read_research_price_evidence(db, version.symbol, now))
+            quote = summary["quote"]
+            observation.update(quote=quote, research_summary=summary,
+                price_condition=summary["state"] if quote else "UNKNOWN",
+                confirmation_basis="saved_daily_observation", limitations=summary["limitations"] + observation["limitations"],
+                observation_id=observation_identity(summary, observation.get("left_reaction")))
         return observation
     if version.market == "US":
         from app.us_market.watchlist_research import read_monitor
@@ -97,6 +117,8 @@ def read_proposal_monitor(db: Session, creation_id: str) -> dict:
                         "A snapshot does not establish an ordered touch/retest or a persisted trigger history.",
                         "REVIEWABLE assesses this research scenario; incomplete events and unknown regulation/borrow/funding/broker eligibility remain explicit."]}
 
+    market = None
+
     def finish(status, *reasons):
         result.update(status=status, reason_codes=list(reasons))
         # Do not include polling wall time: unchanged revision/evidence/state
@@ -114,6 +136,11 @@ def read_proposal_monitor(db: Session, creation_id: str) -> dict:
                     "current_price_eligible", "event_coverage_complete", "ineligibility_reason", "event_risk")
             } if result["eligibility"] else None,
         }, custom_encoder={Decimal: str}))
+        # Screening progress can use a dated display quote even before a plan's
+        # first valid session. Keep the plan result and its stricter checks intact.
+        if version.market == "TW" and strategy.screening is not None:
+            evidence = market if market is not None else read_research_price_evidence(db, version.symbol, now)
+            result["research_summary"] = _screening_progress(db, version, now, evidence)
         return jsonable_encoder(result, custom_encoder={Decimal: str})
 
     left_followup = strategy.screening is not None and strategy.screening.reversal_evidence is not None

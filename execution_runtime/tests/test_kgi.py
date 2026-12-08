@@ -8,10 +8,16 @@ import unittest
 from execution_runtime.contracts import BrokerKey
 from execution_runtime.kgi import callback_observation, report_observation
 from execution_runtime.runtime import ExecutionRuntime
+from execution_runtime.us_contracts import UsBrokerKey
 from .fake_sdk import ACCOUNT, DAY, NOW, FakeSession, command
 
 
 class MappingTests(unittest.TestCase):
+    def test_0000_is_a_taiwan_sentinel_only(self):
+        with self.assertRaisesRegex(ValueError, "BROKER_ORDER_ID_UNAVAILABLE"):
+            BrokerKey(ACCOUNT, DAY, "0000").validate()
+        UsBrokerKey(ACCOUNT, DAY, "0000", "OFFLINE").validate()
+
     def test_four_v27_mapping_families_and_repeated_post_cancel_reads(self):
         cases = (("CASH", "Buy", "Odd", 1, 10),
                  ("MARGIN", "Buy", "Common", 1000, 2000),
@@ -24,12 +30,15 @@ class MappingTests(unittest.TestCase):
                 sdk = FakeSession()
                 with ExecutionRuntime(Path(directory) / "journal.sqlite", account_id=ACCOUNT, trade_date=DAY,
                                       session_factory=sdk.binding, clock=lambda: NOW) as runtime:
-                    cmd = command(condition=condition, action=action, lot=lot,
-                                  shares_per_unit=unit, quantity=quantity, price="29.51")
+                    symbol, price = ("2303", 92) if (condition, action) == ("SHORT_SELLING", "Sell") else ("TEST", 29.51)
+                    cmd = command(symbol=symbol, condition=condition, action=action, lot=lot,
+                                  shares_per_unit=unit, quantity=quantity, price=str(price))
                     result = runtime._submit_engine(cmd)
                     args = sdk.broker.attempts[0]
+                    self.assertEqual(args["symbol"], symbol)
                     self.assertEqual((args["action"], args["order_cond"], args["odd_lot"], args["qty"], args["price"], args["time_in_force"]),
-                                     (action, condition, lot, quantity // unit, 29.51, "ROD"))
+                                     (action, condition, lot, quantity // unit, price, "ROD"))
+                    self.assertRegex(args["name"], r"\A[A-Za-z0-9]{1,16}\Z")
                     runtime.cancel(cmd.execution_id, BrokerKey(ACCOUNT, DAY, result["broker_order_id"]))
                     runtime.query()
                     runtime.query()

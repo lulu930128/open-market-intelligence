@@ -544,6 +544,60 @@ def _quantity_shares(bar: BarObservation) -> int | None:
     return None
 
 
+def project_taiwan_intraday_series_coverage(result: TaiwanBarSeriesRead) -> dict[str, Any]:
+    coverage = result.current_session_coverage
+    if coverage is None:
+        return {
+            **result.history.model_dump(mode="json"),
+            "current_cumulative_volume_complete": False,
+        }
+    # Preserve legacy field names as a projection of the canonical snapshot.
+    # No local clock, fixed session length, or provider-specific coverage rule.
+    complete_window = (
+        coverage.expected_bucket_count > 0
+        and coverage.missing_bucket_count == 0
+    )
+    complete_session = coverage.session_completed and complete_window
+    opening_covered = bool(coverage.observed_bucket_count) and not any(
+        item.start_at == coverage.expected_from for item in coverage.missing_ranges
+    )
+    end_covered = bool(coverage.observed_bucket_count) and not any(
+        item.end_at == coverage.expected_to for item in coverage.missing_ranges
+    )
+    return {
+        **coverage.model_dump(mode="json"),
+        "status": "complete_session" if complete_session else coverage.status.value,
+        "observed_bar_count": coverage.snapshot_bar_count,
+        "observed_regular_minute_count": coverage.observed_bucket_count,
+        "expected_point_count_approx": coverage.expected_bucket_count,
+        "expected_full_session_point_count_approx": (
+            coverage.expected_bucket_count if coverage.session_completed else None
+        ),
+        "first_bar_at": coverage.snapshot_available_from,
+        "last_bar_at": max((bar.start_at for bar in result.bars if bar.start_at.astimezone(TAIPEI_TZ).date() == coverage.trade_date), default=None),
+        "observed_start": coverage.snapshot_available_from,
+        "observed_end": coverage.snapshot_available_to,
+        "expected_session_start": coverage.expected_from,
+        "expected_observed_end": coverage.expected_to,
+        "opening_covered": opening_covered,
+        "session_start_covered": opening_covered,
+        "session_end_covered": coverage.session_completed and end_covered,
+        "expected_window_end_covered": end_covered,
+        "current_window_complete": complete_window,
+        "continuous_session_covered": complete_session,
+        "session_volume_complete": complete_session,
+        "current_cumulative_volume_complete": complete_window,
+        "gap_count": coverage.missing_bucket_count,
+        "gap_reason": (
+            "provider_trailing_window" if coverage.status.value == "trailing_window"
+            else "missing_expected_minutes" if coverage.missing_bucket_count else None
+        ),
+        "coverage_semantics": coverage.contract_version,
+        "provider_session_total_volume_shares": None,
+        "provider_session_total_volume_semantics": "not_projected_from_raw_receipt",
+    }
+
+
 def project_taiwan_intraday_bars(
     db: Session,
     result: TaiwanBarSeriesRead,
@@ -600,58 +654,7 @@ def project_taiwan_intraday_bars(
             }
         )
     selected = bars[-1] if bars else None
-    coverage = result.current_session_coverage
-    if coverage is None:
-        series_coverage = {
-            **result.history.model_dump(mode="json"),
-            "current_cumulative_volume_complete": False,
-        }
-    else:
-        # Preserve legacy field names as a projection of the canonical snapshot.
-        # No local clock, fixed session length, or provider-specific coverage rule.
-        complete_window = (
-            coverage.expected_bucket_count > 0
-            and coverage.missing_bucket_count == 0
-        )
-        complete_session = coverage.session_completed and complete_window
-        opening_covered = bool(coverage.observed_bucket_count) and not any(
-            item.start_at == coverage.expected_from for item in coverage.missing_ranges
-        )
-        end_covered = bool(coverage.observed_bucket_count) and not any(
-            item.end_at == coverage.expected_to for item in coverage.missing_ranges
-        )
-        series_coverage = {
-            **coverage.model_dump(mode="json"),
-            "status": "complete_session" if complete_session else coverage.status.value,
-            "observed_bar_count": coverage.snapshot_bar_count,
-            "observed_regular_minute_count": coverage.observed_bucket_count,
-            "expected_point_count_approx": coverage.expected_bucket_count,
-            "expected_full_session_point_count_approx": (
-                coverage.expected_bucket_count if coverage.session_completed else None
-            ),
-            "first_bar_at": coverage.snapshot_available_from,
-            "last_bar_at": max((bar.start_at for bar in bars if bar.start_at.astimezone(TAIPEI_TZ).date() == coverage.trade_date), default=None),
-            "observed_start": coverage.snapshot_available_from,
-            "observed_end": coverage.snapshot_available_to,
-            "expected_session_start": coverage.expected_from,
-            "expected_observed_end": coverage.expected_to,
-            "opening_covered": opening_covered,
-            "session_start_covered": opening_covered,
-            "session_end_covered": coverage.session_completed and end_covered,
-            "expected_window_end_covered": end_covered,
-            "current_window_complete": complete_window,
-            "continuous_session_covered": complete_session,
-            "session_volume_complete": complete_session,
-            "current_cumulative_volume_complete": complete_window,
-            "gap_count": coverage.missing_bucket_count,
-            "gap_reason": (
-                "provider_trailing_window" if coverage.status.value == "trailing_window"
-                else "missing_expected_minutes" if coverage.missing_bucket_count else None
-            ),
-            "coverage_semantics": coverage.contract_version,
-            "provider_session_total_volume_shares": None,
-            "provider_session_total_volume_semantics": "not_projected_from_raw_receipt",
-        }
+    series_coverage = project_taiwan_intraday_series_coverage(result)
     return points, {
         "provider": selected.lineage.provider if selected is not None else None,
         "source": selected.lineage.source if selected is not None else None,

@@ -1,6 +1,34 @@
 from __future__ import annotations
 
 
+def test_combined_indices_and_breadth_uses_single_owner_snapshot_without_daily_rankings():
+    from datetime import datetime
+    from unittest.mock import Mock
+    from zoneinfo import ZoneInfo
+
+    from app.ai.market_context import taiwan_market
+    from test_next_session_plan import make_session
+
+    at = datetime(2026, 12, 2, 14, tzinfo=ZoneInfo("Asia/Taipei"))
+    empty = Mock(return_value={})
+    summary = Mock(return_value={"indices": []})
+    daily_market = Mock()
+    deps = taiwan_market.TaiwanMarketDependencies(
+        market_service=daily_market, read_taiwan_bars=empty, read_taiwan_index_intraday_bars=empty,
+        get_market_index_summary=summary, read_cross_market_context=empty, read_market_chips_context=empty,
+        read_market_volume_state=empty, build_taiwan_source_health=empty, now=lambda: at,
+    )
+    with make_session() as db:
+        result = taiwan_market.read_market_overview(db, dependencies=deps, market_data_params={
+            "requested_capabilities": ["market.indices", "market.breadth", "market.volume_state"],
+            "requested_domains": ["indices", "breadth", "volume"], "requested_session_date": "2026-12-02",
+        })
+        summary.assert_called_once_with(db, force_refresh=False, requested_at=at)
+        daily_market.read_market_daily_snapshot.assert_not_called()
+        assert "market_daily_price" not in result["missing"]
+        assert result["data"]["latest_trade_date"] is None
+
+
 def test_market_overview_exact_trade_date_reads_canonical_daily_sample():
     from datetime import date, datetime
     from unittest.mock import Mock, patch

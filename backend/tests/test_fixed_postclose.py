@@ -220,6 +220,233 @@ def snapshot(symbol, basis, *, blocked=False):
             "missing": reasons}), "execution_ready": False}
 
 
+@pytest.fixture
+def completion_factory(tmp_path):
+    from app.db.models import FinancialMetricQuarterly, InstitutionalTradeDaily, JobRun, RawFetchResult, SourceRegistry
+    engine = create_engine("sqlite:///" + (tmp_path / "fixed_completion.sqlite").as_posix())
+    tables = [AppSetting, Day, Result, StockMaster, JobRun, SourceRegistry, RawFetchResult,
+              InstitutionalTradeDaily, FinancialMetricQuarterly]
+    Base.metadata.create_all(engine, tables=[model.__table__ for model in tables])
+    yield sessionmaker(bind=engine)
+    engine.dispose()
+
+
+@pytest.mark.parametrize("kind", ["qualified_flow", "missing_date", "legacy_warning", "real_gate", "disabled", "lost_qualification"])
+def test_terminal_report_resumes_same_fixed_job_only_for_recovered_context(completion_factory, monkeypatch, tmp_path, kind):
+    from app.db.models import InstitutionalTradeDaily, JobRun, RawFetchResult, SourceRegistry
+    from app.market.tw_swing_screening import SwingScreenRequest, _read_institutional
+    from app.settings.store import save_setting_payload
+
+    factory = completion_factory
+    day = date(2026, 11, 27)
+    dates = tuple(day - timedelta(days=i) for i in reversed(range(5)))
+    cutoff = datetime(2026, 11, 28, 17, tzinfo=TAIWAN_TZ)
+    now = cutoff + timedelta(minutes=20)
+    symbol = "3105"
+    key = (day, symbol)
+    with factory() as db:
+        roster = fixed_roster.Roster(stocks=(fixed_roster.FixedStock(stock_id=symbol),))
+        save_setting_payload(db, fixed_roster.KEY, {"changes": [{"day": str(day), "roster": roster.model_dump(mode="json")}]})
+        fixed._ensure_day(db, day, roster, observation.read_settings(db), cutoff)
+        db.flush()
+        src = SourceRegistry(id=9, source_name="fixture official", source_type="official", category="market")
+        db.add(src)
+        db.flush()
+        db.add(StockMaster(stock_id=symbol, market="TPEX", instrument_type="stock"))
+        for i, trade_date in enumerate(dates):
+            db.add(RawFetchResult(id=i+1, source_id=9, fetched_at=cutoff.astimezone(timezone.utc)))
+            if kind == "missing_date" and i == 1:
+                continue
+            db.add(InstitutionalTradeDaily(stock_id=symbol, source_id=9, raw_result_id=i+1, trade_date=trade_date,
+                investment_trust_net=None if i == 1 else 0, foreign_investor_net=-423378 if i == 1 else 0,
+                created_at=cutoff.astimezone(timezone.utc), updated_at=cutoff.astimezone(timezone.utc)))
+        report = snapshot(symbol, day)
+        report.update(stock_id=symbol, status="OBSERVED", cutoff=cutoff.isoformat(), institutional={
+            "status":"unknown", "trade_dates":list(map(str, dates)), "foreign_net_shares":None, "trust_net_shares":None})
+        if kind == "missing_date":
+            from app.market.tw_bar_service import TaiwanBarService
+            from types import SimpleNamespace
+            from unittest.mock import Mock
+            report["institutional"]["trade_dates"].remove(str(dates[1]))
+            bar_window = Mock(return_value=SimpleNamespace(expected_sessions=dates))
+            monkeypatch.setattr(TaiwanBarService, "read_bars", bar_window)
+        if kind in {"legacy_warning", "real_gate"}:
+            reasons = ["SHORT_PRICE_CAP"] + (["WEEKLY_SNAPSHOT_NOT_USABLE"] if kind == "real_gate" else [])
+            report["observations"] = [{"creation_id":"old-frozen", "revision_id":"revision", "plan_ready":True,
+                "plan_status":"QUALIFICATION_BLOCKED", "reason_codes":reasons}]
+        row = db.get(Result, key)
+        row.status, row.result_json = "OBSERVED", json.dumps(report)
+        row.summary_json = json.dumps({"cutoff":cutoff.isoformat(),"invocation":"scheduled"})
+        job = fixed.jobs.create_job(db, job_type=fixed.JOB_TYPE, target=f"{day}:{symbol}", request={})
+        job_id = job.id
+        fixed.jobs.complete_job(db, job_id, result={"status":"OBSERVED"})
+    pending = []
+    monkeypatch.setattr(fixed.jobs, "_submit_requested_task", lambda task, job_id, args, request: pending.append((task,job_id)))
+    monkeypatch.setattr(fixed.jobs, "SessionLocal", factory)
+    monkeypatch.setattr("app.db.session.SessionLocal", factory)
+    monkeypatch.setattr(scheduler, "_taiwan_swing_source_versions", lambda d,symbols,**kw:dict.fromkeys(symbols,"current"))
+    class Clock(datetime):
+        @classmethod
+        def now(cls,tz=None):
+            return now.astimezone(tz)
+    monkeypatch.setattr(fixed,"datetime",Clock)
+    def evaluate(db, *, stock_id, basis, policy, **kw):
+        assert policy.revision == db.get(Day,basis).policy_revision
+        flow = _read_institutional(db, SwingScreenRequest(stock_ids=(symbol,), as_of_trade_date=basis, requested_at=kw["cutoff"]), symbol, dates)
+        return {**snapshot(stock_id, basis), "cutoff":kw["cutoff"].isoformat(), "institutional":flow.model_dump(mode="json"),
+                "observations": []}
+    monkeypatch.setattr(fixed_postclose,"evaluate",evaluate)
+    def notification():
+        return fixed.wake_after_institutional(factory,stock_ids=[symbol],trade_dates=[dates[1]],now=now)
+    def scheduled():
+        return fixed.dispatch_day(factory=factory,basis=day,now=now,directory=tmp_path,scheduled=True,
+            write_checkpoint=lambda p,v:p.write_text(json.dumps(v)))["dispatched"]
+    assert notification() == 0
+    with factory() as db:
+        assert json.loads(db.get(Result,key).result_json) == report
+        if kind == "disabled":
+            disabled = fixed_roster.Roster(stocks=(fixed_roster.FixedStock(stock_id=symbol,enabled=False),))
+            save_setting_payload(db, fixed_roster.KEY, {"changes":[{"day":str(day),"roster":disabled.model_dump(mode="json")}]})
+        if kind == "missing_date":
+            db.add(InstitutionalTradeDaily(stock_id=symbol, source_id=9, raw_result_id=2, trade_date=dates[1],
+                investment_trust_net=0, foreign_investor_net=-423378,
+                created_at=(now-timedelta(seconds=1)).astimezone(timezone.utc),
+                updated_at=(now-timedelta(seconds=1)).astimezone(timezone.utc)))
+        elif kind in {"qualified_flow","lost_qualification","disabled"}:
+            flow_row = db.scalar(select(InstitutionalTradeDaily).where(InstitutionalTradeDaily.trade_date==dates[1]))
+            flow_row.investment_trust_net = 0
+            flow_row.updated_at = (now-timedelta(seconds=1)).astimezone(timezone.utc)
+        db.commit()
+    if kind in {"real_gate","disabled"}:
+        assert scheduled() == 0 and not pending
+        return
+    assert fixed.wake_after_institutional(factory,stock_ids=[symbol],trade_dates=[day+timedelta(days=1)],now=now)==0
+    assert (notification() if kind=="lost_qualification" else scheduled()) == 1
+    assert scheduled() == 0 and pending == [(fixed.run_research, job_id)]
+    with factory() as db:
+        row = db.get(Result,key)
+        assert row.status == "OBSERVED" and json.loads(row.result_json) == report
+        if kind == "lost_qualification":
+            flow_row = db.scalar(select(InstitutionalTradeDaily).where(InstitutionalTradeDaily.trade_date==dates[1]))
+            flow_row.investment_trust_net = None
+            db.commit()
+    task,ident = pending[0]
+    task(ident)
+    with factory() as db:
+        row = db.get(Result,key)
+        result = json.loads(row.result_json)
+        assert db.get(JobRun,job_id).status == "success"
+        if kind=="lost_qualification":
+            assert result == report and row.status=="OBSERVED"
+        else:
+            assert row.status=="NO_SETUP" and result["cutoff"]==now.isoformat()
+            if kind in {"qualified_flow", "missing_date"}:
+                assert result["institutional"]["trust_net_shares"] == 0
+                assert result["institutional"]["foreign_net_shares"] == -423378
+    assert scheduled() == 0 and len(pending)==1
+    if kind == "missing_date":
+        assert bar_window.call_count == 1 and bar_window.call_args.kwargs["requested_at"] == cutoff
+
+
+def test_fixed_quarter_recovers_once_at_original_cutoff_without_replacing_research(completion_factory, monkeypatch):
+    from app.db.models import FinancialMetricQuarterly, RawFetchResult
+    factory = completion_factory
+    symbol = IDS[0]
+    day = NOW.date()
+    key = (day, symbol)
+    cutoff = NOW - timedelta(minutes=10)
+    old = {**snapshot(symbol, day), "cutoff": cutoff.isoformat(), "fundamentals": {
+        "quarterly_financials": {"period": "2026Q1", "raw_result_id": 1}, "monthly_revenue": {"unchanged": True}}}
+    with factory.begin() as db:
+        fixed._ensure_day(db, day, fixed_roster.Roster(stocks=(fixed_roster.FixedStock(stock_id=symbol),)),
+                          observation.read_settings(db), NOW)
+        db.flush()
+        row = db.get(Result, key)
+        row.status, row.attempts = "OBSERVED", 4
+        row.result_json, row.summary_json = json.dumps(old), json.dumps({"cutoff": cutoff.isoformat()})
+        for q, received in [(1, NOW-timedelta(days=45)), (3, NOW-timedelta(days=6)), (4, NOW)]:
+            db.add(RawFetchResult(id=q, source_id=1, fetched_at=received.astimezone(timezone.utc)))
+            db.add(FinancialMetricQuarterly(stock_id=symbol, source_id=1, raw_result_id=q,
+                fiscal_year=2026, quarter=q, period=f"2026Q{q}", eps=q))
+    from unittest.mock import Mock
+    read = Mock(wraps=fixed_postclose._visible_quarter)
+    monkeypatch.setattr(fixed_postclose, "_visible_quarter", read)
+    monkeypatch.setattr(fixed, "dispatch_one", Mock(side_effect=AssertionError("quarter does not rerun screening")))
+    for _ in range(2):
+        assert fixed._resume_finished(factory, now=NOW, review_plans=True) == 0
+    assert read.call_count == 1
+    with factory() as db:
+        row = db.get(Result, key)
+        report = json.loads(row.result_json)
+        new = report["fundamentals"].pop("quarterly_financials")
+        old["fundamentals"].pop("quarterly_financials")
+        assert report == old and (row.attempts, row.status) == (4, "OBSERVED")
+        assert new["period"] == "2026Q3" and new["raw_result_id"] == 3 and new["released_at"] is None
+        assert "PUBLICATION_DATE_UNKNOWN" in new["reason_codes"]
+        assert json.loads(row.summary_json)["result_bytes"] == len(row.result_json.encode("utf-8"))
+    fixed.dispatch_one.assert_not_called()
+
+
+def test_late_quarter_is_dated_background_only_for_current_basis(completion_factory, monkeypatch):
+    from app.db.models import FinancialMetricQuarterly, RawFetchResult
+    factory = completion_factory
+    cutoff = NOW - timedelta(minutes=40)
+    basis = NOW.date()
+    codes = IDS[:3]
+    modes = ["current_basis", "point_in_time", "historical_reconstruction"]
+    with factory.begin() as db:
+        roster = fixed_roster.Roster(stocks=tuple(fixed_roster.FixedStock(stock_id=code) for code in codes))
+        fixed._ensure_day(db, basis, roster, observation.read_settings(db), NOW)
+        for q, stamp in [(2, cutoff - timedelta(days=15)), (3, cutoff + timedelta(minutes=25))]:
+            db.add(RawFetchResult(id=q, source_id=1, fetched_at=stamp.astimezone(timezone.utc)))
+            for code in codes:
+                db.add(FinancialMetricQuarterly(stock_id=code, source_id=1, raw_result_id=q,
+                    fiscal_year=2026, quarter=q, period=f"2026Q{q}", eps=q))
+        db.flush()
+        for code, mode in zip(codes, modes):
+            row = db.get(Result, (basis, code))
+            row.status, row.attempts = "OBSERVED", 4
+            row.summary_json = json.dumps({"cutoff": cutoff.isoformat()})
+            row.result_json = json.dumps({"basis": str(basis), "context": {"mode": mode}, "cutoff": cutoff.isoformat(),
+                "observations": [], "fundamentals": {"quarterly_financials": {"period": "2026Q1"}}})
+    from unittest.mock import Mock
+    read = Mock(wraps=fixed_postclose._visible_quarter)
+    monkeypatch.setattr(fixed_postclose, "_visible_quarter", read)
+    for _ in range(2):
+        assert fixed._resume_finished(factory, now=NOW, review_plans=True) == 0
+    assert read.call_count == 4
+    with factory() as db:
+        for code, mode in zip(codes, modes):
+            row = db.get(Result,(basis, code))
+            report = json.loads(row.result_json)
+            assert row.attempts == 4 and report["cutoff"] == cutoff.isoformat()
+            assert report["fundamentals"]["quarterly_financials"]["period"] == "2026Q2"
+            current = report["fundamentals"].get("current_comparable_quarterly_financials")
+            if mode == "current_basis":
+                assert current["period"] == "2026Q3" and current["raw_result_id"] == 3
+                assert current["released_at"] is None and current["research_cutoff"] == cutoff.isoformat()
+                assert current["knowledge_cutoff"] == NOW.isoformat() and "PUBLICATION_DATE_UNKNOWN" in current["reason_codes"]
+            else:
+                assert current is None
+
+    # Older reports stored the full financial contract's unrelated revenue quality.
+    with factory.begin() as db:
+        row = db.get(Result, (basis, codes[0]))
+        expected = json.loads(row.result_json)
+        old = json.loads(row.result_json)
+        for name in ("quarterly_financials", "current_comparable_quarterly_financials"):
+            quality = old["fundamentals"][name]["quality"]
+            quality["continuity"] = "missing"
+            quality["revenue_continuity"] = {"issues": ["monthly_revenue_missing"]}
+            quality["issues"].append("monthly_revenue_missing")
+        row.result_json = json.dumps(old)
+        row.summary_json = json.dumps({**json.loads(row.summary_json), "quarter_receipt_checked": True})
+    fixed._resume_finished(factory, now=NOW, review_plans=True)
+    with factory() as db:
+        assert json.loads(db.get(Result, (basis, codes[0])).result_json) == expected
+    assert read.call_count == 4
+
+
 def test_real_scheduler_fixed_first_general_fairness_catchup_and_retry(tmp_path, factory, monkeypatch):
     calls = []
     monkeypatch.setattr(scheduler, "PROJECT_ROOT", tmp_path)
@@ -306,6 +533,27 @@ def test_real_empty_canonical_inputs_leave_partial_evidence(factory, monkeypatch
     assert not set(statements) & {"INSERT", "UPDATE", "DELETE"}
     print(f"empty fixture: {len(statements)} SQL statements, {perf_counter() - started:.3f}s, "
           f"{len(json.dumps(report, ensure_ascii=False).encode('utf-8'))} result bytes")
+
+
+def test_historical_fixed_research_reads_each_frame_at_its_original_basis(factory, monkeypatch):
+    from datetime import timedelta
+    from app.market.stock_price_map import reconstruct_tw_price_map
+    from unittest.mock import Mock
+    from sqlalchemy import text
+    rebuilt = Mock(wraps=reconstruct_tw_price_map)
+    monkeypatch.setattr(fixed_postclose, "reconstruct_tw_price_map", rebuilt)
+    monkeypatch.setattr(fixed_postclose.mid_swing, "read_period_maps",
+        Mock(side_effect=AssertionError("Current publications are unrelated to historical fixed research")))
+    with factory() as db:
+        policy = observation.read_settings(db)
+        cutoff = NOW + timedelta(days=1)
+        db.execute(text("PRAGMA query_only=ON"))
+        result = fixed_postclose.evaluate(db, stock_id=IDS[0], basis=NOW.date(), cutoff=cutoff, policy=policy, historical=True)
+        assert result["status"] == "DATA_BLOCKED"
+        frames = [result["price_map"], *result["price_map"]["period_maps"].values()]
+        assert len(frames) == 3 and all(frame["published_at"] is None and frame["computed_at"] for frame in frames)
+        assert {c.kwargs["timeframe"] for c in rebuilt.call_args_list} == {"daily", "weekly", "monthly"}
+        assert all(c.args[1:4] == (IDS[0], NOW.date(), cutoff) for c in rebuilt.call_args_list)
 
 
 @pytest.mark.parametrize("partial,weekly_gap", [(False, False), (True, False), (False, True)])
@@ -452,6 +700,29 @@ def test_program_receipt_is_reconciled_before_claiming_a_setup(factory, monkeypa
         assert "PRICE_MAP_NOT_READY" in json.loads(db.get(Result, key).result_json)["reason_codes"]
 
 
+def test_fixed_reconciliation_follows_pending_successor_to_historical_journal(factory, monkeypatch):
+    from app.jobs import tw_program_nomination
+    symbol = IDS[0]
+    key = NOW.date(), symbol
+    naive = NOW.astimezone(fixed.timezone.utc).replace(tzinfo=None)
+    with factory.begin() as db:
+        fixed._ensure_day(db, key[0], fixed_roster.Roster(), observation.read_settings(db), naive)
+        row = db.get(Result, key)
+        row.status, row.summary_json = "WAIT_ANALYSIS", "{}"
+        row.result_json = json.dumps({"observations": [{"creation_id": "source", "job_id": 9}], "reason_codes": []})
+    historical = {"creation_id": "historical-observation", "revision_id": "frozen"}
+    outcomes = {"source": {"job_status": "success", "status": "superseded", "successor_refs": [{"creation_id": "new"}]},
+                "new": {"job_status": "running", "status": None, "reason_codes": []}}
+    monkeypatch.setattr(tw_program_nomination, "analysis_outcome", lambda db, identity: outcomes[identity])
+    assert fixed._settle_analysis(factory, key, naive)["status"] == "WAIT_ANALYSIS"
+    outcomes["new"].update(job_status="success", status="historical_research", historical_refs=[historical])
+    assert fixed._settle_analysis(factory, key, naive)["status"] == "OBSERVED"
+    with factory() as db:
+        report = json.loads(db.get(Result, key).result_json)
+        assert report["historical_refs"] == [historical]
+        assert report["reason_codes"] == ["HISTORICAL_ENTRY_SESSION_PASSED"]
+
+
 def test_seven_empty_stock_histories_persist_real_owner_blockers(factory, tmp_path, monkeypatch):
     monkeypatch.setattr(fixed_postclose, "get_taiwan_stock_event_history", lambda *a, **kw:
         {"cache_status": "missing", "results": [], "sources": {}})
@@ -478,7 +749,7 @@ def test_seven_empty_stock_histories_persist_real_owner_blockers(factory, tmp_pa
 def test_jobservice_drains_saved_roster_in_one_activation(count, factory, monkeypatch, tmp_path):
     from collections import Counter
     from concurrent.futures import ThreadPoolExecutor
-    from threading import Lock
+    from threading import Event, Lock
     from time import monotonic, sleep
     from app.db import session as database
     from app.db.models import JobRun
@@ -500,15 +771,18 @@ def test_jobservice_drains_saved_roster_in_one_activation(count, factory, monkey
     event.listen(factory.kw["bind"], "handle_error", lambda ctx: locks.append(str(ctx.original_exception))
         if "locked" in str(ctx.original_exception).lower() else None)
     active, peak, lock, calls = set(), [], Lock(), Counter()
+    overlap = Event()
     def evaluate(db, *, stock_id, basis, **kw):
         with lock:
             assert id(db) not in active
             active.add(id(db))
             peak.append(len(active))
             calls[stock_id] += 1
+            if len(active) > 1:
+                overlap.set()
         try:
             assert db.get(Result, (basis, stock_id))
-            sleep(0.01)  # Measurable overlapping independent cache reads.
+            assert overlap.wait(90), "another independent evaluation never acquired capacity"
             return snapshot(stock_id, basis)
         finally:
             with lock:
@@ -538,7 +812,7 @@ def test_jobservice_drains_saved_roster_in_one_activation(count, factory, monkey
 
 @pytest.mark.parametrize("symbols,scenario", [(IDS[:1], "clean"), (IDS[:2], "clean"), (IDS[:1], "queue"), (IDS[:1], "retry"), (IDS[:1], "rate")],
                          ids=["one-stock", "two-stocks", "waiting-general", "transport-retry", "rate-limit"])
-def test_66_months_continue_same_job_and_wake_same_fixed_obligation(factory, tmp_path, monkeypatch, symbols, scenario):
+def test_66_months_continue_same_job_and_wake_same_fixed_obligation(factory, tmp_path, monkeypatch, symbols, scenario, request):
     from time import monotonic, sleep
     from urllib.parse import parse_qs, urlparse
     from types import SimpleNamespace
@@ -568,6 +842,15 @@ def test_66_months_continue_same_job_and_wake_same_fixed_obligation(factory, tmp
             observation.read_settings(db), NOW)
     monkeypatch.setattr(jobs, "SessionLocal", factory)
     monkeypatch.setattr(database, "SessionLocal", factory)
+    if scenario in {"retry", "rate"}:
+        from apscheduler.schedulers.background import BackgroundScheduler
+        timer = BackgroundScheduler(timezone="UTC")
+        timer.start()
+        jobs.attach_tpex_retry_scheduler(timer)
+        def detach():
+            jobs.detach_tpex_retry_scheduler(timer)
+            timer.shutdown()
+        request.addfinalizer(detach)
     monkeypatch.setattr(scheduler, "_taiwan_swing_source_versions", lambda day, ids, **kw: dict.fromkeys(ids, "stable"))
     monkeypatch.setattr(readiness, "mid_swing_history_requirement", lambda *a, **kw: {"from_date": first})
     def need(db, symbol):
@@ -583,12 +866,14 @@ def test_66_months_continue_same_job_and_wake_same_fixed_obligation(factory, tmp
     # The fixture supplies the missing method dates. Market eligibility, official HTTP
     # parser, raw receipt, canonical range writer, monthly claims and readback are real.
     errors, calls, serviced_general = [], [], []
+    call_times = []
     event.listen(factory.kw["bind"], "handle_error", lambda ctx: errors.append(str(ctx.original_exception))
         if "locked" in str(ctx.original_exception).lower() else None)
     def http(url, **kw):
         day = days[parse_qs(urlparse(url).query)["date"][0][:6]]
         symbol = parse_qs(urlparse(url).query)["stockNo"][0]
         calls.append((symbol, day))
+        call_times.append(monotonic())
         if scenario == "queue" and len(calls) == 1:
             # A real queued default Future arrives while the writer owns its first month.
             jobs.submit_job_task(lambda _id: serviced_general.append(len(calls)), 0)
@@ -603,9 +888,7 @@ def test_66_months_continue_same_job_and_wake_same_fixed_obligation(factory, tmp
             headers={"content-type":"application/json"}, status_code=200, ok=True)
     monkeypatch.setattr(backfill, "http_get", http)
     if scenario == "retry":
-        # The separate eligibility test verifies the clock boundary. Here the
-        # cooldown is already due so the same Job can consume the real retry.
-        monkeypatch.setattr(repair, "RETRY_DELAY", timedelta(0))
+        monkeypatch.setattr(repair.settings, "scheduler_market_daily_repair_base_backoff_seconds", 1)
     monkeypatch.setattr(backfill, "expected_daily_price_date", lambda: basis)
     monkeypatch.setattr(fixed_postclose, "evaluate", lambda db, stock_id, **kw: snapshot(stock_id, basis, blocked=bool(need(db, stock_id))))
     monkeypatch.setattr("app.jobs.taiwan_price_map_snapshot_scheduler.produce_taiwan_price_map_snapshots",
@@ -615,16 +898,15 @@ def test_66_months_continue_same_job_and_wake_same_fixed_obligation(factory, tmp
     for symbol in symbols:
         assert fixed.dispatch_one(factory, (basis, symbol), now=NOW, scheduled=False)
     started = monotonic()
-    resumed_after_limit = False
     while True:
         with factory() as db:
             rows = [db.get(Result, (basis, code)) for code in symbols]
             if all(r.status == "NO_SETUP" for r in rows):
-                assert all(r.attempts >= 2 if scenario == "rate" else r.attempts == 2 for r in rows)
+                assert all(r.attempts == 2 for r in rows)
                 assert len(set(calls)) == 66 * len(symbols)
                 assert len(calls) == len(set(calls)) + int(scenario in {"retry", "rate"})
                 if scenario == "rate":
-                    assert resumed_after_limit
+                    assert call_times[1] - call_times[0] >= 3
                 if scenario == "queue":
                     assert serviced_general == [1]
                 history = db.scalars(select(JobRun).where(JobRun.job_type == repair.JOB_TYPE)).all()
@@ -646,11 +928,6 @@ def test_66_months_continue_same_job_and_wake_same_fixed_obligation(factory, tmp
             assert not any(json.loads(r.summary_json or "{}").get("repair_status") == "readback_failure" for r in rows), [
                 j.result_json for j in db.scalars(select(JobRun).where(JobRun.job_type == repair.JOB_TYPE))]
             assert monotonic()-started < 150, [(j.id,j.status,j.error_message,json.loads(j.result_json or "{}").get("next_action")) for j in db.scalars(select(JobRun))]
-            retry = json.loads(rows[0].summary_json or "{}").get("repair_retry_at")
-        if scenario == "rate" and retry and not resumed_after_limit:
-            assert len(calls) == 1
-            if datetime.now(timezone.utc) >= datetime.fromisoformat(retry):
-                resumed_after_limit = fixed.dispatch_one(factory, (basis, symbols[0]), now=datetime.now(TAIWAN_TZ), scheduled=True)
         sleep(0.08)
 
 def test_fixed_monthly_volume_and_annual_scope_requirements(factory, monkeypatch, tmp_path):
@@ -666,13 +943,16 @@ def test_fixed_monthly_volume_and_annual_scope_requirements(factory, monkeypatch
     observed = {"repair_scope": "fixed_postclose", "venue": "TWSE", "quantity_repair_dates": ["2026-11-17"],
         "repair_from_date": date(2025,12,1), "coverage_status":"complete", "technical_decision_usable":True,
         "weekly_decision_usable":True, "monthly_decision_usable":False, "analysis_bases":[{
-        "required_from":"2025-12-01","required_to":"2026-11-20","status":"partial","unresolved":[
-        {"reason":"PRICE_BASIS_EVENT_COVERAGE_MISSING","event_types":["price_basis_change", "capital_reduction"]},
-        {"reason":"CORPORATE_ACTION_COVERAGE_INCOMPLETE"},
-        {"reason":"EVENT_ADJUSTMENT_INPUTS_MISSING","effective_date":"2026-11-19"},
-        {"reason":"EVENT_PREVIOUS_CANONICAL_CLOSE_MISSING","effective_date":"2026-11-18"}]}]}
+        "period": "monthly", "required_from":"2025-12-01", "required_to":"2026-11-20", "status":"partial",
+        "missing_inputs": [
+            *events._coverage_inputs({family: {"gaps": [{"from_date": "2025-12-01", "to_date": str(basis)}]}
+                for family in ("ex_dividend", "par_change", "capital_reduction")}, venue="TWSE"),
+            events._missing_input("event_adjustment_inputs", "ex_dividend", date(2026, 11, 19),
+                                  date(2026, 11, 19), "corporate_event_refresh"),
+            events._missing_input("previous_canonical_close", "ex_dividend", date(2026, 11, 17),
+                                  date(2026, 11, 17), "daily_backfill")]}]}
     plan = planner.plan_taiwan_historical_input_repair(observed,to_date=basis)
-    assert not plan["decision_usable"] and plan["blocked"]
+    assert not plan["decision_usable"] and not plan["blocked"]
     assert "daily_backfill" in plan["dates"]["2026-11-17"]
     assert plan["dates"]["2026-11-19"] == ["corporate_event_refresh"]
     for day in ["2025-12-31","2026-11-20"]:
@@ -682,6 +962,7 @@ def test_fixed_monthly_volume_and_annual_scope_requirements(factory, monkeypatch
         calls.append(kw["target"])
         params=kw["params"]
         return SimpleNamespace(url=url,text=json.dumps({"stat":"OK","params":params,"data":[],
+            "strDate":params["startDate"],"endDate":params["endDate"],
             "fields":["恢復買賣日期","股票代號","停止買賣前收盤價格","恢復買賣參考價"]}),raise_for_status=lambda:None)
     monkeypatch.setattr(provider,"get",http)
     path=tmp_path/"events.json"
@@ -788,21 +1069,35 @@ def test_fixed_retry_classifies_transport_and_exhaustive_report():
     assert repair._next_step(plan, state, due)[1] == "daily_backfill"
 
 
-def test_fixed_historical_basis_reuses_whole_venue_year(tmp_path, monkeypatch):
+@pytest.mark.parametrize("report_shape", ["full_report", "official_no_data"])
+def test_fixed_historical_basis_reuses_whole_venue_year(tmp_path, monkeypatch, report_shape):
+    from test_tw_event_owner_wp1 import _cash_response
     from types import SimpleNamespace
+    from urllib.parse import urlencode
     from app.market import tw_corporate_events as events
     from app.market.providers import tw_corporate_events as provider
     calls = []
-    def empty_report(url, **options):
-        calls.append(options["params"])
-        payload = {"stat": "很抱歉，沒有符合條件的資料!"}
-        return SimpleNamespace(url=url, text=json.dumps(payload), json=lambda: payload, raise_for_status=lambda: None)
-    monkeypatch.setattr(provider, "get", empty_report)
     path = tmp_path / "annual.json"
-    for basis in (date(2025, 3, 10), date(2025, 11, 20)):
-        events.refresh_taiwan_annual_basis_report(venue="TWSE", family="ex_dividend", end=basis,
-            timeout_seconds=8, cache_path=path)
-    assert len(calls) == 1
+    raw = {"stat": "很抱歉，沒有符合條件的資料!"}
+    # This receipt belongs to a different request window.
+    monkeypatch.setattr(provider, "get", lambda url, **kw: SimpleNamespace(
+                        url=url+"?startDate=20260104&endDate=20260104&response=json", text=json.dumps(raw),
+                        json=lambda: raw, raise_for_status=lambda: None))
+    def refresh(basis):
+        return events.refresh_taiwan_annual_basis_report(venue="TWSE", family="ex_dividend", end=basis,
+                                                        timeout_seconds=8, cache_path=path)
+    failed = refresh(date(2025, 3, 10))
+    assert failed["status"] == "error" and failed["failure_details"]
+    def scoped_report(url, **options):
+        calls.append(options["params"])
+        if report_shape == "official_no_data":
+            return SimpleNamespace(url=url+"?"+urlencode(options["params"]), status_code=200,
+                                  text=json.dumps(raw), json=lambda: raw, raise_for_status=lambda: None)
+        return _cash_response(date(2025, 1, 1), date(2025, 12, 31), [])
+    monkeypatch.setattr(provider, "get", scoped_report)
+    assert refresh(date(2025, 3, 10))["request_count"] == 1
+    assert refresh(date(2025, 11, 20))["acquisition_reused"] is True
+    assert calls == [{"startDate": "20250101", "endDate": "20251231", "response": "json"}]
     entry = json.loads(path.read_text("utf-8"))["providers"]["twse_ex_dividend_history"]
     assert entry["coverage_years"] == [2025] and entry["coverage_end"] == "2025-12-31"
 

@@ -227,8 +227,8 @@ class KgiConnectionRecoveryTests(unittest.TestCase):
     def test_portfolio_response_without_completeness_is_partial_not_empty(self):
         manager, _ = self.manager()
         with patch.object(manager, '_request', return_value={'ok': True, 'result': {
-                'market': 'tw', 'records': [], 'holding_count': 0}}):
-            result = manager.fetch_portfolio_holdings('tw')
+                'market': 'us', 'records': [], 'holding_count': 0}}):
+            result = manager.fetch_portfolio_holdings('us')
         self.assertEqual(result['status'], 'partial')
         self.assertFalse(result['report_complete'])
 

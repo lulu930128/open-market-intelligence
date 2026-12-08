@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 
 from app.market.price_map_snapshot_repository import (
     read_input_revisions, read_price_map_snapshots, read_price_map_universe, snapshot_storage_available,
-    snapshot_matches, read_price_map_external_revision,
+    published_snapshot_matches, snapshot_matches, read_price_map_external_revision,
 )
 from app.market.price_map_reaction import price_map_reaction
 from app.market.technical_parameters import get_technical_analysis_parameters
@@ -142,7 +142,8 @@ def build_tw_price_map_screening_snapshot(db: Session, *, parameters: dict | Non
             reasons["SNAPSHOT_NOT_COMPUTED" if ready_storage else "SNAPSHOT_MIGRATION_REQUIRED"] += 1
             continue
         counts["computed_symbols"] += 1
-        if not snapshot_matches(snapshot, input_revision=revisions.get(stock_id, 0), parameter_revision=params.revision, corporate_revision=corporate_revision, basis_date=expected_basis):
+        if not request["stock_ids"] and not snapshot_matches(snapshot, input_revision=revisions.get(stock_id, 0),
+                parameter_revision=params.revision, corporate_revision=corporate_revision, basis_date=expected_basis):
             reasons["SNAPSHOT_REVISION_STALE"] += 1
             continue
         if snapshot.status not in {"ready", "empty"}:
@@ -161,6 +162,11 @@ def build_tw_price_map_screening_snapshot(db: Session, *, parameters: dict | Non
             continue
         if not isinstance(payload, dict) or payload.get("structure_input_usable", payload.get("decision_usable")) is not True:
             reasons["SNAPSHOT_NOT_DECISION_USABLE"] += 1
+            continue
+        if request["stock_ids"] and not published_snapshot_matches(db, snapshot, payload=payload,
+                input_revision=revisions.get(stock_id, 0), parameter_revision=params.revision,
+                corporate_revision=corporate_revision, basis_date=expected_basis, cutoff=now, parameters=params):
+            reasons["SNAPSHOT_REVISION_STALE"] += 1
             continue
         corporate = payload.get("corporate_action") or {}
         if corporate.get("affected_dates") and corporate.get("adjustment_applied") is not True:

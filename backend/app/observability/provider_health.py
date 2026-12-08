@@ -13,6 +13,9 @@ from app.observability.status_taxonomy import build_status_dimensions
 
 
 ERROR_STATUSES = {"error", "failed", "timeout", "rate_limited", "blocked", "partial_success"}
+SOURCE_HEALTH_PROBLEM_STATUSES = frozenset(
+    {*ERROR_STATUSES, "missing", "empty", "stale", "delayed", "disabled", "partial"}
+)
 DEGRADED_SOURCE_HEALTH_STATUSES = {
     "blocked",
     "empty",

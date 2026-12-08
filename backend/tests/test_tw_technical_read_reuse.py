@@ -116,6 +116,31 @@ def test_read_scope_never_reuses_another_session_on_the_same_engine(db, monkeypa
     assert sessions == [db, second]
 
 
+def test_shared_day_resolution_keeps_diagnostic_dicts_and_knowledge_cutoffs_isolated(db, monkeypatch, tmp_path):
+    from sqlalchemy.orm import Session
+    from app.config import settings
+    from app.market import tw_daily_day_state
+    monkeypatch.setattr(settings, 'tw_corporate_event_cache_path', tmp_path / 'missing-events.json')
+    seed(db)
+    args = dict(instrument_id='2330', interval='1d', limit=1, include_partial=False, requested_at=NOW)
+    original = tw_daily_day_state.resolve_taiwan_daily_day_state
+    with Session(db.get_bind()) as second, taiwan_bar_read_scope(), patch.object(
+            tw_daily_day_state, 'resolve_taiwan_daily_day_state', wraps=original) as resolve:
+        day = date(2026, 8, 21)
+        def read_state(session, **bounds):
+            series = TaiwanBarService(session).read_bars(**{**args, **bounds})
+            return next(item for item in series.day_states if item.trade_date == day)
+        first = read_state(db)
+        assert first.price_basis.missing_inputs
+        first.price_basis.missing_inputs[0]['caller_annotation'] = True
+        resolve.reset_mock()
+        second_read = read_state(second)
+        assert 'caller_annotation' not in second_read.price_basis.missing_inputs[0]
+        assert day not in {call.kwargs['trade_date'] for call in resolve.call_args_list}
+        read_state(second, requested_at=NOW + timedelta(minutes=1))
+        assert day in {call.kwargs['trade_date'] for call in resolve.call_args_list}
+
+
 def test_formal_close_reader_is_not_called_before_its_event_boundary(db, monkeypatch):
     from app.market import tw_bar_service
     from app.market_data.contracts import InstrumentKey

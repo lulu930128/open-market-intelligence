@@ -8,6 +8,7 @@ import sqlite3
 from tempfile import TemporaryDirectory
 from threading import Barrier, Thread
 import unittest
+from unittest.mock import patch
 
 from execution_runtime.application import ExecutionApplication
 from execution_runtime.cli import run
@@ -46,6 +47,26 @@ class ReviewTests(unittest.TestCase):
     def confirm(self, preview):
         return self.app.confirm(preview["review_id"], expected_digest=preview["snapshot"]["digest"],
                                 expected_revision=preview["review_revision"])
+
+    def test_hot_replay_uses_a_committed_prefix_and_discards_rolled_back_state(self):
+        draft = self.draft()
+        self.app.draft(draft)
+        with self.runtime._journal.connection(readonly=True) as old:
+            old.execute("BEGIN")
+            self.assertEqual(self.runtime._reviews(old)[draft.review_id].state, "DRAFT")
+            with self.assertRaisesRegex(RuntimeError, "fixture rollback"):
+                with self.runtime._transaction() as con:
+                    self.runtime._review_append(con, "REVIEW_REJECTED", draft.review_id, 1,
+                                                {"reason": "FIXTURE_ROLLBACK"})
+                    self.assertEqual(self.runtime._reviews(con)[draft.review_id].state, "REJECTED")
+                    raise RuntimeError("fixture rollback")
+            with patch.object(self.runtime, "_review_records", side_effect=AssertionError("full hot replay")):
+                new = self.app.preview(draft.review_id, expected_revision=1)
+                self.assertEqual(self.app.status(draft.review_id)["state"], "PREVIEW")
+                new["snapshot"]["draft"]["command"]["symbol"] = "MUTATED"
+                self.assertEqual(self.app.status(draft.review_id)["snapshot"]["draft"]["command"]["symbol"], "TEST")
+            self.assertEqual(self.runtime._reviews(old)[draft.review_id].state, "DRAFT")
+        self.assertTrue(self.runtime.verify())
 
     def test_two_spaces_have_exact_snapshots_and_share_one_broker_pool(self):
         user = self.draft()
@@ -221,8 +242,7 @@ class ReviewTests(unittest.TestCase):
             self.sdk.submit_mode = mode
             preview = self.preview(self.draft(request_id=f"r-{index}", intent_id=f"i-{index}"))
             result = self.confirm(preview)
-            self.assertEqual(result["execution"]["state"],
-                             "REJECTED" if mode == "reject" else "PENDING" if mode == "pending" else "UNKNOWN")
+            self.assertEqual(result["execution"]["state"], "REJECTED" if mode == "reject" else "UNKNOWN")
             self.confirm(preview)
             with self.assertRaises(ValueError):
                 self.app.revise(preview["review_id"], self.draft(), expected_revision=1)

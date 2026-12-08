@@ -77,7 +77,7 @@ KR_MARKET_CONTEXT_HINTS = (
     "^ks200",
 )
 DATA_FRESHNESS_MARKET_ALIASES: dict[str, tuple[str, ...]] = {
-    "TW": ("tw", "taiwan", "台股", "台灣"),
+    "TW": ("tw", "taiwan", "台股", "臺股", "台灣", "臺灣"),
     "US": ("us", "usa", "美股", "美國"),
     "JP": ("jp", "japan", "日股", "日本"),
     "KR": ("kr", "korea", "韓股", "韓國", "南韓"),
@@ -228,6 +228,28 @@ def _alias_target(question: str, aliases: tuple[tuple[tuple[str, ...], str], ...
         if any(hint.casefold() in lowered for hint in hints):
             return target
     return None
+
+
+def requested_us_macro_series(question: str) -> tuple[str, ...]:
+    lowered = question.casefold()
+    ids = [series for terms, series in US_MACRO_QUESTION_ALIASES if any(term in lowered for term in terms)]
+    if "失業率" in question and "UNRATE" not in ids:
+        ids.append("UNRATE")
+    if "利率" in question and not {"DGS10", "FEDFUNDS"}.intersection(ids):
+        ids.append("FEDFUNDS")
+    return tuple(ids)
+
+
+def request_macro_series(payload: AiAskRequest) -> tuple[str, ...]:
+    if payload.continuation and "macro_series_ids" in payload.market_data_params:
+        ids = payload.market_data_params["macro_series_ids"]
+        pending = payload.market_data_params.get("macro_pending_series")
+        if (not isinstance(ids, list) or not ids or not all(isinstance(s, str) and
+                re.fullmatch(r"[A-Z0-9._-]{1,80}", s) for s in ids) or len(ids) != len(set(ids))
+                or not isinstance(pending, list) or not pending or not all(s in ids for s in pending)):
+            raise ValueError("Invalid FRED continuation series scope.")
+        return tuple(ids)
+    return requested_us_macro_series(payload.question)
 
 
 def _normalize_text(value: str | None) -> str | None:
@@ -1697,6 +1719,25 @@ def _reconcile_question_stock_params(
     return resolution
 
 
+def _us_watchlist_without_id(db: Session | None, payload: AiAskRequest) -> ScopeResolution:
+    selected = {cap for key in ("required", "include") for cap in payload.selection.get(key, [])}
+    group_required = selected.intersection({"watchlist.ranking", "watchlist.coverage", "watchlist.radar"})
+    if not group_required:
+        return ScopeResolution(selected_scope_type="us_watchlist", selected_market="US",
+                               confidence="high", source="us_watchlist_directory")
+
+    from app.us_market.watchlist_store import list_us_watchlist_groups
+
+    groups = list_us_watchlist_groups(db, is_active=True if payload.enabled_only else None) if db is not None else []
+    return ScopeResolution(
+        selected_scope_type="us_watchlist", selected_market="US", source="us_watchlist_directory",
+        clarification_required=True, clarification_reason="US_WATCHLIST_GROUP_ID_REQUIRED",
+        clarification_question="請選擇美股自選群組，並用其 target.id 查詢排行、覆蓋或雷達。",
+        candidates=tuple(_resolution_candidate(scope_type="us_watchlist", scope_id=str(group.id),
+                                               label=group.group_name, source="us_watchlist_directory") for group in groups),
+    )
+
+
 def _resolve_scope(db: Session | None, payload: AiAskRequest) -> ScopeResolution:
     requested_target_type = _request_target_type(payload)
     requested_target = _request_target(payload)
@@ -1706,6 +1747,21 @@ def _resolve_scope(db: Session | None, payload: AiAskRequest) -> ScopeResolution
     question = payload.question
 
     if requested_target_type != "auto":
+        if requested_target_type == "portfolio":
+            market = (target_market or str(payload.market_data_params.get("market") or "").strip()
+                      or _data_freshness_market_from_question(question) or "multi")
+            return ScopeResolution(
+                selected_scope_type="portfolio", selected_scope_id=target_id, selected_market=market.upper(),
+                display_name=requested_label or "Active portfolio", source="explicit_request", confidence="high",
+            )
+        if requested_target_type == "us_macro" and target_id is None:
+            series = request_macro_series(payload)
+            if series:
+                return ScopeResolution(selected_scope_type="us_macro", selected_market="US",
+                                       selected_scope_id=series[0] if len(series) == 1 else None,
+                                       display_name=", ".join(series), confidence="high", source="question_us_macro_series")
+        if requested_target_type == "us_watchlist" and target_id is None:
+            return _us_watchlist_without_id(db, payload)
         if requested_target_type == "market":
             return _default_market_context_resolution(
                 target_market or target_id or "TW",
@@ -2182,9 +2238,11 @@ def _resolve_scope(db: Session | None, payload: AiAskRequest) -> ScopeResolution
             candidates=(),
         )
 
-    if _contains_hint(question, PORTFOLIO_CONTEXT_HINTS):
+    if decision_core.contains_non_negated_hint(question, PORTFOLIO_CONTEXT_HINTS):
         return ScopeResolution(
             selected_scope_type="portfolio",
+            selected_market=target_market.upper() or str(payload.market_data_params.get("market") or "").upper()
+                            or _data_freshness_market_from_question(question),
             display_name="Active portfolio",
             confidence="high",
             source="question_portfolio",
@@ -2256,6 +2314,23 @@ def _resolve_scope(db: Session | None, payload: AiAskRequest) -> ScopeResolution
     # Market prose must retain its market before generic freshness/default-TW
     # routing. Explicit and master-backed individual stock intent wins above.
     question_market = _data_freshness_market_from_question(question)
+    if (tw_entity_resolution is None and decision_core.requests_saved_position_context(question)
+            and decision_core.contains_non_negated_hint(question, ("持倉", "庫存", "my positions", "my holdings"))):
+        return ScopeResolution(
+            selected_scope_type="portfolio",
+            selected_market=target_market.upper() or str(payload.market_data_params.get("market") or "").upper()
+                            or question_market,
+            display_name="Active portfolio", confidence="high", source="question_portfolio",
+        )
+    if question_market == "US" and has_explicit_watchlist_intent(question):
+        group_id = _first_watchlist_group_id_in_text(question)
+        if group_id is None:
+            match = re.search(r"(?:watchlist|group|群組|自選群組)\s*#?\s*(\d+)", question, re.I)
+            group_id = match[1] if match else None
+        if group_id is None:
+            return _us_watchlist_without_id(db, payload)
+        return ScopeResolution(selected_scope_type="us_watchlist", selected_scope_id=group_id,
+                               selected_market="US", confidence="high", source="question_us_watchlist")
     index_market = bool(decision_core.US_MARKET_INDEX_PATTERN.search(question))
     market_context = question_market or ("US" if index_market else None) or (
         target_market or str(payload.market_data_params.get("market") or "")
@@ -2364,7 +2439,7 @@ def _resolve_scope(db: Session | None, payload: AiAskRequest) -> ScopeResolution
 
     if hot_groups_requested:
         return _default_market_context_resolution(
-            target_market or "TW",
+            market_context if market_context in DEFAULT_MARKET_CONTEXTS else "TW",
             source="market_hot_group_intent",
             confidence="medium",
         )
@@ -2377,7 +2452,10 @@ def _resolve_scope(db: Session | None, payload: AiAskRequest) -> ScopeResolution
     if us_symbol_resolution is not None:
         return us_symbol_resolution
 
-    if _contains_hint(question, MARKET_HINTS):
+    if _contains_hint(question, MARKET_HINTS) or (
+        _contains_hint(question, ("台股", "臺股", "台灣股市", "臺灣股市"))
+        and not _contains_hint(question, STOCK_REFERENCE_HINTS)
+    ):
         return _default_market_context_resolution(
             target_market or "TW",
             source="market_hint",

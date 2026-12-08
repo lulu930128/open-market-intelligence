@@ -4,11 +4,27 @@ No Session, persistence, stop signal or provider dependency. Only the caller
 knows whether a period has committed/rolled back and may notify its checkpoint.
 """
 from copy import deepcopy
+from hashlib import sha256
+import json
 from typing import Callable
 
 
 class BackfillContextChanged(ValueError):
     """The durable cursor cannot be applied to this canonical period universe."""
+
+
+def record_backfill_plan(ledger: dict, dates: dict, *, initial_dates: dict,
+                         details: dict | None = None, initial_details: dict | None = None) -> None:
+    """Version an exact-date plan in an existing ledger without resetting its receipts."""
+    def fingerprint(value, operation_details):
+        if operation_details:
+            value = {"dates": value, "operation_details": operation_details}
+        return sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+    previous = ledger.get("plan_hash") or fingerprint(initial_dates, initial_details)
+    current = fingerprint(dates, details)
+    ledger["plan_generation"] = ledger.get("plan_generation", 1) + int(previous != current)
+    ledger["plan_hash"] = current
 
 
 class BackfillProgress:
@@ -106,6 +122,7 @@ def validate_period_state(state):
             "total_skipped_count": sum(row["skipped_count"] for row in results),
             "fetched_month_count": sum(row["external_call_count"] > 0 if "daily_receipts" in row
                                        and "external_call_count" in row else row["status"] == "success"
+                                       and row.get("external_call_count", 1) > 0
                                        for row in results),
             "skipped_existing_month_count": sum(row["status"] == "skipped_existing" for row in results),
         }

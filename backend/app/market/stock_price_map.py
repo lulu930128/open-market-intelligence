@@ -351,9 +351,11 @@ def _collect_levels(
     timeframe: str = "daily",
 ) -> list[dict[str, Any]]:
     levels: list[dict[str, Any]] = []
+    qualifications = {}
     for item in next_plan.get("levels") or []:
         row = _dict(item)
         period = int(row.get("period") or 0)
+        qualifications[f"projected_ma{period}_transition"] = row
         _append(
             levels,
             _level(
@@ -373,6 +375,7 @@ def _collect_levels(
         )
 
     known_range = _dict(next_plan.get("known_range"))
+    qualifications.update(range_support=known_range, range_resistance=known_range)
     for key, label in (("support", "20 日區間低點"), ("resistance", "20 日區間高點")):
         _append(
             levels,
@@ -391,6 +394,7 @@ def _collect_levels(
         )
 
     indicators = _dict(evidence.get("indicators"))
+    methods = _dict(_dict(indicators.get("input_quality")).get("availability")).get("methods")
     daily = _dict(_dict(_dict(indicators.get("timeframes")).get(timeframe)).get("completed"))
     for family, keys in (
         ("donchian", (("lower20", "Donchian 下緣"), ("upper20", "Donchian 上緣"))),
@@ -408,6 +412,9 @@ def _collect_levels(
         ),
     ):
         values = _dict(daily.get(family))
+        method_id = "donchian_bollinger" if family in {"bollinger", "donchian"} else family
+        qualifications[family] = (_dict(methods).get(method_id) or {"research_usable": False}
+            if methods is not None else {"research_usable": indicators.get("decision_usable") is True})
         for key, label in keys:
             _append(
                 levels,
@@ -529,8 +536,22 @@ def _collect_levels(
                 limitations=profile_limitations,
             ),
         )
+    for source_type, capability in (("swing_high", "swings"), ("swing_low", "swings"),
+            ("fibonacci", "fibonacci"), ("breakout", "breakout"),
+            ("anchored_vwap", "anchored_vwap"), ("volume_profile_estimate", "volume_profile")):
+        component = _dict(evidence.get(capability))
+        contract = _dict(component.get("corporate_action"))
+        qualified = component.get("research_usable", component.get("status") == "ready")
+        qualifications[source_type] = {**component, "research_usable": qualified,
+            "window_start_date": contract.get("relevant_analysis_start")}
     for level in levels:
         level["timeframe"] = timeframe
+        component = qualifications.get(level["source_type"], {})
+        level["research_usable"] = component.get("research_usable") is True
+        level["reason_codes"] = list(component.get("reason_codes") or
+            ([] if level["research_usable"] else ["PRICE_MAP_COMPONENT_INPUT_UNQUALIFIED"]))
+        level["input_from"] = str(component.get("window_start_date") or
+            _dict(component.get("input_scope")).get("from_time") or "")[:10] or None
     return sorted(levels, key=lambda item: (item["price"], item["evidence_id"]))
 
 
@@ -990,6 +1011,26 @@ def _nearest(zones: list[dict[str, Any]], reference: float, *, upside: bool) -> 
     }
 
 
+def reconstruct_tw_price_map(db, stock_id, basis, cutoff, parameters, *, timeframe="daily"):
+    """Freeze a read-only historical projection without replacing the published head."""
+    from fastapi.encoders import jsonable_encoder
+    from app.db.models import utc_now
+    from app.market.price_map_snapshot_repository import read_price_map_dependency_fingerprint
+    from app.market.tw_bar_service import taiwan_bar_read_scope
+    from app.market.tw_swing_screening import SwingPriceMapEvidence
+    with taiwan_bar_read_scope():
+        built = jsonable_encoder(build_tw_stock_price_map(db=db, stock_id=stock_id, timeframe=timeframe,
+            as_of_date=basis, now=cutoff, parameters=parameters))
+        built["dependency_fingerprint"] = read_price_map_dependency_fingerprint(db, stock_id=stock_id,
+            timeframe=timeframe, basis_date=basis, cutoff=cutoff, parameters=parameters)
+    computed_at = utc_now()
+    built["generated_at"] = computed_at.isoformat()
+    usable = built.get("structure_input_usable") is True
+    return SwingPriceMapEvidence(payload=built, knowledge_cutoff=cutoff, computed_at=computed_at,
+        status=("ready" if any(z.get("scanner_eligible") for z in built.get("zones", ())) else "empty")
+               if usable else "partial")
+
+
 def build_tw_stock_price_map(
     *,
     db: Session,
@@ -1043,7 +1084,7 @@ def build_tw_stock_price_map(
             **({"to_date": date.fromisoformat(str(next_plan["as_of_trade_date"])[:10])}
                if structure_timeframe != "daily" and next_plan.get("as_of_trade_date")
                else {"to_date": as_of_date} if as_of_date is not None else {}),
-            **({"requested_at": local_now} if structure_timeframe == "daily" else {}),
+            requested_at=local_now,
             **({"period_input_scope": "research"} if structure_timeframe != "daily" else {}),
         )
         evidence = {}
@@ -1067,7 +1108,7 @@ def build_tw_stock_price_map(
                     corporate_event_history=corporate_history,
                     to_date=date.fromisoformat(str(next_plan["as_of_trade_date"])[:10]) if next_plan.get("as_of_trade_date") else None,
                     parameters=resolved_parameters,
-                    **({"requested_at": local_now} if structure_timeframe == "daily" else {}),
+                    requested_at=local_now,
                     **({"timeframe": structure_timeframe} if structure_timeframe != "daily" else {}),
                 )
             except Exception as exc:  # truthful partial projection; read path stays cache-only
@@ -1088,9 +1129,21 @@ def build_tw_stock_price_map(
         if reference is not None
         else []
     )
+    qualified_levels = [level for level in levels if level["research_usable"]]
+    structural_levels = [level for level in qualified_levels if level["evidence_state"] in {"observed", "derived", "finalized"}]
+    # Report the corporate evidence for precisely the geometry entering zones.
+    # Preserve the original longer-window diagnostic under technical.
+    full_window_corporate = corporate_action
+    if (structural_levels and all(level["input_from"] for level in qualified_levels)
+            and corporate_action.get("analysis_basis")):
+        from app.market.technical_evidence import build_corporate_action_contract
+        corporate_action = build_corporate_action_contract(
+            {"analysis_basis": corporate_action["analysis_basis"]},
+            analysis_start=date.fromisoformat(min(level["input_from"] for level in qualified_levels)),
+            analysis_end=next_plan["as_of_trade_date"])
     zones = (
         cluster_price_levels(
-            levels,
+            qualified_levels,
             reference=reference,
             threshold_pct=resolved_parameters.near_level_threshold_pct,
         )
@@ -1110,6 +1163,12 @@ def build_tw_stock_price_map(
         *(["technical_evidence"] if evidence_error else []),
     ]))
     plan_status = str(next_plan.get("status") or "missing")
+    plan_readiness = _dict(next_plan.get("readiness"))
+    geometry_reference = plan_readiness.get("reference_usable")
+    if geometry_reference is None:
+        geometry_reference = plan_readiness.get("research_usable", plan_readiness.get("decision_usable"))
+    if (as_of_date is not None or structure_timeframe != "daily") and geometry_reference:
+        plan_status = "ready"
     corporate_complete = corporate_action.get("coverage_status") == "complete"
     status = _resolve_price_map_status(
         plan_status=plan_status,
@@ -1119,10 +1178,12 @@ def build_tw_stock_price_map(
         corporate_complete=corporate_complete,
     )
     structure_input_usable = bool(
-        next_plan.get("readiness", {}).get("research_usable", next_plan.get("readiness", {}).get("decision_usable"))
+        geometry_reference
         and reference is not None
         and corporate_complete
-        and _dict(evidence.get("indicators")).get("research_usable", _dict(evidence.get("indicators")).get("decision_usable")) is True
+        and (structural_levels
+             or not levels and evidence.get("status") == "ready"
+             and _dict(evidence.get("indicators")).get("decision_usable") is True)
     )
     unadjusted_action_window = bool(corporate_action.get("affected_dates")) and corporate_action.get("adjustment_applied") is not True
     score = report.get("score")
@@ -1231,6 +1292,7 @@ def build_tw_stock_price_map(
         "axis": axis,
         "markers": markers,
         "technical": {
+            "full_window_corporate_action": full_window_corporate,
             "headline": str(report.get("title") or "資料不足"),
             "summary": str(report.get("summary") or ""),
             "score": int(score) if score_available else None,

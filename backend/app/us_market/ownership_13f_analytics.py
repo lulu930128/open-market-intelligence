@@ -583,6 +583,10 @@ def get_13f_symbol_contract(
             "reduced_manager_count": item.reduced_manager_count,
             "exited_manager_count": item.exited_manager_count,
             "status": item.status,
+            "issuer_cik": item.issuer_cik,
+            "mapping_version": item.mapping_version,
+            "source_release_id": item.source_release_id,
+            "mapping_row_coverage": item.mapping_row_coverage,
         }
         for item in projections
     ]
@@ -615,6 +619,7 @@ def get_13f_symbol_contract(
         "source_refs": [
             {
                 "period_key": item.period_key,
+                "dataset_release_id": item.dataset_release_id,
                 "source_url": releases[item.dataset_release_id].source_url,
                 "source_sha256": item.source_sha256,
                 "holdings_sha256": item.holdings_sha256,
@@ -623,6 +628,32 @@ def get_13f_symbol_contract(
             if item.dataset_release_id in releases
         ],
     }
+
+
+def recent_13f_reporting_window(contract: dict[str, Any], *, quarters: int, observed_at: datetime) -> dict[str, Any]:
+    """Scope delayed 13F research to reporting quarters, including absent published windows."""
+    from app.us_market.trading_calendar import US_MARKET_TIMEZONE
+    from app.us_market.ownership_13f_manifest import load_cached_13f_manifest
+
+    day = observed_at.astimezone(US_MARKET_TIMEZONE).date()
+    # The SEC bulk release calendar closes filing windows at the end of Feb/May/Aug/Nov.
+    # A closed window is not proof that the SEC has posted its ZIP.
+    latest_ordinal = day.year * 4 + day.month // 3 - 2
+    expected = [f"{idx // 4}Q{idx % 4 + 1}" for idx in range(latest_ordinal - quarters + 1, latest_ordinal + 1)]
+    actual = [row for row in contract.get("quarters") or [] if row["report_quarter"] in expected]
+    observed = {row["report_quarter"] for row in actual}
+    missing = [period for period in expected if period not in observed]
+    releases = {row.get("source_release_id") for row in actual}
+    manifest = load_cached_13f_manifest() or {}
+    documents = [item for item in contract.get("source_refs") or [] if item.get("dataset_release_id") in releases]
+    coverage = {"expected_quarters": expected, "missing_quarters": missing, "observed_quarter_count": len(actual),
+                "source_window_basis": "completed_sec_bulk_filing_windows", "manifest_checked_at": manifest.get("checked_at"),
+                "latest_listed_release": next((item["period_key"] for item in manifest.get("entries") or []), None)}
+    freshness = {**(contract.get("freshness") or {}), "status": "missing" if not actual else "partial" if missing else "current"}
+    return {**contract, "status": "missing" if not actual else "partial" if missing else contract["status"],
+            "summary": actual[-1] if actual else {}, "quarters": actual, "source_refs": documents, "coverage": coverage,
+            "freshness": freshness, "quality": {**(contract.get("quality") or {}), "facts_usable": bool(actual),
+                "decision_usable": False, "evidence_role": "delayed_reported_holdings"}}
 
 
 def get_13f_coverage_contract(db: Session) -> dict[str, Any]:

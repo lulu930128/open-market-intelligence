@@ -137,8 +137,26 @@ def _compact_canonical_limitations(
     }
 
 
+def _workspace_family_dates(item: Any, member_date: str) -> Any:
+    """Use exact calendar-day offsets for the known per-member coverage request."""
+    if (not isinstance(item, dict) or item.get("input") != "family_coverage"
+            or "trade_date_offsets_days" in item):
+        return item
+    try:
+        member = date.fromisoformat(member_date)
+        start = date.fromisoformat(item["from_date"])
+        end = date.fromisoformat(item["to_date"])
+    except (ValueError, KeyError, TypeError):
+        return item
+    if (start.isoformat() != item["from_date"] or end.isoformat() != item["to_date"]
+            or member.isoformat() != member_date or not start <= end <= member):
+        return item
+    return {**{k: v for k, v in item.items() if k not in {"from_date", "to_date"}},
+            "trade_date_offsets_days": {"from_date": (start - member).days, "to_date": (end - member).days}}
+
+
 def project_technical_input_quality(
-    quality: dict[str, Any], *, details_projection: str = "full",
+    quality: dict[str, Any], *, details_projection: str = "full", workspace_family_dates: bool = False,
 ) -> dict[str, Any]:
     """Group daily semantics without carrying repeated raw receipt lineage.
 
@@ -161,13 +179,16 @@ def project_technical_input_quality(
     groups: dict[str, dict[str, Any]] = {}
     counts: Counter[str] = Counter()
     for state in states:
+        day = str(state["trade_date"])
         semantic = {key: value for key, value in state.items()
                     if key not in {"trade_date", "lineage", "instrument"}}
         if isinstance(semantic.get("price_basis"), dict):
             semantic["price_basis"] = {key: value for key, value in semantic["price_basis"].items()
                                        if key != "lineage"}
+            requirements = semantic["price_basis"].get("missing_inputs")
+            if workspace_family_dates and isinstance(requirements, list):
+                semantic["price_basis"]["missing_inputs"] = [_workspace_family_dates(item, day) for item in requirements]
         key = json.dumps(semantic, sort_keys=True, ensure_ascii=False, default=_json_default)
-        day = str(state["trade_date"])
         if key not in groups:
             groups[key] = {"semantics": semantic, "count": 0, "first_trade_date": day, "last_trade_date": day}
         group = groups[key]
@@ -195,7 +216,7 @@ def project_technical_input_quality(
     }
 
 
-def project_technical_audit_summary(value: Any) -> Any:
+def project_technical_audit_summary(value: Any, *, details_view: str = "detail") -> Any:
     """Versioned summary of known large audit lists, preserving all other axes.
 
     Only source receipts/hashes and successful factor audits move to detail.
@@ -204,18 +225,24 @@ def project_technical_audit_summary(value: Any) -> Any:
     from app.market.technical_read_contract import digest
 
     if isinstance(value, list):
-        return [project_technical_audit_summary(item) for item in value]
+        return [project_technical_audit_summary(item, details_view=details_view) for item in value]
     if not isinstance(value, dict):
         return value
     result = {}
     for key, item in value.items():
         if key in {"event_factors", "raw_input_hashes"} and isinstance(item, list):
+            if details_view == "full" and (f"{key}_summary" in value or key == "event_factors" and not all(
+                    isinstance(row, dict) and row.get("event_id") and row.get("factor") is not None
+                    and not ({"status", "error", "missing", "reason", "reason_codes", "limitations"} & row.keys())
+                    for row in item)):
+                result[key] = item
+                continue
             result[f"{key}_summary"] = {
-                "count": len(item), "revision": digest(item), "details_view": "detail",
+                "count": len(item), "revision": digest(item), "details_view": details_view,
                 "semantics": "audit_records_not_coverage_or_decision_qualification",
             }
         else:
-            result[key] = project_technical_audit_summary(item)
+            result[key] = project_technical_audit_summary(item, details_view=details_view)
     return result
 
 
@@ -528,7 +555,11 @@ def project_tw_workspace_research(full: dict[str, Any]) -> dict[str, Any]:
     def compact(quality: dict[str, Any]) -> dict[str, Any]:
         identity = id(quality)
         if identity not in qualities:
-            qualities[identity] = project_technical_input_quality(quality)
+            grouped = project_technical_input_quality(quality, workspace_family_dates=True)
+            if isinstance(grouped.get("analysis_basis"), dict):
+                grouped = {**grouped, "analysis_basis": project_technical_audit_summary(
+                    grouped["analysis_basis"], details_view="full")}
+            qualities[identity] = grouped
         return qualities[identity]
 
     if isinstance(data.get("input_quality"), dict):
@@ -552,6 +583,7 @@ def project_tw_workspace_research(full: dict[str, Any]) -> dict[str, Any]:
             "Daily state semantics are grouped; per-date state and raw receipt lineage remain available with projection=full.",
             "Dated canonical day-state limitations are grouped by exact state/reason with occurrence counts and date bounds; other limitations remain verbatim. Full details are in the same input_quality.canonical_limitations field with projection=full.",
             "Group first/last dates are bounds, not a claim of continuous daily membership.",
+            "In grouped family_coverage requests, trade_date_offsets_days gives the exact from/to calendar-day offsets from each member's trade_date. Dated members and adjustment-factor audits are available with projection=full.",
             "The indicator summary retains its own time and close; it is not the current intraday price.",
             "Indicator change_pct shares that indicator's basis; contextual change_pct remains in technical.data.",
             "Projection reduces transport size, not report computation or provider latency.",

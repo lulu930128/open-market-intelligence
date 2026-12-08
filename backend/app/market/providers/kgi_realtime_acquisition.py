@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
+from decimal import Decimal, InvalidOperation
 from hashlib import sha256
 import json
 from typing import Any
@@ -26,7 +27,11 @@ from app.market.tw_realtime_capabilities import (
     KGI_ORDER_BOOK_RESOURCE_ID,
     KGI_QUOTE_RESOURCE_ID,
 )
-from app.market_data.contracts import CanonicalMarketSnapshot, MarketSession
+from app.market.trading_calendar import TAIWAN_TZ, taiwan_evidence_session
+from app.market_data.contracts import (
+    AuthorityClass, CanonicalMarketSnapshot, InstrumentKey, MarketSession,
+    ObservationState, QuoteObservation, SourceLineage, TradeObservationState,
+)
 from app.market_data.gateway import (
     AuctionAcquisitionResult,
     DepthAcquisitionResult,
@@ -57,6 +62,79 @@ class KgiRealtimeProviderSnapshot:
 
 KgiRealtimeSnapshotReader = Callable[[str], KgiRealtimeProviderSnapshot]
 Clock = Callable[[], datetime]
+
+
+def native_trade_acquisition(
+    instrument: InstrumentKey, tick: dict, *, fetched_at: datetime
+) -> QuoteAcquisitionResult:
+    """Adapt one progress-confirmed board trade without guessing KGI quantity units."""
+    if not (
+        tick.get("source") == "KGI.Quote.set_cb_all"
+        and tick.get("market") == "tw"
+        and tick.get("source_symbol") == tick.get("symbol") == instrument.symbol
+        and tick.get("time_basis") == "SOURCE_TIMESTAMP"
+        and tick.get("trade_progress") is True
+        and tick.get("odd_lot") is False and tick.get("simtrade") is False
+        and tick.get("suspended") is False
+        and type(tick.get("total_volume")) is int and tick["total_volume"] > 0
+        and isinstance(tick.get("tick_id"), str) and tick["tick_id"]
+    ):
+        raise ValueError("KGI_NATIVE_TRADE_NOT_VERIFIED")
+    try:
+        event = datetime.fromisoformat(tick["observed_at"])
+        received = datetime.fromisoformat(tick["received_at"])
+        price = Decimal(str(tick["price"]))
+    except (KeyError, TypeError, ValueError, InvalidOperation) as exc:
+        raise ValueError("KGI_NATIVE_MALFORMED_TRADE") from exc
+    if not price.is_finite() or price <= 0:
+        raise ValueError("KGI_NATIVE_PRICE_INVALID")
+    if any(t.utcoffset() is None for t in (event, received, fetched_at)) or not event <= received <= fetched_at:
+        raise ValueError("KGI_NATIVE_CLOCK_INVALID")
+    event = event.astimezone(TAIWAN_TZ)
+    if (event.date().isoformat() != tick.get("trade_date")
+            or event.date() != fetched_at.astimezone(TAIWAN_TZ).date()
+            or taiwan_evidence_session(event) not in (MarketSession.CONTINUOUS, MarketSession.CLOSING_AUCTION)):
+        raise ValueError("KGI_NATIVE_SESSION_INVALID")
+    # The ordinary quote_all adapter converts SDK lots. These callback counts
+    # have no verified unit, so retain them only inside the raw tick evidence.
+    evidence = {k: tick[k] for k in (
+        "symbol", "source_symbol", "market", "trade_date", "price", "odd_lot",
+        "total_volume", "volume", "observed_at", "received_at", "source_time_raw",
+        "delay_time", "time_basis", "source", "trade_progress", "simtrade",
+        "suspended", "session_generation", "startup_id", "tick_id",
+    ) if k in tick}
+    raw_text = json.dumps({
+        "symbol": instrument.symbol, "datetime": event.strftime("%Y%m%d%H%M%S"),
+        "received_at": tick["received_at"], "close": str(price), "simtrade": 0,
+        "native_tick": evidence, "volume_unit": "unverified",
+    }, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    digest = sha256(raw_text.encode()).hexdigest()
+    receipt = RawFetchReceiptV1(
+        provider=KGI_PROVIDER, source=KGI_SOURCE, resource_id=KGI_QUOTE_RESOURCE_ID,
+        fetched_at=fetched_at, method="STREAM", content_type="application/json",
+        content_hash=digest, raw_text=raw_text, parser_version=KGI_RAW_CONTRACT_VERSION,
+    )
+    observation = QuoteObservation(
+        instrument=instrument, trade_date=event.date(), currency="TWD",
+        state=ObservationState.AVAILABLE, trade_state=TradeObservationState.TRADE_OBSERVED,
+        last_trade_price=price,
+        lineage=SourceLineage(
+            provider=KGI_PROVIDER, source=KGI_SOURCE, authority=AuthorityClass.BROKER,
+            raw_contract_version=KGI_RAW_CONTRACT_VERSION, content_hash=digest,
+            event_at=event, received_at=received, fetched_at=fetched_at,
+        ),
+    )
+    return QuoteAcquisitionResult(
+        summary=AcquisitionSummary(
+            attempted=True, status=AcquisitionStatus.COMPLETED,
+            providers_attempted=(KGI_PROVIDER,),
+            resource_attempts=(AcquisitionResourceAttempt(
+                provider=KGI_PROVIDER, resource_id=KGI_QUOTE_RESOURCE_ID,
+            ),),
+            limitations=("KGI_NATIVE_VOLUME_UNIT_UNVERIFIED",),
+        ),
+        observations=(observation,), receipts=(receipt,),
+    )
 
 
 @dataclass(frozen=True, slots=True)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from math import isfinite
 from typing import Any
 
 from app.ai import decision_core, pipeline_progress, response_preferences
@@ -41,15 +42,12 @@ def _positive_float(value: Any) -> float | None:
         number = float(str(value).replace(",", ""))
     except (TypeError, ValueError):
         return None
-    if number <= 0 or number != number:
+    if number <= 0 or not isfinite(number):
         return None
     return number
 
 
-def _normalized_explicit_position_context(value: Any) -> dict[str, Any]:
-    if not isinstance(value, dict) or not value:
-        return {}
-
+def _position_fields(value: dict[str, Any]) -> dict[str, Any]:
     quantity = _positive_float(value.get("quantity"))
     cost_amount = _positive_float(value.get("cost_amount"))
     entry_price = (
@@ -59,21 +57,27 @@ def _normalized_explicit_position_context(value: Any) -> dict[str, Any]:
     if entry_price is None and quantity is not None and cost_amount is not None:
         entry_price = cost_amount / quantity
 
-    has_context = bool(value.get("has_position_context")) or entry_price is not None
-    if not has_context:
-        return {}
-
+    side = value.get("side") or value.get("position_side")
+    if not side:
+        side = "short" if value.get("position_type") == "short_selling" else "long"
     result: dict[str, Any] = {
         "kind": "position_context",
         "has_position_context": True,
+        "has_entry_price": entry_price is not None,
         "entry_price": entry_price,
-        "entry_price_source": value.get("entry_price_source") or "explicit_position_context",
+        "entry_price_source": (value.get("entry_price_source") or value.get("source") or "explicit_position_context")
+                              if entry_price is not None else None,
         "decision_topic": value.get("decision_topic") or "position",
-        "position_side": value.get("position_side") or "long",
+        "position_side": side,
+        "side": side,
     }
     for key in (
         "source",
         "holding_id",
+        "id", "position_id", "position_type", "account_ref", "quantity_unit", "revision",
+        "observed_at", "reconciliation_status", "confirmed", "unconfirmed_positions",
+        "source_as_of", "source_updated_at", "confirmed_at", "cost_basis", "holding_source", "scope_revision",
+        "broker_observation", "multiple_positions",
         "market",
         "symbol",
         "symbol_name",
@@ -88,10 +92,39 @@ def _normalized_explicit_position_context(value: Any) -> dict[str, Any]:
     return result
 
 
+def _normalized_explicit_position_context(value: Any) -> dict[str, Any]:
+    if not isinstance(value, dict) or not value:
+        return {}
+    raw_positions = value.get("positions")
+    if raw_positions is not None and (not isinstance(raw_positions, list)
+                                      or any(not isinstance(row, dict) for row in raw_positions)):
+        raise ValueError("position_context.positions must be a list of positions")
+    positions = [_position_fields(row) for row in raw_positions or []]
+    result = _position_fields(value)
+    if len(positions) == 1:
+        result = _position_fields({**positions[0], **value})
+    elif len(positions) > 1:
+        for key in ("quantity", "cost_amount", "holding_id", "position_id", "id", "position_type", "account_ref"):
+            result.pop(key, None)
+        result.update(multiple_positions=True, position_side=None, side=None, has_entry_price=False,
+                      entry_price=None, entry_price_source=None)
+    if positions:
+        result["positions"] = positions
+    if not (positions or value.get("has_position_context") or result["has_entry_price"]
+            or _positive_float(result.get("quantity"))):
+        return {}
+    return result
+
+
 def _merge_position_context(
     inferred_context: dict[str, Any],
     explicit_context_payload: Any,
 ) -> dict[str, Any]:
+    if isinstance(explicit_context_payload, dict) and explicit_context_payload.get("lookup_status") in (
+        "no_match", "access_blocked", "read_failed",
+    ):
+        return {"source": "portfolio_holding", "lookup_status": explicit_context_payload["lookup_status"],
+                "has_position_context": False, "has_entry_price": False, "position_side": None, "positions": []}
     explicit_context = _normalized_explicit_position_context(explicit_context_payload)
     if not explicit_context:
         return inferred_context
@@ -121,7 +154,7 @@ def normalize_payload_for_resolution(
         resolution.selected_scope_id != request_target_id(payload)
         or request_target_type(payload) == "auto"
         or (
-            resolution.selected_scope_type == "data_freshness"
+            resolution.selected_scope_type in {"data_freshness", "portfolio"}
             and str(requested_target.get("market") or "").strip().upper()
             != str(resolved_target.get("market") or "").strip().upper()
         )

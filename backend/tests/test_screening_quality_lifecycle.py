@@ -46,7 +46,7 @@ def test_event_projection_folds_before_direction_filter_and_pagination(engine):
             latest_events=True)} == {"other-event", "other-config"}
 
 
-def test_recovery_requires_changed_dependency_and_stops_after_three_attempts(engine, monkeypatch):
+def test_recovery_requires_changed_dependency_and_accepts_fourth_token(engine, monkeypatch):
     JobRun.__table__.create(engine)
     monkeypatch.setattr(program, "utc_now", lambda: DECISION)
     token = {"value": "one"}
@@ -73,8 +73,8 @@ def test_recovery_requires_changed_dependency_and_stops_after_three_attempts(eng
             token["value"] = str(attempt)
             result = program.resume_ready_analyses(db, basis=DECISION.date())
             assert result["inspected"] <= 10
-            assert dispatch.call_count == min(attempt + 1, 3)
-        assert db.query(JobRun).count() == 3
+            assert dispatch.call_count == attempt + 1
+        assert db.query(JobRun).count() == 4
 
 
 def test_substantive_rejection_never_retries_even_if_dependency_changes(engine, monkeypatch):

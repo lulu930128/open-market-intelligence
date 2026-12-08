@@ -127,6 +127,8 @@ class TechnicalRadarBar:
     low: float | None
     close: float | None
     volume: int | None
+    volume_unit: str | None = None
+    volume_source: str | None = None
 
 
 def _number(value: Any) -> float | None:
@@ -359,21 +361,35 @@ def _radar_item(
     row: dict[str, Any],
     history: list[TechnicalRadarBar],
     target_trade_date: date | None,
+    track_volume_basis: bool,
 ) -> dict[str, Any]:
     bars = _sorted_bars(history)
     close = _number(row.get("close"))
     previous_close = _number(row.get("previous_close"))
     volume = _int_value(row.get("volume"))
+    volume_basis = {}
+    if track_volume_basis and volume is not None:
+        volume_basis = {
+            key: row.get(key)
+            for key in ("volume_unit", "volume_source", "volume_trade_date", "volume_semantics")
+        }
 
-    if bars:
-        latest_bar = bars[-1]
-        close = close if close is not None else latest_bar.close
-        volume = volume if volume is not None else latest_bar.volume
-        if previous_close is None and len(bars) >= 2:
-            previous_close = bars[-2].close
+    if len(bars) < 2:
+        return {**_make_no_data_item(row, target_trade_date), **volume_basis}
 
-    if len(bars) < 2 or close is None:
-        return _make_no_data_item(row, target_trade_date)
+    latest_bar = bars[-1]
+    close = close if close is not None else latest_bar.close
+    if volume is None and latest_bar.volume is not None:
+        volume = latest_bar.volume
+        if track_volume_basis:
+            volume_basis = {
+                "volume_unit": latest_bar.volume_unit,
+                "volume_source": latest_bar.volume_source,
+                "volume_trade_date": latest_bar.trade_date,
+                "volume_semantics": "completed_daily",
+            }
+    if previous_close is None:
+        previous_close = bars[-2].close
 
     trade_date = _date_value(row.get("trade_date")) or bars[-1].trade_date
     stale = bool(target_trade_date and trade_date and trade_date < target_trade_date)
@@ -393,8 +409,21 @@ def _radar_item(
     prior20 = prior_bars[-20:]
     high20 = max((bar.high for bar in prior20 if bar.high is not None), default=None)
     low20 = min((bar.low for bar in prior20 if bar.low is not None), default=None)
-    volume_ma5 = _mean([float(bar.volume) for bar in prior_bars[-5:] if bar.volume is not None])
-    volume_ma20 = _mean([float(bar.volume) for bar in prior20 if bar.volume is not None])
+    volume_history = prior_bars
+    if track_volume_basis:
+        volume_date = _date_value(volume_basis.get("volume_trade_date"))
+        volume_history = [bar for bar in bars if volume_date and bar.trade_date < volume_date]
+
+    def prior_volume_mean(window: int) -> float | None:
+        observed = [bar for bar in volume_history[-window:] if bar.volume is not None]
+        if track_volume_basis:
+            unit = volume_basis.get("volume_unit")
+            if not unit or any(bar.volume_unit != unit for bar in observed):
+                return None
+        return _mean([float(bar.volume) for bar in observed])
+
+    volume_ma5 = prior_volume_mean(5)
+    volume_ma20 = prior_volume_mean(20)
     volume_ratio = (volume / volume_ma20) if volume is not None and volume_ma20 not in (None, 0) else None
     rsi14 = _rsi(closes[-15:]) if len(closes) >= 15 else None
     roc10 = _pct_change(close, closes[-11]) if len(closes) >= 11 else None
@@ -655,6 +684,7 @@ def _radar_item(
         "trade_date": trade_date,
         "close": close,
         "volume": volume,
+        **volume_basis,
         "change": change,
         "previous_close": previous_close,
         "change_pct": change_pct,
@@ -707,6 +737,7 @@ def build_technical_watchlist_radar(
             row=row,
             history=histories.get(str(row.get("symbol") or row.get("stock_id") or "").strip(), []),
             target_trade_date=target_trade_date,
+            track_volume_basis=market.upper() == "US",
         )
         for row in (ranking.get("results") or [])
     ]

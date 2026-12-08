@@ -46,6 +46,46 @@ def test_sector_same_receipt_cutoff_rejects_late_higher_priority_candidate(db):
     assert later['points'][-1]['close'] == 1000
 
 
+def test_sector_horizon_read_matches_full_curve_and_finds_late_member_base(db, monkeypatch):
+    from app.db.models import MarketDailyPrice
+    dates = sector_rows(db)
+    # This member joins after the initial base but before the 20d comparator.
+    db.query(MarketDailyPrice).filter(MarketDailyPrice.stock_id == '2317',
+        MarketDailyPrice.trade_date < dates[10]).delete(synchronize_session=False)
+    db.commit()
+    kwargs = dict(stock_id='2330', trade_dates=dates, requested_at=CUTOFF)
+    bars = [{'time':day, 'close':100+i/10} for i,day in enumerate(dates)]
+    def leg(sector):
+        return technical_evidence.build_relative_strength(bars, [], sector_points=sector['points'],
+            sector_identity=sector['identity'], sector_metadata=sector)['sector']
+    expected = taiwan_industries.build_tw_sector_benchmark(db, **kwargs)
+    calls = []
+    original = Repository.load_market_universe_history
+    def traced(repo, **kwargs):
+        calls.append((len(kwargs['trade_dates']), len(kwargs['symbols'])))
+        return original(repo, **kwargs)
+    monkeypatch.setattr(Repository, 'load_market_universe_history', traced)
+    projected = taiwan_industries.build_tw_sector_benchmark(db, **kwargs, comparison_horizons=(5,20,60))
+    assert leg(projected) == leg(expected)
+    assert projected['coverage'] == expected['coverage']
+    assert len(projected['points']) == 4
+    assert (61, 2) not in calls
+    # A session missed by the witness may still have other member evidence.
+    db.query(MarketDailyPrice).filter(MarketDailyPrice.stock_id == '2330',
+        MarketDailyPrice.trade_date == dates[32]).delete(synchronize_session=False)
+    db.commit()
+    sparse = taiwan_industries.build_tw_sector_benchmark(db, **kwargs, comparison_horizons=(5,20,60))
+    sparse_reference = taiwan_industries.build_tw_sector_benchmark(db, **kwargs)
+    assert leg(sparse) == leg(sparse_reference)
+    assert leg(sparse)['aligned_trade_date_count'] == 61
+    # With no qualified member at all, that date cannot count toward a horizon.
+    db.query(MarketDailyPrice).filter(MarketDailyPrice.trade_date == dates[10]).delete(synchronize_session=False)
+    db.commit()
+    absent = taiwan_industries.build_tw_sector_benchmark(db, **kwargs, comparison_horizons=(5,20,60))
+    assert leg(absent)['aligned_trade_date_count'] == 60
+    assert leg(absent)['horizons']['60d']['status'] == 'warming_up'
+
+
 def test_sector_61_dates_use_bounded_batch_without_changing_canonical_results(db, monkeypatch):
     dates = sector_rows(db)
     expected = {day: Repository(db, available_at=CUTOFF).load_market_universe(

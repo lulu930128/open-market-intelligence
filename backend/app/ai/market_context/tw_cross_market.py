@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import date, datetime, timezone
 from typing import Any
 
 from sqlalchemy.orm import Session
 
 from app.config import settings
+from app.jp_market.trading_calendar import expected_jp_daily_price_date, previous_jp_trading_day
+from app.kr_market.trading_calendar import expected_kr_daily_price_date, previous_kr_trading_day
 from app.jp_market.daily_projection import read_daily_context_asset
 from app.ai.agentic_common import _json_value
 from app.db.models import (
@@ -32,13 +35,6 @@ RESOURCE_TARGETS = (
 CRYPTO_TARGETS = (("BTC-USDT", "Bitcoin"),)
 
 
-def _daily_status(value: date | None, *, now: datetime) -> str:
-    if value is None:
-        return "missing"
-    age_days = (now.date() - value).days
-    return "current" if age_days <= 7 else "stale"
-
-
 def _event_status(value: datetime | None, *, now: datetime) -> str:
     if value is None:
         return "missing"
@@ -61,6 +57,8 @@ def _daily_asset(
     label: str,
     close_field: str,
     now: datetime,
+    expected_date_for: Callable[..., date | None],
+    previous_session: Callable[..., date],
 ) -> dict[str, Any] | None:
     identity_column = getattr(model, identity_field)
     rows = (
@@ -73,7 +71,20 @@ def _daily_asset(
     if not rows:
         return None
     latest = rows[0]
-    previous = rows[1] if len(rows) > 1 else None
+    prior_date = previous_session(latest.trade_date, include_value=False)
+    previous = rows[1] if len(rows) > 1 and rows[1].trade_date == prior_date else None
+    expected = expected_date_for(now=now)
+    received = latest.fetched_at
+    received = received.replace(tzinfo=timezone.utc) if received and not received.tzinfo else received
+    released_at_fetch = expected_date_for(now=received) if received else None
+    status = "unknown"
+    if expected is not None:
+        if latest.trade_date < expected:
+            status = "stale"
+        elif latest.trade_date == expected and released_at_fetch and latest.trade_date <= released_at_fetch:
+            status = "current"
+        else:
+            status = "provisional"
     close = getattr(latest, close_field, None)
     previous_close = getattr(previous, close_field, None) if previous is not None else None
     if close is None:
@@ -95,7 +106,10 @@ def _daily_asset(
         "as_of": latest.trade_date.isoformat(),
         "provider": latest.provider,
         "currency": getattr(latest, "currency", None),
-        "status": _daily_status(latest.trade_date, now=now),
+        "status": status,
+        "expected_trade_date": expected.isoformat() if expected else None,
+        "available_at": _json_value(received),
+        "research_usable": status == "current" and close is not None,
         "source_url": getattr(latest, "source_url", None),
     }
 
@@ -288,6 +302,7 @@ def read_tw_cross_market_context(
             identity=symbol,
             label=label,
             close_field="adjusted_close",
+            expected_date_for=expected_jp_daily_price_date, previous_session=previous_jp_trading_day,
             now=now,
         )
         for symbol, label in JP_TARGETS
@@ -300,6 +315,7 @@ def read_tw_cross_market_context(
             identity=index_id,
             label=label,
             close_field="close_value",
+            expected_date_for=expected_kr_daily_price_date, previous_session=previous_kr_trading_day,
             now=now,
         )
         for index_id, label in KR_TARGETS

@@ -248,3 +248,50 @@ def tearDownModule():
 
 if __name__ == "__main__":
     unittest.main()
+
+class TradeHttpTests(unittest.TestCase):
+    def test_router_cli_consent_pump_and_exact_readback(self):
+        from unittest.mock import patch
+        from app.routers import conditional_candidates
+        from app.research.exit_plan_service import deliver_protection_market
+        from types import SimpleNamespace
+        with TemporaryDirectory() as root:
+            h = ExitHarness(Path(root) / "journal.sqlite")
+            try:
+                service = ExitPlanService(control=lambda v: dispatch(h.app, v["request"], selected_account=h.runtime.account_id))
+                app = FastAPI()
+                root_path = "/api/research/conditional-candidates"
+                app.include_router(conditional_candidates.router, prefix=root_path)
+                client = OfflineClient(app)
+                path = root_path + "/trade-plans"
+                with patch.object(exit_plans, "ExitPlanService", return_value=service):
+                    account = client.get(path).json()["account_ref"]
+                    spec = dict(plan_id="entry", account_ref=account, symbol="8227", venue="TPEX", lot="Common",
+                                quantity=2000, valid_from=h.day, entry_limit="199", position_type="cash")
+                    draft = client.post(path, json=spec)
+                    self.assertEqual(draft.status_code, 201, draft.json())
+                    self.assertEqual(client.get(path + "/entry").json()["state"], "DRAFT")
+                    self.assertFalse(h.broker.attempts)
+                    consent = dict(request_id="exact", expected_revision=1, expected_digest=draft.json()["digest"])
+                    for _ in range(2):
+                        self.assertEqual(client.post(path + "/entry/arm", json=consent).status_code, 200)
+                    snapshot = SimpleNamespace(resolved=SimpleNamespace(quote=official_quote(h.now),
+                        health=SimpleNamespace(selection_reason="fixture")), limitations=[])
+                    with patch("app.market.public_quote_platform.read_taiwan_quote_snapshot", return_value=snapshot):
+                        delivered = deliver_protection_market(None, control=service.control, now=h.now)
+                    self.assertEqual(delivered[0]["status"], "DELIVERED")
+                    from execution_runtime.tests.test_strategy import idle
+                    idle(h.runtime)
+                    value = client.get(path + "/entry").json()
+                    self.assertEqual(value["requests"], [dict(consent, action="arm", revision=2, outcome="APPLIED")])
+                    self.assertEqual(len(value["orders"]), 1)
+                    self.assertEqual(value["orders"][0]["quantity"], 2000)
+                    self.assertEqual(len(h.broker.attempts), 1)
+            finally:
+                h.close()
+
+    def test_odd_acceptance_change_uses_calendar(self):
+        from datetime import date
+        for day, expected in ((date(2026,12,4), (9,0)), (date(2026,12,7), (8,30))):
+            start, _, _ = taiwan_order_acceptance_window(day, "Odd")
+            self.assertEqual((start.hour, start.minute), expected)

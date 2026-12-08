@@ -40,6 +40,9 @@ if settings.database_url.startswith("sqlite"):
 
 engine = create_engine(settings.database_url, **engine_options)
 engine_admission = EngineAdmission(engine)
+if engine.dialect.name == "sqlite" and engine.dialect.driver == "pysqlite":
+    from app.db.write_coordination import observe_sqlite_writers
+    observe_sqlite_writers(engine, busy_timeout_seconds=connect_args["timeout"])
 
 
 def _database_target_metadata(url) -> dict[str, object]:

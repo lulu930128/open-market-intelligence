@@ -2,11 +2,13 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from datetime import date
+import json
 
 from sqlalchemy import and_, or_, tuple_
 from sqlalchemy.orm import Session
 
 from app.db.models import (
+    FetchLog,
     MacroSeriesObservation,
     USCompanyProfile,
     USCorporateAction,
@@ -573,6 +575,8 @@ def list_us_short_volumes(
 def upsert_macro_series_observation_records(
     db: Session,
     records: list[MacroSeriesObservationRecord],
+    *,
+    latest_receipt: dict | None = None,
 ) -> dict:
     inserted_count = 0
     updated_count = 0
@@ -614,12 +618,26 @@ def upsert_macro_series_observation_records(
         existing.updated_at = utc_now()
         updated_count += 1
 
+    if latest_receipt:
+        db.add(FetchLog(job_name=f"fred.series:{latest_receipt['series_id']}", status="success",
+                        ended_at=utc_now(), message=json.dumps(latest_receipt, ensure_ascii=False)))
     db.commit()
+    return {"inserted_count": inserted_count, "updated_count": updated_count}
 
-    return {
-        "inserted_count": inserted_count,
-        "updated_count": updated_count,
-    }
+
+def latest_fred_series_receipt(db: Session, series_id: str) -> dict:
+    row = (db.query(FetchLog.id, FetchLog.ended_at, FetchLog.message)
+           .filter(FetchLog.job_name == f"fred.series:{series_id}", FetchLog.status == "success")
+           .order_by(FetchLog.id.desc()).first())
+    if not row:
+        return {}
+    try:
+        receipt = json.loads(row.message or "{}")
+    except ValueError:
+        return {}
+    if not isinstance(receipt, dict) or receipt.get("series_id") != series_id or not row.ended_at:
+        return {}
+    return {**receipt, "receipt_id": row.id, "checked_at": row.ended_at}
 
 
 def list_macro_series_observations(

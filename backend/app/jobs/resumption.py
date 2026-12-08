@@ -20,6 +20,7 @@ from app.utils.owner_checkpoint import validate_owner_state
 # Exact admission policy; tests compare it with production route/submission reachability.
 # A newly added run_* function does NOT acquire replay authority.
 QUEUED_TASKS = frozenset({
+    ('app.jobs.native_portfolio', 'run_native_portfolio_projection'),
     ('app.jobs.us_watchlist_research', 'run_scan'),
     ('app.jobs.us_program_nomination', 'run_analysis'),
     ('app.jobs.tw_program_nomination', 'run_analysis'),
@@ -150,7 +151,7 @@ def describe(task, args, lane):
 
 
 def validate(descriptor):
-    if type(descriptor) is not dict or set(descriptor) != {
+    if type(descriptor) is not dict or set(descriptor) - {"fixed_research_input", "fixed_analysis_priority"} != {
         "module", "name", "args", "lane", "previous_status", "previous_result", "checkpoint",
     }:
         raise ValueError("JOB_RESUME_DESCRIPTOR_INVALID")
@@ -162,6 +163,14 @@ def validate(descriptor):
     if type(checkpoint) is not dict or type(checkpoint.get("safe_point")) is not str:
         raise ValueError("JOB_RESUME_CHECKPOINT_INVALID")
     identity = (descriptor["module"], descriptor["name"])
+    if "fixed_analysis_priority" in descriptor and (descriptor["fixed_analysis_priority"] is not True
+            or descriptor["lane"] != "research" or identity != ("app.jobs.tw_program_nomination", "run_analysis")):
+        raise ValueError("JOB_RESUME_DESCRIPTOR_INVALID")
+    if "fixed_research_input" in descriptor and (
+        descriptor["fixed_research_input"] is not True or descriptor["lane"] != "default"
+        or identity != ("app.jobs.taiwan_historical_input_repair", "run_taiwan_historical_input_repair_job")
+    ):
+        raise ValueError("JOB_RESUME_DESCRIPTOR_INVALID")
     if not all(type(value) is str for value in identity):
         raise ValueError("JOB_RESUME_TASK_UNSUPPORTED")
     if checkpoint["safe_point"] in {"owner_transaction_complete", "owner_children_pending"}:
@@ -228,6 +237,47 @@ def validate(descriptor):
                 or type(checkpoint["job_id"]) is not int or checkpoint["job_id"] <= 0
                 or checkpoint["contract"] != RADAR_V2_ACTIVE_CONTRACT["outcome_config_hash"]
                 or checkpoint["binding"] != period_binding(identity, decode(descriptor["args"]))):
+            raise ValueError("JOB_RESUME_CHECKPOINT_UNSUPPORTED")
+    elif checkpoint["safe_point"] == "volume_history_venue_complete":
+        args = decode(descriptor["args"])
+        if (identity != ("app.jobs.backfill_tasks", "run_market_index_summary_refresh_job")
+                or descriptor["previous_status"] != "running" or type(args) is not tuple or len(args) != 2
+                or type(args[1]) is not dict or type(args[1].get("historical_acquisition")) is not dict
+                or set(checkpoint) != {"safe_point", "job_id", "binding", "external_call_count", "venue"}
+                or type(checkpoint["job_id"]) is not int or checkpoint["job_id"] < 1
+                or checkpoint["venue"] not in {"TWSE", "TPEX"} or type(checkpoint["external_call_count"]) is not int
+                or type(args[1]["historical_acquisition"].get("required_external_calls")) is not int
+                or checkpoint["external_call_count"] < 0
+                or checkpoint["binding"] != period_binding(identity, args)):
+            raise ValueError("JOB_RESUME_CHECKPOINT_UNSUPPORTED")
+    elif checkpoint["safe_point"] == "volume_history_retry":
+        args = decode(descriptor["args"])
+        if (identity != ("app.jobs.backfill_tasks", "run_market_index_summary_refresh_job") or descriptor["previous_status"] != "running"
+                or type(args) is not tuple or len(args) != 2 or type(args[1]) is not dict or not isinstance(args[1].get("historical_acquisition"), dict)
+                or set(checkpoint) != {"safe_point", "job_id", "binding", "external_call_count", "remaining_dates", "next_retry_at",
+                                       "raw_result_ids", "attempted_dates", "retryable_venues"}
+                or type(checkpoint["job_id"]) is not int or checkpoint["job_id"] < 1
+                or type(checkpoint["external_call_count"]) is not int or checkpoint["external_call_count"] < 0
+                or not isinstance(checkpoint["next_retry_at"], str) or datetime.fromisoformat(checkpoint["next_retry_at"]).utcoffset() is None
+                or type(checkpoint["remaining_dates"]) is not list or not checkpoint["remaining_dates"]
+                or not set(checkpoint["remaining_dates"]) <= set(args[1]["historical_acquisition"].get("trade_dates", []))
+                or type(checkpoint["raw_result_ids"]) is not list or any(type(r) is not int or r <= 0 for r in checkpoint["raw_result_ids"])
+                or type(checkpoint["attempted_dates"]) is not list or not set(checkpoint["attempted_dates"]) <= set(args[1]["historical_acquisition"].get("trade_dates", []))
+                or type(checkpoint["retryable_venues"]) is not list or not set(checkpoint["retryable_venues"]) <= {"TWSE","TPEX"}
+                or checkpoint["binding"] != period_binding(identity, args)):
+            raise ValueError("JOB_RESUME_CHECKPOINT_UNSUPPORTED")
+    elif checkpoint["safe_point"] == "volume_replay_date_complete":
+        args = decode(descriptor["args"])
+        if (identity != ("app.jobs.backfill_tasks", "run_market_index_summary_refresh_job")
+                or descriptor["previous_status"] != "running"
+                or set(checkpoint) - {"evaluated_indices"} != {"safe_point", "job_id", "binding", "next_index"}
+                or type(checkpoint["job_id"]) is not int or checkpoint["job_id"] < 1
+                or type(args) is not tuple or len(args) != 2 or type(args[1]) is not dict
+                or type(args[1].get("candidates")) is not list
+                or type(checkpoint["next_index"]) is not int or not 1 <= checkpoint["next_index"] <= len(args[1]["candidates"])
+                or type(checkpoint.get("evaluated_indices", [])) is not list
+                or any(type(i) is not int or not 0 <= i < checkpoint["next_index"] for i in checkpoint.get("evaluated_indices", []))
+                or checkpoint["binding"] != period_binding(identity, args)):
             raise ValueError("JOB_RESUME_CHECKPOINT_UNSUPPORTED")
     elif checkpoint["safe_point"] != "not_started" and (
         identity != ("app.jobs.backfill_tasks", "run_taiwan_broker_branch_market_refresh_job")

@@ -226,7 +226,7 @@ CLI argv routes：
 
 `rules-json` 範例：`{"stop_loss":"45","take_profit":"55","exit_limit_price":"45"}`；`source-json` 格式：`{"source_id":"operator-plan","observed_at":"<ISO timestamp with offset>","content":{"reason":"operator revision"}}`。JSON 作為 argv 的一個字串，與 draft 相同。
 
-原生入口預設 `strategy_effects=false`：可建立／修改規則，不啟動 effect pump；`strategy-exit` 明確回 `STRATEGY_EFFECTS_DISABLED`，不儲存待日後偷偷派送的退出指令。若操作者刻意允許既有策略恢復派送，啟動時加入 `--enable-strategy-effects`。此選項會允許既有 target 在 startup query 後精確撤 entry／送 child exit，可能在第一個命令前產生券商 effect；本次實際部署保持停用。
+全域 `strategy_effects=false` 仍可能有個別已啟用的 Strategy 保護、已授權的台股交易計畫，以及受各自開關控制的既有 Exit Plan。啟動與重連會跑原 Journal 協調流程。採用前逐筆查閱當日未終結委託、跨日 UNKNOWN、各策略 effects、待處理 STOP、交易計畫與 Exit Plan。勿從全域值推定沒有交易效果。用原 Launcher 停止並確認 STOPPED 與釋放後再啟動。WAITING_WINDOW 只證明等待時窗。以 Native status、loaded_source、券商連線及原身分讀回分別驗證。歷史 ACCEPTED 單不會自動取得多日授權。
 
 Native Runtime 的 SL/TP 價格只收同一 KgiSessionOwner session 的 `Quote.set_cb_all`＋`subscribe_all(symbol, odd_lot=...)`，有已確認策略才訂閱；不新登入，不借 quote bridge lifecycle。一般股與盤中零股分開對應策略 lot。`strategy-price` 在 native mode 回 `NATIVE_PRICE_CALLBACK_REQUIRED`，caller 任意標記來源不能偽裝真實 callback。
 

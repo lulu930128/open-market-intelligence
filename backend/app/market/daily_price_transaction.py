@@ -361,12 +361,6 @@ class TaiwanOfficialDailyTransaction:
             .filter(MarketDailyPrice.trade_date == trade_date)
             .first()
         )
-        if row is not None and row.raw_result_id is not None and row.raw_result_id != raw.id:
-            previous = self._db.get(RawFetchResult, row.raw_result_id)
-            if (previous is not None and previous.parser_version == raw.parser_version
-                    and previous.fetched_at.replace(tzinfo=timezone.utc) > raw.fetched_at.replace(tzinfo=timezone.utc)
-                    and row.release_status == "released" and row.official is True):
-                return "unchanged"
         incoming = {
             "source_id": source.id,
             "raw_result_id": raw.id,
@@ -414,8 +408,14 @@ class TaiwanOfficialDailyTransaction:
             )
             self._db.add(row)
         else:
-            if (incoming["release_status"] == TAIWAN_DAILY_REGULAR_RESEARCH_RELEASE
-                    and row.release_status != TAIWAN_DAILY_REGULAR_RESEARCH_RELEASE):
+            existing_final = row.release_status != TAIWAN_DAILY_REGULAR_RESEARCH_RELEASE
+            protect_final = existing_final and incoming["release_status"] == TAIWAN_DAILY_REGULAR_RESEARCH_RELEASE
+            if (not protect_final and row.release_status == "released" and row.official
+                    and row.raw_result_id is not None and row.raw_result_id != raw.id):
+                previous = self._db.get(RawFetchResult, row.raw_result_id)
+                protect_final = (previous is not None and previous.parser_version == raw.parser_version
+                                 and previous.fetched_at.replace(tzinfo=timezone.utc) > raw.fetched_at.replace(tzinfo=timezone.utc))
+            if protect_final:
                 from app.market.daily_price_repository import TaiwanOfficialDailyBarRepository
                 if TaiwanOfficialDailyBarRepository(self._db).has_qualified_final_row(
                         row=row, instrument=observation.instrument):

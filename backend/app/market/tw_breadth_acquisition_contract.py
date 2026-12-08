@@ -69,9 +69,9 @@ class AcquisitionBatchEvidence(CanonicalModel):
 
 class AcquisitionRescueEvidence(CanonicalModel):
     candidate_count: int = Field(ge=0)
-    attempted_count: int = Field(ge=0, le=32)
-    succeeded_count: int = Field(ge=0, le=32)
-    failed_count: int = Field(ge=0, le=32)
+    attempted_count: int = Field(ge=0)
+    succeeded_count: int = Field(ge=0)
+    failed_count: int = Field(ge=0)
     skipped_count: int = Field(ge=0)
     skip_reasons: dict[str, int] = Field(default_factory=dict, max_length=8)
 
@@ -103,17 +103,17 @@ class BreadthAcquisitionEvidence(CanonicalModel):
     count_ratios: dict[str, float] = Field(default_factory=dict, max_length=8)
     missing_z_count: int = Field(ge=0)
     verified_no_trade_count: int = Field(ge=0)
-    batch_count: int = Field(ge=0, le=21)
+    batch_count: int = Field(ge=0)
     scan_start_code: str | None = Field(default=None, max_length=4)
     scan_next_code: str | None = Field(default=None, max_length=4)
-    batches: tuple[AcquisitionBatchEvidence, ...] = Field(default=(), max_length=21)
+    batches: tuple[AcquisitionBatchEvidence, ...] = Field(default=(), max_length=40)
     batch_duration_ms: dict[str, float | int | None]
     event_to_receipt_seconds: dict[str, float | int | None]
     budget_total_seconds: float = Field(ge=0)
     budget_elapsed_seconds: float = Field(ge=0)
     budget_remaining_seconds: float = Field(ge=0)
     scan_budget_seconds: float = Field(ge=0)
-    rescue_max_budget_seconds: float = Field(ge=0, le=4)
+    rescue_max_budget_seconds: float = Field(ge=0)
     # Python finalization is bounded by row counts, not forcibly preemptible.
     total_hard_deadline_seconds: float | None = Field(default=None, ge=0)
     total_elapsed_seconds: float = Field(default=0, ge=0)

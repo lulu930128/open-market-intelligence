@@ -206,7 +206,7 @@ def test_deduplicated_stock_action_keeps_each_callers_resume(monkeypatch, interv
     resume=runs[0]["job"]["resume"]["arguments"]
     assert resume["target"]["id"]=="1802"
     assert resume["market_data_params"]=={"trade_date":str(DAY),"include_intraday":True,"intraday_interval":interval}
-    assert resume["realtime_policy"]=="cache_only" and resume["allow_external_fetch"] is False
+    assert resume["realtime_policy"]=="cache_only" and resume["refresh_if_missing"] is False
     assert runs[0]["operation_status"]==("pending" if status in {"queued","running"} else "succeeded" if status=="success" else "failed")
 
 
@@ -319,7 +319,7 @@ def test_index_tool_stage_requires_explicit_action_and_fetch_policy(monkeypatch,
         continuation={"selected_action_ids":["test"]} if selected else {})
     ask_tool_stage.execute_tool_stages(scope_type="tw_index",payload=payload,resolution=object(),
         policy={"can_external_fetch":external},query_plan={"selected_capabilities":["intraday.bars"],"realtime_policy":policy},
-        freshness_result={"refresh_recommended":True},progress=object(),progress_callback=None,execute_index_fill=execute,
+        freshness_result={"refresh_recommended":True},progress=object(),progress_callback=None,execute_registered_fill=execute,
         resolution_target=lambda _:{"type":"tw_index","id":"TAIEX"},require_scope_id=lambda *a:"TAIEX",require_group_id=lambda _:0,
         refresh_before_answer_enabled=lambda _:True,run_us_stock_tool_session=Mock(),run_tw_stock_tool_session=Mock(),run_tw_watchlist_tool_session=Mock())
     assert bool(execute.call_count) is expected

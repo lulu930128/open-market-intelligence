@@ -169,7 +169,7 @@ class CarryoverInventoryTests(unittest.TestCase):
         self.assertEqual(self.app.strategy_status("agent-1")["cash_inventory"]["reserved_quantity"], 60)
         self.assertTrue(self.runtime.verify())
 
-    def test_odd_only_max_not_sum_quarantine_and_same_symbol_ambiguity(self):
+    def test_odd_only_unproven_overlap_quarantine_and_same_symbol_ambiguity(self):
         sdk, state = FakeSession(), {"total": 0, "odd": 120}
         self.open(sdk, inventory_session(sdk, state))
         value = activate(self.app)
@@ -188,7 +188,7 @@ class CarryoverInventoryTests(unittest.TestCase):
         self.runtime.query()
         result = self.exit()
         self.assertEqual(result["cash_inventory"]["reason"], "CASH_OPEN_SELL_AMBIGUOUS")
-        self.assertEqual(result["cash_inventory"]["cash_total_upper_bound"], 120)
+        self.assertIsNone(result["cash_inventory"]["cash_total_upper_bound"])
         self.assertEqual(len(sdk.broker.attempts), 1)
 
     def test_two_strategies_can_each_send_only_the_shared_remainder(self):
@@ -207,7 +207,7 @@ class CarryoverInventoryTests(unittest.TestCase):
         self.assertEqual(len(sdk.broker.attempts), 4)
         self.assertTrue(self.runtime.verify())
 
-    def test_unknown_missing_stale_inventory_and_explicit_review_remain_available(self):
+    def test_unknown_inventory_preserves_manual_review_without_unverified_exit(self):
         sdk, state = FakeSession(), {"total": 100}
         self.open(sdk, inventory_session(sdk, state))
         value = activate(self.app)
@@ -226,9 +226,10 @@ class CarryoverInventoryTests(unittest.TestCase):
         self.app.draft(draft)
         preview = self.app.preview(draft.review_id, expected_revision=1)
         self.app.confirm(draft.review_id, expected_revision=1, expected_digest=preview["snapshot"]["digest"])
-        self.assertEqual(sdk.broker.attempts[-1]["qty"], 1)
+        self.assertEqual(len(sdk.broker.attempts), 1)
+        self.assertEqual(self.runtime.status(draft.command.execution_id)["submit_stage"], "NOT_SENT")
 
-    def test_capacity_changed_before_effect_is_not_sent_released_and_operator_can_resume(self):
+    def test_confirmed_flat_releases_not_sent_without_resurrecting_old_exit(self):
         sdk, state = FakeSession(), {"total": 100}
         self.open(sdk, inventory_session(sdk, state))
         value = activate(self.app)
@@ -255,9 +256,11 @@ class CarryoverInventoryTests(unittest.TestCase):
         idle(self.runtime)
         self.assertEqual(len(sdk.broker.attempts), 1)
         resumed = self.exit(request="new-operator-action")
-        self.assertEqual(len(sdk.broker.attempts), 2)
-        self.assertEqual(resumed["reserved_exit_quantity"], 100)
-        self.assertNotEqual(resumed["exits"][0]["execution_id"], resumed["exits"][1]["execution_id"])
+        self.assertEqual(len(sdk.broker.attempts), 1)
+        self.assertEqual(resumed["reserved_exit_quantity"], 0)
+        self.assertEqual(resumed["effective_position"], 0)
+        self.assertEqual(resumed["entry_filled"], 100)
+        self.assertEqual(self.runtime.trade_status()["positions"][0]["unmanaged_quantity"], 100)
         self.assertTrue(self.runtime.verify())
 
     def test_previous_day_unknown_exit_reservation_survives_late_fill_and_reconnect(self):

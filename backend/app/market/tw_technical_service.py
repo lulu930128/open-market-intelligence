@@ -18,6 +18,7 @@ from app.market.exchange_calendar_cache import exchange_calendar_read_scope
 from app.market.technical_evidence import (
     ADVANCED_ALGORITHM_VERSION,
     INDICATOR_ALGORITHM_VERSION,
+    SWING_LOOKBACK,
     build_anchored_vwap,
     build_breakout_evidence,
     build_divergence_evidence,
@@ -35,7 +36,7 @@ from app.market.technical_parameters import (
     get_technical_analysis_parameters,
 )
 from app.market.tw_bar_contracts import TaiwanBarSeriesRead, TaiwanDerivedBucketCoverage
-from app.market.tw_bar_service import reuse_taiwan_technical_calculation
+from app.market.tw_bar_service import analysis_basis_for_window, reuse_taiwan_technical_calculation
 from app.market.trading_calendar import TAIWAN_TZ
 from app.market.taiwan_rules import TAIWAN_DAILY_REGULAR_SCOPE
 from app.market_data.contracts import (
@@ -46,7 +47,7 @@ from app.market_data.contracts import (
 )
 
 
-INPUT_QUALITY_VERSION = "tw.technical.input_quality.v7"
+INPUT_QUALITY_VERSION = "tw.technical.input_quality.v8"
 
 
 class TaiwanTechnicalStatus(str, Enum):
@@ -96,6 +97,10 @@ class TaiwanTechnicalMethodAvailability(CanonicalModel):
     dependency: Literal["rolling_window", "full_seed"]
     requires_price_basis: bool
     input_scope: TaiwanTechnicalInputScope
+    required_bars: int = Field(default=1, ge=1)
+    required_fields: tuple[str, ...] = ()
+    seed_policy: str | None = None
+    analysis_basis_revision: str | None = None
     research_usable: bool
     reason_codes: tuple[str, ...] = ()
 
@@ -220,7 +225,16 @@ def _terminal_current_partial_index(series: TaiwanBarSeriesRead, *, allow_early_
     if not ineligible:
         return None
     if ineligible != [len(series.bar_states) - 1]:
-        return -1
+        if series.base_interval != "1d":
+            return -1
+        if ineligible[-1] != len(series.bar_states) - 1:
+            return None
+        # Classify the last observation independently of any earlier ineligible
+        # bar. Earlier breaks are handled by the method's rolling/seed policy.
+        last = _terminal_current_partial_index(series.model_copy(update={
+            "bars": series.bars[-1:], "bar_states": series.bar_states[-1:]}),
+            allow_early_regular=allow_early_regular)
+        return len(series.bar_states) - 1 if last == 0 else -1
     state = series.bar_states[-1]
     bar = series.bars[-1]
     if series.requested_interval == "1m" and state.persisted and state.source_interval == "1m":
@@ -387,6 +401,34 @@ def _warmup(
     return output
 
 
+def _qualified_indicator_points(points, states, *, parameters, interval, method_ids,
+                                allow_early_regular, include_forming=False):
+    """A non-final daily input breaks a seed. Rolling methods can warm up again."""
+    from itertools import groupby
+
+    options = {"parameters": parameters, "interval": interval}
+    eligible = [_calculation_eligible(s, allow_early_regular=allow_early_regular) for s in states]
+    if include_forming and eligible:
+        eligible[-1] = True
+    if all(eligible):
+        return calculate_canonical_indicator_points(points, method_ids=method_ids, **options)
+    catalog = indicator_method_catalog(parameters)
+    rolling = frozenset(name for name, method in catalog.items()
+                        if method["input_dependency"] == "rolling_window"
+                        and (method_ids is None or name in method_ids))
+    calculated = []
+    for valid, indices in groupby(range(len(points)), key=eligible.__getitem__):
+        start = len(calculated)
+        stop = start + sum(1 for _ in indices)
+        if valid:
+            calculated.extend(calculate_canonical_indicator_points(points[start:stop],
+                method_ids=method_ids if start == 0 else rolling, **options))
+        else:
+            calculated.extend({"time": row["time"], "close": None, "volume": None}
+                              for row in points[start:stop])
+    return calculated
+
+
 def _input_quality(
     bars: TaiwanBarSeriesRead,
     *,
@@ -550,6 +592,22 @@ def _input_quality(
     }
 
 
+def qualify_technical_window(bars: TaiwanBarSeriesRead, *, fields: tuple[str, ...],
+                             first: date | None, allow_early_regular: bool = False) -> dict[str, Any]:
+    """Apply the canonical calendar/state checks to an advanced method's declared input."""
+    inputs = [bar for bar in bars.bars if first and bar.start_at.astimezone(TAIWAN_TZ).date() >= first]
+    quality = _input_quality(bars, decision_bar_count=len(bars.bars),
+        warmup={"structure": {"required_bars": max(1, len(inputs)), "status": "ready"}},
+        eligible=bool(inputs), allow_early_regular=allow_early_regular, include_details=False)
+    reasons = [reason for reason in quality["reason_codes"] if reason != "OFFICIAL_FINAL_PENDING"]
+    if "volume" in fields and any(bar.volume is None for bar in inputs):
+        reasons.append("TW_TECHNICAL_WINDOW_VOLUME_MISSING")
+    return {"required_fields": list(fields),
+            "input_scope": {"from_time": inputs[0].start_at.isoformat() if inputs else None,
+                            "to_time": inputs[-1].end_at.isoformat() if inputs else None, "bar_count": len(inputs)},
+            "reason_codes": reasons}
+
+
 def _availability(
     bars: TaiwanBarSeriesRead, *, points, response_points, decision_bar_count: int,
     parameters: TechnicalAnalysisParameters, warmup, allow_early_regular: bool, intraday_gaps: tuple = (),
@@ -574,11 +632,13 @@ def _availability(
     catalog = indicator_method_catalog(parameters)
     for name, warm in warmup.items():
         method = catalog[name]
+        requirement = {"required_bars": warm["required_bars"], "required_fields": tuple(method["required_fields"]),
+            "seed_policy": method["input_dependency"], "analysis_basis_revision": None}
         if name == "vwap" and warm["status"] == "unavailable":
             methods[name] = TaiwanTechnicalMethodAvailability(
                 numeric_status="unavailable", dependency=method["input_dependency"],
                 requires_price_basis=method["requires_price_basis"], input_scope=scope(()),
-                research_usable=False, reason_codes=("TW_VWAP_NOT_APPLICABLE_FOR_INTERVAL",))
+                research_usable=False, reason_codes=("TW_VWAP_NOT_APPLICABLE_FOR_INTERVAL",), **requirement)
             continue
         available = all(numeric(latest.get(field)) for field in method["output_fields"])
         if name == "squeeze":
@@ -633,14 +693,18 @@ def _availability(
                 reasons.append("TW_TECHNICAL_BAR_STATE_NOT_ELIGIBLE")
         if numeric_status != "available":
             reasons.append("TW_TECHNICAL_SELECTED_VALUE_UNAVAILABLE")
-        if method["requires_price_basis"] and basis is not None and basis.get("status") != "ready":
-            reasons.append("TW_ANALYSIS_PRICE_BASIS_UNRESOLVED")
+        if method["requires_price_basis"] and basis is not None:
+            first = inputs[0].start_at.astimezone(TAIWAN_TZ).date() if inputs else None
+            method_basis = analysis_basis_for_window(basis, first)
+            requirement["analysis_basis_revision"] = method_basis.get("revision")
+            if method_basis.get("status") != "ready":
+                reasons.append("TW_ANALYSIS_PRICE_BASIS_UNRESOLVED")
         methods[name] = TaiwanTechnicalMethodAvailability(
             numeric_status=numeric_status, dependency=method["input_dependency"],
             requires_price_basis=method["requires_price_basis"],
             input_scope=scope(inputs),
             research_usable=not [reason for reason in reasons if reason != "OFFICIAL_FINAL_PENDING"],
-            reason_codes=tuple(dict.fromkeys(reasons)))
+            reason_codes=tuple(dict.fromkeys(reasons)), **requirement)
     applicable = [method for name, method in methods.items() if warmup[name]["status"] != "unavailable"]
     statuses = {method.numeric_status for method in applicable}
     numeric_status = ("available" if statuses == {"available"} else "partial" if "available" in statuses
@@ -925,23 +989,20 @@ class TaiwanTechnicalService:
         else:
             raw_points = _bar_points(bars)
             decision_points = raw_points if period_partial else raw_points[:decision_bar_count]
-            calculated = calculate_canonical_indicator_points(
-                decision_points,
-                parameters=resolved,
-                interval=bars.requested_interval,
-                method_ids=method_ids,
-            )
+            # A forming period can carry a separate observation. It must not
+            # invalidate or reseed the completed indicators before it.
+            calculated = _qualified_indicator_points(
+                decision_points, bars.bar_states[:len(decision_points)],
+                parameters=resolved, interval=bars.requested_interval, method_ids=method_ids,
+                allow_early_regular=allow_early_regular, include_forming=period_partial)
             points = tuple(
                 {**point, "volume_unit": decision_points[index]["volume_unit"]}
                 for index, point in enumerate(calculated)
             )
             if partial_index is not None:
-                observation_calculated = calculate_canonical_indicator_points(
-                    raw_points,
-                    parameters=resolved,
-                    interval=bars.requested_interval,
-                    method_ids=method_ids,
-                )
+                observation_calculated = _qualified_indicator_points(
+                    raw_points, bars.bar_states, parameters=resolved, interval=bars.requested_interval,
+                    method_ids=method_ids, allow_early_regular=allow_early_regular, include_forming=True)
                 if observation_calculated:
                     current_partial = _current_partial_observation(
                         point=observation_calculated[-1],
@@ -1096,7 +1157,7 @@ class TaiwanTechnicalService:
         def needs(capability: str) -> bool:
             return requested_capabilities is None or "technical.structure" in selected or capability in selected
 
-        swing_points = points[-260:]
+        swing_points = points[-SWING_LOOKBACK:]
         canonical_swing = canonical_points[-len(swing_points):]
         swings = build_swing_evidence(
             swing_points,
@@ -1152,7 +1213,7 @@ class TaiwanTechnicalService:
         loading weekly/monthly series and benchmark history on its read path.
         """
 
-        swing_points = points[-260:]
+        swing_points = points[-SWING_LOOKBACK:]
         swings = build_swing_evidence(
             swing_points,
             affected_dates=affected_swing_dates,

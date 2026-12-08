@@ -21,12 +21,17 @@ def request_control(value, *, expected_pid=None, timeout=60):
             # A sent command can still finish in Native after this client exits.
             # This is not an ExecutionRejected response from that owner.
             raise TimeoutError("CONTROL_RESPONSE_UNKNOWN_DO_NOT_RESEND")
-        return json_value(connection.recv_bytes(1024 * 1024).decode("utf-8"))
+        # The authenticated owner returns one complete account or quote receipt, including
+        # all packet and frame evidence. It cannot be split at a fixed row/byte cut.
+        response = (connection.recv_bytes() if value.get("operation") in {"inventory-snapshot", "inventory-refresh", "us-quote-observe"}
+                    else connection.recv_bytes(1024 * 1024))
+        return json_value(response.decode("utf-8"))
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Control the same-user OMI native runtime; never auto-start/login")
     parser.add_argument("operation", choices=("status", "query", "readback", "reconnect", "stop", "command",
+                                               "inventory-snapshot", "inventory-refresh",
                                                "us-probe", "us-order", "us-status", "us-cancel"))
     parser.add_argument("--request-json", help="For command: existing id/argv JSON; never credentials")
     parser.add_argument("--symbol", help="Broker symbol for us-probe or us-order")

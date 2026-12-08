@@ -222,10 +222,13 @@ class TaiwanOfficialDailyAcquisitionExecutor:
             stored = self._stored_receipt(route, trade_date)
             if stored is not None:
                 parsed = self._parse_receipt(route, stored, instruments, trade_date, False)
-                if parsed.bars or "DATED_REPORT_NO_QUALIFIED_TARGET" in parsed.limitations:
+                if (parsed.bars or "DATED_REPORT_NO_QUALIFIED_TARGET" in parsed.limitations
+                        or "PAYLOAD_PARSE_FAILED" in parsed.limitations):
                     return replace(parsed, external_calls=0)
         try:
             response = self._fetch(route, trade_date=trade_date)
+        except PermissionError:
+            raise
         except Exception as exc:
             if isinstance(exc, ProviderHttpError) and exc.response is not None:
                 # The HTTP owner already received this response (including
@@ -351,7 +354,7 @@ class TaiwanOfficialDailyAcquisitionExecutor:
                     *(("ETF_TRADING_CURRENCY_UNCONFIRMED",) if unpriced_currency else ()),
                     *(("DATED_REPORT_NO_QUALIFIED_TARGET",) if route.resource_id == TPEX_DATED_DAILY_RESOURCE_ID
                       and trade_date and parsed.input_row_count and not date_records
-                      and all(issue.reason_code in {"TARGET_SYMBOL_NOT_FOUND", "REQUIRED_OHLC_MISSING"}
+                      and parsed.issues and all(issue.reason_code in {"TARGET_SYMBOL_NOT_FOUND", "REQUIRED_OHLC_MISSING"}
                               for issue in parsed.issues) else ()),
                     *(limitation for bar in bars for limitation in bar.limitations),
                     *(limitation for bar in unqualified for limitation in bar.limitations),

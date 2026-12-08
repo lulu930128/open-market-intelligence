@@ -84,6 +84,20 @@ class SqliteAdmission:
 
 
 class AdmittedSqliteConnection(sqlite3.Connection):
+    def _finish_write_span(self, outcome):
+        callback = getattr(self, "_write_span_finished", None)
+        if callback is not None:
+            self._write_span_finished = None
+            callback(self, outcome)
+
+    def commit(self):
+        super().commit()
+        self._finish_write_span("commit")
+
+    def rollback(self):
+        super().rollback()
+        self._finish_write_span("rollback")
+
     def close(self):
         owner = getattr(self, "_admission_owner", None)
         token = getattr(self, "_admission_token", None)
@@ -95,6 +109,7 @@ class AdmittedSqliteConnection(sqlite3.Connection):
                     owner._connections[token] = "close_failed"
             raise
         else:
+            self._finish_write_span("close")
             if owner is not None:
                 with owner._lock:
                     owner._connections.pop(token, None)

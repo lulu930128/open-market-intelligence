@@ -58,10 +58,18 @@ class RichMarketReport:
     mode: ReportMode
 
 
-def build_rich_report(model: MarketReportPresentation, *, mode: ReportMode = "compact") -> RichMarketReport:
+def build_rich_report(model: MarketReportPresentation, *, mode: ReportMode = "compact", test: bool = False) -> RichMarketReport:
     """Project a detached model once, without DB/config/network access."""
     if mode not in ("compact", "audit"):
         raise ValueError("Unsupported Discord market report mode.")
+    if "research_summary" in model.phase_selection:
+        from app.dispatch.market_research_text import research_attachments, research_text
+        if model.phase_selection["research_summary"].get("holdings"):
+            raise ValueError("Private legacy snapshot cannot be used for group dispatch")
+        content = research_text(model, test=test)
+        attachments = research_attachments(model, content)
+        validate_rich_payload(content=content, attachments=attachments)
+        return RichMarketReport(model, [], attachments, content, mode)
     attachments = []
     png_filename = None
     try:
@@ -169,7 +177,8 @@ def build_report_selection(
     replay = evidence_time_mode == "replay"
     daily_cap = expected_daily_price_date(now=local_now)
     preview = templates.build_market_overview_preview(
-        db, market="tw", trade_date=daily_cap, report_phase=phase)
+        db, market="tw", trade_date=daily_cap, requested_session_date=local_now.date(),
+        evidence_cutoff=local_now, report_phase=phase)
     preview = select_phase_preview(preview, phase=phase, now=local_now, daily_cap=daily_cap)
     model = build_presentation(preview, phase=phase, report_date=local_now.date())
     model = replace(model, evidence_axes={**model.evidence_axes,
@@ -190,6 +199,16 @@ def build_report_selection(
     return ReadonlyReportSelection(phase, local_now, evidence_time_mode, model, preview)
 
 
+def finalize_report(db, *, phase, local_now, evidence_time_mode="live", preparation=None):
+    from app.dispatch.market_report_research import compare_research, research_snapshot
+    selection = build_report_selection(db, phase=phase, local_now=local_now, evidence_time_mode=evidence_time_mode)
+    research = research_snapshot(db, selection.local_now, replay=evidence_time_mode == "replay")
+    compare_research(research, phase, selection.local_now)
+    research["preparation"] = preparation or {"status": "not_requested"}
+    model = replace(selection.model, phase_selection={**selection.model.phase_selection, "research_summary": research})
+    return replace(selection, model=model)
+
+
 def build_readonly_presentation(
     db, *, phase: ReportPhase, local_now: datetime, evidence_time_mode: EvidenceTimeMode = "live",
     selection: ReadonlyReportSelection | None = None,
@@ -202,13 +221,15 @@ def build_readonly_presentation(
     if db.get_bind().dialect.name == "sqlite":
         db.execute(text("PRAGMA query_only=ON"))
     if selection is None:
-        selection = build_report_selection(
+        selection = finalize_report(
             db, phase=phase, local_now=local_now, evidence_time_mode=evidence_time_mode)
     else:
         if (selection.phase, selection.local_now, selection.evidence_time_mode) != (
                 phase, local_now, evidence_time_mode):
             raise ValueError("Report selection context mismatch.")
     model, preview = selection.model, selection.preview
+    if "research_summary" in model.phase_selection:
+        return model, preview, 0.0
     replay = evidence_time_mode == "replay"
     daily_cap = expected_daily_price_date(now=local_now)
     started = perf_counter()
@@ -234,6 +255,7 @@ def run_discord_market_report(
     phase: ReportPhase, *, now: datetime | None = None, mode: ReportMode = "compact",
     evidence_time_mode: EvidenceTimeMode = "live",
     selection: ReadonlyReportSelection | None = None,
+    test_send: bool = False, expected_content_sha256: str | None = None, delivery_id: str | None = None,
 ) -> dict[str, Any]:
     semantics = _evidence_time_semantics(evidence_time_mode)
     if phase not in PHASE_LABELS:
@@ -243,6 +265,12 @@ def run_discord_market_report(
     if now is not None and now.tzinfo is None:
         raise ValueError("Discord report time must be timezone-aware.")
     local_now = (now or datetime.now(TAIPEI)).astimezone(TAIPEI)
+    if delivery_id and selection is None:
+        from app.dispatch.discord_report_events import prior_delivery_receipt
+        prior = prior_delivery_receipt(delivery_id, phase, local_now.date().isoformat() if now else None,
+                                       expected_content_sha256)
+        if prior is not None:
+            return prior
     webhook_url = settings.discord_market_report_webhook_url
     if not webhook_url or not webhook_url.strip():
         raise DiscordDeliveryError("secret not configured")
@@ -258,9 +286,21 @@ def run_discord_market_report(
         model, preview, price_map_elapsed = build_readonly_presentation(
             db, phase=phase, local_now=local_now, evidence_time_mode=evidence_time_mode,
             **({"selection": selection} if selection is not None else {}))
-    # Release the DB connection before transport. No SMTP model or persistence.
-    rich = build_rich_report(model, mode=mode)
-    result = send_discord_rich_report(webhook_url, content=rich.content, embeds=rich.embeds, attachments=rich.attachments)
+    # Release the DB connection before transport.
+    rich = build_rich_report(model, mode=mode, **({"test": True} if test_send else {}))
+    if "research_summary" in model.phase_selection:
+        from app.dispatch.discord_report_events import record_delivery
+        research = model.phase_selection["research_summary"]
+        if not (model.indices.get("items") or model.indices.get("delayed_references")
+                or model.breadth.get("classified_count")
+                or model.phase_selection["groups"].get("groups") or research["groups"]
+                or any(g["quote"] for g in research["fixed"])):
+            return {"status": "skipped", "reason": "no_report_evidence", "sent_chunks": 0}
+        result = record_delivery(rich, delivery_id=delivery_id, expected_content_sha256=expected_content_sha256,
+            send=lambda: send_discord_rich_report(webhook_url, content=rich.content, embeds=rich.embeds,
+                                                 attachments=rich.attachments))
+    else:
+        result = send_discord_rich_report(webhook_url, content=rich.content, embeds=rich.embeds, attachments=rich.attachments)
     return {
         **result, "phase": phase, "mode": mode, "report_date": local_now.date().isoformat(),
         "evidence_time_mode": evidence_time_mode, "semantics": semantics,

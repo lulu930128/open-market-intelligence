@@ -617,6 +617,27 @@ class MopsFinancialFilingIngestionTests(unittest.TestCase):
         self.assertEqual(stored.known_at.minute, 25)
         self.assertIsNone(stored.announced_at)
 
+    def test_reported_filing_respects_receipt_and_parse_review_cutoffs(self) -> None:
+        from datetime import timedelta
+        from app.market.financial_contract import read_reported_quarter_filing
+
+        receipt = ingest_mops_financial_filings(
+            self.db, stock_id="2327", periods=[(2026, 1)], apply=True, fetcher=self._fetcher
+        )
+        run = self.db.get(TaiwanFinancialParseRun, receipt["documents"][0]["parse_run_id"])
+        filing = self.db.get(TaiwanFinancialFiling, run.filing_id)
+        fetched = filing.fetched_at.replace(tzinfo=timezone.utc)
+        reviewed = max(fetched, run.parsed_at.replace(tzinfo=timezone.utc)) + timedelta(minutes=1)
+        def read(clock):
+            return read_reported_quarter_filing(self.db, stock_id="2327", fiscal_year=2026,
+                quarter=1, as_of=clock)
+        self.assertIsNone(read(fetched - timedelta(microseconds=1)))
+        self.assertEqual(read(fetched)["reported_basic_eps"], [])
+        review_financial_parse_run(self.db, parse_run_id=run.id, expected_output_hash=run.output_hash,
+            reviewer="fixture", apply=True, reviewed_at=reviewed)
+        self.assertEqual(read(fetched)["reported_basic_eps"], [])
+        self.assertEqual(read(reviewed)["reported_basic_eps"][0]["unit"], "TWD_per_share")
+
     def test_stored_raw_replay_is_network_free_and_idempotent(self) -> None:
         ingest_mops_financial_filings(
             self.db,

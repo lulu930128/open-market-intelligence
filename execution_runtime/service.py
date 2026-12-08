@@ -89,12 +89,35 @@ def journal_command(request):
     value = request.get("request") if isinstance(request, dict) else None
     argv = value.get("argv") if isinstance(value, dict) else None
     return (request.get("operation") == "command" and isinstance(argv, list) and bool(argv)
-        and argv[0] in {"protection-catalog", "protection-market", "desk-stage-executions"}) if isinstance(request, dict) else False
+        and argv[0] in {"protection-catalog", "protection-market", "desk-stage-executions",
+                        "trade-status", "trade-change", "trade-market"}) if isinstance(request, dict) else False
+
+
+def requires_effect_slot(request):
+    return (isinstance(request, dict) and request.get("operation") not in {"status", "stop", "inventory-snapshot", "us-quote-observe"}
+            and not journal_command(request))
 
 
 def handle(runtime, application, request, *, simulation, loaded):
     require(type(request) is dict, "INVALID_CONTROL_REQUEST")
     operation = request.get("operation")
+    if operation == "us-quote-observe":
+        from .us_quote_observation import observe
+        require(set(request) == {"operation", "symbol", "seconds"}, "INVALID_CONTROL_REQUEST")
+        require(runtime._started, "EXECUTOR_NOT_READY")
+        result = observe(runtime, request["symbol"], request["seconds"])
+        return dict(result, pid=os.getpid(), loaded_source=loaded,
+                    environment="SIMULATION" if simulation else "PRODUCTION"), False
+    if operation in {"inventory-snapshot", "inventory-refresh"}:
+        require(set(request) == {"operation"}, "INVALID_CONTROL_REQUEST")
+        if operation == "inventory-snapshot":
+            value = application.inventory_snapshot()
+        else:
+            with runtime.foreground_operation(operation):
+                require(runtime._started, "EXECUTOR_NOT_READY")
+                value = application.refresh_inventory()
+        return {**value, "environment": "SIMULATION" if simulation else "PRODUCTION",
+                "loaded_source": loaded}, False
     if operation == "status" and set(request) == {"operation"}:
         return receipt(runtime, simulation, loaded), False
     if operation == "stop" and set(request) == {"operation"}:
@@ -162,7 +185,7 @@ def serve_runtime(runtime, application, simulation, state_path, *, startup=None)
                 authenticate(connection, server=True)
                 require(connection.poll(5), "CONTROL_READ_TIMEOUT")
                 request = json_value(connection.recv_bytes(MAX_LINE).decode("utf-8"))
-                if isinstance(request, dict) and request.get("operation") not in {"status", "stop"} and not journal_command(request):
+                if requires_effect_slot(request):
                     effect_slot = effects.acquire(blocking=False)
                     require(effect_slot, "EXECUTOR_BUSY")
                 result, stop = handle(runtime, application, request, simulation=simulation, loaded=loaded)

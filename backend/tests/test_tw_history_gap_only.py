@@ -13,7 +13,7 @@ from app.market import backfill
 from app.market.price_map_snapshot_repository import read_input_revisions
 from app.sources.defaults import TPEX_DAILY_QUOTES_SOURCE_NAME, TPEX_DATED_DAILY_QUOTES_SOURCE_NAME, TWSE_DAILY_TRADING_SOURCE_NAME
 from test_tw_price_map_screening import sessions
-from test_tw_corporate_required_scope import cache, write, provider
+from test_tw_corporate_required_scope import cache
 
 
 DAYS = tuple(date(2026, 8, day) for day in (17, 18, 19))
@@ -177,11 +177,13 @@ def test_cold_gap_job_to_real_daily_weekly_snapshots_and_mid_swing_no_setup(sess
     from app.jobs import service as jobs, taiwan_historical_input_repair as repair
     from app.jobs.taiwan_price_map_snapshot_scheduler import produce_taiwan_price_map_snapshots
     from app.market import tw_corporate_events as events
+    from app.market.providers import tw_corporate_events as event_provider
     from app.market.trading_calendar import previous_taiwan_trading_day, TAIWAN_TZ
     from app.research.stock_nomination import StockNomination, create_nominations, _mid_swing_research_coverage
     from alembic.migration import MigrationContext
     from alembic.operations import Operations
     from test_research_trade_journal import current_journal_schema
+    from test_tw_missing_only_range import replay_annual_reports
 
     with sessions.kw["bind"].begin() as connection:
         with Operations.context(MigrationContext.configure(connection)):
@@ -202,9 +204,11 @@ def test_cold_gap_job_to_real_daily_weekly_snapshots_and_mid_swing_no_setup(sess
     monkeypatch.setattr("app.market.technical_evidence.datetime", ReadClock)
     monkeypatch.setattr(readiness, "datetime", ReadClock)
     monkeypatch.setattr(backfill, "expected_daily_price_date", lambda: BASIS)
-    write(cache, {key: provider(end=BASIS, fetched_at=receipt_time.isoformat(), coverage_start="2024-01-01")
-                  for key in events.HISTORY_PROVIDER_KEYS})
     required_from = readiness.mid_swing_history_requirement(BASIS)["from_date"]
+    with monkeypatch.context() as annual:
+        annual.setattr(events, "datetime", ReceiptClock)
+        annual.setattr(event_provider, "datetime", ReceiptClock)
+        replay_annual_reports(annual, venue="TWSE", start=required_from - timedelta(days=31), end=BASIS)
     days = [BASIS]
     while days[-1] > required_from:
         days.append(previous_taiwan_trading_day(days[-1], include_value=False))

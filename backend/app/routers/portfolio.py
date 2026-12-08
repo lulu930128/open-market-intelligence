@@ -13,6 +13,7 @@ from app.portfolio.schemas import (
     PortfolioHoldingRead,
     PortfolioHoldingSummaryRead,
     PortfolioHoldingUpdate,
+    PortfolioReplacement,
 )
 
 
@@ -20,6 +21,8 @@ router = APIRouter()
 
 
 def _handle_portfolio_error(exc: Exception) -> HTTPException:
+    if isinstance(exc, service.RevisionConflict):
+        return HTTPException(status_code=409, detail={"message": str(exc), "revision": exc.revision})
     if isinstance(exc, kgi_sync.KgiPortfolioUnavailableError):
         return HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc))
     if isinstance(exc, service.PortfolioHoldingNotFoundError):
@@ -35,6 +38,8 @@ def _handle_portfolio_error(exc: Exception) -> HTTPException:
 def list_holdings(
     market: str | None = Query(default=None),
     symbol: str | None = Query(default=None),
+    account_ref: str | None = None,
+    position_type: str | None = None,
     is_active: bool | None = Query(default=True),
     limit: int = Query(default=500, ge=1, le=1000),
     offset: int = Query(default=0, ge=0),
@@ -44,7 +49,7 @@ def list_holdings(
         return service.list_holdings(
             db,
             market=market,
-            symbol=symbol,
+            symbol=symbol, account_ref=account_ref, position_type=position_type,
             is_active=is_active,
             limit=limit,
             offset=offset,
@@ -56,35 +61,22 @@ def list_holdings(
 @router.get("/holdings/summary", response_model=PortfolioHoldingSummaryRead)
 def holdings_summary(
     market: str = Query(..., min_length=1),
+    account_ref: str | None = None,
+    position_type: str | None = None,
     db: Session = Depends(get_db),
 ):
     try:
-        normalized_market = service.normalize_market(market)
-        holdings = service.list_holdings(db, market=normalized_market, is_active=True, limit=1000)
+        return service.holdings_summary(db, market=market, account_ref=account_ref, position_type=position_type)
     except service.PortfolioError as exc:
         raise _handle_portfolio_error(exc) from exc
 
-    return {
-        "market": normalized_market,
-        "holding_count": len(holdings),
-        "total_cost_amount": sum(
-            float(item["cost_amount"])
-            for item in holdings
-            if item.get("cost_amount") is not None
-        ),
-        "cost_basis_count": sum(1 for item in holdings if item.get("cost_amount") is not None),
-        "missing_cost_basis_count": sum(
-            1 for item in holdings if item.get("cost_amount") is None
-        ),
-        "currencies": sorted(
-            {
-                str(item["currency"])
-                for item in holdings
-                if item.get("currency")
-            }
-        ),
-        "holdings": holdings,
-    }
+
+@router.post("/holdings/replace")
+def replace_account_holdings(payload: PortfolioReplacement, db: Session = Depends(get_db)):
+    try:
+        return service.replace_account(db, payload)
+    except service.PortfolioError as exc:
+        raise _handle_portfolio_error(exc) from exc
 
 
 @router.post("/holdings/kgi-sync", response_model=KgiPortfolioSyncRead)
@@ -139,9 +131,11 @@ def update_holding(
 @router.delete("/holdings/{holding_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_holding(
     holding_id: int,
+    expected_revision: int | None = Query(default=None, ge=0),
+    operation_id: str | None = Query(default=None, min_length=1, max_length=128),
     db: Session = Depends(get_db),
 ):
     try:
-        service.delete_holding(db, holding_id)
+        service.delete_holding(db, holding_id, expected_revision=expected_revision, operation_id=operation_id)
     except service.PortfolioError as exc:
         raise _handle_portfolio_error(exc) from exc

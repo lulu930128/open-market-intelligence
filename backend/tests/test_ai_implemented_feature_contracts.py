@@ -202,9 +202,10 @@ def test_f3_generated_intent_public_mcp_command_and_cache_only_resume(db, monkey
     assert resume["analysis_horizon"] == "intraday"
     assert resume["market_data_params"]["trade_date"] == NOW.date().isoformat()
     assert resume["market_data_params"]["intraday_interval"] == "5m"
-    assert resume["realtime_policy"] == "cache_only" and resume["allow_external_fetch"] is False
-    resumed = ask_module.ask(db, AiAskRequest(**server._ask_payload({k: v for k, v in resume.items()
-        if k not in {"allow_external_fetch", "allow_llm", "allow_write"}})), server_policy=trusted)
+    assert resume["realtime_policy"] == "cache_only" and resume["refresh_if_missing"] is False
+    reread = AiAskRequest(**server._ask_payload(resume))
+    assert not (reread.allow_external_fetch or reread.allow_llm or reread.allow_write)
+    resumed = ask_module.ask(db, reread, server_policy=trusted)
     assert len(submitted) == 1 and resumed["execution"]["tool_runs"] == []
 
 

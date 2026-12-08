@@ -182,8 +182,8 @@ class CandidateService:
     def send_staged(self, identity, *, expected_revision, expected_digest):
         """Explicit modal confirmation only. A durable latch admits one Native chain.
 
-        No DB transaction spans IPC. Missing executor leaves STAGED unchanged;
-        once latched, lost responses/crash retain the exact identity and never replay.
+        No DB transaction spans IPC. A readiness refusal fences the original
+        pin while leaving the stage eligible for a new explicit confirmation.
         """
         pin = {"revision": expected_revision, "digest": expected_digest}
         with self.db.begin():
@@ -234,9 +234,11 @@ class CandidateService:
             require(window["state"] == "CURRENT", window["reason"])
             require(window["market_date"] == status["trade_date"], "STAGE_DECISION_EXPIRED")
             submission = {"pin": pin, "native_intent_id": token, "draft": draft, "phase": "DRAFT"}
+            claimed_stage = {**current["manual_stage"], "state": "SUBMITTING", "submission": submission}
+            claimed_stage.pop("submission_attempt", None)
             store.append(self.db, store.candidates, identity, identity, current["revision"] + 1,
                 {**store.body(current), "event": "MANUAL_SUBMIT_CLAIMED",
-                 "manual_stage": {**stage, "state": "SUBMITTING", "submission": submission}}, self.clock())
+                 "manual_stage": claimed_stage}, self.clock())
         phase = "DRAFT"
         try:
             review = command(self.control, ["draft", "--draft-json", json.dumps(draft, allow_nan=False)])
@@ -302,9 +304,10 @@ class CandidateService:
             require(window["state"] == "CURRENT" and window["market_date"] == record["stage_validity"]["market_date"],
                     window["reason"] if window["state"] != "CURRENT" else "STAGE_DECISION_EXPIRED")
             submission = {"pin": pin, "phase": "CONFIRM", "native_intent_id": digest(["desk", selection])}
+            claimed_stage = {**current["manual_stage"], "state": "SUBMITTING", "submission": submission}
+            claimed_stage.pop("submission_attempt", None)
             store.append(self.db, store.candidates, identity, identity, current["revision"] + 1,
-                {**store.body(current), "event": "MANUAL_SUBMIT_CLAIMED", "manual_stage": {
-                    **current["manual_stage"], "state": "SUBMITTING", "submission": submission}}, self.clock())
+                {**store.body(current), "event": "MANUAL_SUBMIT_CLAIMED", "manual_stage": claimed_stage}, self.clock())
         try:
             receipt = self._dispatch_stage(identity, pin, window, ["desk-submit", "--order-json", json.dumps(record["raw"], allow_nan=False),
                 "--selection-json", json.dumps(selection)])
@@ -326,14 +329,19 @@ class CandidateService:
             native={"review_id": receipt["review_id"], "execution_id": execution["execution_id"], "market": record["raw"].get("market", "TW")})
 
     def _stage_not_attempted(self, identity, pin, cause):
-        # Pin again AFTER status terminates, under the existing writer boundary.
-        # No append: a transient readiness failure must not rewrite the stage.
+        failure = SubmissionNotAttempted(cause, identity, pin)
+        # Compete with the submit claim under the same writer boundary. Once
+        # this revision commits, no in-flight confirmation with the old pin
+        # can subsequently obtain that claim.
         with write(self.db):
             current = store.get(self.db, store.candidates, identity)
             require(current["revision"] == pin["revision"] and current["digest"] == pin["digest"] and
                     current["state"] == "ACTIVE" and current["manual_stage"]["state"] == "STAGED" and
                     current["manual_stage"]["submission"] is None, "STALE_STAGE_SELECTION")
-        raise SubmissionNotAttempted(cause, identity, pin) from None
+            store.append(self.db, store.candidates, identity, identity, pin["revision"] + 1,
+                {**store.body(current), "event": "MANUAL_SUBMIT_NOT_ATTEMPTED", "manual_stage": {
+                    **current["manual_stage"], "submission_attempt": failure.attempt}}, self.clock())
+        raise failure from None
 
     def history(self, identity):
         return store.history(self.db, store.candidates, identity)

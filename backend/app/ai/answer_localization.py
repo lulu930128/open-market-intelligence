@@ -346,7 +346,9 @@ def consumer_text(
     if risks:
         lines.append(f"{labels['risks']}{heading_separator}")
         lines.extend(f"- {item}" for item in risks)
-    data_limits = text_list(answer.get("data_limits"), limit=2)
+    limits = answer.get("data_limits")
+    limit_count = len(limits) if answer.get("style") == "selected_us_facts" and isinstance(limits, list) else 2
+    data_limits = text_list(limits, limit=limit_count)
     if data_limits:
         lines.append(f"{labels['data_limits']}{heading_separator}")
         lines.extend(f"- {item}" for item in data_limits)

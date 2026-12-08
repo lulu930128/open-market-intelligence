@@ -1,3 +1,4 @@
+from datetime import datetime
 from typing import Any
 
 from sqlalchemy.orm import Session
@@ -343,8 +344,10 @@ def read_market_overview(
     limit: int = 10,
     *,
     include_intraday: bool = False,
+    requested_at: datetime | None = None,
     market_data_params: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    clock = (lambda: requested_at) if requested_at is not None else _now
     params = (
         dict(market_data_params)
         if isinstance(market_data_params, dict)
@@ -362,7 +365,7 @@ def read_market_overview(
         taiwan_screening.read_tw_screening_context(
             db,
             market_data_params=params,
-            now=_now,
+            now=clock,
         )
         if screening_requested
         else None
@@ -392,7 +395,7 @@ def read_market_overview(
             read_market_chips_context=tw_market_chips.read_tw_market_chips_context,
             read_market_volume_state=read_taiwan_market_volume_state,
             build_taiwan_source_health=build_taiwan_source_health,
-            now=_now,
+            now=clock,
             get_market_index_contributions=get_market_index_contributions,
             list_taiwan_corporate_events=list_taiwan_corporate_events,
         ),

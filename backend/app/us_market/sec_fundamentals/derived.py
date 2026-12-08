@@ -162,6 +162,18 @@ def derive_discrete_quarters(
 
         if ytd_q1 is not None:
             results.append(_direct_quarter(metric_code, ytd_q1))
+        if metric_code in {"eps_diluted", "eps_basic"}:
+            # Reported EPS uses each period's weighted share denominator. Two
+            # cumulative per-share figures cannot establish a discrete quarter.
+            for quarter, cumulative in ((2, ytd_q2), (3, ytd_q3), (4, annual)):
+                if quarter in directs:
+                    results.append(_direct_quarter(metric_code, directs[quarter]))
+                elif cumulative is not None:
+                    results.append(_derived(metric_code=metric_code, fiscal_year=fiscal_year, fiscal_quarter=quarter,
+                        period_end=cumulative.period.period_end, value=None, unit=cumulative.unit.normalized_unit or cumulative.source_fact.unit,
+                        status="blocked", derivation="direct", formula=None, input_fact_ids=(cumulative.source_fact.fact_id,),
+                        issue_codes=("discrete_eps_not_reported",)))
+            continue
 
         q2_alternative = (
             _subtract(
@@ -314,10 +326,12 @@ def derive_ttm(
             issue_codes=("ttm_inputs_missing",),
         )
 
-    latest_year, latest_quarter = max(
-        ready,
-        key=lambda period: period[0] * 4 + period[1] - 1,
+    latest = max(
+        (item for item in quarters if item.metric_code == metric_code
+         and item.fiscal_year is not None and item.fiscal_quarter is not None),
+        key=lambda item: (item.fiscal_year, item.fiscal_quarter),
     )
+    latest_year, latest_quarter = latest.fiscal_year, latest.fiscal_quarter
     latest_ordinal = latest_year * 4 + latest_quarter - 1
     required_periods = []
     for ordinal in range(latest_ordinal - 3, latest_ordinal + 1):
@@ -330,9 +344,9 @@ def derive_ttm(
             metric_code=f"{metric_code}_ttm",
             fiscal_year=latest_year,
             fiscal_quarter=latest_quarter,
-            period_end=ready[(latest_year, latest_quarter)].period_end,
+            period_end=latest.period_end,
             value=None,
-            unit=ready[(latest_year, latest_quarter)].unit,
+            unit=latest.unit,
             status="blocked",
             derivation="ttm_sum",
             formula="sum(latest four discrete quarters)",

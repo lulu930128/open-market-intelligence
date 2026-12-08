@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 import json
 from typing import Any
 
+from app.observability.provider_health import SOURCE_HEALTH_PROBLEM_STATUSES
 from app.ai.projection_temporal import (
     daily_latest_point_mismatch,
     series_point_sort_key,
@@ -553,6 +554,7 @@ def _separate_supplemental_context_gaps(
     selection: dict[str, Any],
 ) -> None:
     selected_domains = _selected_domains(selection)
+    selected_capabilities = set(_list(selection.get("required")) + _list(selection.get("optional")))
     limitations = _dict(canonical.get("limitations"))
     supplemental = _dict(limitations.get("supplemental_context_gaps"))
     selected_missing: list[str] = []
@@ -564,6 +566,11 @@ def _separate_supplemental_context_gaps(
     for value in _list(limitations.get("missing")):
         text = str(value).strip()
         if not text:
+            continue
+        if (text == "us_company_profile" and canonical.get("target", {}).get("market") == "US"
+                and "company.profile" not in selected_capabilities):
+            if text not in supplemental_missing:
+                supplemental_missing.append(text)
             continue
         domain = _supplemental_gap_domain(text)
         if domain and domain not in selected_domains:
@@ -812,6 +819,7 @@ def _compact_fill_jobs(
                 "from_date",
                 "to_date",
                 "status_url",
+                "resume",
                 "resolution_type",
                 "reason",
             )
@@ -822,8 +830,8 @@ def _compact_fill_jobs(
     ]
 
     for job in _list(fill_plan.get("jobs"))[limit:]:
-        if isinstance(job, dict) and job.get("job_id") and job.get("from_date") and job.get("to_date"):
-            compact.append({key: job[key] for key in ("job_id", "from_date", "to_date")})
+        if isinstance(job, dict) and job.get("job_id"):
+            compact.append({key: deepcopy(job[key]) for key in ("job_id", "from_date", "to_date", "resume") if key in job})
     return compact
 
 
@@ -864,6 +872,14 @@ def _compact_already_attempted_actions(
     ][:limit]
 
 
+def _action_invocations(fill_plan: dict[str, Any]) -> list[dict[str, Any]]:
+    return [
+        {key: deepcopy(action[key]) for key in ("action_id", "capability", "invoke") if key in action}
+        for action in _list(fill_plan.get("actions"))
+        if isinstance(action, dict)
+    ]
+
+
 def _compact_continuation(continuation: dict[str, Any]) -> None:
     fill_plan = _dict(continuation.get("fill_plan"))
     actions = [
@@ -871,6 +887,7 @@ def _compact_continuation(continuation: dict[str, Any]) -> None:
             key: deepcopy(action[key])
             for key in (
                 "action_id",
+                "invoke",
                 "capability",
                 "operation",
                 "refresh_strategy",
@@ -889,7 +906,7 @@ def _compact_continuation(continuation: dict[str, Any]) -> None:
             )
             if key in action
         }
-        for action in _list(fill_plan.get("actions"))[:8]
+        for action in _list(fill_plan.get("actions"))
         if isinstance(action, dict)
     ]
     deferred_actions = [
@@ -931,11 +948,7 @@ def _compact_continuation(continuation: dict[str, Any]) -> None:
         "partition": _compact_fill_partition(fill_plan),
         "action_count": fill_plan.get("action_count", len(actions)),
         "auto_executed": fill_plan.get("auto_executed", False),
-        "projection_truncated": len(_list(fill_plan.get("actions"))) > len(actions)
-        or any(
-            isinstance(action, dict) and isinstance(action.get("invoke"), dict)
-            for action in _list(fill_plan.get("actions"))
-        ),
+        "projection_truncated": True,
     }
 
 
@@ -1130,6 +1143,7 @@ def _emergency_compact_envelope(envelope: dict[str, Any]) -> None:
                 key: deepcopy(action[key])
                 for key in (
                     "action_id",
+                    "invoke",
                     "capability",
                     "operation",
                     "refresh_strategy",
@@ -1143,7 +1157,7 @@ def _emergency_compact_envelope(envelope: dict[str, Any]) -> None:
                 )
                 if key in action
             }
-            for action in _list(fill_plan.get("actions"))[:4]
+            for action in _list(fill_plan.get("actions"))
             if isinstance(action, dict)
         ],
         "jobs": _compact_fill_jobs(fill_plan, limit=4),
@@ -1395,7 +1409,7 @@ def _hard_cap_envelope(
         "fill_plan": {
             "version": fill_plan.get("version"),
             "plan_id": fill_plan.get("plan_id"),
-            "actions": [],
+            "actions": _action_invocations(fill_plan),
             "jobs": _compact_fill_jobs(fill_plan, limit=4),
             "deferred_actions": [],
             "already_attempted_actions": _compact_already_attempted_actions(
@@ -1779,13 +1793,47 @@ def _brief_capability_summary(
         return value
     if capability_id == "fundamentals.financials":
         contract = _dict(value.get("financial_contract"))
+        if contract.get("contract_version") == "omi.financial.v1" and _dict(contract.get("target")).get("market") == "TW":
+            derived = _dict(contract.get("derived"))
+            periods = set(_list(derived.get("ttm_periods")) + _list(derived.get("ttm_missing_qualified_periods")))
+            quality = _dict(contract.get("quality"))
+            brief = {
+                **contract,
+                "as_reported": _summary_dict(contract.get("as_reported"),
+                    fields=("status", "amount_unit", "per_share_unit", "official_filing")),
+                "normalized": {k: v for k, v in _dict(contract.get("normalized")).items() if k != "facts"},
+                "derived": {**derived, "single_quarter_eps": [
+                    _summary_dict(row, fields=("period", "period_end", "value", "unit", "status",
+                        "calculation_method", "comparison_basis_id", "issue_codes", "input_fact_ids"))
+                    for row in _list(derived.get("single_quarter_eps"))
+                    if _dict(row).get("period") in periods
+                ]},
+                "quality": {**quality, "ttm_basis_reviews": [
+                    {**_summary_dict(review, fields=("package_hash", "input_fact_ids", "reviewed_at", "rationale")),
+                     "evidence_document_ids": [doc["document_id"] for doc in _list(review.get("documents"))
+                                               if isinstance(doc, dict) and doc.get("document_id")]}
+                    for review in _list(quality.get("ttm_basis_reviews")) if isinstance(review, dict)
+                ]},
+                "source_refs": [_summary_dict(row, fields=("name", "row_id", "source_name", "filing_id",
+                                                           "source_fact_id", "date", "source_id"))
+                                for row in _list(contract.get("source_refs"))],
+                "projection_level": "summary",
+            }
+            return {**{k: v for k, v in value.items() if k != "financial_history"},
+                    "financial_contract": brief, "projection_level": "summary"}
         if contract.get("contract_version") == "omi.financial.v1" and _dict(contract.get("target")).get("market") == "US":
             normalized = _dict(contract.get("normalized"))
             derived = _dict(contract.get("derived"))
-            latest = {metric: rows[-1:] for metric, rows in _dict(normalized.get("metrics")).items()
-                      if isinstance(rows, list) and rows}
+            latest = {}
+            for metric, rows in _dict(normalized.get("metrics")).items():
+                if isinstance(rows, list) and rows:
+                    # A cumulative and a discrete fact can share the same period end.
+                    end = rows[-1].get("period_end")
+                    latest[metric] = [row for row in rows if row.get("period_end") == end]
             fact_ids = {row.get("source_fact_id") for rows in latest.values() for row in rows if isinstance(row, dict)}
             derived_summary = _summary_dict(derived, fields=("status", "ttm", "latest_balance", "debt_total", "net_debt"))
+            derived_summary["quarterly"] = {metric: rows[-1:] for metric, rows in _dict(derived.get("quarterly")).items()
+                                            if metric in {"revenue", "eps_diluted"} and isinstance(rows, list) and rows}
             for name in ("ttm", "latest_balance"):
                 for item in _dict(derived_summary.get(name)).values():
                     fact_ids.update(_list(_dict(item).get("input_fact_ids")))
@@ -2180,6 +2228,12 @@ def _brief_capability_summary(
         levels = _dict(value.get("levels"))
         advanced = _dict(value.get("advanced_shadow"))
         return {
+            **({"breakout_context": _summary_dict(value["breakout_context"], fields=(
+                "status", "state", "quality", "level", "breakout_level", "breakout_confirmed_at", "last_evaluated_at",
+                "confirmation_state", "input_qualified", "research_usable", "reason_codes",
+            ))} if isinstance(value.get("breakout_context"), dict) else {}),
+            **({"momentum_confirmation": _summary_dict(value["momentum_confirmation"],
+                fields=("state", "rsi", "macd_histogram", "pvo"))} if isinstance(value.get("momentum_confirmation"), dict) else {}),
             **_summary_dict(
                 value,
                 fields=(
@@ -2538,6 +2592,15 @@ def _brief_capability_summary(
             "projection_level": "summary",
         }
     if capability_id == "ownership.distribution":
+        if value.get("contract_version") == "omi.sec.13f.v1":
+            return {
+                **_summary_dict(value, fields=("contract_version", "symbol", "cik", "status", "as_of",
+                                               "freshness", "quality", "coverage", "source_refs")),
+                "quarters": _summary_rows(value.get("quarters"), limit=len(value.get("quarters") or []), fields=(
+                    "report_quarter", "report_period_end", "issuer_cik", "mapping_version", "source_release_id",
+                    "mapping_row_coverage", "reporting_manager_count", "reported_long_shares", "reported_long_value_usd")),
+                "projection_level": "summary",
+            }
         return {
             **_summary_dict(
                 value,
@@ -2609,6 +2672,11 @@ def _brief_capability_summary(
                     "dataset",
                     "requested_window_trade_days",
                     "available_window_trade_days",
+                    "window_start",
+                    "window_end",
+                    "expected_window_start",
+                    "expected_window_end",
+                    "missing_trade_dates",
                     "universe_count",
                     "covered_count",
                     "complete_window_count",
@@ -2826,6 +2894,9 @@ def _compact_to_required_core(
     envelope["mode"] = mode
     evidence = _dict(envelope.get("evidence"))
     required_set = set(required)
+    if "fundamentals.financials" in required_set and _dict(envelope.get("answer")).get("text"):
+        # The final response text includes the rendered financial facts and qualifications.
+        envelope["answer"].pop("detail", None)
     quality = _dict(evidence.get("quality"))
     quality_capabilities = _dict(quality.get("capabilities"))
     compact_quality = {
@@ -3088,13 +3159,13 @@ def _compact_to_required_core(
         action
         for action in _list(fill_plan.get("actions"))
         if isinstance(action, dict)
-        and str(action.get("capability") or "") in required_set
-    ][:4]
+    ]
     compact_actions = [
         {
             key: deepcopy(action[key])
             for key in (
                 "action_id",
+                "invoke",
                 "capability",
                 "operation",
                 "refresh_strategy",
@@ -3184,13 +3255,6 @@ def _compact_to_required_core(
     }
     if not envelope["limitations"]["current_request_failures"]:
         envelope["limitations"].pop("current_request_failures", None)
-    for index, action in enumerate(original_actions):
-        invoke = action.get("invoke")
-        if not isinstance(invoke, dict):
-            continue
-        compact_actions[index]["invoke"] = deepcopy(invoke)
-        if _json_bytes(envelope) > max_bytes:
-            compact_actions[index].pop("invoke", None)
 
 
 def _compact_snapshot_metadata(envelope):
@@ -3349,7 +3413,13 @@ def _fit_budget(
         max_bytes=ceiling_bytes,
     )
     minimum_required_envelope_bytes = _json_bytes(minimum_candidate)
-    if (minimum_required_envelope_bytes > max_bytes and "technical.indicators" in required_core
+    # Explicit method selection carries its calculation ranges, parameter
+    # identity and per-method qualifications. An adaptive response may use
+    # its existing ceiling before downgrading that bounded Market snapshot.
+    technical_scope = _dict(_dict(required_core.get("technical.indicators")).get("read_scope"))
+    technical_budget = (ceiling_bytes if budget_source == "payload_default_adaptive"
+                        and _dict(technical_scope.get("requested")).get("indicators") else max_bytes)
+    if (minimum_required_envelope_bytes > technical_budget and "technical.indicators" in required_core
             and not explicit_fields.get("technical.indicators")):
         from app.market.tw_workspace_research import summarize_technical_snapshot
         compact = summarize_technical_snapshot(required_core["technical.indicators"])
@@ -3360,6 +3430,23 @@ def _fit_budget(
                                       required=required, max_bytes=ceiling_bytes)
             minimum_required_envelope_bytes = _json_bytes(minimum_candidate)
     if minimum_required_envelope_bytes > max_bytes:
+        if ("fundamentals.financials" in required_core and "technical.structure" in required_core
+                and _dict(envelope.get("target")).get("market") == "TW"
+                and not explicit_fields.get("technical.structure")):
+            structure = _dict(required_core["technical.structure"])
+            full_structure = _dict(data.get("technical.structure"))
+            # Keep the same revision and detail read for calculation-range and shared adjustment evidence.
+            structure["read_scope"] = _summary_dict(structure.get("read_scope"),
+                fields=("version", "effective_intervals", "effective_methods", "receipt_cutoff", "revision"))
+            structure.pop("shared_evidence", None)
+            structure["lineage"] = _summary_dict(structure.get("lineage"),
+                fields=("dataset_id", "lineage_digest", "series_revision", "limitations"))
+            structure["corporate_action"] = _summary_dict(structure.get("corporate_action"),
+                fields=("price_basis", "adjustment_status", "coverage_status", "coverage_start", "coverage_end"))
+            structure["quality_projection"] = _summary_dict(structure.get("quality_projection"),
+                fields=("version", "semantics_preserved", "reason_codes"))
+            structure["levels"] = {**_dict(structure.get("levels")), **_summary_dict(full_structure.get("levels"),
+                fields=("support", "resistance", "nearest_fibonacci", "anchored_vwap", "volume_profile_poc"))}
         for capability, keys in {
             "quote.snapshot": ("status", "price", "latest_price", "last_trade_price", "last_trade_time",
                 "trade_date", "previous_close", "change", "change_pct", "currency", "volume", "volume_unit",
@@ -3394,7 +3481,8 @@ def _fit_budget(
             compact["detail_capability"] = capability
             compact["projection_level"] = "summary"
             required_core[capability] = compact
-        if "technical.indicators" in required_core and not explicit_fields.get("technical.indicators"):
+        if (minimum_required_envelope_bytes > technical_budget and "technical.indicators" in required_core
+                and not explicit_fields.get("technical.indicators")):
             from app.market.tw_workspace_research import summarize_technical_snapshot
             required_core["technical.indicators"] = summarize_technical_snapshot(
                 data["technical.indicators"], values_only=True)
@@ -3546,11 +3634,6 @@ def _fit_budget(
         reasoning_before = len(_list(execution.get("reasoning_steps")))
         source_refs_before = len(_list(evidence.get("source_refs")))
         slots_before = len(_dict(evidence.get("slots")))
-        fill_actions = _list(
-            _dict(_dict(envelope.get("continuation")).get("fill_plan")).get(
-                "actions"
-            )
-        )
         _compact_execution(_dict(envelope.get("execution")))
         _compact_continuation(_dict(envelope.get("continuation")))
         _compact_quality(_dict(evidence.get("quality")))
@@ -3567,11 +3650,6 @@ def _fit_budget(
         mark_field("execution.diagnostics")
         mark_field("evidence.quality.capabilities.*.detail")
         mark_field("evidence.capability_status.*.detail")
-        if any(
-            isinstance(action, dict) and isinstance(action.get("invoke"), dict)
-            for action in fill_actions
-        ):
-            mark_field("continuation.fill_plan.actions[].invoke")
         mark_list(
             "execution.tool_runs",
             available=tool_runs_before,
@@ -3646,25 +3724,16 @@ def _fit_budget(
             for entry in _list(source_health.get("entries"))
             if isinstance(entry, dict)
         ]
-        problem_statuses = {
-            "missing",
-            "empty",
-            "stale",
-            "delayed",
-            "error",
-            "blocked",
-            "disabled",
-        }
         ordered_entries = [
             *[
                 entry
                 for entry in original_entries
-                if str(entry.get("status") or "") in problem_statuses
+                if str(entry.get("status") or "") in SOURCE_HEALTH_PROBLEM_STATUSES
             ],
             *[
                 entry
                 for entry in original_entries
-                if str(entry.get("status") or "") not in problem_statuses
+                if str(entry.get("status") or "") not in SOURCE_HEALTH_PROBLEM_STATUSES
             ],
         ]
         original_summary = _dict(source_health.get("summary"))
@@ -3679,7 +3748,7 @@ def _fit_budget(
             or sum(
                 1
                 for entry in original_entries
-                if str(entry.get("status") or "") in problem_statuses
+                if str(entry.get("status") or "") in SOURCE_HEALTH_PROBLEM_STATUSES
             )
         )
         compact_entry_fields = (
@@ -3717,7 +3786,7 @@ def _fit_budget(
             returned_problem_count = sum(
                 1
                 for entry in sampled_entries
-                if str(entry.get("status") or "") in problem_statuses
+                if str(entry.get("status") or "") in SOURCE_HEALTH_PROBLEM_STATUSES
             )
             returned_status_counts: dict[str, int] = {}
             returned_market_counts: dict[str, int] = {}
@@ -3742,18 +3811,17 @@ def _fit_budget(
                     if key in entry
                 }
                 for entry in ordered_entries[:5]
-                if str(entry.get("status") or "") in problem_statuses
+                if str(entry.get("status") or "") in SOURCE_HEALTH_PROBLEM_STATUSES
             ]
             source_health["summary"] = {
                 **original_summary,
-                "entry_count": total_entry_count,
+                "entry_count": original_summary.get("entry_count", total_entry_count),
                 "total_entry_count": total_entry_count,
                 "matched_entry_count": int(
-                    original_summary.get("matched_entry_count")
-                    or total_entry_count
+                    original_summary.get("matched_entry_count", total_entry_count)
                 ),
                 "returned_entry_count": len(sampled_entries),
-                "problem_count": total_problem_count,
+                "problem_count": original_summary.get("problem_count", total_problem_count),
                 "total_problem_count": total_problem_count,
                 "returned_problem_count": returned_problem_count,
                 "returned_status_counts": returned_status_counts,
@@ -3761,7 +3829,7 @@ def _fit_budget(
             }
             source_health["returned_count"] = len(sampled_entries)
             source_health["truncated"] = (
-                total_entry_count > len(sampled_entries)
+                original_summary.get("returnable_entry_count", total_entry_count) > len(sampled_entries)
             )
             source_health["is_partial"] = source_health["truncated"]
             source_health["degradation"] = {
@@ -4441,6 +4509,7 @@ def build(
         selection=selection,
         projected_data=projected_data,
         realtime_assessments=realtime_assessments,
+        macro_context=_dict(_dict(projection_response.get("result")).get("data")) if scope_type == "us_macro" else None,
     )
     quality = data_quality_contract.build_quality_contract(
         canonical=canonical,
@@ -4591,6 +4660,7 @@ def build(
         scope_type=scope_type,
         tool_runs=tool_runs,
         primary_reader_acquisitions=keyed_reader_attempts,
+        original_question=source_response["question"] if scope_type == "us_macro" else None,
     )
     execution["refresh_reconciliation"] = (
         capability_contract.build_refresh_reconciliation(
@@ -4628,9 +4698,26 @@ def build(
             missing=_list(limitations.get("missing")), warnings=_list(limitations.get("warnings")),
             summary_limit=3, response_preferences=preferences,
         )
+    stock_selections = set(selection.get("required", [])) | set(selection.get("optional", []))
+    if (scope_type == "stock" and "quote.snapshot" in stock_selections
+            and stock_selections <= {"target.identity", "data.freshness", "quote.snapshot", "quote.session_close", "quote.official_close"}
+            and selection.get("output") != "evidence_only"):
+        quote = _dict(projected_data.get("quote.snapshot"))
+        question = str(source_response.get("question") or "").lower()
+        if quote:
+            canonical["answer"] = answer_composer.build_quote_consumer_answer(
+                target=_dict(canonical.get("target")), analysis_digest={"compact_evidence": {"quote": quote}},
+                missing=_list(limitations.get("missing")), warnings=_list(limitations.get("warnings")),
+                summary_limit=3, response_preferences=preferences,
+                include_open_price=any(term in question for term in ("開盤價", "开盘价", "open price", "opening price", "始値")),
+            )
     if (
         scope_type in {"us_stock", "tw_index"}
-        or (scope_type == "stock" and _dict(canonical.get("answer")).get("style") == "context_status_summary")
+        or (scope_type == "stock" and (
+            _dict(canonical.get("answer")).get("style") == "context_status_summary"
+            or ("fundamentals.financials" in selection.get("required", [])
+                and bool(stock_selections & {"technical.structure", "technical.indicators", "quote.snapshot"}))
+        ))
     ) and selection.get("output") != "evidence_only":
         factual_answer = answer_composer.build_selected_technical_consumer_answer(
             target=_dict(canonical.get("target")), projected_data=projected_data,
@@ -4638,7 +4725,34 @@ def build(
         )
         if factual_answer:
             canonical["answer"] = factual_answer
-    if scope_type == "market" and selection.get("output") != "evidence_only":
+    if (scope_type == "stock" and "fundamentals.financials" in selection.get("required", [])
+            and selection.get("output") != "evidence_only"):
+        financial_answer = answer_composer.build_selected_financial_consumer_answer(
+            target=_dict(canonical.get("target")), evidence=_dict(projected_data.get("fundamentals.financials")),
+            response_preferences=preferences,
+        )
+        if financial_answer:
+            previous_answer = _dict(canonical.get("answer"))
+            if previous_answer.get("style") in {"selected_technical_facts", "selected_market_facts"}:
+                financial_answer["headline"] = str(_dict(canonical.get("target")).get("label") or financial_answer["headline"])
+                for key in ("summary", "data_limits", "counter_evidence", "source_capabilities"):
+                    financial_answer[key] = list(dict.fromkeys([*financial_answer[key], *_list(previous_answer.get(key))]))
+                financial_answer["detail"] = "\n".join(financial_answer["summary"] + financial_answer["data_limits"])
+                financial_answer["text"] = answer_localization.consumer_text(
+                    financial_answer, summary_limit=len(financial_answer["summary"]), response_preferences=preferences,
+                )
+            canonical["answer"] = financial_answer
+    us_selected_answer = scope_type in {"us_stock", "us_macro", "us_watchlist"} or (
+        scope_type == "market" and _dict(canonical.get("target")).get("market") == "US"
+    )
+    if us_selected_answer and selection.get("output") != "evidence_only":
+        factual_answer = answer_composer.build_selected_us_consumer_answer(
+            target=_dict(canonical.get("target")), projected_data=projected_data, quality=quality,
+            response_preferences=preferences, technical_answer=_dict(canonical.get("answer")),
+        )
+        if factual_answer:
+            canonical["answer"] = factual_answer
+    elif scope_type == "market" and selection.get("output") != "evidence_only":
         factual_answer = answer_composer.build_selected_market_consumer_answer(
             target=_dict(canonical.get("target")), projected_data=projected_data,
             quality=quality, response_preferences=preferences,
@@ -4671,7 +4785,7 @@ def build(
             response_preferences=preferences,
         )
         factual_answer = _dict(canonical.get("answer"))
-        if factual_answer.get("style") in {"selected_market_facts", "selected_technical_facts"}:
+        if factual_answer.get("style") in {"selected_market_facts", "selected_technical_facts", "selected_financial_facts", "selected_us_facts"}:
             gap_answer["summary"].extend(_list(factual_answer.get("summary")))
             gap_answer["data_limits"].extend(_list(factual_answer.get("data_limits")))
             gap_answer["detail"] = "\n".join(gap_answer["summary"])
@@ -4694,11 +4808,39 @@ def build(
         )
         answer["text"] = answer_localization.consumer_text(
             answer, response_preferences=preferences,
-            summary_limit=max(3, len(_list(answer.get("summary")))) if answer.get("style") in {"selected_market_facts", "intraday_evidence_gap"} else 3,
+            summary_limit=max(3, len(_list(answer.get("summary")))) if answer.get("style") in {"selected_market_facts", "selected_financial_facts", "selected_us_facts", "intraday_evidence_gap"} else 3,
         )
         canonical["answer"] = answer
     if close_fact and selection.get("output") != "evidence_only":
         canonical["answer"] = answer_composer.build_requested_close_answer(close_fact, preferences)
+    analysis = _dict(projection_response.get("analysis"))
+    context = _dict(analysis.get("position_context"))
+    math = _dict(analysis.get("position_math"))
+    has_account_result = bool(context.get("positions") or context.get("lookup_status"))
+    if has_account_result:
+        account = {"position_context": context, "position_math": math}
+        if selection.get("output") == "evidence_only":
+            canonical["evidence"].update(account)
+        else:
+            canonical["decision"].setdefault("context", {}).update(account)
+    if selection.get("output") != "evidence_only" and (scope_type == "portfolio" or has_account_result):
+        previous = _dict(canonical.get("answer"))
+        if has_account_result and (context.get("lookup_status") or context.get("unconfirmed_positions")
+                                   or context.get("side") != "long" or not math.get("ready")):
+            canonical["decision"].update(action_plan=[], scenarios=[], price_levels={})
+            previous = {key: previous[key] for key in ("summary", "data_limits", "source_capabilities")
+                        if key in previous}
+        account_summary = _dict(projected_data.get("portfolio.summary")) if scope_type == "portfolio" else context
+        if scope_type == "portfolio" and _dict(reader_data.get("access")).get("status") == "blocked":
+            account_summary = {"lookup_status": "access_blocked"}
+        canonical["answer"] = answer_composer.build_position_facts_answer(
+            positions=_list(projected_data.get("portfolio.holdings") if scope_type == "portfolio"
+                            else math.get("positions") or context.get("positions")),
+            summary=account_summary,
+            valuation=_dict(projected_data.get("portfolio.valuation")),
+            previous={} if scope_type == "portfolio" else previous,
+            response_preferences=preferences,
+        )
     canonical["transport_ok"] = True
     canonical["request_valid"] = True
     canonical["execution_completed"] = (

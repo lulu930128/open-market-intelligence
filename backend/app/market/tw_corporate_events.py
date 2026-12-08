@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from bisect import bisect_right
 from collections.abc import Callable, Mapping
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
@@ -11,7 +12,7 @@ from pathlib import Path
 import re
 import tempfile
 from threading import RLock
-from time import monotonic
+from time import monotonic, sleep
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -28,9 +29,11 @@ from app.market.providers.tw_corporate_events import (
     TWSE_EX_DIVIDEND_HISTORY_URL,
     TWSE_EX_DIVIDEND_URL,
     TWSE_PROVIDER,
+    twse_empty_ex_dividend_report,
     TWSE_DELISTING_URL,
     TPEX_DELISTING_URL,
     PRICE_REFERENCE_REPORTS,
+    PRICE_REFERENCE_PUBLISHED_START,
     fetch_price_reference_history,
     fetch_venue_delistings,
     fetch_mops_conference_history,
@@ -49,92 +52,177 @@ from app.runtime_lock import ProcessFileLock
 logger = logging.getLogger(__name__)
 
 CACHE_SCHEMA_VERSION = 1
-ANALYSIS_PRICE_ALGORITHM = "tw.analysis.reference_ratio.v2"
+ANALYSIS_PRICE_ALGORITHM = "tw.analysis.reference_ratio.v3"
+EVENT_REQUIREMENT_CONTRACT = "tw.corporate.family_requirements.v1"
+_PRICE_EVENTS = frozenset({"ex_dividend", "capital_reduction", "price_basis_change"})
 
 
-def _covering_ex_dividend_report(instrument, start, end, available_at, cache_path):
-    from app.market.providers.tw_corporate_events import (
-        ex_dividend_report_complete, parse_tpex_ex_dividend_history, parse_twse_ex_dividend_history)
-    from app.market_data.contracts import SourceLineage
+def _event_family(item):
+    return item.get("subtype") or item.get("event_type")
 
-    key = instrument.venue.lower() + "_ex_dividend_history"
-    provider = read_taiwan_corporate_event_cache(path=cache_path).get("providers", {}).get(key, {})
-    reports = [raw for raw in provider.get("raw_receipts", ()) if isinstance(raw, dict) and raw.get("market") == instrument.venue
-               and raw.get("complete") and raw.get("date_from", "") <= start.isoformat()
-               and raw.get("date_to", "") >= end.isoformat()
-               and (when := _parse_datetime(raw.get("fetched_at"))) and when <= available_at]
-    if not reports:
-        return None
-    raw = max(reports, key=lambda r: r["fetched_at"])
-    if (not isinstance(raw.get("raw_text"), str) or not isinstance(raw.get("url"), str)
-            or raw["url"].partition("?")[0] != PROVIDER_CONFIG[key]["source_url"]
-            or sha256(raw["raw_text"].encode()).hexdigest() != raw.get("content_hash")):
+
+def _missing_input(kind, family, start, end, operation, **details):
+    return {"input": kind, "family": family, "from_date": str(start) if start is not None else None,
+            "to_date": str(end) if end is not None else None, "operation": operation, **details}
+
+
+def _family_coverage(evidence, start, end):
+    coverage = {}
+    for family in evidence.get("required_families", ()):
+        windows = sorted((max(start, w["start_date"]), min(end, w["end_date"]))
+                         for w in evidence.get("windows", ()) if w.get("complete") is True
+                         and family in w.get("event_types", ())
+                         and w["start_date"] <= end and w["end_date"] >= start)
+        joined = []
+        for lo, hi in windows:
+            if joined and (lo - joined[-1][1]).days <= 1:
+                joined[-1] = (joined[-1][0], max(joined[-1][1], hi))
+            else:
+                joined.append((lo, hi))
+        cursor, gaps = start, []
+        for lo, hi in joined:
+            if cursor < lo:
+                gaps.append((cursor, lo - timedelta(days=1)))
+            cursor = hi + timedelta(days=1)
+        if cursor <= end:
+            gaps.append((cursor, end))
+        def ranges(bounds):
+            return [{"from_date": str(lo), "to_date": str(hi)} for lo, hi in bounds]
+        coverage[family] = {"status": "complete" if not gaps else "partial" if joined else "missing",
+                            "covered_ranges": ranges(joined), "gaps": ranges(gaps)}
+    return coverage
+
+
+def _coverage_inputs(coverage, venue=None):
+    for family, status in coverage.items():
+        published = PRICE_REFERENCE_PUBLISHED_START.get((venue, family), date.min)
+        for gap in status["gaps"]:
+            start, end = (_parse_date(gap[key]) for key in ("from_date", "to_date"))
+            if start < published:
+                yield _missing_input("family_coverage", family, start, min(end, published - timedelta(days=1)),
+                    None, reason="OFFICIAL_REFERENCE_REPORT_BEFORE_ARCHIVE_START", official_from=str(published))
+            if end >= published:
+                yield _missing_input("family_coverage", family, max(start, published), end, "annual_" + family)
+
+
+def _event_issues(evidence, start, end, families):
+    result = []
+    for issue in evidence.get("scoped_issues", ()):
+        lo, hi = (_parse_date(issue.get(name)) for name in ("from_date", "to_date"))
+        if ((issue["family"] in families or issue.get("event_type") in families)
+              and issue["input"] != "unqualified_window" and (lo is None or lo <= end) and (hi is None or hi >= start)):
+            result.append({**issue, "from_date": str(max(start, lo or start)), "to_date": str(min(end, hi or end))})
+    return result
+
+
+def _issue_semantics(issue):
+    return {name: issue[name] for name in ("input", "family", "event_type", "from_date", "to_date",
+            "effective_date", "previous_trade_date", "operation", "reason", "official_from", "event_types",
+            "checked_reference_report_types") if name in issue}
+
+
+def _dependency_digest(data):
+    return sha256(json.dumps(data, sort_keys=True, separators=(",", ":"), default=str).encode()).hexdigest()
+
+
+def _event_semantics(item):
+    return {name: item.get(name) for name in ("event_type", "subtype", "start_date", "end_date",
+            "status", "title", "cash_dividend", "stock_dividend_ratio", "adjustment_inputs")}
+
+
+def _event_decimal(value):
+    if value is None or isinstance(value, bool):
         return None
     try:
-        payload = json.loads(raw["raw_text"])
-        parse = parse_twse_ex_dividend_history if instrument.venue == "TWSE" else parse_tpex_ex_dividend_history
-        rows = parse(payload)
-        if not ex_dividend_report_complete(payload, instrument.venue, date.fromisoformat(raw["date_from"]),
-                                           date.fromisoformat(raw["date_to"]), len(rows)):
-            return None
-        lineage = SourceLineage(provider=PROVIDER_CONFIG[key]["provider"], source=key, authority="exchange",
-                                raw_receipt_id=raw["receipt_id"], content_hash=raw["content_hash"],
-                                fetched_at=raw["fetched_at"]).model_dump(mode="json")
-    except (ValueError, KeyError, TypeError):
+        parsed = Decimal(str(value))
+        return parsed if parsed.is_finite() else None
+    except (InvalidOperation, ValueError):
         return None
-    return [dict(row, lineage=lineage) for row in rows
-            if row["stock_id"] == instrument.symbol and start < row["start_date"] <= end], lineage
+
+def _has_actual_terms(item):
+    if _official_pair(item):
+        return True
+    inputs = item.get("adjustment_inputs") or {}
+    cash = _event_decimal(item.get("cash_dividend"))
+    bonus = _event_decimal(inputs.get("bonus_ratio", item.get("stock_dividend_ratio")))
+    rights = _event_decimal(inputs.get("rights_ratio"))
+    subscription = _event_decimal(inputs.get("subscription_price"))
+    if cash is None or cash < 0:
+        return False
+    if item.get("title") == "除息":
+        return bonus in {None, 0} and rights in {None, 0}
+    return (bonus is not None and bonus >= 0 and rights is not None and rights >= 0
+            and (rights == 0 or subscription is not None and subscription >= 0))
+
+
+def _known_price_events(evidence, start, end):
+    selected = [{**item, "start_date": event_day} for item in evidence["events"]
+                if item.get("event_type") in _PRICE_EVENTS
+                and (event_day := _parse_date(item.get("start_date"))) and start < event_day <= end]
+    reference_groups = {(item["start_date"], _event_family(item)) for item in selected if item.get("adjustment_inputs")}
+    labels = {"除息": {"cash"}, "除權": {"rights"}, "除權息": {"cash", "rights"}}
+    actual_terms = {}
+    for item in selected:
+        if (item.get("event_type") == "ex_dividend" and item.get("timing_status") == "actual"
+                and _has_actual_terms(item) and item["lineage"].raw_receipt_id):
+            actual_terms.setdefault(item["start_date"], []).append(labels.get(item.get("title"), set()))
+
+    def superseded_forecast(item):
+        terms = labels.get(item.get("title"))
+        return (item.get("event_type") == "ex_dividend" and item.get("timing_status") == "scheduled"
+                and terms and any(terms <= actual for actual in actual_terms.get(item["start_date"], ())))
+
+    return [item for item in selected if not (
+        item.get("notice_only") and (item["start_date"], _event_family(item)) in reference_groups
+        or superseded_forecast(item))]
+
+
+def _official_pair(event):
+    inputs = event.get("adjustment_inputs") or {}
+    try:
+        preclose = Decimal(str(inputs.get("preclose")))
+        reference = Decimal(str(inputs.get("reference_price")))
+        return (preclose, reference) if all(v.is_finite() and v > 0 for v in (preclose, reference)) else None
+    except (ValueError, InvalidOperation):
+        return None
 
 
 def taiwan_analysis_event_history(*, instrument, start: date, anchor: date, available_at: datetime, cache_path=None):
-    """Existing cache/receipt owners only; no fetch, write or historical-PIT claim."""
-    history = get_taiwan_stock_event_history(instrument.symbol, market=instrument.venue,
-        years=10, max_results=200, event_types={"ex_dividend"}, date_from=start,
-        date_to=anchor, now=available_at, cache_path=cache_path)
+    """Read the official evidence needed by one actual method interval."""
     evidence = read_taiwan_instrument_event_evidence(instrument=instrument, available_at=available_at, path=cache_path)
-    def semantics(item):
-        return json.dumps({key: item.get(key) for key in (
-            "event_id", "event_type", "provider", "market", "stock_id", "start_date", "end_date",
-            "title", "cash_dividend", "stock_dividend_ratio", "adjustment_inputs", "source_url", "timing_status")},
-            sort_keys=True, default=str)
-    visible = {semantics(item): item for item in evidence["events"]}
-    # Coverage receipts must themselves be visible, including an EMPTY archive.
-    # The public listing's freshness classification is not a receipt-cutoff check.
-    for source in (history.get("sources") or {}).values():
-        fetched = _parse_datetime(source.get("fetched_at"))
-        coverage_at = _parse_datetime(source.get("coverage_fetched_at")) or fetched
-        if fetched is None or coverage_at is None or max(fetched, coverage_at) > available_at:
-            history = {**history, "result_complete": False, "coverage_evidence_status": "missing"}
-    results = []
-    for item in history["results"]:
-        qualified = visible.get(semantics(item))
-        if qualified is not None:
-            results.append({**qualified, "lineage": qualified["lineage"].model_dump(mode="json")})
-        else:
-            history = {**history, "result_complete": False}
-    dated_report = _covering_ex_dividend_report(instrument, start, anchor, available_at, cache_path)
-    if dated_report is not None:
-        results, lineage = dated_report
-        history = {**history, "coverage_start": start, "coverage_end": anchor, "result_complete": True,
-                   "coverage_evidence_status": "current", "ex_dividend_report_lineage": lineage}
-    results.extend({**item, "lineage": item["lineage"].model_dump(mode="json")} for item in evidence["events"]
-                   if item.get("event_type") in {"capital_reduction", "price_basis_change"}
-                   and start < item["start_date"] <= anchor)
-    covered, _ = _price_basis_window_coverage(evidence, start, anchor)
-    other_families = {"capital_reduction", "price_basis_change"}
-    if instrument.instrument_type == "etf":
-        from app.market.providers.tw_corporate_events import PRICE_REFERENCE_REPORTS
-        other_families = {family for venue, family in PRICE_REFERENCE_REPORTS
-                          if venue == instrument.venue and family.startswith("etf_")}
-        # A split report cannot rule out a fund merger or a unit conversion.
-        other_families.add("etf_merger_or_conversion")
-    if evidence.get("limitations"):
-        covered = set()
-    return {**history, "results": results, "instrument_evidence_invalid": bool(evidence.get("limitations")),
-            "trading_status_events": [
-            item for item in evidence["events"] if item.get("event_type") in {"suspension", "resume"}],
-            "checked_reference_report_types": sorted(covered),
-            "missing_price_basis_event_types": sorted(other_families - covered) if start < anchor else []}
+    if start > anchor:
+        raise ValueError("invalid analysis event interval")
+    coverage = _family_coverage(evidence, start + timedelta(days=1), anchor) if start < anchor else {}
+    checked = [family for family, value in coverage.items() if value["status"] == "complete"]
+    selected = _known_price_events(evidence, start, anchor)
+    notices = [item for item in evidence["events"] if item.get("event_type") in {"suspension", "resume"}
+               and item["end_date"] >= start and item["start_date"] <= anchor]
+    status_issues = taiwan_historical_status_inputs(evidence, start=start, end=anchor)
+    issues = _event_issues(evidence, start + timedelta(days=1), anchor,
+                           {*coverage, *_PRICE_EVENTS}) if start < anchor else []
+    semantic = {"contract": EVENT_REQUIREMENT_CONTRACT, "instrument": instrument.model_dump(mode="json"),
+                "start": start, "anchor": anchor, "coverage": coverage,
+                "events": _semantic_rows(_event_semantics(item) for item in selected),
+                "notices": _semantic_rows(_event_semantics(item) for item in notices),
+                "issues": _semantic_rows(_issue_semantics(item) for item in (*issues, *status_issues))}
+    ex_required = instrument.venue in {"TWSE", "TPEX"} and instrument.instrument_type in {"stock", "etf"}
+    ex_complete = (start == anchor or not ex_required
+                   or coverage.get("ex_dividend", {}).get("status") == "complete")
+    return {"event_contract_version": EVENT_REQUIREMENT_CONTRACT, "results": [
+                {**item, "lineage": item["lineage"].model_dump(mode="json")} for item in selected],
+            "coverage_start": start if ex_complete else None, "coverage_end": anchor if ex_complete else None,
+            "result_complete": ex_complete, "coverage_evidence_status": "current" if ex_complete else "missing",
+            "family_coverage": coverage, "unresolved_events": issues,
+            "missing_inputs": [*_coverage_inputs(coverage, instrument.venue), *issues], "dependency_fingerprint": _dependency_digest(semantic),
+            "instrument_evidence_invalid": bool(issues), "trading_status_events": notices,
+            "trading_status_issues": status_issues,
+            "checked_reference_report_types": sorted(set(checked) - {"ex_dividend"}),
+            "missing_price_basis_event_types": sorted(set(coverage) - set(checked) - {"ex_dividend"}) if start < anchor else []}
+
+def _same_notice_transition(halt, resume, day):
+    return (resume.get("event_type") == "resume" and resume.get("start_date") == day
+            and ((halt.get("announcement_number") and halt["announcement_number"] == resume.get("announcement_number"))
+                 or (halt.get("transition_id") and halt["transition_id"] == resume.get("transition_id"))))
 
 
 def adjust_taiwan_daily_analysis_prices(bars, *, history, anchor: date):
@@ -146,16 +234,7 @@ def adjust_taiwan_daily_analysis_prices(bars, *, history, anchor: date):
     Any unresolved required event leaves this view unadjusted and unusable.
     """
     from app.market.trading_calendar import previous_taiwan_trading_day
-    from app.market_data.contracts import AuthorityClass
 
-    def number(value):
-        if value is None or isinstance(value, bool):
-            return None
-        try:
-            parsed = Decimal(str(value))
-            return parsed if parsed.is_finite() else None
-        except (InvalidOperation, ValueError):
-            return None
 
     ordered = tuple(bars)
     first = ordered[0].start_at.astimezone(TAIWAN_TZ).date() if ordered else anchor
@@ -165,8 +244,9 @@ def adjust_taiwan_daily_analysis_prices(bars, *, history, anchor: date):
         and _parse_date(history["coverage_start"]) <= first
         and _parse_date(history["coverage_end"]) >= anchor
         and history.get("result_complete") is not False else "partial")
-    unresolved, factors = [], {}
-    verified_resume_transitions = []
+    missing_inputs = list(history.get("missing_inputs", ()))
+    unresolved, factors = list(history.get("unresolved_events", ())), {}
+    disputed = set()
     if any(bar.interval != "1d" or bar.price_basis != "raw" or bar.derivation_kind == ANALYSIS_PRICE_ALGORITHM for bar in ordered):
         unresolved.append({"reason": "ANALYSIS_REQUIRES_RAW_DAILY_INPUT"})
     by_date = {bar.start_at.astimezone(TAIWAN_TZ).date(): bar for bar in ordered}
@@ -176,46 +256,51 @@ def adjust_taiwan_daily_analysis_prices(bars, *, history, anchor: date):
             continue
         reason = None
         inputs = event.get("adjustment_inputs") or {}
+        family = _event_family(event)
         previous_day = previous_taiwan_trading_day(day, include_value=False)
+        notices = history.get("trading_status_events", ())
+        halt_qualified = not any(i.get("family") == "suspension" and i["from_date"] <= str(previous_day) <= i["to_date"]
+                                   for i in history.get("trading_status_issues", ()))
+        halt_spans = {(n["start_date"], n["end_date"]) for n in notices if halt_qualified and n.get("status") == "suspended"
+                      and n["start_date"] <= previous_day <= n["end_date"] < day
+                      and (family in {"capital_reduction", "par_change", "etf_split_or_reverse", "etf_split", "etf_reverse_split"}
+                           and inputs.get("preclose") is not None
+                           or any(_same_notice_transition(n, resume, day) for resume in notices))}
+        if len(halt_spans) == 1:
+            first_halt, _ = next(iter(halt_spans))
+            previous_day = previous_taiwan_trading_day(first_halt, include_value=False)
+            if any(previous_day < observed < day for observed in by_date):
+                reason = "OFFICIAL_SUSPENSION_PRICE_CONFLICT"
+        elif len(halt_spans) > 1:
+            reason = "OFFICIAL_SUSPENSION_INTERVAL_CONFLICT"
         previous = by_date.get(previous_day)
-        suspension_proof = []
-        if previous is None and inputs.get("preclose") is not None:
-            notices = history.get("trading_status_events", ())
-            instrument = ordered[0].instrument
-            notices = [x for x in notices if x.get("stock_id") == instrument.symbol and x.get("market") == instrument.venue]
-            resume_ids = {x.get("announcement_number") for x in notices if x.get("status") == "tradable"
-                          and x.get("start_date") == day and x.get("announcement_number")}
-            suspended = [x for x in notices if x.get("status") == "suspended" and x.get("announcement_number") in resume_ids
-                         and x["start_date"] <= previous_day <= x["end_date"]]
-            spans = {(x["start_date"], x["end_date"]) for x in suspended}
-            if len(spans) == 1:
-                first_halt, _ = spans.pop()
-                last_trade = previous_taiwan_trading_day(first_halt, include_value=False)
-                # A real traded bucket inside an official halt contradicts the reference chain.
-                if not any(last_trade < d < day for d in by_date):
-                    previous_day = last_trade
-                    candidate = by_date.get(last_trade)
-                    if (candidate and candidate.instrument == instrument and candidate.lineage.authority is AuthorityClass.EXCHANGE
-                            and candidate.lineage.raw_receipt_id and candidate.volume and candidate.volume.value > 0):
-                        previous = candidate
-                        suspension_proof = [x["lineage"].raw_receipt_id for x in suspended]
-        preclose = number(previous.close_price) if previous else None
-        official_preclose = number(inputs.get("preclose"))
-        reference = number(inputs.get("reference_price"))
-        cash = number(event.get("cash_dividend"))
-        bonus = number(inputs.get("bonus_ratio", event.get("stock_dividend_ratio")))
-        rights = number(inputs.get("rights_ratio"))
-        subscription = number(inputs.get("subscription_price"))
-        if event.get("event_type") not in {"ex_dividend", "capital_reduction", "price_basis_change"}:
+        if previous is not None and (previous.instrument != ordered[0].instrument or previous.price_basis != "raw"):
+            previous = None
+        canonical_preclose = _event_decimal(previous.close_price) if previous else None
+        official_preclose = _event_decimal(inputs.get("preclose"))
+        reference = _event_decimal(inputs.get("reference_price"))
+        pair = official_preclose is not None and official_preclose > 0 and reference is not None and reference > 0
+        preclose = official_preclose if pair else canonical_preclose
+        cash = _event_decimal(event.get("cash_dividend"))
+        bonus = _event_decimal(inputs.get("bonus_ratio", event.get("stock_dividend_ratio")))
+        rights = _event_decimal(inputs.get("rights_ratio"))
+        subscription = _event_decimal(inputs.get("subscription_price"))
+        if reason:
+            pass
+        elif event.get("event_type") not in _PRICE_EVENTS:
             reason = "UNSUPPORTED_PRICE_BASIS_EVENT"
-        elif preclose is None or preclose <= 0:
-            reason = "EVENT_PREVIOUS_CANONICAL_CLOSE_MISSING"
-        elif official_preclose is not None and official_preclose != preclose:
+        elif inputs.get("preclose") is not None and (official_preclose is None or official_preclose <= 0):
+            reason = "INVALID_OFFICIAL_PRECLOSE"
+        elif inputs.get("reference_price") is not None and (reference is None or reference <= 0):
+            reason = "INVALID_ADJUSTMENT_REFERENCE"
+        elif official_preclose is not None and canonical_preclose is not None and canonical_preclose != official_preclose:
             reason = "OFFICIAL_PRECLOSE_CONFLICT"
-        elif reference is not None and official_preclose is not None:
-            pass  # Qualified official pair already includes the event's terms.
+        elif pair:
+            pass
         elif event.get("event_type") != "ex_dividend":
             reason = "EVENT_ADJUSTMENT_INPUTS_MISSING"
+        elif preclose is None or preclose <= 0:
+            reason = "EVENT_PREVIOUS_CANONICAL_CLOSE_MISSING"
         elif event.get("title") == "除息" and cash is not None:
             if (bonus is not None and bonus != 0) or (rights is not None and rights != 0):
                 reason = "CASH_ONLY_EVENT_TERMS_CONFLICT"
@@ -233,41 +318,44 @@ def adjust_taiwan_daily_analysis_prices(bars, *, history, anchor: date):
         if reason is None and (reference is None or reference <= 0):
             reason = "INVALID_ADJUSTMENT_REFERENCE"
         if reason:
-            unresolved.append({"event_id": event.get("event_id"), "effective_date": str(day), "reason": reason,
-                **({"previous_trade_date": str(previous_day)} if reason == "EVENT_PREVIOUS_CANONICAL_CLOSE_MISSING" and previous_day else {})})
+            if reason == "EVENT_PREVIOUS_CANONICAL_CLOSE_MISSING":
+                status_gaps = [i for i in history.get("trading_status_issues", ())
+                               if i["from_date"] <= str(previous_day) <= i["to_date"]]
+                if status_gaps:
+                    missing_inputs.extend(status_gaps)
+                    unresolved.extend(status_gaps)
+                    disputed.add(day)
+                    continue
+                gap = _missing_input("previous_canonical_close", family, previous_day, previous_day, "daily_backfill")
+            else:
+                operation = ("corporate_event_refresh" if family == "ex_dividend"
+                    else "annual_" + family if family in history.get("family_coverage", {})
+                    else "instrument_event_refresh" if event.get("market") == "TWSE" else None)
+                gap = _missing_input("event_adjustment_inputs", family, day, day, operation)
+            issue = {**gap, "event_id": event.get("event_id"), "effective_date": str(day), "reason": reason,
+                     **({"previous_trade_date": str(previous_day)} if gap["input"] == "previous_canonical_close" else {})}
+            unresolved.append(issue)
+            missing_inputs.append(issue)
+            disputed.add(day)
             continue
         factor = reference / preclose
-        if (suspension_proof and (event.get("lineage") or {}).get("raw_receipt_id")
-                and (event.get("lineage") or {}).get("content_hash")
-                and event.get("stock_id") == previous.instrument.symbol and event.get("market") == previous.instrument.venue
-                and event.get("subtype") in {"par_change", "etf_split_or_reverse", "etf_split", "etf_reverse_split"}):
-            verified_resume_transitions.append(day)
-        receipt = {"event_id": event.get("event_id"), "effective_date": str(day),
-            **({"previous_canonical_trade_date": previous.start_at.astimezone(TAIWAN_TZ).date().isoformat(),
-                "suspension_receipts": suspension_proof} if suspension_proof else {}),
+        receipt = {"event_id": event.get("event_id"), "family": family, "effective_date": str(day),
+            "previous_canonical_trade_date": str(previous_day) if previous else None,
             "preclose": str(preclose), "reference_price": str(reference), "factor": str(factor),
             "cash_dividend": str(cash) if cash is not None else None,
             "stock_dividend_ratio": str(bonus) if bonus is not None else None,
             "source": event.get("source_name") or event.get("source"), "lineage": event.get("lineage")}
         if day in factors and factors[day][0] != factor:
-            unresolved.append({"effective_date": str(day), "reason": "CONFLICTING_EVENT_FACTORS"})
+            issue = _missing_input("conflicting_event_factors", family, day, day, None,
+                                   effective_date=str(day), reason="CONFLICTING_EVENT_FACTORS")
+            unresolved.append(issue)
+            missing_inputs.append(issue)
+            disputed.add(day)
         else:
             factors[day] = (factor, receipt)
     if coverage != "complete":
         unresolved.append({"reason": "CORPORATE_ACTION_COVERAGE_INCOMPLETE"})
-    # The official resumption reference bridges exactly two traded daily bars.
-    # It cannot establish intervening ownership entitlements or a longer price history.
-    exact_transition = (coverage == "complete" and history.get("ex_dividend_report_lineage") is not None
-                        and not history.get("instrument_evidence_invalid")
-                        and len(ordered) == 2 and len(by_date) == 2
-                        and set(by_date) == {first, anchor} and verified_resume_transitions == [anchor]
-                        and len([e for e in history.get("results", ())
-                                 if first < (_parse_date(e.get("start_date")) or date.min) <= anchor]) == 1
-                        and all(bar.instrument == ordered[0].instrument and bar.volume and bar.volume.value > 0
-                                and bar.finalization.value in {"final", "corrected"} and bar.lineage.raw_receipt_id
-                                and bar.lineage.content_hash and bar.lineage.authority is AuthorityClass.EXCHANGE
-                                for bar in ordered))
-    if (missing_types := history.get("missing_price_basis_event_types")) and not exact_transition:
+    if missing_types := history.get("missing_price_basis_event_types"):
         coverage = "partial"
         unresolved.append({"reason": "PRICE_BASIS_EVENT_COVERAGE_MISSING", "event_types": missing_types,
                            "checked_reference_report_types": history.get("checked_reference_report_types", [])})
@@ -283,7 +371,9 @@ def adjust_taiwan_daily_analysis_prices(bars, *, history, anchor: date):
             coverage_gaps.append({"from_date": str(first), "to_date": str(min(anchor, coverage_start - timedelta(days=1)))})
         if anchor > coverage_end:
             coverage_gaps.append({"from_date": str(max(first, coverage_end + timedelta(days=1))), "to_date": str(anchor)})
-    receipts = [factors[day][1] for day in sorted(factors)]
+    receipts = [factors[day][1] for day in sorted(factors) if day not in disputed and not any(
+        issue.get("from_date") and issue.get("to_date") and issue["from_date"] <= str(day) <= issue["to_date"]
+        for issue in history.get("unresolved_events", ()))]
     raw_basis = ("raw_unadjusted" if all(bar.price_basis == "raw" for bar in ordered)
                  else "adjusted_input" if all(bar.price_basis == "adjusted" for bar in ordered) else "mixed_input")
     basis = {"algorithm_version": ANALYSIS_PRICE_ALGORITHM, "requested_price_basis": "completed_reference_adjusted",
@@ -296,16 +386,19 @@ def adjust_taiwan_daily_analysis_prices(bars, *, history, anchor: date):
         "coverage_end": str(history.get("coverage_end")) if history.get("coverage_end") else None,
         "adjustment_method": "backward_reference_ratio", "event_factors": receipts,
         "unresolved": unresolved, "volume_basis": "raw_shares", "turnover_basis": "raw_traded_value"}
-    if exact_transition:
-        basis["coverage_scope"] = "official_reference_across_single_verified_suspension"
-        basis["ex_dividend_report_lineage"] = history["ex_dividend_report_lineage"]
-        basis["unverified_event_families_outside_reference_bridge"] = history.get("missing_price_basis_event_types", [])
+    known_unresolved = [issue for issue in unresolved if issue.get("input")]
     basis.update(adjustment_needed=bool(factors) or bool(unresolved),
-                 adjustment_status="unresolved" if unresolved else "not_required")
-    # Semantic terms/qualification, never generated_at or transport attempt time.
-    semantic = {**basis, "event_factors": [{key: value for key, value in receipt.items()
-                if key != "lineage"} for receipt in receipts]}
-    basis["revision"] = sha256(json.dumps(semantic, sort_keys=True, default=str).encode()).hexdigest()
+                 adjustment_status="unresolved" if unresolved else "not_required",
+                 event_contract_version=history.get("event_contract_version", EVENT_REQUIREMENT_CONTRACT),
+                 family_coverage=history.get("family_coverage", {}),
+                 unresolved_events=known_unresolved, missing_inputs=missing_inputs)
+    # Changes to receipt identities or check times are not semantic dependencies.
+    semantic = {**basis, "history_dependency": history.get("dependency_fingerprint"),
+                "event_factors": [{key: value for key, value in receipt.items() if key not in {
+                    "lineage", "event_id", "source"}} for receipt in receipts]}
+    for field in ("unresolved", "unresolved_events", "missing_inputs"):
+        semantic[field] = _semantic_rows(_issue_semantics(item) for item in semantic[field])
+    basis["revision"] = basis["dependency_fingerprint"] = _dependency_digest(semantic)
     if unresolved:
         return ordered, basis
     adjusted = apply_taiwan_analysis_factors(ordered, basis=basis)
@@ -440,6 +533,11 @@ HISTORY_COVERAGE_CONTRACT = "tw.corporate.checked_range.v2"
 _CACHE_STATE: dict[str, Any] | None = None
 _CACHE_PATH: Path | None = None
 _CACHE_MTIME_NS: int | None = None
+_SEMANTIC_CUTOFFS: tuple[datetime, ...] | None = None
+_SEMANTIC_REVISIONS: dict[tuple[str, ...], tuple[tuple[int, tuple[str, ...]], str]] = {}
+# Only coordinate concurrent misses for identical evidence. Never hold the
+# file/cache lock while hashing, or share work across PIT or snapshot changes.
+_PROJECTING = {}
 
 
 def _empty_cache() -> dict[str, Any]:
@@ -470,11 +568,13 @@ def _resolved_mops_max_attempts() -> int:
 
 
 def invalidate_taiwan_corporate_event_cache() -> None:
-    global _CACHE_STATE, _CACHE_PATH, _CACHE_MTIME_NS
+    global _CACHE_STATE, _CACHE_PATH, _CACHE_MTIME_NS, _SEMANTIC_CUTOFFS
     with _CACHE_LOCK:
         _CACHE_STATE = None
         _CACHE_PATH = None
         _CACHE_MTIME_NS = None
+        _SEMANTIC_CUTOFFS = None
+        _SEMANTIC_REVISIONS.clear()
 
 
 def _validated_cache(payload: Any) -> dict[str, Any]:
@@ -493,21 +593,28 @@ def taiwan_corporate_event_revision() -> str:
     return sha256(json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")).hexdigest()
 
 
+def _receipt_body_valid(raw):
+    return (isinstance(raw, dict) and isinstance(raw.get("raw_text"), str)
+            and sha256(raw["raw_text"].encode("utf-8")).hexdigest() == raw.get("content_hash"))
+
+
 def _instrument_receipts(provider, items=None):
     if items is None:
-        items = [*provider.get("entries", []), *provider.get("evidence_windows", [])]
+        items = [*provider.get("entries", []), *provider.get("evidence_windows", []), *provider.get("superseded_items", [])]
     referenced = {item.get("lineage", {}).get("raw_receipt_id")
                   for item in items
                   if isinstance(item, dict) and isinstance(item.get("lineage"), dict)}
     return {raw.get("receipt_id"): raw for raw in provider.get("raw_receipts", [])
-            if isinstance(raw, dict) and raw.get("receipt_id") in referenced and isinstance(raw.get("raw_text"), str)
-            and sha256(raw["raw_text"].encode("utf-8")).hexdigest() == raw.get("content_hash")}
+            if isinstance(raw, dict) and raw.get("receipt_id") in referenced and _receipt_body_valid(raw)}
 
 
 def _qualified_instrument_item(item, receipts, *, venue, cutoff):
     """The same receipt/PIT qualification for readers and derived revisions."""
     from urllib.parse import urlparse
     from app.market_data.contracts import AuthorityClass, SourceLineage
+    selected_at = _parse_datetime(item.get("selected_at"))
+    if selected_at and selected_at > cutoff:
+        raise ValueError("event revision unavailable at cutoff")
     lineage = SourceLineage.model_validate(item.get("lineage"))
     raw = receipts.get(lineage.raw_receipt_id)
     domains = {"TWSE": {"www.twse.com.tw", "wwwc.twse.com.tw"}, "TPEX": {"www.tpex.org.tw"}}
@@ -518,7 +625,7 @@ def _qualified_instrument_item(item, receipts, *, venue, cutoff):
         or _parse_datetime(raw.get("fetched_at")) != lineage.fetched_at):
         raise ValueError("unqualified event receipt")
     first, last = _parse_date(item.get("start_date")), _parse_date(item.get("end_date"))
-    if first is None or last is None or not 0 <= (last - first).days <= 366:
+    if first is None or last is None or last < first:
         raise ValueError("invalid event interval")
     return {**item, "start_date": first, "end_date": last, "lineage": lineage}
 
@@ -528,23 +635,82 @@ def _semantic_rows(rows):
     return sorted({json.dumps(row, sort_keys=True, separators=(",", ":"), default=str) for row in rows})
 
 
-def taiwan_corporate_event_semantic_revision(*, cache_path: Path | None = None,
-                                          available_at: datetime | None = None,
-                                          event_types: set[str] | None = None) -> str:
-    """Current derived-structure dependency, not a replacement for receipt/PIT truth.
+def _semantic_receipt_cutoffs(payload):
+    times = set()
+    for provider in (payload.get("providers") or {}).values():
+        if not isinstance(provider, dict):
+            continue
+        times.add(_parse_datetime(provider.get("fetched_at")))
+        for field, timestamp in (("raw_receipts", "fetched_at"), ("entries", "selected_at"),
+                                 ("evidence_windows", "selected_at")):
+            items = provider.get(field)
+            if isinstance(items, (list, tuple)):
+                times.update(_parse_datetime(item[timestamp]) for item in items
+                             if isinstance(item, dict) and item.get(timestamp))
+    times.discard(None)
+    return tuple(sorted(times))
 
-    Validate referenced raw evidence before omitting receipt IDs/hashes/times.
-    Their corruption, authority loss or cutoff visibility still changes the
-    projection. Empty unreferenced receipts and refresh diagnostics cannot do so.
-    Full cache revision and all reader receipt/cutoff behavior remain available.
-    """
-    cutoff = (available_at or datetime.now(timezone.utc)).astimezone(timezone.utc)
-    payload = read_taiwan_corporate_event_cache(path=cache_path)
-    providers = {}
+
+def _semantic_providers(payload, event_types):
     for key, provider in (payload.get("providers") or {}).items():
         if (event_types and not key.endswith("_instrument_history")
                 and not event_types.intersection(PROVIDER_CONFIG.get(key, {}).get("event_types", []))):
             continue
+        if isinstance(provider, dict) and not any(provider.get(name) for name in (
+                "entries", "evidence_windows", "coverage_start", "coverage_end", "coverage_years", "failed_years"
+        )) and (key.endswith(("_instrument_history", "_suspensions")) or not provider.get("fetched_at")):
+            continue
+        yield key, provider
+
+
+def taiwan_corporate_event_semantic_revision(*, cache_path: Path | None = None,
+                                          available_at: datetime | None = None,
+                                          event_types: set[str] | None = None) -> str:
+    """Hash the exact evidence visible at cutoff for the current cache snapshot."""
+    global _SEMANTIC_CUTOFFS
+    cutoff = (available_at or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    payload = read_taiwan_corporate_event_cache(path=cache_path)
+    selected = dict(_semantic_providers(payload, event_types))
+    archive_status = {key: _provider_cache_status(provider, now=cutoff, archive=True)["coverage_evidence_status"]
+                      for key, provider in selected.items() if key in HISTORY_PROVIDER_KEYS and isinstance(provider, dict)}
+    scope = tuple(selected)
+    cutoffs = None
+    with _CACHE_LOCK:
+        if payload is _CACHE_STATE:
+            if _SEMANTIC_CUTOFFS is None:
+                _SEMANTIC_CUTOFFS = _semantic_receipt_cutoffs(payload)
+            cutoffs = _SEMANTIC_CUTOFFS
+            # Qualified lineage has the Raw's fetched_at. Receipt and selected-at
+            # visibility use <= cutoff; freshness uses the actual cutoff above.
+            temporal_key = (bisect_right(cutoffs, cutoff), tuple(archive_status.values()))
+            hit = _SEMANTIC_REVISIONS.get(scope)
+            if hit is not None and hit[0] == temporal_key:
+                return hit[1]
+            key = (id(payload), scope, temporal_key)
+            lock = _PROJECTING.setdefault(key, RLock())
+    if cutoffs is None:
+        return _project_semantic_revision(selected, cutoff, archive_status)
+    try:
+        with lock:
+            with _CACHE_LOCK:
+                hit = _SEMANTIC_REVISIONS.get(scope)
+                if (payload is _CACHE_STATE and cutoffs is _SEMANTIC_CUTOFFS
+                        and hit is not None and hit[0] == temporal_key):
+                    return hit[1]
+            revision = _project_semantic_revision(selected, cutoff, archive_status)
+            with _CACHE_LOCK:
+                if payload is _CACHE_STATE and cutoffs is _SEMANTIC_CUTOFFS:
+                    _SEMANTIC_REVISIONS[scope] = (temporal_key, revision)
+            return revision
+    finally:
+        with _CACHE_LOCK:
+            if _PROJECTING.get(key) is lock:
+                del _PROJECTING[key]
+
+
+def _project_semantic_revision(selected, cutoff, archive_status):
+    providers = {}
+    for key, provider in selected.items():
         if not isinstance(provider, dict):
             providers[key] = {"invalid_provider": provider}
             continue
@@ -553,8 +719,6 @@ def taiwan_corporate_event_semantic_revision(*, cache_path: Path | None = None,
         coverage = {name: provider[name] for name in (
             "coverage_start", "coverage_end", "coverage_years", "failed_years") if provider.get(name)}
         instrument = key.endswith(("_instrument_history", "_suspensions"))
-        if not entries and not windows and not coverage and (instrument or not provider.get("fetched_at")):
-            continue
         projected = {name: provider.get(name) for name in (
             "provider", "market", "source", "source_url", "archive", "authority", "official")}
         projected.update(coverage)
@@ -582,7 +746,7 @@ def taiwan_corporate_event_semantic_revision(*, cache_path: Path | None = None,
                     "fetched_at", "received_at", "raw_receipt_id", "content_hash", "observation_id", "cache_hit"
                 }} if isinstance(lineage, dict) else lineage
                 semantic_item = {name: value for name, value in item.items()
-                                 if name not in {"lineage", "event_id", "window_id"}}
+                                 if name not in {"lineage", "event_id", "window_id", "selected_at", "superseded_at"}}
                 if (isinstance(semantic_item.get("event_types"), list)
                         and all(isinstance(kind, str) for kind in semantic_item["event_types"])):
                     semantic_item["event_types"] = sorted(set(semantic_item["event_types"]))
@@ -605,8 +769,7 @@ def taiwan_corporate_event_semantic_revision(*, cache_path: Path | None = None,
             if key in HISTORY_PROVIDER_KEYS:
                 # Structure depends on qualified retained evidence, separately
                 # from the latest acquisition failure/attempt diagnostics.
-                projected["history_coverage_status"] = _provider_cache_status(
-                    provider, now=cutoff, archive=True)["coverage_evidence_status"]
+                projected["history_coverage_status"] = archive_status[key]
                 projected["partial_success"] = bool(provider.get("partial_success"))
                 projected["successful_windows"] = sorted(set(provider.get("successful_windows") or []))
                 projected["failure_scopes"] = _semantic_rows([
@@ -642,14 +805,14 @@ def _refresh_taiwan_instrument_event_history(
     *, instrument, start_date: date, end_date: date, timeout_seconds: int,
     cache_path: Path | None,
 ) -> dict[str, Any]:
-    """Explicit bounded acquisition -> normalized events -> existing atomic cache.
-
-    No manual status/price-basis import surface. Failed acquisition preserves the
-    previous official evidence and never asserts negative event coverage.
-    """
+    """Acquire or replay through the existing instrument event Writer."""
+    from urllib.parse import parse_qs, urlsplit
     from app.market.providers.tw_trading_status import (
         fetch_taiwan_instrument_events, fetch_twse_dated_suspensions, parse_taiwan_instrument_event_receipt,
-        TWSE_ANNOUNCEMENTS_URL, TWSE_ANNOUNCEMENTS_REPORT)
+        TWSE_ANNOUNCEMENTS_URL, TWSE_ANNOUNCEMENTS_REPORT, TWSE_DATED_ANNOUNCEMENTS)
+    from app.market.trading_calendar import (
+        has_taiwan_calendar_year, next_taiwan_trading_day, previous_taiwan_trading_day,
+    )
     if not 0 <= (end_date - start_date).days <= 366:
         raise ValueError("instrument event history exceeds bounded 366-day window")
     key = {"TWSE": "twse_instrument_history", "TPEX": "tpex_instrument_history"}.get(instrument.venue)
@@ -657,85 +820,131 @@ def _refresh_taiwan_instrument_event_history(
         return {"status": "unresolved", "reason": "UNSUPPORTED_INSTRUMENT_EVENT_MARKET"}
     attempted = datetime.now(timezone.utc)
     previous = (read_taiwan_corporate_event_cache(path=cache_path).get("providers") or {}).get(key) or {}
-    batch = None
-    # A dated price-reference report supplies the effective date but not the
-    # intervening trading status. Search the original annual archive for its notice.
-    known = read_taiwan_instrument_event_evidence(instrument=instrument, available_at=attempted, path=cache_path)
-    basis_days = {e["start_date"] for e in known["events"] if e.get("event_type") in
-                  {"capital_reduction", "price_basis_change"} and e.get("adjustment_inputs")
-                  and start_date <= e["start_date"] <= end_date}
-    resume_days = {e["start_date"] for e in known["events"] if e.get("event_type") == "resume" and e.get("announcement_number")}
-    departures = {e["start_date"] for e in known["events"] if e.get("event_type") == "delisting"
-                  and start_date <= e["start_date"] <= end_date}
-    departure_notices = {e["start_date"] for e in known["events"]
-                         if e.get("event_type") == "delisting" and e.get("announcement_number")}
-    for event in known["events"]:
-        if (event.get("event_type") == "delisting" and event.get("announcement_number")
-                and event["start_date"] == end_date and any(
-                    halt.get("event_type") == "suspension" and halt.get("announcement_number") == event["announcement_number"]
-                    and halt["start_date"] <= start_date and halt["end_date"] == end_date - timedelta(days=1)
-                    for halt in known["events"])):
-            return {"status": "success", "request_count": 0, "reason": "OFFICIAL_TERMINAL_INTERVAL_OBSERVED",
-                    "event_count": 2}
-    dated_notices = instrument.venue == "TWSE" and bool((basis_days - resume_days) or (departures - departure_notices))
-    if dated_notices:
-        from urllib.parse import urlencode
-        from app.market.providers.tw_trading_status import TWSE_DATED_ANNOUNCEMENTS
-        url = TWSE_DATED_ANNOUNCEMENTS + "?" + urlencode({"startDate": f"{start_date.year}0101",
-            "endDate": end_date.strftime("%Y%m%d"), "keyword": instrument.symbol, "response": "json"})
-        for raw in previous.get("raw_receipts", ()):
-            fetched = _parse_datetime(raw.get("fetched_at"))
-            if (raw.get("url") == url and fetched and timedelta(0) <= attempted - fetched < INSTRUMENT_LIST_REUSE_AGE
-                    and isinstance(raw.get("raw_text"), str)
-                    and sha256(raw["raw_text"].encode()).hexdigest() == raw.get("content_hash")):
-                reason = ("OFFICIAL_DELISTING_NOTICE_NOT_RESOLVED" if departures - departure_notices
-                          else "OFFICIAL_RESUMPTION_NOTICE_NOT_RESOLVED")
-                return {"status": "unresolved", "reason": reason,
-                        "request_count": 0, "list_receipt": raw["receipt_id"]}
-    if instrument.venue == "TWSE" and start_date == end_date and basis_days and not dated_notices:
-        return {"status": "success", "request_count": 0, "reason": "OFFICIAL_RESUMPTION_NOTICE_OBSERVED",
-                "event_count": len(basis_days)}
-    if instrument.venue == "TWSE" and not dated_notices:
-        for raw in sorted((r for r in previous.get("raw_receipts") or [] if isinstance(r, dict)),
-                          key=lambda r: str(r.get("fetched_at", "")), reverse=True):
-            fetched = _parse_datetime(raw.get("fetched_at"))
-            if (fetched is None or not timedelta(0) <= attempted - fetched < INSTRUMENT_LIST_REUSE_AGE
-                    or raw.get("url") not in {TWSE_ANNOUNCEMENTS_URL, TWSE_ANNOUNCEMENTS_REPORT}):
+    evidence = read_taiwan_instrument_event_evidence(instrument=instrument, available_at=attempted, path=cache_path)
+    events = evidence["events"]
+    basis_events = [e for e in events if e.get("event_type") in _PRICE_EVENTS - {"ex_dividend"}]
+    basis_days = {e["start_date"] for e in basis_events
+                  if e.get("adjustment_inputs") and start_date <= e["start_date"] <= end_date}
+    departures = {e["start_date"] for e in events if e.get("event_type") == "delisting"
+                  and not e.get("announcement_number") and start_date <= e["start_date"] <= end_date}
+    departures -= {e["start_date"] for e in events if e.get("event_type") == "delisting" and e.get("announcement_number")}
+    damage_start = previous_taiwan_trading_day(start_date, include_value=False) if basis_days else start_date
+    damaged = {i.get("receipt_id") for i in _event_issues(evidence, damage_start, end_date,
+                {*_PRICE_EVENTS, "suspension", "resume", "delisting"}) if i["input"] == "event_receipt"}
+    status_gaps = [issue for issue in taiwan_historical_status_inputs(evidence, start=start_date, end=end_date)
+                   if issue["input"] == "event_receipt"]
+    damaged_status_receipts = {issue.get("receipt_id") for issue in status_gaps if issue.get("receipt_id")}
+    # A qualified company action on the next verified session can point to an
+    # earlier halt announcement. Only that announcement can prove the interval.
+    following_basis = last_session = None
+    following_candidates = {e["start_date"] for e in basis_events
+                            if e["start_date"] > end_date and _official_pair(e)}
+    if instrument.venue == "TWSE" and following_candidates and has_taiwan_calendar_year(end_date.year):
+        following = next_taiwan_trading_day(end_date)
+        if following in following_candidates and has_taiwan_calendar_year(following.year):
+            last_session = previous_taiwan_trading_day(end_date)
+            if start_date <= last_session:
+                following_basis = following
+                basis_days.add(following)
+
+    def resumed_days(items):
+        days = set()
+        for item in items:
+            if item["event_type"] != "resume":
                 continue
-            try:
-                batch = parse_taiwan_instrument_event_receipt(instrument=instrument,
-                    start_date=start_date, end_date=end_date, receipt=raw)
-            except (ValueError, TypeError, KeyError):
-                continue  # Invalid receipt cannot suppress a real acquisition.
-            batch["acquisition_reused"] = True
+            day = _parse_date(item["start_date"])
+            if following_basis is None or day != following_basis or any(
+                halt["event_type"] == "suspension"
+                and _parse_date(halt["start_date"]) <= last_session <= _parse_date(halt["end_date"])
+                and _same_notice_transition(halt, item, item["start_date"]) for halt in items
+            ):
+                days.add(day)
+        return days
+
+    wanted_resumes = basis_days - resumed_days(events)
+    lists = {TWSE_ANNOUNCEMENTS_URL, TWSE_ANNOUNCEMENTS_REPORT}
+    batch = None
+    for raw in sorted(previous.get("raw_receipts", ()), key=lambda r: str(_receipt_checked_at(previous, r)), reverse=True):
+        checked = _receipt_checked_at(previous, raw)
+        repair = raw.get("receipt_id") in damaged
+        if (raw.get("url") not in lists or checked is None or
+                (not repair and not timedelta(0) <= attempted - checked < INSTRUMENT_LIST_REUSE_AGE)):
+            continue
+        try:
+            parsed = parse_taiwan_instrument_event_receipt(instrument=instrument,
+                start_date=start_date, end_date=end_date, receipt=raw)
+        except (TypeError, ValueError, KeyError):
+            continue
+        # A positive-only list with no match cannot repair the named old receipt.
+        if damaged and not (parsed["entries"] or parsed["scoped_issues"]):
+            continue
+        if repair or (not departures and wanted_resumes <= resumed_days(parsed["entries"])):
+            batch = {**parsed, "acquisition_reused": True}
             break
     try:
-        if dated_notices:
-            batch = fetch_twse_dated_suspensions(instrument=instrument,
-                start_date=date(start_date.year, 1, 1), end_date=end_date, timeout_seconds=timeout_seconds)
-        elif batch is None:
-            batch = fetch_taiwan_instrument_events(instrument=instrument,
-                start_date=start_date, end_date=end_date, timeout_seconds=timeout_seconds)
+        wanted = wanted_resumes | departures
+        if batch is None and instrument.venue == "TWSE" and (wanted or status_gaps):
+            # Date the requests by publication, not by effective date. Check
+            # the preceding calendar window when the current one has no match.
+            first_year = min(start_date, min(wanted, default=start_date)).year
+            batches = []
+            began = monotonic()
+            for year in range(end_date.year, first_year - 2, -1):
+                lower, upper = date(year, 1, 1), min(end_date, date(year, 12, 31))
+                cached = next((raw for raw in previous.get("raw_receipts", ()) if
+                    raw.get("url", "").partition("?")[0] == TWSE_DATED_ANNOUNCEMENTS and _receipt_body_valid(raw)
+                    and (checked := _receipt_checked_at(previous, raw))
+                    and timedelta(0) <= attempted - checked < INSTRUMENT_LIST_REUSE_AGE
+                    and parse_qs(urlsplit(raw["url"]).query).get("startDate") == [lower.strftime("%Y%m%d")]
+                    and parse_qs(urlsplit(raw["url"]).query).get("endDate") == [upper.strftime("%Y%m%d")]
+                    and parse_qs(urlsplit(raw["url"]).query).get("keyword") == [instrument.symbol]), None)
+                if cached:
+                    continue
+                remaining = timeout_seconds - (monotonic() - began)
+                part = fetch_twse_dated_suspensions(instrument=instrument, start_date=lower,
+                    end_date=upper, timeout_seconds=remaining)
+                if part.get("raw_receipts"):
+                    _write_refresh(updates={key: {**part, "merge_instrument_evidence": True,
+                        "damaged_status_receipts": damaged_status_receipts}}, errors={},
+                                   attempted_at=attempted, path=cache_path)
+                    if status_gaps:
+                        refreshed = read_taiwan_instrument_event_evidence(instrument=instrument,
+                            available_at=datetime.now(timezone.utc), path=cache_path)
+                        status_gaps = taiwan_historical_status_inputs(refreshed, start=start_date, end=end_date)
+                batches.append(part)
+                wanted -= resumed_days(part["entries"]) | {_parse_date(e["start_date"]) for e in part["entries"]
+                           if e["event_type"] == "delisting" and _parse_date(e["start_date"]) != following_basis}
+                if not wanted and not status_gaps:
+                    break
+            return {"status": "unresolved" if wanted or status_gaps else "success",
+                "reason": ("OFFICIAL_HISTORICAL_STATUS_NOTICE_NOT_RESOLVED" if status_gaps
+                           else "OFFICIAL_DELISTING_NOTICE_NOT_RESOLVED" if wanted & departures
+                           else "OFFICIAL_RESUMPTION_NOTICE_NOT_RESOLVED") if wanted or status_gaps else None,
+                "request_count": sum(part["request_count"] for part in batches),
+                "acquisition_reused": not batches,
+                "event_count": sum(len(part["entries"]) for part in batches)}
+        if batch is None:
+            batch = fetch_taiwan_instrument_events(instrument=instrument, start_date=start_date,
+                        end_date=end_date, timeout_seconds=timeout_seconds)
     except Exception as error:
         logger.exception("Instrument event acquisition failed market=%s symbol=%s", instrument.venue, instrument.symbol)
         detail = {"provider": key, "market": instrument.venue, "stock_id": instrument.symbol,
                   "date_from": start_date.isoformat(), "date_to": end_date.isoformat(),
                   "window": f"{start_date.isoformat()}/{end_date.isoformat()}",
-                  "stage": "instrument_event_fetch", "exception_type": type(error).__name__,
-                  "message": str(error) if isinstance(error, ValueError) else type(error).__name__}
+                  "stage": "instrument_event_fetch", "exception_type": type(error).__name__}
         _write_refresh(updates={}, errors={key: type(error).__name__}, error_details={key: [detail]},
                        attempted_at=attempted, path=cache_path)
         failure = provider_http_failure(error)
         return {"status": "unresolved", "reason": "OFFICIAL_INSTRUMENT_HISTORY_ACQUISITION_FAILED",
                 "error_type": type(error).__name__,
                 "provider_failure": failure.diagnostic_fields() if failure else None}
-    known = {item["event_id"]: item for item in previous.get("entries") or []}
-    changed = any(known.get(item["event_id"]) != _json_entry(item) for item in batch.get("entries") or [])
-    if batch.get("raw_receipts") and (not batch.get("acquisition_reused") or changed):
-        _write_refresh(updates={key: {**batch, "merge_instrument_evidence": True}},
-            errors={}, attempted_at=attempted, path=cache_path)
+    known = {item["event_id"]: item for item in previous.get("entries", ())}
+    changed = any(known.get(item["event_id"]) != _json_entry(item) for item in batch.get("entries", ()))
+    if batch.get("raw_receipts") and (not batch.get("acquisition_reused") or changed or batch.get("scoped_issues")):
+        _write_refresh(updates={key: {**batch, "merge_instrument_evidence": True}}, errors={},
+                       attempted_at=attempted, path=cache_path)
     return {name: value for name, value in batch.items() if name not in {"entries", "raw_receipts", "evidence_windows"}} | {
-        "event_count": len(batch.get("entries", []))}
+        "event_count": len(batch.get("entries", ()))}
 
 
 def refresh_taiwan_delistings(*, expected_date: date, cache_path=None):
@@ -796,7 +1005,7 @@ def _dated_tpex_status_receipt(day, *, cache_path=None, complete_after=None):
                 or not isinstance(raw.get("url"), str)
                 or raw["url"].partition("?")[0] != TPEX_STATUS_REPORTS["daily"]):
             continue
-        fetched = _parse_datetime(raw.get("fetched_at"))
+        fetched = _receipt_checked_at(provider, raw)
         if (fetched and (complete_after is None or fetched >= complete_after) and isinstance(raw.get("raw_text"), str)
                 and sha256(raw["raw_text"].encode()).hexdigest() == raw.get("content_hash")):
             try:
@@ -879,69 +1088,140 @@ def taiwan_delisting_dates(*, trade_date: date, available_at: datetime, cache_pa
     return result
 
 
-def read_taiwan_instrument_event_evidence(*, instrument, available_at: datetime, path: Path | None = None):
-    """Read validated official events/windows from the sole corporate-event cache.
+def _qualified_ex_dividend_receipt(raw, venue, *, first, last, fetched_at):
+    if (raw.get("market") != venue or not first or not last or first > last or not fetched_at
+            or str(raw.get("url", "")).partition("?")[0] != PROVIDER_CONFIG[venue.lower() + "_ex_dividend_history"]["source_url"]
+            or not _receipt_body_valid(raw)):
+        return False
+    if raw.get("complete") is True and raw.get("scope_proof") != "twse_empty_request":
+        return True
+    if venue != "TWSE":
+        return False
+    try:
+        report = json.loads(raw["raw_text"])
+    except ValueError:
+        return False
+    return twse_empty_ex_dividend_report(report, first=first, last=last, url=raw["url"], fetched_at=fetched_at)
 
-    Existing ex-dividend entries contribute positive basis-change evidence. Only
-    receipt-backed exhaustive coverage of every price-changing event family can
-    establish unchanged. An empty event list alone never establishes safety.
-    """
+
+def _ex_dividend_windows(provider, instrument, cutoff):
+    """Read retained checked date ranges, keeping the legacy annual proof seam."""
+    venue = instrument.venue
+    key = venue.lower() + "_ex_dividend_history"
+    failed = {str(year) for year in provider.get("failed_years", ())}
+    fetched = _parse_datetime(provider.get("coverage_fetched_at") or provider.get("fetched_at"))
+    first, last = (_parse_date(provider.get(k)) for k in ("coverage_start", "coverage_end"))
+    raws = provider.get("raw_receipts", ())
+    if first and last and fetched and fetched <= cutoff:
+        for year in provider.get("coverage_years", ()):
+            if str(year) in failed or not str(year).isdigit() or not 1 <= int(year) <= 9999:
+                continue
+            attempt = _parse_datetime((provider.get("annual_attempt_at") or {}).get(str(year))) or fetched
+            lo = max(first, date(int(year), 1, 1))
+            hi = min(last, date(int(year), 12, 31))
+            has_raw = any(raw.get("market") == venue and raw.get("date_from", "") <= str(lo)
+                          and raw.get("date_to", "") >= str(hi) for raw in raws)
+            if lo <= hi and attempt <= cutoff and not has_raw:
+                yield {"start_date": lo, "end_date": hi, "event_types": ["ex_dividend"], "complete": True}
+
+    for raw in raws:
+        when = _parse_datetime(raw.get("fetched_at"))
+        lo, hi = _parse_date(raw.get("date_from")), _parse_date(raw.get("date_to"))
+        if when and when <= cutoff and _qualified_ex_dividend_receipt(raw, venue, first=lo, last=hi, fetched_at=when):
+            from app.market_data.contracts import SourceLineage
+            yield {"start_date": lo, "end_date": hi, "event_types": ["ex_dividend"], "complete": True,
+                   "lineage": SourceLineage(provider=PROVIDER_CONFIG[key]["provider"], source=key,
+                       authority="exchange", raw_receipt_id=raw["receipt_id"], content_hash=raw["content_hash"],
+                       fetched_at=when)}
+
+
+def read_taiwan_instrument_event_evidence(*, instrument, available_at: datetime, path: Path | None = None):
+    """Read validated official events/windows from the sole corporate-event cache."""
     from app.market_data.contracts import AuthorityClass, SourceLineage
     cache = read_taiwan_corporate_event_cache(path=path)
-    events, windows, limitations = [], [], []
+    events, windows, issues = [], [], []
     cutoff = available_at.astimezone(timezone.utc)
+    venue = instrument.venue
+    required = ()
+    if venue in {"TWSE", "TPEX"} and instrument.instrument_type in {"stock", "etf"}:
+        required = ("ex_dividend", *(family for market, family in PRICE_REFERENCE_REPORTS
+            if market == venue and family.startswith("etf_") == (instrument.instrument_type == "etf")))
+
+    def qualified(item, receipts, *, window=False):
+        raw_lineage = item.get("lineage") or {}
+        when = _parse_datetime(raw_lineage.get("fetched_at")) if isinstance(raw_lineage, dict) else None
+        selected_at = _parse_datetime(item.get("selected_at")) or when
+        retired_at = _parse_datetime(item.get("superseded_at"))
+        if (selected_at and selected_at > cutoff) or (retired_at and retired_at <= cutoff):
+            return
+        try:
+            normalized = _qualified_instrument_item(item, receipts, venue=venue, cutoff=cutoff)
+        except (TypeError, ValueError):
+            for family in item.get("event_types", ()) if window else (_event_family(item),):
+                operation = ("annual_" + family if family in required and (window or item.get("subtype"))
+                             else "corporate_event_refresh" if family == "ex_dividend"
+                             else "instrument_event_refresh" if venue == "TWSE" else None)
+                issues.append(_missing_input("unqualified_window" if window else "event_receipt",
+                    family, item.get("start_date"), item.get("end_date"), operation,
+                    event_type=item.get("event_type"), event_id=item.get("event_id"), receipt_id=raw_lineage.get("raw_receipt_id")
+                    if isinstance(raw_lineage, dict) else None, reason="INSTRUMENT_EVENT_EVIDENCE_INVALID"))
+        else:
+            (windows if window else events).append(normalized)
+
     for key, provider in (cache.get("providers") or {}).items():
-        if instrument.venue not in str(provider.get("market", "")).split(","):
+        if not isinstance(provider, dict) or venue not in str(provider.get("market", "")).split(","):
             continue
         if key.endswith(("_instrument_history", "_suspensions", "_delisting")):
             selected = []
-            for item in [*provider.get("entries", []), *provider.get("evidence_windows", [])]:
-                venue_window = ("window_id" in item and item.get("market") == instrument.venue
-                                and (item.get("scope"), instrument.instrument_type) in
-                                {("venue_ordinary_stocks", "stock"), ("venue_etfs", "etf")})
-                if item.get("stock_id") != instrument.symbol and not venue_window:
+            for item in (*provider.get("entries", ()), *provider.get("evidence_windows", ()),
+                         *provider.get("superseded_items", ())):
+                if not isinstance(item, dict) or item.get("market") != venue:
                     continue
-                selected.append(item)
+                venue_window = ("window_id" in item and (item.get("scope"), instrument.instrument_type) in
+                                {("venue_ordinary_stocks", "stock"), ("venue_etfs", "etf")})
+                if item.get("stock_id") == instrument.symbol or venue_window:
+                    selected.append(item)
             receipts = _instrument_receipts(provider, selected)
             for item in selected:
-                try:
-                    normalized = _qualified_instrument_item(item, receipts, venue=instrument.venue, cutoff=cutoff)
-                    (windows if "window_id" in item else events).append(normalized)
-                except (TypeError, ValueError):
-                    limitations.append("INSTRUMENT_EVENT_EVIDENCE_INVALID")
+                qualified(item, receipts, window="window_id" in item)
+            issues.extend(item for item in provider.get("scoped_issues", ())
+                          if item.get("stock_id") == instrument.symbol
+                          and (when := _parse_datetime(item.get("observed_at"))) and when <= cutoff
+                          and ((resolved := _parse_datetime(item.get("resolved_at"))) is None or cutoff < resolved))
         elif "ex_dividend" in key:
+            if key.endswith("_history"):
+                windows.extend(_ex_dividend_windows(provider, instrument, cutoff))
             fetched = _parse_datetime(provider.get("fetched_at"))
-            if fetched is None or fetched > cutoff:
-                continue
-            selected = [
-                item for item in provider.get("entries", [])
-                if item.get("stock_id") == instrument.symbol and (
-                    item.get("market") == instrument.venue or (
-                        not item.get("market") and provider.get("market") == instrument.venue
-                        and not item.get("lineage") and not item.get("adjustment_inputs")
-                    )
-                )
-            ]
+            selected = [item for item in (*provider.get("entries", ()), *provider.get("superseded_items", ()))
+                        if item.get("stock_id") == instrument.symbol and item.get("market") in {None, venue}]
             receipts = _instrument_receipts(provider, selected)
             for item in selected:
                 event_day = _parse_date(item.get("start_date"))
                 if item.get("lineage") or item.get("adjustment_inputs"):
-                    try:
-                        events.append(_qualified_instrument_item(item, receipts, venue=instrument.venue, cutoff=cutoff))
-                    except (ValueError, TypeError):
-                        limitations.append("INSTRUMENT_EVENT_EVIDENCE_INVALID")
-                elif event_day:
+                    qualified(item, receipts)
+                elif (event_day and (selected_at := _parse_datetime(item.get("selected_at")) or fetched)
+                      and selected_at <= cutoff
+                      and ((retired_at := _parse_datetime(item.get("superseded_at"))) is None or cutoff < retired_at)):
+                    # Existing annual materializations predate raw receipt retention.
+                    # A legacy positive is retained, with its original provenance.
                     events.append({**item, "start_date": event_day, "end_date": event_day,
                         "event_type": "ex_dividend", "lineage": SourceLineage(
                             provider=provider.get("provider", "official"), source=key,
-                            authority=AuthorityClass.EXCHANGE, fetched_at=fetched,
-                            content_hash=sha256(json.dumps(item, sort_keys=True).encode()).hexdigest(),
-                            raw_receipt_id=f"tw_corporate_events:{key}:{item.get('event_id')}")})
-    return {"events": tuple(events), "windows": tuple(windows), "limitations": tuple(dict.fromkeys(limitations))}
+                            authority=AuthorityClass.EXCHANGE, fetched_at=selected_at,
+                            content_hash=_dependency_digest(_event_semantics(item)))})
+    return {"instrument": instrument, "required_families": required, "events": tuple(events),
+            "windows": tuple(windows), "scoped_issues": tuple(issues),
+            "limitations": tuple(dict.fromkeys(issue["reason"] for issue in issues))}
+
+
+def taiwan_historical_status_inputs(evidence, *, start: date, end: date):
+    return _event_issues(evidence, start, end, {"suspension", "resume", "delisting"})
 
 
 def resolve_taiwan_historical_status(evidence, *, instrument, trade_date: date):
     from app.market_data.contracts import TradingStatusObservation
+    unresolved_types = {item.get("event_type") or item["family"] for item in
+                        taiwan_historical_status_inputs(evidence, start=trade_date, end=trade_date)}
     return tuple(TradingStatusObservation(instrument=instrument, lineage=item["lineage"],
         official=True, status="delisted" if item.get("event_type") == "delisting" else item["status"],
         effective_at=datetime.combine(item["start_date"], datetime.min.time(), tzinfo=TAIWAN_TZ),
@@ -949,7 +1229,8 @@ def resolve_taiwan_historical_status(evidence, *, instrument, trade_date: date):
         for item in evidence["events"] if (item.get("event_type") == "delisting" or
             (item.get("event_type") in {"suspension", "resume"}
              and item.get("status") in {"suspended", "halted", "tradable", "unknown"}))
-        and item["start_date"] <= trade_date <= item["end_date"])
+        and item["start_date"] <= trade_date <= item["end_date"]
+        and item["event_type"] not in unresolved_types)
 
 
 def _price_basis_window_coverage(evidence, start: date, end: date):
@@ -966,16 +1247,18 @@ def _price_basis_window_coverage(evidence, start: date, end: date):
     return {kind for kind, last in through.items() if last >= end}, windows
 
 
-def _refresh_price_reference_archives(*, start, end, available_at, timeout_seconds, cache_path, fetch, venue_family=None):
-    """Use the existing annual history scope and share each dated venue report across instruments."""
+def _refresh_price_reference_archives(*, start, end, available_at, timeout_seconds, cache_path, fetch,
+                                      venue_family=None, force=False):
+    """Use the existing shared venue reports, selecting only uncovered/stale scopes."""
     results = []
     providers = read_taiwan_corporate_event_cache(path=cache_path).get("providers", {})
+    current_year = available_at.astimezone(TAIWAN_TZ).year
+    reuse_age = timedelta(days=max(1, int(getattr(settings, "tw_corporate_event_history_refresh_days", 7))))
     for venue in ("TWSE", "TPEX"):
         key = venue.lower() + "_instrument_history"
         provider = providers.get(key, {})
         receipts = _instrument_receipts(provider)
         pending = {"entries": [], "raw_receipts": [], "evidence_windows": []}
-        acquisitions = 0
         checked = []
         for item in provider.get("evidence_windows", ()):
             if item.get("scope") not in {"venue_ordinary_stocks", "venue_etfs"} or not item.get("complete"):
@@ -984,219 +1267,274 @@ def _refresh_price_reference_archives(*, start, end, available_at, timeout_secon
                 checked.append(_qualified_instrument_item(item, receipts, venue=venue, cutoff=available_at))
             except (ValueError, TypeError):
                 continue
-        checked.sort(key=lambda w: w["start_date"])
-        for (market, family), (_, earliest) in PRICE_REFERENCE_REPORTS.items():
+        for market, family in PRICE_REFERENCE_REPORTS:
             if venue != market or venue_family is not None and venue_family != (venue, family):
                 continue
-            for year in range(max(earliest, start).year, end.year + 1):
-                first = max(date(year, 1, 1), earliest, start)
+            for year in range(start.year, end.year + 1):
+                first = max(date(year, 1, 1), start, PRICE_REFERENCE_PUBLISHED_START.get((venue, family), date.min))
                 last = min(date(year, 12, 31), end)
-                gaps = []
-                for w in checked:
-                    if family not in w["event_types"] or w["end_date"] < first or w["start_date"] > last:
-                        continue
-                    if first < w["start_date"]:
-                        gaps.append((first, w["start_date"] - timedelta(days=1)))
-                    first = max(first, w["end_date"] + timedelta(days=1))
-                if first <= last:
-                    gaps.append((first, last))
-                for lower, upper in gaps:
-                    outcome = dict(venue=venue, family=family, date_from=str(lower), date_to=str(upper))
+                if first > last:
+                    continue
+                windows = [] if force else [w for w in checked if year != current_year or
+                    timedelta(0) <= available_at - _receipt_checked_at(provider, receipts[w["lineage"].raw_receipt_id]) < reuse_age]
+                coverage = _family_coverage({"required_families": (family,), "windows": windows}, first, last)[family]
+                # Recheck the requested current-year scope as a whole on extension/staleness
+                # so a correction to an earlier row can be observed at the same time.
+                gaps = coverage["gaps"]
+                if gaps and year == current_year:
+                    gaps = [{"from_date": str(first), "to_date": str(last)}]
+                for gap in gaps:
+                    lower, upper = (_parse_date(gap[k]) for k in ("from_date", "to_date"))
+                    outcome = dict(venue=venue, family=family, **gap)
                     try:
                         batch = fetch(venue=venue, family=family, date_from=lower, date_to=upper,
                                       timeout_seconds=timeout_seconds)
                         for field, rows in pending.items():
                             rows.extend(batch[field])
-                        acquisitions += batch["request_count"]
                         outcome.update(status="success", events=len(batch["entries"]),
                                        receipt_ids=[raw["receipt_id"] for raw in batch["raw_receipts"]])
                     except Exception as error:
                         logger.warning("Price reference archive %s %s %s..%s: %s",
                                        venue, family, lower, upper, type(error).__name__)
+                        failure = provider_http_failure(error)
+                        if failure:
+                            outcome.update(failure.diagnostic_fields())
                         outcome.update(status="unresolved", error_type=type(error).__name__,
                                        reason=str(error) if isinstance(error, ValueError) else type(error).__name__)
                     results.append(outcome)
-        if acquisitions:
-            _write_refresh(updates={key: {**pending, "request_count": acquisitions, "merge_instrument_evidence": True}},
+        if pending["raw_receipts"]:
+            _write_refresh(updates={key: {**pending, "request_count": len(pending["raw_receipts"]),
+                                         "merge_instrument_evidence": True}},
                            errors={}, attempted_at=datetime.now(timezone.utc), path=cache_path)
     return results
 
 
-def refresh_taiwan_annual_basis_report(*, venue, family, end, timeout_seconds, cache_path=None):
-    """Use the same verified venue/year archives for all fixed ordinary shares."""
+def refresh_taiwan_annual_basis_report(*, venue, family, end, timeout_seconds, cache_path=None,
+                                       date_from=None, force=False):
+    """Acquire a scoped report through the original annual Owner."""
+    start = date_from or date(end.year, 1, 1)
+    if start.year != end.year or start > end:
+        raise ValueError("INVALID_ANNUAL_REPAIR_WINDOW")
     with _INSTRUMENT_REFRESH_LOCK:
         if family == "ex_dividend":
             key = venue.lower() + "_ex_dividend_history"
             outcome = backfill_taiwan_corporate_event_history(provider=key, report_window=(end.year, end),
-                force=False, timeout_seconds=timeout_seconds, cache_path=cache_path)
+                force=force, timeout_seconds=timeout_seconds, cache_path=cache_path)
             item = outcome["results"][key]
-            return {**item, "family": family, "acquisition_reused": item["request_count"] == 0}
-        if (venue, family) not in PRICE_REFERENCE_REPORTS or family.startswith("etf_"):
-            raise ValueError("Unsupported annual ordinary-share reference report")
-        reports = _refresh_price_reference_archives(start=date(end.year, 1, 1), end=end,
+            failure = next((detail for detail in item.get("failure_details", ())
+                            if detail.get("stage") != "cache_persistence"), None)
+            return {**item, "family": family, "acquisition_reused": item["request_count"] == 0,
+                    **({"error_type": item.get("error_type", failure["exception_type"]),
+                        "provider_failure": failure} if failure else {})}
+        if (venue, family) not in PRICE_REFERENCE_REPORTS:
+            raise ValueError("Unsupported annual reference report")
+        reports = _refresh_price_reference_archives(start=start, end=end, force=force,
             available_at=datetime.now(timezone.utc), timeout_seconds=timeout_seconds, cache_path=cache_path,
             fetch=fetch_price_reference_history, venue_family=(venue, family))
         errors = [r for r in reports if r["status"] != "success"]
         return {"status": "error" if errors else "success", "request_count": len(reports),
             "acquisition_reused": not reports, "family": family, "reports": reports,
-            "error_type": errors[0].get("error_type") if errors else None}
+            "error_type": errors[0].get("error_type") if errors else None,
+            "failure_details": errors,
+            "provider_failure": next((r for r in errors if r.get("http_status_code") is not None), None)}
 
 
 def resolve_taiwan_price_basis(evidence, *, prior_date: date, trade_date: date):
     from app.market.tw_daily_day_state import TaiwanPriceBasis
-    kinds = {"ex_dividend", "capital_reduction", "price_basis_change"}
-    changed = [item for item in evidence["events"] if item.get("event_type") in kinds
-               and prior_date < item["start_date"] <= trade_date]
-    covered, windows = _price_basis_window_coverage(evidence, prior_date, trade_date)
-    complete = kinds <= covered and not evidence["limitations"]
-    return TaiwanPriceBasis(status="changed" if changed else "unchanged" if complete else "unknown",
+    changed = _known_price_events(evidence, prior_date, trade_date)
+    coverage = _family_coverage(evidence, prior_date + timedelta(days=1), trade_date)
+    scoped = _event_issues(evidence, prior_date + timedelta(days=1), trade_date, {*coverage, *_PRICE_EVENTS})
+    checked, windows = _price_basis_window_coverage(evidence, prior_date + timedelta(days=1), trade_date)
+    # Compatibility for callers passing the old pre-resolved evidence shape.
+    required = set(coverage) if "required_families" in evidence else _PRICE_EVENTS
+    complete = bool(required) and required <= checked and not scoped
+    event_day_prices = [(item.get("adjustment_inputs") or {}) for item in changed
+                        if item["start_date"] == trade_date and item["lineage"].raw_receipt_id
+                        and item["lineage"].content_hash]
+    references = {_event_decimal(values.get("reference_price")) for values in event_day_prices}
+    precloses = {_event_decimal(values.get("preclose")) for values in event_day_prices
+                 if values.get("preclose") is not None}
+    reference = next(iter(references)) if len(references) == 1 else None
+    can_derive = (changed and len(event_day_prices) == len(changed) and reference is not None and reference > 0
+                  and len(precloses - {None}) <= 1 and not scoped)
+    reference = reference if can_derive else None
+    instrument = evidence.get("instrument")
+    gaps = [*_coverage_inputs(coverage, instrument.venue if instrument else None), *scoped]
+    if changed and reference is None:
+        for item in changed:
+            family = _event_family(item)
+            gaps.append(_missing_input("event_day_reference", family, item["start_date"], item["start_date"],
+                "corporate_event_refresh" if family == "ex_dividend" else "annual_" + family if family in required
+                else "instrument_event_refresh" if item.get("market") == "TWSE" else None,
+                event_id=item.get("event_id")))
+    return TaiwanPriceBasis(status="changed" if changed or scoped else "unchanged" if complete else "unknown",
         coverage="complete" if complete else "partial" if windows else "missing",
-        lineage=tuple(item["lineage"] for item in [*changed, *windows]),
-        limitations=() if complete else ("PRICE_BASIS_EVENT_COVERAGE_MISSING",))
+        reference_price=reference, reference_preclose=next(iter(precloses - {None}), None) if reference is not None else None,
+        lineage=tuple(item["lineage"] for item in [*changed, *windows] if item.get("lineage")),
+        limitations=() if complete else ("PRICE_BASIS_EVENT_COVERAGE_MISSING",),
+        missing_inputs=tuple(gaps))
 
 
 def refresh_taiwan_price_basis_events(*, instrument, start_date, end_date, timeout_seconds=20, cache_path=None):
-    """Bounded existing official corporate-event refresh, no per-day truth import."""
+    """Resolve precise event gaps through existing report and announcement entry points."""
     if not 0 <= (end_date - start_date).days <= 366:
         raise ValueError("price-basis event refresh exceeds bounded window")
     if not 0 < timeout_seconds <= 20:
         raise ValueError("price-basis event refresh timeout must be within 20 seconds")
-    key, fetch = {
-        "TWSE": ("twse_ex_dividend_history", fetch_twse_ex_dividend_history),
-        "TPEX": ("tpex_ex_dividend_history", fetch_tpex_ex_dividend_history),
-    }[instrument.venue]
-    attempted = datetime.now(timezone.utc)
+    available = datetime.now(timezone.utc)
+    history = taiwan_analysis_event_history(instrument=instrument, start=start_date - timedelta(days=1),
+        anchor=end_date, available_at=available, cache_path=cache_path)
+    operations = history["missing_inputs"]
+    request_count = 0
+    key = instrument.venue.lower() + "_ex_dividend_history"
+    fetch = {"TWSE": fetch_twse_ex_dividend_history, "TPEX": fetch_tpex_ex_dividend_history}.get(instrument.venue)
+    if fetch is None:
+        return {"status": "unresolved", "reason": "UNSUPPORTED_INSTRUMENT_EVENT_MARKET", "request_count": 0}
     try:
-        providers = read_taiwan_corporate_event_cache(path=cache_path).get("providers") or {}
-        previous = providers.get(key) or {}
-        # The annual owner's checked date range is already available. Spend
-        # this acquisition on the next missing official event family instead.
-        status = _provider_cache_status(previous, now=attempted, archive=True, require_annual_proof=True,
-            requested_markets={instrument.venue}, date_from=start_date, date_to=end_date)
-        if (status["coverage_evidence_status"] == "current" and
-                (_parse_date(previous.get("coverage_start")) or date.max) <= start_date and
-                (_parse_date(previous.get("coverage_end")) or date.min) >= end_date):
-            # Older annual rows lost the official reference for composite events.
-            old_days = {day for entry in previous.get("entries", ())
-                        if entry.get("stock_id") == instrument.symbol and entry.get("market") == instrument.venue
-                        and entry.get("title") in {"除權", "除權息"} and not entry.get("lineage")
-                        and (day := _parse_date(entry.get("start_date"))) and start_date <= day <= end_date}
-            if old_days:
-                day = min(old_days)
-                entries = fetch(date_from=day, date_to=day, timeout_seconds=timeout_seconds)
-                raw = getattr(entries, "raw_receipt", None)
-                if raw:
-                    _write_refresh(updates={key: {"merge_entries": True,
-                        **({"replace_ex_day": day.isoformat()} if raw.get("complete") else {}),
-                        "entries": entries, "raw_receipts": [raw], "request_count": 1,
-                        "coverage_start": day, "coverage_end": day}}, errors={}, attempted_at=attempted, path=cache_path)
-                return {"status": "partial", "request_count": 1, "event_count": len(entries),
-                        "reason": "OFFICIAL_EX_RIGHTS_REPORT_RECHECKED"}
-            archive_key = instrument.venue.lower() + "_instrument_history"
-            evidence = read_taiwan_instrument_event_evidence(instrument=instrument, available_at=attempted,
-                                                             path=cache_path)
-            covered, _ = _price_basis_window_coverage(evidence, start_date, end_date)
-            missing_families = []
-            for (venue, family), (_, earliest) in PRICE_REFERENCE_REPORTS.items():
-                if venue != instrument.venue or family.startswith("etf_") != (instrument.instrument_type == "etf"):
-                    continue
-                first = max(earliest, start_date)
-                if first <= end_date and family not in _price_basis_window_coverage(evidence, first, end_date)[0]:
-                    missing_families.append((family, first))
-            if end_date <= latest_completed_taiwan_session_date(attempted) and missing_families:
-                family, first = missing_families[0]
-                key = archive_key
-                batch = fetch_price_reference_history(venue=instrument.venue, family=family, date_from=first,
-                    date_to=end_date, timeout_seconds=timeout_seconds)
-                _write_refresh(updates={key: {**batch, "merge_instrument_evidence": True}},
-                               errors={}, attempted_at=attempted, path=cache_path)
-                return {"status": "partial", "request_count": 1, "family": family,
-                        "remaining_report_families": [name for name, _ in missing_families[1:]],
-                        "event_count": len(batch["entries"]), "reason": "PRICE_BASIS_OTHER_EVENT_FAMILIES_NOT_COVERED"}
-            if instrument.venue == "TWSE":
-                basis_days = {e["start_date"] for e in evidence["events"] if e.get("adjustment_inputs")
-                              and e.get("event_type") in {"capital_reduction", "price_basis_change"}
-                              and start_date <= e["start_date"] <= end_date}
-                resumed = {e["start_date"] for e in evidence["events"] if e.get("event_type") == "resume"
-                           and e.get("announcement_number")}
-                if basis_days - resumed:
-                    return refresh_taiwan_instrument_event_history(instrument=instrument, start_date=start_date,
-                        end_date=end_date, timeout_seconds=timeout_seconds, cache_path=cache_path)
-                if end_date in basis_days & resumed and start_date < end_date:
-                    from app.market.trading_calendar import previous_taiwan_trading_day
-                    resumes = {e["announcement_number"] for e in evidence["events"] if e.get("event_type") == "resume"
-                               and e["start_date"] == end_date and e.get("announcement_number")}
-                    bridged = any(e.get("announcement_number") in resumes and e.get("status") == "suspended"
-                                  and previous_taiwan_trading_day(e["start_date"], include_value=False) == start_date
-                                  for e in evidence["events"])
-                    if bridged and _covering_ex_dividend_report(instrument, start_date, end_date, attempted, cache_path) is None:
-                        entries = fetch(date_from=start_date, date_to=end_date, timeout_seconds=timeout_seconds)
-                        if getattr(entries, "raw_receipt", None):
-                            _write_refresh(updates={key: {"merge_entries": True, "entries": entries,
-                                "raw_receipts": [entries.raw_receipt], "request_count": 1,
-                                "coverage_start": start_date, "coverage_end": end_date}}, errors={},
-                                attempted_at=attempted, path=cache_path)
-                        return {"status": "partial", "request_count": 1, "event_count": len(entries),
-                                "reason": "EX_DIVIDEND_REFERENCE_WINDOW_RECHECKED"}
-            return {"status": "partial", "request_count": 0, "checked_families": sorted(covered),
+        # Explicit short-range call also repairs older composite rows whose terms
+        # were dropped. Annual callers use the venue/year entry point above.
+        lower, upper = start_date, end_date
+        non_dividend_coverage = [item for item in operations if item["operation"] and item["operation"].startswith("annual_")
+                                 and item["family"] != "ex_dividend"]
+        known_reference_gaps = [item for item in non_dividend_coverage if item["input"] == "event_receipt"]
+        known_reference_gaps.extend(_missing_input("event_adjustment_inputs", _event_family(item),
+            item["start_date"], item["start_date"], "annual_" + _event_family(item))
+            for item in history["results"] if (instrument.venue, _event_family(item)) in PRICE_REFERENCE_REPORTS
+            and not item.get("notice_only") and not _official_pair(item))
+        bad_dividends = [i for i in history["unresolved_events"] if i["family"] == "ex_dividend"]
+        missing_dividends = any(i["family"] == "ex_dividend" for i in operations)
+        incomplete_actual = [item for item in history["results"] if item.get("event_type") == "ex_dividend"
+                             and item.get("timing_status") != "scheduled"
+                             and (item.get("timing_status") == "actual" or item.get("title") in {"除權", "除權息"})
+                             and not _has_actual_terms(item)]
+        forced_days = [i.get("from_date") for i in bad_dividends] + [i["start_date"] for i in incomplete_actual]
+        if forced_days:
+            day = min(_parse_date(value) or start_date for value in forced_days)
+            return refresh_taiwan_annual_basis_report(venue=instrument.venue, family="ex_dividend",
+                date_from=day, end=min(upper, date(day.year, 12, 31)), timeout_seconds=timeout_seconds,
+                cache_path=cache_path, force=True)
+        if known_reference_gaps:
+            item = min(known_reference_gaps, key=lambda gap: gap["from_date"] or str(lower))
+            day = _parse_date(item["from_date"]) or lower
+            return refresh_taiwan_annual_basis_report(venue=instrument.venue, family=item["family"],
+                date_from=day, end=min(upper, date(day.year, 12, 31)), timeout_seconds=timeout_seconds,
+                cache_path=cache_path, force=True)
+        dividend_provider = read_taiwan_corporate_event_cache(path=cache_path).get("providers", {}).get(key, {})
+        checked_at = _parse_datetime(dividend_provider.get("coverage_fetched_at") or dividend_provider.get("fetched_at"))
+        refresh_age = timedelta(days=max(1, int(settings.tw_corporate_event_history_refresh_days)))
+        stale_legacy = checked_at is not None and available - checked_at >= refresh_age and not any(
+            raw.get("complete") is True and _receipt_body_valid(raw) for raw in dividend_provider.get("raw_receipts", ()))
+        if missing_dividends or stale_legacy:
+            request_count += 1
+            entries = fetch(date_from=lower, date_to=upper, timeout_seconds=timeout_seconds)
+            raw = getattr(entries, "raw_receipt", None)
+            if raw is not None or entries is not None:
+                covered = raw is None or raw.get("complete") is True
+                _write_refresh(updates={key: {"merge_entries": True, "entries": entries,
+                    "raw_receipts": [raw] if raw else [], "request_count": 1,
+                    "coverage_start": lower if covered else None, "coverage_end": upper if covered else None,
+                    **({"replace_ex_day": str(lower)} if lower == upper and raw and raw["complete"] else {})}},
+                    errors={}, attempted_at=available, path=cache_path)
+            return {"status": "partial", "request_count": request_count, "event_count": len(entries),
                     "reason": "PRICE_BASIS_OTHER_EVENT_FAMILIES_NOT_COVERED"}
-        entries = fetch(date_from=start_date, date_to=end_date, timeout_seconds=timeout_seconds)
-        _write_refresh(updates={key: {"merge_entries": True, "entries": entries,
-            "raw_receipts": [entries.raw_receipt] if getattr(entries, "raw_receipt", None) else [],
-            "request_count": 1, "coverage_start": start_date, "coverage_end": end_date}},
-            errors={}, attempted_at=attempted, path=cache_path)
-        return {"status": "partial", "event_count": len(entries),
-            "reason": "PRICE_BASIS_OTHER_EVENT_FAMILIES_NOT_COVERED"}
+        if non_dividend_coverage:
+            item = non_dividend_coverage[0]
+            first = max(lower, _parse_date(item["from_date"]) or lower)
+            end = min(upper, date(first.year, 12, 31), _parse_date(item["to_date"]) or upper)
+            result = refresh_taiwan_annual_basis_report(venue=instrument.venue, family=item["family"],
+                date_from=first, end=end, timeout_seconds=timeout_seconds, cache_path=cache_path,
+                force=False)
+            return {**result, "status": "partial" if result["status"] == "success" else result["status"]}
+        if any(i["operation"] == "instrument_event_refresh" for i in operations) or (
+            instrument.venue == "TWSE" and any(item.get("event_type") in _PRICE_EVENTS - {"ex_dividend"}
+              and not any(n["event_type"] == "resume" and n["start_date"] == item["start_date"]
+                          for n in history["trading_status_events"]) for item in history["results"])):
+            return refresh_taiwan_instrument_event_history(instrument=instrument, start_date=start_date,
+                end_date=end_date, timeout_seconds=timeout_seconds, cache_path=cache_path)
+        return {"status": "success" if not operations else "unresolved", "request_count": 0,
+                "acquisition_reused": True, "checked_families": history["checked_reference_report_types"],
+                "missing_inputs": operations}
     except Exception as error:
         logger.exception("Price-basis corporate-event acquisition failed symbol=%s", instrument.symbol)
         detail = {"provider": key, "market": instrument.venue, "stock_id": instrument.symbol,
                   "date_from": start_date.isoformat(), "date_to": end_date.isoformat(),
                   "window": f"{start_date.isoformat()}/{end_date.isoformat()}",
-                  "stage": "price_basis_event_fetch", "exception_type": type(error).__name__,
-                  "message": str(error) if isinstance(error, ValueError) else type(error).__name__}
+                  "stage": "price_basis_event_fetch", "exception_type": type(error).__name__}
         _write_refresh(updates={}, errors={key: type(error).__name__}, error_details={key: [detail]},
-                       attempted_at=attempted, path=cache_path)
-        return {"status": "unresolved", "reason": "CORPORATE_EVENT_ACQUISITION_FAILED", "error_type": type(error).__name__}
+                       attempted_at=available, path=cache_path)
+        failure = provider_http_failure(error)
+        return {"status": "unresolved", "reason": "CORPORATE_EVENT_ACQUISITION_FAILED",
+                "request_count": request_count, "error_type": type(error).__name__,
+                "provider_failure": failure.diagnostic_fields() if failure else None}
+
+
+def _cache_mtime_ns(cache_path: Path) -> int | None:
+    try:
+        return cache_path.stat().st_mtime_ns
+    except FileNotFoundError:
+        return None
+    except OSError:
+        logger.warning("Could not stat Taiwan corporate-event cache path=%s.", cache_path)
+        return None
+
+
+def _acquire_cache_file_lock(cache_path: Path) -> ProcessFileLock:
+    lock = ProcessFileLock(cache_path.with_suffix(f"{cache_path.suffix}.lock"))
+    if not lock.acquire(timeout_seconds=5):
+        raise TimeoutError(f"Timed out waiting for Taiwan corporate-event cache lock: {cache_path}")
+    return lock
+
+
+def _cached_snapshot(cache_path: Path, mtime_ns: int | None) -> dict[str, Any] | None:
+    if _CACHE_PATH == cache_path and _CACHE_MTIME_NS == mtime_ns:
+        return _CACHE_STATE
+    return None
+
+
+def _read_cache_snapshot(cache_path: Path, mtime_ns: int | None) -> dict[str, Any]:
+    """Called under _CACHE_LOCK, with the process file lock for a disk read."""
+    global _CACHE_STATE, _CACHE_PATH, _CACHE_MTIME_NS, _SEMANTIC_CUTOFFS
+    cached = _cached_snapshot(cache_path, mtime_ns)
+    if cached is not None:
+        return cached
+    payload = _empty_cache()
+    if mtime_ns is not None:
+        try:
+            payload = _validated_cache(json.loads(cache_path.read_text(encoding="utf-8")))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            logger.warning("Could not read Taiwan corporate-event cache path=%s.", cache_path, exc_info=True)
+    _CACHE_STATE = payload
+    _CACHE_PATH = cache_path
+    _CACHE_MTIME_NS = mtime_ns
+    _SEMANTIC_CUTOFFS = None
+    _SEMANTIC_REVISIONS.clear()
+    return payload
 
 
 def read_taiwan_corporate_event_cache(
     *, path: Path | None = None
 ) -> dict[str, Any]:
-    global _CACHE_STATE, _CACHE_PATH, _CACHE_MTIME_NS
     cache_path = _resolved_path(path)
-    try:
-        mtime_ns = cache_path.stat().st_mtime_ns
-    except FileNotFoundError:
-        mtime_ns = None
-    except OSError:
-        logger.warning("Could not stat Taiwan corporate-event cache path=%s.", cache_path)
-        mtime_ns = None
-
     with _CACHE_LOCK:
-        if (
-            _CACHE_STATE is not None
-            and _CACHE_PATH == cache_path
-            and _CACHE_MTIME_NS == mtime_ns
-        ):
-            return _CACHE_STATE
+        mtime_ns = _cache_mtime_ns(cache_path)
         if mtime_ns is None:
-            payload = _empty_cache()
-        else:
-            try:
-                payload = _validated_cache(
-                    json.loads(cache_path.read_text(encoding="utf-8"))
-                )
-            except (OSError, UnicodeError, json.JSONDecodeError):
-                logger.warning(
-                    "Could not read Taiwan corporate-event cache path=%s.",
-                    cache_path,
-                    exc_info=True,
-                )
-                payload = _empty_cache()
-        _CACHE_STATE = payload
-        _CACHE_PATH = cache_path
-        _CACHE_MTIME_NS = mtime_ns
-        return payload
+            return _read_cache_snapshot(cache_path, mtime_ns)
+        cached = _cached_snapshot(cache_path, mtime_ns)
+        if cached is not None:
+            return cached
+
+    # The disk path and Writer both take the process lock before _CACHE_LOCK.
+    # Recheck the revision after waiting so a newer publish can be read safely.
+    try:
+        process_lock = _acquire_cache_file_lock(cache_path)
+    except OSError:
+        logger.warning("Could not lock Taiwan corporate-event cache for read path=%s.", cache_path, exc_info=True)
+        return _empty_cache()
+    try:
+        with _CACHE_LOCK:
+            return _read_cache_snapshot(cache_path, _cache_mtime_ns(cache_path))
+    finally:
+        process_lock.release()
 
 
 def _atomic_write(path: Path, payload: dict[str, Any]) -> None:
@@ -1217,8 +1555,21 @@ def _atomic_write(path: Path, payload: dict[str, Any]) -> None:
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temp_path, path)
-        temp_path = None
+        # The writer retains the process lock throughout staging and retries.
+        # Switch the file and invalidate its in-process view under one lock.
+        for attempt, delay in enumerate((0.02, 0.05, 0.1, None), start=1):
+            try:
+                with _CACHE_LOCK:
+                    os.replace(temp_path, path)
+                    temp_path = None
+                    invalidate_taiwan_corporate_event_cache()
+                break
+            except PermissionError as exc:
+                if getattr(exc, "winerror", None) not in {5, 32, 33} or delay is None:
+                    raise
+                logger.warning("Taiwan corporate-event cache replacement busy attempt=%s winerror=%s",
+                               attempt, exc.winerror)
+                sleep(delay)
     finally:
         if temp_path is not None:
             temp_path.unlink(missing_ok=True)
@@ -1302,6 +1653,243 @@ def _merge_annual_event_results(previous, update, attempted_at):
     return updated
 
 
+def _receipt_scope(raw):
+    from urllib.parse import parse_qsl, urlsplit
+    url = urlsplit(raw["url"])
+    return (url.scheme, url.netloc, url.path, tuple(sorted(parse_qsl(url.query))),
+            raw.get("market"), raw.get("date_from"), raw.get("date_to"))
+
+
+def _merge_immutable_receipts(previous, update):
+    """Called only under the existing process and thread locks."""
+    retained = {raw["receipt_id"]: raw for raw in previous.get("raw_receipts", ())
+                if isinstance(raw, dict) and isinstance(raw.get("receipt_id"), str)}
+    by_scope = {}
+    for raw in retained.values():
+        if _receipt_body_valid(raw) and _parse_datetime(raw.get("fetched_at")) and isinstance(raw.get("url"), str):
+            by_scope.setdefault((_receipt_scope(raw), raw["content_hash"]), raw)
+    checks = dict(previous.get("receipt_checks", {}))
+    bindings = {}
+    incoming = []
+    for raw in update.get("raw_receipts", ()):
+        if (not _receipt_body_valid(raw) or not _parse_datetime(raw.get("fetched_at"))
+                or not isinstance(raw.get("url"), str) or not isinstance(raw.get("receipt_id"), str)):
+            raise ValueError("INVALID_ACQUIRED_EVENT_RECEIPT")
+        key = (_receipt_scope(raw), raw["content_hash"])
+        original = by_scope.get(key)
+        if original is None:
+            original = dict(raw)
+            if raw["receipt_id"] in retained:
+                original["receipt_id"] = "tw.event.scope:" + _dependency_digest(key)
+            by_scope[key] = original
+            retained[original["receipt_id"]] = original
+        receipt_id = original["receipt_id"]
+        bindings[(raw["receipt_id"], _parse_datetime(raw["fetched_at"]).isoformat())] = original
+        incoming.append(original)
+        if not update.get("acquisition_reused") and raw.get("complete") is not False:
+            when = _parse_datetime(raw["fetched_at"])
+            checks[receipt_id] = max(when, _parse_datetime(checks.get(receipt_id)) or when).isoformat()
+
+    rebound = {}
+    for field in ("entries", "evidence_windows"):
+        rebound[field] = []
+        for item in update.get(field, ()):
+            lineage = item.get("lineage") or {}
+            when = _parse_datetime(lineage.get("fetched_at"))
+            # Normalize Z versus +00:00 without treating them as different times.
+            receipt = bindings.get((lineage.get("raw_receipt_id"), when.isoformat())) if when else None
+            if receipt:
+                item = {**item, "lineage": {**lineage, "raw_receipt_id": receipt["receipt_id"],
+                                          "fetched_at": receipt["fetched_at"]}}
+                if isinstance(item.get("event_id"), str) and item["event_id"].startswith(lineage["raw_receipt_id"] + ":"):
+                    item["event_id"] = receipt["receipt_id"] + item["event_id"][len(lineage["raw_receipt_id"]):]
+            rebound[field].append(item)
+    return {**update, **rebound, "raw_receipts": incoming, "receipt_checks": checks}
+
+
+def _receipt_checked_at(provider, raw):
+    checked = _parse_datetime(provider.get("receipt_checks", {}).get(raw["receipt_id"]))
+    return checked or _parse_datetime(raw.get("fetched_at"))
+
+
+def _matches_damaged_dated_notice(old, current, receipt_ids):
+    if (old.get("lineage") or {}).get("raw_receipt_id") not in receipt_ids:
+        return False
+    same_basis_notice = old.get("notice_only") and current.get("notice_only") and _event_family(old) == _event_family(current)
+    if current.get("event_type") not in {"suspension", "resume", "delisting"} and not same_basis_notice:
+        return False
+    old_number = old.get("announcement_number")
+    if not old_number:
+        return all(old.get(key) == current.get(key) for key in ("start_date", "end_date", "status"))
+    # TWSE's English archive shows the numeric reference, while the dated
+    # Chinese archive includes the issuing unit prefix and the 號 suffix.
+    official = re.fullmatch(r"臺證[^\d]*第([0-9]+)號", current.get("announcement_number") or "")
+    return official is not None and old_number == official[1]
+
+
+def _merge_reference_items(previous, update):
+    """Authoritative successful reports supersede positives only in their own interval."""
+    current = {field: {row[identity]: row for row in previous.get(field, ())}
+               for field, identity in (("entries", "event_id"), ("evidence_windows", "window_id"))}
+    retired = list(previous.get("superseded_items", ()))
+    raw = {r["receipt_id"]: r for r in (*previous.get("raw_receipts", ()), *update.get("raw_receipts", ()))
+           if isinstance(r, dict) and isinstance(r.get("receipt_id"), str)}
+    reports = [w for w in update.get("evidence_windows", ()) if len(w["event_types"]) == 1
+               and (w["market"], w["event_types"][0]) in PRICE_REFERENCE_REPORTS
+               and w.get("scope") in {"venue_ordinary_stocks", "venue_etfs"}]
+    for window in update.get("evidence_windows", ()):
+        if window not in reports:
+            current["evidence_windows"][window["window_id"]] = window
+    for window in sorted(reports, key=lambda w: _receipt_checked_at(update, raw[w["lineage"]["raw_receipt_id"]])):
+        ref = window["lineage"]["raw_receipt_id"]
+        at = _receipt_checked_at(update, raw[ref])
+        incoming = {item["event_id"]: item for item in update["entries"] if item["lineage"]["raw_receipt_id"] == ref}
+        matching = [w for w in current["evidence_windows"].values() if w["event_types"] == window["event_types"]
+                    and w.get("scope") == window.get("scope")]
+        previous_at = max((_receipt_checked_at(previous, raw[w["lineage"]["raw_receipt_id"]]) for w in matching
+                           if w["window_id"] == window["window_id"] and w["lineage"]["raw_receipt_id"] in raw),
+                          default=None)
+        if previous_at and previous_at > at:
+            continue
+        for event_id, item in list(current["entries"].items()):
+            old_ref = item.get("lineage", {}).get("raw_receipt_id")
+            if (_event_family(item) not in window["event_types"] or item.get("notice_only")
+                    or not window["start_date"] <= item["start_date"] <= window["end_date"]
+                    or not old_ref or old_ref == ref):
+                continue
+            newer = any(w["start_date"] <= item["start_date"] <= w["end_date"]
+                        and w["lineage"]["raw_receipt_id"] in raw
+                        and _receipt_checked_at(previous, raw[w["lineage"]["raw_receipt_id"]]) > at for w in matching)
+            if not newer:
+                retired.append({**current["entries"].pop(event_id), "superseded_at": at.isoformat()})
+        for event_id, item in incoming.items():
+            if any(w["start_date"] <= item["start_date"] <= w["end_date"] and w["lineage"]["raw_receipt_id"] in raw
+                   and _receipt_checked_at(previous, raw[w["lineage"]["raw_receipt_id"]]) > at for w in matching):
+                continue
+            existing = current["entries"].get(event_id)
+            if existing is None or {k: v for k, v in existing.items() if k != "selected_at"} != _json_entry(item):
+                current["entries"][event_id] = {**item, "selected_at": at.isoformat()}
+        old = current["evidence_windows"].get(window["window_id"])
+        if old and old["lineage"]["raw_receipt_id"] != ref:
+            retired.append({**old, "superseded_at": at.isoformat()})
+        if not old or old["lineage"]["raw_receipt_id"] != ref:
+            current["evidence_windows"][window["window_id"]] = {**window, "selected_at": at.isoformat()}
+
+    report_refs = {window["lineage"]["raw_receipt_id"] for window in reports}
+    damaged_status_receipts = update.get("damaged_status_receipts", ())
+    for item in update.get("entries", ()):
+        ref = (item.get("lineage") or {}).get("raw_receipt_id")
+        if ref in report_refs:
+            continue
+        number = item.get("announcement_number")
+        receipt = raw.get(ref)
+        selected_at = _receipt_checked_at(update, receipt) if receipt else None
+        if number and selected_at:
+            same_notice = [old for old in current["entries"].values()
+                           if all(old.get(key) == item.get(key) for key in ("stock_id", "market", "event_type"))
+                           and (old.get("announcement_number") == number
+                                or _matches_damaged_dated_notice(old, item, damaged_status_receipts))]
+            if any((_parse_datetime(old.get("selected_at"))
+                    or _parse_datetime((old.get("lineage") or {}).get("fetched_at")) or selected_at) > selected_at
+                   for old in same_notice):
+                continue
+            same_fact = any(_event_semantics(old) == _event_semantics(item)
+                            and old.get("transition_id") == item.get("transition_id")
+                            and old.get("lineage") == item.get("lineage") for old in same_notice)
+            if same_fact:
+                continue
+            revised = [old for old in same_notice if old["event_id"] != item["event_id"]
+                       or (old.get("lineage") or {}).get("raw_receipt_id") != ref]
+            for old in revised:
+                retired.append({**current["entries"].pop(old["event_id"]), "superseded_at": selected_at.isoformat()})
+            if revised:
+                item = {**item, "selected_at": selected_at.isoformat()}
+        current["entries"][item["event_id"]] = item
+
+    def issue_identity(issue):
+        return (issue.get("stock_id"), issue.get("announcement_number"),
+                _dependency_digest(_issue_semantics(issue)))
+
+    prior_issues = previous.get("scoped_issues", ())
+    resolved = [issue for issue in prior_issues if issue.get("resolved_at")]
+    active = {issue_identity(issue): issue for issue in prior_issues if not issue.get("resolved_at")}
+    incoming_issues = {issue_identity(issue): issue for issue in update.get("scoped_issues", ())}
+    for identity, issue in incoming_issues.items():
+        at = _parse_datetime(issue["observed_at"])
+        if not any(issue_identity(old) == identity and _parse_datetime(old["resolved_at"]) >= at for old in resolved):
+            active.setdefault(identity, issue)
+    for identity, issue in list(active.items()):
+        if identity in incoming_issues or not issue.get("announcement_number"):
+            continue
+        selection_times = []
+        for item in update.get("entries", ()):
+            if (item.get("stock_id") == issue["stock_id"] and item.get("announcement_number") == issue["announcement_number"]
+                    and item.get("event_type") == issue.get("event_type") and _event_family(item) == issue["family"]
+                    and issue["from_date"] <= str(item["start_date"]) <= issue["to_date"]):
+                receipt = raw.get((item.get("lineage") or {}).get("raw_receipt_id"))
+                if receipt is not None:
+                    checked_at = _receipt_checked_at(update, receipt)
+                    if checked_at and checked_at > _parse_datetime(issue["observed_at"]):
+                        selection_times.append(checked_at)
+        if selection_times:
+            resolved.append({**active.pop(identity), "resolved_at": min(selection_times).isoformat()})
+    return {**update, **{field: list(items.values()) for field, items in current.items()},
+            "raw_receipts": list(raw.values()), "superseded_items": retired,
+            "scoped_issues": [*resolved, *active.values()]}
+
+
+
+def _merge_dated_dividend_items(previous, update):
+    def qualified(raw):
+        venue = raw.get("market")
+        return venue in {"TWSE", "TPEX"} and _qualified_ex_dividend_receipt(
+            raw, venue, first=_parse_date(raw.get("date_from")), last=_parse_date(raw.get("date_to")),
+            fetched_at=_parse_datetime(raw.get("fetched_at")))
+
+    reports = [raw for raw in update.get("raw_receipts", ()) if qualified(raw)]
+    if not reports:
+        return update
+    retained_reports = [raw for raw in previous.get("raw_receipts", ()) if qualified(raw)]
+    prior_items = {item["event_id"]: item for item in previous.get("entries", ())}
+    new_items = {item["event_id"]: _json_entry(item) for item in update.get("entries", ())}
+    retired = list(previous.get("superseded_items", ()))
+    for raw in reports:
+        ref = raw["receipt_id"]
+        at = _receipt_checked_at(update, raw)
+        lo, hi = raw["date_from"], raw["date_to"]
+        scoped = (set(prior_items) | set(new_items))
+        for event_id in scoped:
+            old = prior_items.get(event_id)
+            candidate = new_items.get(event_id)
+            item = candidate or old
+            day = item.get("start_date") or ""
+            if not lo <= day <= hi:
+                continue
+            if any(r["date_from"] <= day <= r["date_to"] and _receipt_checked_at(previous, r) > at
+                   for r in retained_reports):
+                if old is not None:
+                    new_items[event_id] = old
+                else:
+                    new_items.pop(event_id, None)
+                continue
+            actual = ((candidate.get("lineage") or {}).get("raw_receipt_id") if candidate else None) == ref
+            old_date = old.get("start_date") if old else None
+            if not actual and candidate and candidate.get("lineage") and candidate != old:
+                continue  # Another acquired scope supplies this row.
+            if old_date and lo <= old_date <= hi:
+                same = actual and {k: v for k, v in old.items() if k != "selected_at"} == candidate
+                if same:
+                    new_items[event_id] = old
+                    continue
+                retired.append({**old, "selected_at": old.get("selected_at") or previous.get("fetched_at"),
+                                "superseded_at": at.isoformat()})
+            if actual:
+                new_items[event_id] = {**candidate, "selected_at": at.isoformat()}
+            else:
+                new_items.pop(event_id, None)
+    return {**update, "entries": list(new_items.values()), "superseded_items": retired}
+
+
 def _write_refresh(
     *,
     updates: Mapping[str, dict[str, Any]],
@@ -1311,27 +1899,27 @@ def _write_refresh(
     error_details: Mapping[str, list[dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     cache_path = _resolved_path(path)
-    process_lock = ProcessFileLock(
-        cache_path.with_suffix(f"{cache_path.suffix}.lock")
-    )
-    if not process_lock.acquire(timeout_seconds=5):
-        raise TimeoutError(
-            f"Timed out waiting for Taiwan corporate-event cache lock: {cache_path}"
-        )
+    process_lock = _acquire_cache_file_lock(cache_path)
     try:
         with _CACHE_LOCK:
             invalidate_taiwan_corporate_event_cache()
-            payload = read_taiwan_corporate_event_cache(path=cache_path)
+            payload = _read_cache_snapshot(cache_path, _cache_mtime_ns(cache_path))
             providers = dict(payload.get("providers") or {})
             attempted_text = attempted_at.astimezone(timezone.utc).isoformat()
 
             for provider_key, update in updates.items():
                 config = PROVIDER_CONFIG[provider_key]
+                previous = providers.get(provider_key) or {}
+                carries_receipts = (update.get("merge_instrument_evidence") or provider_key.endswith("_ex_dividend_history")
+                                    or "replace_status_report" in update or "replace_delisting_year" in update)
+                if carries_receipts and update.get("raw_receipts"):
+                    update = _merge_immutable_receipts(previous, update)
                 if "replace_status_report" in update:
                     old = providers.get(provider_key) or {}
                     daily = update["replace_status_report"] == "daily"
                     report_day = update["report_day"]
-                    if daily and any(r.get("report_day") == report_day and r["fetched_at"] > update["raw_receipts"][0]["fetched_at"]
+                    new_at = _receipt_checked_at(update, update["raw_receipts"][0])
+                    if daily and any(r.get("report_day") == report_day and _receipt_checked_at(old, r) > new_at
                                      for r in old.get("raw_receipts", ())):
                         continue
                     if not daily and (old.get("report_day", "") > report_day or
@@ -1340,9 +1928,10 @@ def _write_refresh(
                     retained = [item for item in old.get("entries", []) if daily and item.get("report_day") != report_day]
                     ids = {item["lineage"]["raw_receipt_id"] for item in retained}
                     update = {**update, "report_day": max(report_day, old.get("report_day") or report_day),
-                        "entries": [*retained, *update["entries"]], "raw_receipts": [
-                        *(r for r in old.get("raw_receipts", []) if r["receipt_id"] in ids or
-                          (daily and r.get("report_day") and r["report_day"] != report_day)), *update["raw_receipts"]]}
+                        "entries": [*retained, *update["entries"]], "raw_receipts": list({
+                            r["receipt_id"]: r for r in (*old.get("raw_receipts", ()), *update["raw_receipts"])
+                            if r["receipt_id"] in ids or r.get("report_day") == report_day or daily
+                        }.values())}
                 if "replace_delisting_year" in update:
                     year = update["replace_delisting_year"]
                     old = providers.get(provider_key) or {}
@@ -1359,36 +1948,26 @@ def _write_refresh(
                         "raw_receipts": [*(r for r in old.get("raw_receipts", []) if r["receipt_id"] in refs),
                                          *update["raw_receipts"]]}
                 if "attempted_years" in update:
-                    update = _merge_annual_event_results(providers.get(provider_key) or {}, update, attempted_text)
-                if update.get("merge_instrument_evidence") or update.get("merge_entries"):
-                    previous = providers.get(provider_key) or {}
-                    update = dict(update)
-                    if update.get("merge_entries"):
-                        update = _merge_entry_coverage(previous, update, attempted_at=attempted_text)
-                        if day := update.get("replace_ex_day"):
-                            if (previous.get("annual_attempt_at", {}).get(day[:4], "") > attempted_text or
-                                    any(r.get("complete") and r.get("date_from", "") <= day <= r.get("date_to", "")
-                                        and r.get("fetched_at", "") > update["raw_receipts"][0]["fetched_at"]
-                                        for r in previous.get("raw_receipts", ()))):
-                                continue
-                            previous = {**previous, "entries": [r for r in previous.get("entries", ())
-                                        if r.get("start_date") != day]}
-                    for field, identity in (("entries", "event_id"), ("raw_receipts", "receipt_id"),
-                                            ("evidence_windows", "window_id")):
-                        merged = {item[identity]: item for item in previous.get(field, [])}
-                        merged.update({item[identity]: item for item in update.get(field, [])})
-                        update[field] = list(merged.values())
+                    update = _merge_annual_event_results(previous, update, attempted_text)
+                if update.get("merge_instrument_evidence"):
+                    update = _merge_reference_items(previous, update)
+                elif update.get("merge_entries"):
+                    update = _merge_entry_coverage(previous, dict(update), attempted_at=attempted_text)
+                    if day := update.get("replace_ex_day"):
+                        if (previous.get("annual_attempt_at", {}).get(day[:4], "") > attempted_text or
+                                any(r.get("complete") and r.get("date_from", "") <= day <= r.get("date_to", "")
+                                    and _receipt_checked_at(previous, r) > attempted_at
+                                    for r in previous.get("raw_receipts", ()))):
+                            continue
+                        previous = {**previous, "entries": [r for r in previous.get("entries", ())
+                                    if r.get("start_date") != day]}
+                    entries = {item["event_id"]: item for item in previous.get("entries", ())}
+                    entries.update({item["event_id"]: item for item in update.get("entries", ())})
+                    update["entries"] = list(entries.values())
                 if provider_key.endswith("_ex_dividend_history"):
-                    refs = {entry.get("lineage", {}).get("raw_receipt_id") for entry in update["entries"]}
-                    reports = {r["receipt_id"]: r for r in [
-                        *providers.get(provider_key, {}).get("raw_receipts", ()), *update.get("raw_receipts", ())]}
-                    latest = {}
-                    for report in reports.values():
-                        scope = (report.get("date_from"), report.get("date_to"))
-                        if report.get("fetched_at", "") >= latest.get(scope, {}).get("fetched_at", ""):
-                            latest[scope] = report
-                    refs.update(r["receipt_id"] for r in latest.values())
-                    update["raw_receipts"] = [r for ref, r in reports.items() if ref in refs]
+                    update = _merge_dated_dividend_items(providers.get(provider_key) or {}, update)
+                    update["raw_receipts"] = list({r["receipt_id"]: r for r in [
+                        *providers.get(provider_key, {}).get("raw_receipts", ()), *update.get("raw_receipts", ())]}.values())
                 providers[provider_key] = {
                     **config,
                     "fetched_at": attempted_text,
@@ -1424,6 +2003,9 @@ def _write_refresh(
                         _json_entry(entry) for entry in update.get("entries") or []
                     ],
                     **{name: update[name] for name in ("coverage_fetched_at", "coverage_merge_reason", "coverage_contract", "annual_attempt_at", "report_day") if name in update},
+                    **{name: update.get(name, previous.get(name, default))
+                       for name, default in (("receipt_checks", {}), ("superseded_items", []), ("scoped_issues", []))
+                       if name in update or name in previous},
                     **({field: update.get(field, []) for field in ("raw_receipts", "evidence_windows")}
                        if update.get("merge_instrument_evidence") or "replace_delisting_year" in update
                        or "replace_status_report" in update or provider_key.endswith("_ex_dividend_history") else {}),
@@ -1463,9 +2045,11 @@ def _write_refresh(
                 "updated_at": attempted_text,
                 "providers": providers,
             }
-            _atomic_write(cache_path, written)
-            invalidate_taiwan_corporate_event_cache()
-            return read_taiwan_corporate_event_cache(path=cache_path)
+        # The staged file is private. Warm readers can still use the committed
+        # snapshot until replacement. Cold readers recheck under the process lock.
+        _atomic_write(cache_path, written)
+        with _CACHE_LOCK:
+            return _read_cache_snapshot(cache_path, _cache_mtime_ns(cache_path))
     finally:
         process_lock.release()
 
@@ -2274,7 +2858,10 @@ def refresh_taiwan_corporate_events(
     cache_path: Path | None = None,
     db: Session | None = None,
     fetch_provider: Callable[..., Any] | None = None,
+    checkpoint: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
+    if checkpoint is not None:
+        checkpoint()
     started_at = now or datetime.now(timezone.utc)
     if started_at.tzinfo is None:
         started_at = started_at.replace(tzinfo=timezone.utc)
@@ -2301,6 +2888,8 @@ def refresh_taiwan_corporate_events(
     results: dict[str, dict[str, Any]] = {}
 
     for provider_key in CURRENT_PROVIDER_KEYS:
+        if checkpoint is not None:
+            checkpoint()
         request_count = 1
         try:
             if fetch_provider is not None:
@@ -2321,6 +2910,7 @@ def refresh_taiwan_corporate_events(
                     month_count=month_count,
                     timeout_seconds=resolved_timeout,
                     max_attempts=mops_max_attempts,
+                    **({"checkpoint": checkpoint} if checkpoint is not None else {}),
                 )
 
             if isinstance(fetched, MopsConferenceBatch):
@@ -2426,6 +3016,8 @@ def refresh_taiwan_corporate_events(
                 "error_message": None,
             }
         except Exception as exc:
+            if checkpoint is not None:
+                checkpoint()
             message = str(exc).strip() or type(exc).__name__
             errors[provider_key] = message
             exceptions[provider_key] = exc
@@ -2444,6 +3036,8 @@ def refresh_taiwan_corporate_events(
                 "error_message": message,
             }
 
+    if checkpoint is not None:
+        checkpoint()
     _write_refresh(
         updates=updates,
         errors=errors,
@@ -2642,7 +3236,7 @@ def backfill_taiwan_corporate_event_history(
         now=started_at,
         provider_keys=provider_keys,
     )
-    if not force and not full_backfill and _history_refresh_is_recent(
+    if report_window is None and not force and not full_backfill and _history_refresh_is_recent(
         cache,
         now=started_at,
         target_end=history_end,
@@ -2751,7 +3345,18 @@ def backfill_taiwan_corporate_event_history(
             covers_window = (checked["coverage_evidence_status"] == "current"
                              and previous_coverage_start is not None and previous_coverage_start <= target_start
                              and previous_coverage_end is not None and previous_coverage_end >= history_end)
-            provider_years = [] if covers_window else [report_window[0]]
+            scope_receipts = [raw for raw in (previous or {}).get("raw_receipts", ())
+                if raw.get("date_from") == str(target_start) and raw.get("date_to", "") >= str(history_end)]
+            qualified_receipts = [raw for raw in scope_receipts
+                if (when := _parse_datetime(raw.get("fetched_at"))) and when <= started_at
+                and _qualified_ex_dividend_receipt(raw, PROVIDER_CONFIG[provider_key]["market"],
+                    first=target_start, last=_parse_date(raw.get("date_to")), fetched_at=when)]
+            if scope_receipts and not qualified_receipts:
+                covers_window = False
+            recent = any((at := _receipt_checked_at(previous, raw)) and timedelta(0) <= started_at - at <
+                         timedelta(days=refresh_days) for raw in qualified_receipts)
+            current_year = report_window[0] == local_started.year
+            provider_years = [] if not force and covers_window and (not current_year or recent) else [report_window[0]]
         requested_years_by_provider[provider_key] = provider_years
 
     updates: dict[str, dict[str, Any]] = {}
@@ -2833,6 +3438,8 @@ def backfill_taiwan_corporate_event_history(
                     )
 
                 if getattr(fetched, "raw_receipt", None):
+                    if not fetched.raw_receipt["complete"]:
+                        raise ValueError("EX_DIVIDEND_REPORT_SCOPE_UNCONFIRMED")
                     raw_receipts.append(fetched.raw_receipt)
                 if isinstance(fetched, MopsConferenceBatch):
                     request_count += fetched.request_count
@@ -3003,22 +3610,37 @@ def backfill_taiwan_corporate_event_history(
             "error_message": errors.get(provider_key),
         }
 
-    _write_refresh(
-        updates=updates,
-        errors=errors,
-        attempted_at=started_at,
-        path=cache_path,
-        error_details=error_details,
-    )
+    try:
+        _write_refresh(updates=updates, errors=errors, attempted_at=started_at,
+                       path=cache_path, error_details=error_details)
+    except OSError as error:
+        if report_window is None or provider is None:
+            raise
+        # The scoped annual caller needs the real acquisition receipt even if
+        # no new cache snapshot could be committed. Do not write a second one
+        # just to record the error, or classify it as a provider failure.
+        result = results[provider]
+        acquisition_status = result["status"]
+        failure = {"stage": "cache_persistence", "provider": provider,
+                   "window": str(report_window[0]), "acquisition_status": acquisition_status,
+                   "exception_type": type(error).__name__, "errno": error.errno,
+                   "winerror": getattr(error, "winerror", None)}
+        logger.exception("Taiwan annual corporate-event cache persistence failed provider=%s year=%s",
+                         provider, report_window[0])
+        result.update(status="error", reason="CORPORATE_EVENT_CACHE_PERSISTENCE_FAILED",
+                      error_type=type(error).__name__, acquisition_status=acquisition_status,
+                      failure_details=[*result.get("failure_details", ()), failure])
 
     for provider_key, result in results.items():
         error = exceptions.get(provider_key)
         _record_event(
             db,
             provider_key=provider_key,
-            status=str(result["status"]),
+            status=str(result.get("acquisition_status", result["status"])),
             message=(
-                "Backfilled official Taiwan corporate-event history."
+                "Taiwan corporate-event history was checked, but the cache write failed."
+                if "acquisition_status" in result
+                else "Backfilled official Taiwan corporate-event history."
                 if result["status"] == "success"
                 else "Taiwan corporate-event history backfill was partial or failed; cached history remains active."
             ),

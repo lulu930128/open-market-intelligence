@@ -21,11 +21,9 @@ NOW = datetime(2026,10,28,13,25,tzinfo=TAIWAN_TZ)
 
 @pytest.fixture
 def transport(monkeypatch):
-    from collections import deque
     monkeypatch.setattr(http.settings,'fugle_api_key','offline-fixture')
-    monkeypatch.setattr(http,'_calls',deque())
+    monkeypatch.setattr(http,'_windows',http.defaultdict(http._RateWindow))
     monkeypatch.setattr(http,'_transport',Lock())
-    monkeypatch.setattr(http,'_cooldown_until',0.0)
     class Calls(list):
         bar_count = 265
     calls=Calls()
@@ -192,3 +190,19 @@ def test_occupied_fugle_transport_waits_within_caller_deadline(transport, monkey
         finish.set()
         assert first.result().status_code == second.result().status_code == 200
     assert len(calls) == 2
+
+
+def test_verified_intraday_rate_window_does_not_block_historical_calls(transport, monkeypatch):
+    from datetime import date
+    paths = []
+    def request(url, **kwargs):
+        paths.append(url)
+        return SimpleNamespace(status_code=200, text="{}", headers={
+            "X-RateLimit-Limit": "60", "X-RateLimit-Remaining": "0", "Retry-After": "19.5"})
+    monkeypatch.setattr(http, "get", request)
+    assert http.read_fugle_http("candles", "2303", 5).external_calls == 1
+    limited = http.read_fugle_http("quote", "3105", 5)
+    assert limited.external_calls == 0 and 0 < limited.retry_after_seconds <= 20
+    assert http.read_fugle_http("historical_index_candles", "IX0001", 5,
+        from_date=date(2026, 12, 2), to_date=date(2026, 12, 2)).status_code == 200
+    assert len(paths) == 2

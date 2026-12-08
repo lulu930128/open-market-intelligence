@@ -131,7 +131,8 @@ def _notice_events(row, *, subject, reference, instrument, receipt):
         return []
     content = row.get("公告事項", "")
     roc = r"((?:民國)?\d{2,3}年\d{1,2}月\d{1,2}日)"
-    span = re.findall(r"(?:受益憑證停止在市場買賣日期|停止股票市場買賣日期)[：:]\s*(?:自)?" + roc + r"起?至" + roc, content)
+    span = re.findall(r"(?:受益憑證停止在市場買賣日期|停止股票市場買賣日期|舊股票停止在市場買賣日期)"
+                      r"[：:]\s*(?:自)?" + roc + r"起?至" + roc, content)
     resume = re.findall(r"(?:新受益憑證|新股票)[^。\n]*上市開始買賣[^。\n]*終止上市日期[：:]\s*" + roc, content)
     if span and resume:
         if len(span) != 1 or len(resume) != 1:
@@ -147,15 +148,34 @@ def _notice_events(row, *, subject, reference, instrument, receipt):
         fetched_at=receipt["fetched_at"], raw_receipt_id=receipt["receipt_id"], content_hash=receipt["content_hash"])
     base = dict(stock_id=instrument.symbol, market="TWSE", source_url=receipt["url"], lineage=lineage,
                 announcement_number=reference)
-    return [{**base, "event_id": f"{reference}:{instrument.symbol}:{kind}", "event_type": kind,
-             "status": status, "start_date": lo.isoformat(), "end_date": hi.isoformat()}
-            for kind, status, lo, hi in transitions]
+    events = [{**base, "event_id": f"{reference}:{instrument.symbol}:{kind}", "event_type": kind,
+               "status": status, "start_date": lo.isoformat(), "end_date": hi.isoformat()}
+              for kind, status, lo, hi in transitions]
+    if transitions and transitions[-1][0] == "resume":
+        events.append(_basis_notice(events[-1], _chinese_notice_family(subject, instrument)))
+    return events
+
+
+def _chinese_notice_family(subject, instrument):
+    if "減資" in subject:
+        return "capital_reduction"
+    if "面額變更" in subject:
+        return "par_change"
+    if "分割" in subject and instrument.instrument_type == "etf":
+        return "etf_split_or_reverse"
+    return "price_basis_change"
+
+
+def _basis_notice(resume, family):
+    return {**resume, "event_id": resume["event_id"] + ":basis", "status": None, "notice_only": True,
+            "event_type": "capital_reduction" if family == "capital_reduction" else "price_basis_change",
+            **({"subtype": family} if family != "price_basis_change" else {})}
 
 
 def fetch_twse_dated_suspensions(*, instrument, start_date, end_date, timeout_seconds):
     """Discover exact-symbol listing notices within the supplied publication window."""
     from app.market.providers._http import get
-    receipts, events = [], []
+    receipts, events, scoped_issues = [], [], []
     deadline = monotonic() + timeout_seconds
 
     def fetch(path, params):
@@ -182,8 +202,6 @@ def fetch_twse_dated_suspensions(*, instrument, start_date, end_date, timeout_se
         subject = row["主旨"]
         if not re.search(r"(?:分割|面額變更|減資|停止買賣)", subject):
             continue
-        if re.search(r"修正|更正|撤銷|取消|廢止", subject):
-            raise ValueError("SUSPENSION_NOTICE_CORRECTION_REQUIRES_RECONCILIATION")
         if re.findall(r"(?:證券|公司|股票)代號[：:]\s*([A-Z0-9]+)", subject) != [instrument.symbol]:
             continue
         if not start_date <= _notice_day(row["發文日期"]) <= end_date or not re.fullmatch(r"[0-9A-Fa-f]+", row["id"]):
@@ -194,14 +212,33 @@ def fetch_twse_dated_suspensions(*, instrument, start_date, end_date, timeout_se
         values = _notice_fields(detail)
         if len(values) != 1:
             raise ValueError("SUSPENSION_NOTICE_DETAIL_AMBIGUOUS")
-        events.extend(_notice_events(values[0], subject=candidate["主旨"], reference=candidate["發文字號"],
-                                     instrument=instrument, receipt=raw))
+        parsed = _notice_events(values[0], subject=candidate["主旨"], reference=candidate["發文字號"],
+                                instrument=instrument, receipt=raw)
+        if re.search(r"修正|更正|撤銷|取消|廢止", candidate["主旨"]):
+            family = _chinese_notice_family(candidate["主旨"], instrument)
+            for item in parsed:
+                scoped_issues.append(dict(stock_id=instrument.symbol, family=family if item.get("notice_only") else item["event_type"],
+                    event_type=item["event_type"], input="event_notice", from_date=item["start_date"], to_date=item["end_date"],
+                    operation="instrument_event_refresh", reason="SUSPENSION_NOTICE_CORRECTION_REQUIRES_RECONCILIATION",
+                    receipt_id=raw["receipt_id"], observed_at=raw["fetched_at"],
+                    announcement_number=item["announcement_number"]))
+        else:
+            events.extend(parsed)
     return dict(status="success" if events else "unresolved", entries=events, raw_receipts=receipts,
-                evidence_windows=[], request_count=len(receipts),
+                evidence_windows=[], request_count=len(receipts), scoped_issues=scoped_issues,
                 reason=None if events else "OFFICIAL_INSTRUMENT_HISTORY_NOT_IN_RESPONSE")
 
 
-def parse_twse_instrument_announcements(*, text, url, instrument, fetched_at, receipt_id):
+def _english_notice_date(value):
+    for pattern in ("%B %d, %Y", "%b %d, %Y"):
+        try:
+            return datetime.strptime(re.sub(r",\s*", ", ", value), pattern).date()
+        except ValueError:
+            continue
+    return None
+
+
+def parse_twse_instrument_announcements(*, text, url, instrument, fetched_at, receipt_id, scoped_issues=None):
     """Parse each announcement separately. Unrelated/margin notices confer no status.
 
     A list response is positive evidence only, never complete negative coverage.
@@ -211,6 +248,7 @@ def parse_twse_instrument_announcements(*, text, url, instrument, fetched_at, re
         raise ValueError("HISTORICAL_STATUS_UNTRUSTED_OR_UNSUPPORTED_SOURCE")
     events = []
     limitations = []
+    complete_for_pair = False
     if url == TWSE_ANNOUNCEMENTS_REPORT:
         report = json.loads(text)
         fields = report.get("fields") or []
@@ -222,49 +260,136 @@ def parse_twse_instrument_announcements(*, text, url, instrument, fetched_at, re
             if not isinstance(row, list) or len(row) <= column or not isinstance(row[column], str):
                 raise ValueError("HISTORICAL_STATUS_ANNOUNCEMENT_SCHEMA_UNKNOWN")
             if instrument.symbol in row[column]:
-                subjects.append(row[column])
-        if report.get("total") != len(report["data"]):
+                number_column = fields.index("Reference No.") if "Reference No." in fields else None
+                number = row[number_column] if number_column is not None and number_column < len(row) else None
+                subjects.append((row[column], number))
+        complete_for_pair = report.get("total") == len(report["data"])
+        if not complete_for_pair:
             limitations.append("OFFICIAL_ANNOUNCEMENT_LIST_PARTIAL")
     else:
         soup = BeautifulSoup(text, "html.parser")
         if soup.select_one('form[data-api="/announcement/announcement"]') and not soup.select_one("tr"):
             raise ValueError("OFFICIAL_ANNOUNCEMENT_HTML_SHELL")
-        subjects = [row.get_text(" ", strip=True) for row in (soup.select("tr") or [soup])]
-    for subject in subjects:
+        subjects = [(row.get_text(" ", strip=True), None) for row in (soup.select("tr") or [soup])]
+    pending = []
+    for subject, number in subjects:
         plain = " ".join(subject.split())
         if not re.search(r"\bcode\s*[:：]\s*" + re.escape(instrument.symbol) + r"\b", plain, re.I):
             continue
+        family = ("capital_reduction" if re.search(r"(?:capital reduction|reduction of cash capital)", plain, re.I)
+                  else "par_change" if re.search(r"change of par value", plain, re.I)
+                  else "etf_split_or_reverse" if instrument.instrument_type == "etf" and re.search(r"split", plain, re.I)
+                  else "unit_conversion" if re.search(r"unit conversion|conversion of", plain, re.I)
+                  else "merger" if re.search(r"merger", plain, re.I)
+                  else "price_basis_change")
+        transition_id = sha256(plain.encode()).hexdigest()
+        bases = {"stock_id": instrument.symbol, "market": instrument.venue, "source_url": url,
+                 "transition_id": transition_id, "announcement_number": number}
+        resumes = re.findall(r"new shares will be listed and available for exchange on "
+            r"([A-Za-z]+\s+\d{1,2},\s*\d{4})", plain, re.I)
+        resume_day = _english_notice_date(resumes[0]) if len(resumes) == 1 else None
         if not re.search(r"Trading of the old (?:stocks|shares) will be suspended", plain, re.I):
+            status_date = re.search(r"Trading of the listed common stocks .*?\b(will be halted with effect from|"
+                r"will (?:be resumed|resume) starting from) ([A-Za-z]+\s+\d{1,2},\s*\d{4})\.", plain, re.I)
+            if status_date and len(re.findall(r"\bcode\s*[:：]", plain, re.I)) == 1:
+                when = _english_notice_date(status_date[2])
+                if when:
+                    cancelled = bool(re.search(r"\b(?:cancelled|canceled|revoked)\b", plain, re.I))
+                    correction = cancelled or bool(re.search(r"\b(?:correction|amendment)\b", plain, re.I))
+                    pending.append((when, "halted" in status_date[1].lower(), bases, correction, cancelled))
             continue
         try:
             interval = parse_twse_suspension_notice(text=plain, url=url, instrument=instrument,
                 fetched_at=fetched_at, receipt_id=receipt_id)
+            if resume_day and resume_day <= interval.last_date:
+                raise ValueError("INSTRUMENT_RESUME_DATE_CONFLICT")
         except ValueError as error:
             limitations.append(str(error))
+            if scoped_issues is not None and resume_day:
+                scoped_issues.append(dict(stock_id=instrument.symbol, family=family, event_type="price_basis_change",
+                    input="event_notice", from_date=str(resume_day), to_date=str(resume_day),
+                    operation="instrument_event_refresh", reason=str(error), receipt_id=receipt_id,
+                    observed_at=fetched_at.isoformat(), announcement_number=number))
             continue
-        # The lineage hashes the full official response, not an unpersisted fragment.
-        lineage = interval.observation.lineage.model_copy(update={
-            "content_hash": sha256(text.encode("utf-8")).hexdigest()})
-        base = {"stock_id": instrument.symbol, "market": instrument.venue,
-                "source_url": url, "lineage": lineage.model_dump(mode="json")}
+        # All items from one notice share the original response and explicit link.
+        lineage = interval.observation.lineage.model_copy(update={"content_hash": sha256(text.encode()).hexdigest()})
+        base = {**bases, "lineage": lineage.model_dump(mode="json")}
         events.append({**base, "event_id": f"{receipt_id}:{instrument.symbol}:suspension:{interval.first_date}",
             "event_type": "suspension", "start_date": interval.first_date.isoformat(),
             "end_date": interval.last_date.isoformat(), "status": "suspended"})
-        resumes = re.findall(r"new shares will be listed and available for exchange on "
-            r"([A-Za-z]+\s+\d{1,2},\s*\d{4})", plain, re.I)
-        if len(resumes) == 1:
-            resume = datetime.strptime(re.sub(r",\s*", ", ", resumes[0]), "%B %d, %Y").date()
-            if resume <= interval.last_date:
-                limitations.append("INSTRUMENT_RESUME_DATE_CONFLICT")
-                continue
-            events.append({**base, "event_id": f"{receipt_id}:{instrument.symbol}:resume:{resume}",
-                "event_type": "resume", "start_date": resume.isoformat(), "end_date": resume.isoformat(),
-                "status": "tradable"})
-            events.append({**base, "event_id": f"{receipt_id}:{instrument.symbol}:basis:{resume}",
-                "event_type": "capital_reduction" if re.search(r"capital reduction", plain, re.I)
-                              else "price_basis_change",
-                "start_date": resume.isoformat(), "end_date": resume.isoformat()})
+        if resume_day:
+            resumed = {**base, "event_id": f"{receipt_id}:{instrument.symbol}:resume:{resume_day}",
+                "event_type": "resume", "start_date": str(resume_day), "end_date": str(resume_day), "status": "tradable"}
+            events.extend((resumed, _basis_notice(resumed, family)))
+    # These announcements describe explicit positive transitions. A partial
+    # page cannot safely link separately published stop and resume notices.
+    if pending:
+        pairings, problems = _pair_separate_status_notices(pending)
+        if not complete_for_pair:
+            pairings = []
+            problems = [(when, when, detail) for when, _, detail, correction, _ in pending if correction]
+        if problems:
+            limitations.append("INSTRUMENT_STATUS_CORRECTION_UNRESOLVED")
+        for first, last, halt in problems:
+            if scoped_issues is not None:
+                scoped_issues.append(dict(stock_id=instrument.symbol, family="suspension", event_type="suspension",
+                    input="event_notice", from_date=str(first), to_date=str(last),
+                    operation="instrument_event_refresh", reason="INSTRUMENT_STATUS_CORRECTION_UNRESOLVED",
+                    receipt_id=receipt_id, observed_at=fetched_at.isoformat(),
+                    announcement_number=halt.get("announcement_number")))
+        lineage = dict(provider="twse", source="official_suspension_notice", authority="exchange",
+                       fetched_at=fetched_at.isoformat(), raw_receipt_id=receipt_id,
+                       content_hash=sha256(text.encode()).hexdigest())
+        for first, resume, halt, next_notice in pairings:
+            for detail, kind, lo, hi, status in (
+                    (halt, "suspension", first, resume - timedelta(days=1), "suspended"),
+                    (next_notice, "resume", resume, resume, "tradable")):
+                events.append({**detail, "transition_id": halt["transition_id"], "lineage": lineage,
+                               "event_id": f"{receipt_id}:{instrument.symbol}:{kind}:{lo}", "event_type": kind,
+                               "start_date": str(lo), "end_date": str(hi), "status": status})
     return events, tuple(dict.fromkeys(limitations))
+
+
+def _pair_separate_status_notices(pending):
+    """Reconcile only an unambiguous same-reference revision of the same action."""
+    active = [item for item in pending if not item[3]]
+    unresolved = []
+    corrections = [item for item in pending if item[3]]
+    for change in corrections:
+        _, is_halt, detail, _, cancelled = change
+        number = detail.get("announcement_number")
+        same = [item for item in active if item[1] == is_halt and number
+                and item[2].get("announcement_number") == number]
+        competing = [item for item in corrections if item[1] == is_halt and number
+                     and item[2].get("announcement_number") == number]
+        if len(same) == len(competing) == 1 and not cancelled:
+            active.remove(same[0])
+            active.append(change)
+        else:
+            unresolved.append(change)
+
+    pairs, issues = [], []
+    prior_resume = date.min
+    halts = []
+    active.sort(key=lambda item: item[0])
+    for when, is_halt, detail, _, _ in active:
+        if is_halt:
+            halts.append((when, detail))
+            continue
+        affected = [item for item in unresolved if prior_resume < item[0] <= when]
+        if affected:
+            first = min([item[0] for item in affected] + [day for day, _ in halts])
+            last = when if any(not item[1] for item in affected) else when - timedelta(days=1)
+            for change in affected:
+                issues.append((min(first, last), last, change[2]))
+                unresolved.remove(change)
+        elif len(halts) == 1 and halts[0][0] < when:
+            first, halt = halts[0]
+            pairs.append((first, when, halt, detail))
+        halts = []
+        prior_resume = when
+    issues.extend((item[0], item[0], item[2]) for item in unresolved)
+    return pairs, issues
 
 
 def fetch_taiwan_instrument_events(*, instrument, start_date, end_date, timeout_seconds=20):
@@ -301,13 +426,18 @@ def parse_taiwan_instrument_event_receipt(*, instrument, start_date, end_date, r
     if (instrument.venue != "TWSE" or fetched_at.tzinfo is None
             or sha256(raw_text.encode("utf-8")).hexdigest() != receipt["content_hash"]):
         raise ValueError("HISTORICAL_STATUS_INVALID_RECEIPT")
+    scoped_issues = []
     entries, limitations = parse_twse_instrument_announcements(text=raw_text, url=url,
-        instrument=instrument, fetched_at=fetched_at, receipt_id=receipt["receipt_id"])
-    entries = [item for item in entries if item["start_date"] <= end_date.isoformat()
+        instrument=instrument, fetched_at=fetched_at, receipt_id=receipt["receipt_id"], scoped_issues=scoped_issues)
+    overlap = [item for item in entries if item["start_date"] <= end_date.isoformat()
                and item["end_date"] >= start_date.isoformat()]
+    transitions = {item["transition_id"] for item in overlap if item.get("transition_id")}
+    entries = [item for item in entries if item in overlap or item.get("transition_id") in transitions]
     return {"status": "success" if entries else "unresolved", "entries": entries,
         "reason": None if entries else "OFFICIAL_INSTRUMENT_HISTORY_NOT_IN_RESPONSE",
         "limitations": limitations, "request_count": request_count, "evidence_windows": [],
+        "scoped_issues": [issue for issue in scoped_issues if issue["from_date"] <= str(end_date)
+                          and issue["to_date"] >= str(start_date)],
         "raw_receipts": [dict(receipt)]}
 
 
@@ -325,7 +455,7 @@ def parse_twse_suspension_notice(*, text, url, instrument, fetched_at, receipt_i
     if len(spans) != 1 or re.search(r"\b(?:cancelled|canceled|revoked|correction|amendment)\b", plain, re.I):
         raise ValueError("HISTORICAL_STATUS_EXPLICIT_INTERVAL_REQUIRED")
     first, last = [datetime.strptime(re.sub(r",\s*", ", ", token), "%B %d, %Y").date() for token in spans[0]]
-    if not 0 <= (last - first).days <= 366:
+    if last < first:
         raise ValueError("HISTORICAL_STATUS_INTERVAL_INVALID")
     return OfficialSuspensionInterval(
         first_date=first, last_date=last, evidence_url=url,

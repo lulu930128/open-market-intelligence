@@ -212,6 +212,8 @@ DOMAIN_HINTS["chips"] = (
 
 CAPABILITY_HINTS = {
     "market.indices": ("大盤", "市場指數"),
+    "market.index_contributions": ("指數貢獻", "大盤貢獻", "index contributions"),
+    "market.sectors": ("產業分布", "產業分佈", "類股分布", "sector distribution"),
     "market.breadth": ("漲跌家數", "上漲家數", "下跌家數", "市場廣度"),
     "market.volume_state": ("量能", "市場成交金額"),
     "quote.snapshot": ("最後成交",),
@@ -342,6 +344,8 @@ PREMARKET_HINTS = ("盤前", "pre-market", "premarket", "pre market")
 MARKET_CAPABILITY_HINTS = {
     "TW": {"quote.auction": PREMARKET_HINTS},
     "US": {
+        "market.hot_groups": ("熱門族群", "強勢產業", "類股排行", "sector leaders"),
+        "market.sectors": ("類股強弱", "強勢產業", "類股排行", "sector performance"),
         "quote.snapshot": PREMARKET_HINTS,
         "intraday.bars": PREMARKET_HINTS,
         "daily.ohlcv": ("日k", "日線", "daily technical", "daily chart"),
@@ -1132,6 +1136,24 @@ def build_query_plan(
                 *close_capabilities,
             )))
         normalized_question = payload.question.casefold()
+        tw_market_research = scope_type == "market" and str(target_market or "TW").upper() == "TW"
+        market_overview = (
+            tw_market_research
+            and set(requested_capabilities) <= {"market.indices"}
+            and set(requested_domains) <= {"indices"}
+            and not any(word in normalized_question for word in ("指數", "只", "僅"))
+            and any(phrase in normalized_question for phrase in ("怎麼看", "如何看", "走勢如何", "盤勢如何"))
+        )
+        if market_overview:
+            requested_capabilities = ("market.indices",)
+        matched_market_domains = {capability_contract.CAPABILITIES[cap].domain for cap in requested_capabilities}
+        if "market.index_contributions" in requested_capabilities:
+            matched_market_domains.add("indices")
+        specific_market_facts = (
+            tw_market_research and not market_overview and bool(requested_capabilities)
+            and all(cap.startswith("market.") for cap in requested_capabilities)
+            and set(requested_domains) <= matched_market_domains
+        )
         pure_quote_request = bool(
             scope_type == "stock"
             and any(capability.startswith("quote.") for capability in requested_capabilities)
@@ -1145,7 +1167,7 @@ def build_query_plan(
             and (any(
                 term.casefold() in normalized_question
                 for term in RESTRICTIVE_CAPABILITY_TERMS
-            ) or pure_quote_request or close_date is not None)
+            ) or pure_quote_request or specific_market_facts or close_date is not None)
             and not any(
                 term.casefold() in normalized_question
                 for term in NEGATED_RESTRICTIVE_TERMS
@@ -1198,7 +1220,10 @@ def build_query_plan(
             ])),
             "auto_planning": True,
         }
-    if capability_selection_mode == "restrictive":
+    if scope_type == "us_watchlist" and not payload.target.get("id") and not has_explicit_capability_selection:
+        selection_input = {**raw_selection, "include": ["watchlist.groups"]}
+        selection_input.pop("auto_planning", None)
+    elif capability_selection_mode == "restrictive":
         selection_input = {
             **raw_selection,
             "include": list(requested_capabilities),
@@ -1236,6 +1261,11 @@ def build_query_plan(
         excluded_capabilities=excluded_selection_capabilities,
     )
     selection["capability_selection_mode"] = capability_selection_mode
+    if scope_type == "us_watchlist" and "market_limit" in payload.model_fields_set:
+        selected = set(selection["required"]) | set(selection["optional"])
+        for capability in selected.intersection({"watchlist.ranking", "watchlist.radar"}):
+            selection["limits"].setdefault(capability, payload.market_limit)
+            selection["requested_limits"].setdefault(capability, payload.market_limit)
     if scope_type in {"market", "stock", "tw_index"} and str(target_market or "TW").upper() in {"TW", "TWSE", "TPEX"}:
         session_day = requested_tw_session_date(payload.question, explicit_value=params.get("trade_date"))
         if session_day is not None:
@@ -1303,12 +1333,18 @@ def build_query_plan(
     if scope_type == "stock" and (
         payload.contract_version == "omi.decision.v4" or has_explicit_capability_selection
     ):
+        # v4 projects structure_v2 first. Explicit field projections, full
+        # payloads and legacy report consumers retain the original graph.
+        defer_structure_reports = (
+            payload.contract_version == "omi.decision.v4" and has_explicit_capability_selection
+            and payload_level != "full" and not (selection.get("fields") or {}).get("technical.structure")
+        )
         return QueryPlan(
             intent=question_intent, intents=intents, target_type="tw_stock",
             response_mode=response_mode, reader_profile="capability_graph",
             payload_level=payload_level, diagnostics_level=diagnostics_level,
             required_capabilities=(), optional_capabilities=(), excluded_capabilities=(),
-            required_readers=compile_tw_stock_read_plan(selected_capability_set),
+            required_readers=compile_tw_stock_read_plan(selected_capability_set, defer_structure_reports=defer_structure_reports),
             excluded_readers=(), freshness_scope=tuple(sorted(selected_capability_set)),
             external_refresh_allowed=effective_mode != "data_only", requested_domains=requested_domains,
             excluded_domains=excluded_domains, matched_positive_terms=positive_terms,

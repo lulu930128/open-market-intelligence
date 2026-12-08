@@ -13,7 +13,7 @@ from fastapi import FastAPI
 import pytest
 from sqlalchemy import text
 
-from app.db.models import StockMaster, MarketDailyPrice, RawFetchResult, SourceRegistry
+from app.db.models import StockMaster, RawFetchResult, SourceRegistry
 from app.db.session import get_db
 from app.market.trading_calendar import TAIWAN_TZ, is_taiwan_trading_day
 from app.market.tw_market_dashboard import _dashboard_intraday_chart, build_tw_stock_research, search_tw_dashboard_symbols
@@ -53,6 +53,56 @@ def report(timeframe, days=3):
 
 def encode(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), default=str).encode("utf-8")
+
+
+def test_workspace_preserves_relative_dated_family_gaps_and_adjustment_audits():
+    full = report("monthly", 900)
+    quality = full["technical"]["data"]["input_quality"]
+    factors = [{"event_id": str(i), "family": "ex_dividend", "factor": "0.98",
+                "effective_date": "2015-01-02", "lineage": {"content_hash": str(i).zfill(64)}}
+               for i in range(60)]
+    unresolved = [{"family": "par_change", "reason": "PREVIOUS_CANONICAL_CLOSE_MISSING"}]
+    quality["analysis_basis"] = {"event_factors": factors, "unresolved_events": unresolved}
+    for i, state in enumerate(quality["day_states"]):
+        end = date.fromisoformat(state["trade_date"])
+        start = end - timedelta(days=i % 3)
+        state["price_basis"] = {**state["price_basis"], "missing_inputs": [
+            {"input": "family_coverage", "family": "capital_reduction", "operation": "annual_capital_reduction",
+             "from_date": str(start), "to_date": str(end)}]}
+    unknown = {"input": "new_provider_semantics", "from_date": "unknown", "to_date": None}
+    quality["day_states"][0]["price_basis"]["missing_inputs"].append(unknown)
+    original = deepcopy(full)
+    result = project_tw_workspace_research(full)
+    assert full == original
+    assert result["version"] == "omi.tw_stock_research.workspace.v1" and len(encode(result)) <= result["max_bytes"]
+    projected = result["technical"]["data"]["input_quality"]
+    assert projected == result["technical"]["data"]["indicator"]["input_quality"]
+    summary = projected["day_state_summary"]
+    assert summary["count"] == 900 and len(summary["groups"]) == 4
+    gaps = [g["semantics"]["price_basis"]["missing_inputs"] for g in summary["groups"]]
+    assert {row[0]["trade_date_offsets_days"]["from_date"] for row in gaps} == {-2, -1, 0}
+    assert all(row[0]["trade_date_offsets_days"]["to_date"] == 0 for row in gaps)
+    assert gaps[0][1] == unknown
+    audit = projected["analysis_basis"]
+    from app.market.technical_read_contract import digest
+    assert audit["event_factors_summary"]["count"] == len(factors)
+    assert audit["event_factors_summary"]["revision"] == digest(factors)
+    assert audit["event_factors_summary"]["details_view"] == "full"
+    assert audit["unresolved_events"] == unresolved
+    assert result["technical"]["missing"] == full["technical"]["missing"]
+    assert result["technical"]["source_refs"] == full["technical"]["source_refs"]
+
+
+def test_workspace_preserves_unresolved_factor_and_malformed_family_dates():
+    full = report("monthly", 1)
+    quality = full["technical"]["data"]["input_quality"]
+    audit = {"event_factors": [{"event_id": "unverified", "factor": "1.0", "status": "partial"}]}
+    quality["analysis_basis"] = audit
+    gap = {"input": "family_coverage", "from_date": "undated", "to_date": "2015-01-01"}
+    quality["day_states"][0]["price_basis"]["missing_inputs"] = [gap]
+    compact = project_tw_workspace_research(full)["technical"]["data"]["input_quality"]
+    assert compact["analysis_basis"] == audit
+    assert compact["day_state_summary"]["groups"][0]["semantics"]["price_basis"]["missing_inputs"] == [gap]
 
 
 @pytest.mark.parametrize("timeframe", ["today", "daily", "weekly", "monthly"])
@@ -158,16 +208,13 @@ def test_populated_canonical_report_projection(db, timeframe):
     source = db.query(SourceRegistry).filter(SourceRegistry.parser_type == "twse_daily_trading").one()
     db.query(RawFetchResult).filter(RawFetchResult.source_id == source.id).update({"status_code": 200})
     day = date(2025, 1, 1)
+    from test_tw_daily_candidate_repository import _materialized_daily_row
     while day <= date(2026, 10, 8):
         if is_taiwan_trading_day(day) and day not in {date(2026, 8, 24), date(2026, 8, 25)}:
-            raw = RawFetchResult(source_id=source.id, status_code=200, fetched_at=datetime.combine(day, datetime.min.time(), TAIWAN_TZ) + timedelta(hours=18),
-                                 content_hash=str(day), parser_version="twse.stock_day_all.v1", raw_text="[]")
-            db.add(raw)
-            db.flush()
+            raw = RawFetchResult(fetched_at=datetime.combine(day, datetime.min.time(), TAIWAN_TZ) + timedelta(hours=18))
             close = 100 + day.day / 10
-            db.add(MarketDailyPrice(source_id=source.id, raw_result_id=raw.id, stock_id=symbol, trade_date=day,
-                                   open_price=close, high_price=close+1, low_price=close-1, close_price=close,
-                                   price_change=0.1, trade_volume=10000))
+            db.add(_materialized_daily_row(source=source, raw=raw, stock_id=symbol, trade_date=day,
+                    open_price=close, high_price=close+1, low_price=close-1, close_price=close, trade_volume=10000))
         day += timedelta(days=1)
     db.commit()
     db.execute(text("PRAGMA query_only=ON"))

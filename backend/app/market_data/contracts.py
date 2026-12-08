@@ -616,6 +616,9 @@ class PublishedBreadthLimits(CanonicalModel):
 class BreadthPriceState(CanonicalModel):
     trade_date: date
     price: Decimal = Field(gt=0)
+    open_price: Decimal | None = Field(default=None, gt=0)
+    high_price: Decimal | None = Field(default=None, gt=0)
+    low_price: Decimal | None = Field(default=None, gt=0)
     price_as_of: datetime
     has_actual_trade: Literal[True] = True
     lineage: SourceLineage
@@ -783,6 +786,7 @@ class MarketTradeValueObservation(CanonicalModel):
     semantics: str = Field(min_length=1)
     is_estimate: bool = False
     official: bool = False
+    is_session_close: bool = False
     lineage: SourceLineage
 
 
@@ -868,7 +872,8 @@ class MarketIndexObservation(CanonicalModel):
             raise ValueError("complete market index observation cannot be partial")
         if (self.trade_value is None) != (self.currency is None):
             raise ValueError("market index trade_value and currency must be paired")
-        if self.session in {MarketSession.POST_CLOSE, MarketSession.CLOSED}:
+        if (self.session in {MarketSession.POST_CLOSE, MarketSession.CLOSED}
+                and self.value_semantics != "current_index_snapshot"):
             if self.provisional:
                 raise ValueError("completed-session market index cannot be provisional")
             if self.finalization is BarFinalization.PROVISIONAL:

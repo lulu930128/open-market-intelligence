@@ -60,16 +60,15 @@ def assemble_response_analysis(
         if isinstance(technical_levels.get("validation"), dict)
         else {}
     )
-    requested_position_side = str(position_context.get("position_side") or "long").strip().lower()
+    requested_position_side = ("multiple" if position_context.get("multiple_positions")
+                               else str(position_context.get("position_side") or "long").strip().lower())
     validation_position_side = str(price_level_validation.get("position_side") or "long").strip().lower()
     price_level_side_mismatch = bool(
         question_intent in PRICE_LEVEL_DECISION_INTENTS
-        and price_level_validation
         and requested_position_side != validation_position_side
     )
     price_level_blocked = bool(
         question_intent in PRICE_LEVEL_DECISION_INTENTS
-        and price_level_validation
         and (
             price_level_validation.get("decision_ready") is False
             or price_level_side_mismatch
@@ -103,7 +102,7 @@ def assemble_response_analysis(
     combined_warnings = list(dict.fromkeys(warnings + freshness_warnings + result_warnings))
     position_math = {}
     if (
-        question_intent == "position_risk_decision"
+        (question_intent == "position_risk_decision" or position_context.get("positions"))
         and scope_type in POSITION_DECISION_SCOPE_TYPES
     ):
         position_math = decision_engine.build_position_math(
@@ -112,8 +111,16 @@ def assemble_response_analysis(
             target=response_target,
         )
     position_decision = {}
+    position_qualified = not position_context.get("lookup_status")
+    if position_context.get("positions"):
+        position_qualified = bool(
+            position_math.get("ready")
+            and not position_context.get("unconfirmed_positions")
+            and requested_position_side == "long"
+        )
     if (
         not price_level_blocked
+        and position_qualified
         and question_intent == "position_risk_decision"
         and scope_type in POSITION_DECISION_SCOPE_TYPES
     ):
@@ -227,7 +234,7 @@ def assemble_response_analysis(
     response_preferences = policy.get("response_preferences")
     if isinstance(response_preferences, dict):
         response_analysis["response_preferences"] = response_preferences
-    if position_context.get("has_position_context"):
+    if position_context.get("has_position_context") or position_context.get("lookup_status"):
         response_analysis["position_context"] = position_context
     if position_decision:
         response_analysis["position_decision"] = position_decision
@@ -248,6 +255,7 @@ def assemble_response_analysis(
             answer_ready=answer_ready,
             decision_ready=(
                 not price_level_blocked
+                and position_qualified
                 and question_intent
                 in {
                     "entry_decision",
@@ -265,6 +273,7 @@ def assemble_response_analysis(
     decision_ready = bool(
         analysis_ready
         and not price_level_blocked
+        and position_qualified
         and question_intent
         in {
             "entry_decision",

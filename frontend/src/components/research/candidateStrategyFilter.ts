@@ -3,7 +3,7 @@ import type { ResearchCategory, ResearchMarket, ScreeningSignal } from "@/types/
 type StrategyQuery = ["screening_family", ScreeningSignal["family"]]
   | ["research_category", ResearchCategory]
   | ["event_subtype", "volume_anomaly" | "accumulation_launch"];
-export type StrategyEventValue = "" | StrategyQuery[1];
+export type StrategyEventValue = "" | "fixed" | StrategyQuery[1];
 export type CandidateDirection = "" | "long" | "short" | "neutral";
 type StrategyOption = { label: string; query: StrategyQuery; direction?: Exclude<CandidateDirection, ""> };
 

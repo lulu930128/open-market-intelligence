@@ -1,5 +1,6 @@
 from bisect import bisect_right
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
+import json
 from time import monotonic
 
 from sqlalchemy.exc import OperationalError
@@ -355,8 +356,97 @@ def run_market_chip_daily_refresh_job(
     run_tracked_job(job_id, worker)
 
 
-def run_market_index_summary_refresh_job(job_id: int, trade_date: date | None = None) -> None:
+def run_market_index_summary_refresh_job(job_id: int, trade_date: date | None = None, volume_replay: dict | None = None) -> None:
     def worker(db: Session, progress: ProgressCallback):
+        if volume_replay is not None:
+            if (current_day := volume_replay.get("volume_current_trade_date")):
+                from app.market.tw_index_volume_history import refresh_intraday_index_amounts
+                from app.market.taiwan_market_state import read_taiwan_market_volume_state
+                from app.market.trading_calendar import TAIWAN_TZ
+
+                started = datetime.now(timezone.utc)
+                if started.astimezone(TAIWAN_TZ).date().isoformat() != current_day:
+                    return {"status": "partial", "reason": "VOLUME_CURRENT_SESSION_CHANGED", "external_call_count": 0}
+                acquired = refresh_intraday_index_amounts(db, as_of=started)
+                checked = datetime.now(timezone.utc)
+                after = read_taiwan_market_volume_state(db, requested_at=checked)
+                baseline = after.get("same_time_baseline_20d") or {}
+                endpoint = baseline.get("comparison_endpoint")
+                return {**acquired, "status": "completed" if endpoint else "partial",
+                        "comparison_checked_at": checked.isoformat(), "comparison_minute": after.get("comparison_minute"),
+                        "volume_postcondition": {"comparison_endpoint": endpoint, "next_fill": after.get("next_fill"),
+                                                 "missing": after.get("missing", [])}}
+            if history := volume_replay.get("historical_acquisition"):
+                from app.jobs.cooperative import JobPaused, checkpoint_after_transaction, current_job_stop
+                from app.jobs.resumption import period_binding
+                from app.market.tw_index_volume_history import refresh_taiwan_index_volume_history
+                from app.market.taiwan_market_state import read_taiwan_market_volume_state
+                dates = [date.fromisoformat(day) for day in history["trade_dates"]]
+                if trade_date != dates[0]:
+                    raise ValueError("VOLUME_HISTORY_DATE_BINDING_MISMATCH")
+                checked = datetime.fromisoformat(history["checked_at"])
+                minute = history["comparison_minute"]
+                token = current_job_stop.get()
+                saved = token.resume_checkpoint if token else None
+                earlier_calls = saved.get("external_call_count", 0) if saved else 0
+                calls = earlier_calls
+                def venue_committed(venue, external_calls):
+                    nonlocal calls
+                    calls += external_calls
+                    if token is not None:
+                        checkpoint_after_transaction(db, {"safe_point": "volume_history_venue_complete", "job_id": job_id,
+                            "binding": period_binding(token.task_identity, token.task_args), "venue": venue,
+                            "external_call_count": calls})
+                def readback():
+                    visible = datetime.now(timezone.utc)
+                    return read_taiwan_market_volume_state(db, requested_at=checked, replay_visible_at=visible,
+                        requested_comparison_minute=minute, historical_visible_at=visible)
+                before = readback()
+                obligation = (before.get("baseline_diagnostics") or {}).get("historical_acquisition") or {}
+                due = obligation.get("trade_dates", [])
+                outstanding = [day for day in dates if day.isoformat() in due]
+                receipt = {"external_call_count": 0}
+                if outstanding:
+                    if obligation["required_external_calls"] > history["required_external_calls"]:
+                        receipt["admission_reason"] = "VOLUME_HISTORY_PROVIDER_BUDGET_CHANGED"
+                    else:
+                        receipt = refresh_taiwan_index_volume_history(db, trade_dates=outstanding, comparison_minute=minute,
+                                                                     after_venue=venue_committed)
+                receipt["attempt_external_call_count"] = receipt["external_call_count"]
+                receipt["external_call_count"] += earlier_calls
+                if saved:
+                    receipt["raw_result_ids"] = sorted(set(saved.get("raw_result_ids", [])) | set(receipt.get("raw_result_ids", [])))
+                    receipt["attempted_dates"] = sorted(set(saved.get("attempted_dates", [])) | set(receipt.get("attempted_dates", [])))
+                after = readback()
+                sessions = (after.get("baseline_diagnostics") or {}).get("sessions", [])
+                qualified = {row["trade_date"] for row in sessions if row["usable"]}
+                remaining = [day for day in history["trade_dates"] if day not in qualified]
+                pending = [(venue, datetime.fromisoformat(component["retry_at"])) for row in sessions
+                           if row["trade_date"] in remaining for venue, component in (row.get("historical_components") or {}).items()
+                           if component.get("amount") is None and component.get("retry_at")]
+                if pending:
+                    receipt["retryable"] = True
+                    receipt["retryable_venues"] = sorted(set(receipt.get("retryable_venues", [])) | {venue for venue, _ in pending})
+                    if not receipt.get("next_retry_at"):
+                        receipt["next_retry_at"] = min(due for _, due in pending).isoformat()
+                if remaining and token is not None and receipt.get("retryable"):
+                    from app.market.indices import TAIWAN_INDEX_RECONCILIATION_RETRY_SECONDS
+                    next_retry = receipt.get("next_retry_at") or (
+                        datetime.now(timezone.utc) + timedelta(seconds=TAIWAN_INDEX_RECONCILIATION_RETRY_SECONDS)).isoformat()
+                    db.rollback()
+                    raise JobPaused({"safe_point": "volume_history_retry", "job_id": job_id,
+                        "binding": period_binding(token.task_identity, token.task_args),
+                        "external_call_count": receipt["external_call_count"], "next_retry_at": next_retry,
+                        "remaining_dates": remaining, "raw_result_ids": receipt.get("raw_result_ids", []),
+                        "attempted_dates": receipt.get("attempted_dates", []),
+                        "retryable_venues": receipt.get("retryable_venues", [])}, reason="volume_history_provider_retry")
+                return {**receipt, "status": "partial" if remaining else "completed", "historical_acquisition": True,
+                        "requested_dates": history["trade_dates"], "remaining_dates": remaining,
+                        "qualified_date_count": len(dates) - len(remaining), "comparison_checked_at": history["checked_at"],
+                        "comparison_trade_date": history["comparison_trade_date"], "comparison_minute": minute}
+            if not trade_date or trade_date.isoformat() != volume_replay["candidates"][0]["trade_date"]:
+                raise ValueError("VOLUME_REPLAY_DATE_BINDING_MISMATCH")
+            return _replay_volume_window(db, job_id, volume_replay, progress)
         if trade_date is not None:
             progress(0, 1, "Replaying Taiwan market minute receipts.")
             result = reconcile_taiwan_market_minutes(db, trade_date=trade_date, as_of=utc_now())
@@ -369,12 +459,19 @@ def run_market_index_summary_refresh_job(job_id: int, trade_date: date | None = 
         persistence = persist_taiwan_market_minute_state(db, payload=payload)
         if persistence.get("outcome") == "no_eligible_evidence":
             raise JobExecutionError("No eligible Taiwan market minute evidence.", result=persistence)
+        from app.market.taiwan_market_state import read_taiwan_market_volume_state
+        amount = read_taiwan_market_volume_state(db, requested_at=datetime.now(timezone.utc))
         progress(1, 1, "Taiwan market index summary refreshed.")
         return {
             "status": "success",
             "as_of": payload.get("as_of"),
             "source": payload.get("source"),
             "index_count": len(payload.get("indices") or []),
+            "volume_postcondition": {
+                "trade_date": amount.get("trade_date"), "as_of": amount.get("as_of"),
+                "qualification": amount.get("trade_value_qualification"),
+                "missing": amount.get("missing", []), "next_fill": amount.get("next_fill"),
+            },
             "minute_state_outcome": persistence.get("outcome"),
             "minute_state_skipped": persistence.get("skipped", []),
             "minute_state_rows": persistence.get("inserted_count", 0)
@@ -382,6 +479,200 @@ def run_market_index_summary_refresh_job(job_id: int, trade_date: date | None = 
         }
 
     run_tracked_job(job_id, worker)
+
+
+def _replay_volume_window(db, job_id, replay, progress):
+    from app.jobs.cooperative import checkpoint_after_transaction, current_job_stop
+    from app.jobs.resumption import period_binding
+    from app.market.taiwan_market_state import read_taiwan_market_volume_state
+
+    checked_at = datetime.fromisoformat(replay["checked_at"])
+    candidates = replay["candidates"]
+    token = current_job_stop.get()
+    saved = token.resume_checkpoint if token else None
+    start = saved["next_index"] if saved and saved.get("safe_point") == "volume_replay_date_complete" else 0
+    evaluated_indices = list(saved.get("evaluated_indices", [])) if saved else []
+    for index in range(start, len(candidates)):
+        candidate = candidates[index]
+        state = read_taiwan_market_volume_state(db, requested_at=checked_at, replay_visible_at=datetime.now(timezone.utc),
+                                                requested_comparison_minute=candidate["comparison_minute"])
+        if candidate in (state.get("baseline_diagnostics") or {}).get("replay_candidates", []):
+            reconcile_taiwan_market_minutes(db, trade_date=date.fromisoformat(candidate["trade_date"]), as_of=checked_at)
+            evaluated_indices.append(index)
+        db.rollback()  # End the owner's final read transaction; materialization committed its batches.
+        progress(index + 1, len(candidates), f"Checked Taiwan volume receipts for {candidate['trade_date']}.")
+        if token is not None:
+            db.rollback()
+            checkpoint_after_transaction(db, {"safe_point": "volume_replay_date_complete", "job_id": job_id,
+                "binding": period_binding(token.task_identity, token.task_args), "next_index": index + 1,
+                "evaluated_indices": evaluated_indices.copy()})
+    after = read_taiwan_market_volume_state(db, requested_at=checked_at, replay_visible_at=datetime.now(timezone.utc),
+                                           requested_comparison_minute=candidates[0]["comparison_minute"])
+    diagnostics = after.get("baseline_diagnostics") or {}
+    comparable = {row["trade_date"] for row in diagnostics.get("sessions", []) if row["usable"]}
+    dates = [row["trade_date"] for row in candidates]
+    remaining = [day for day in dates if day not in comparable]
+    limitations = {row["trade_date"]: row.get("exclusion_reasons") or [] for row in diagnostics.get("sessions", [])
+                   if row["trade_date"] in remaining}
+    return {"status": "partial" if remaining else "completed", "comparison_checked_at": replay["checked_at"],
+            "comparison_minute": candidates[0]["comparison_minute"], "requested_dates": dates,
+            "remaining_dates": remaining, "date_limitations": limitations,
+            "evaluated_receipt_pairs": [candidates[index] for index in evaluated_indices],
+            "qualified_date_count": len(dates) - len(remaining), "external_call_count": 0}
+
+
+def admit_taiwan_volume_replay(db: Session, *, replay: dict | None, external_budget: int,
+                              current_day: str | None = None, history: dict | None = None) -> dict:
+    """Preserve independently actionable current, receipt replay and provider history work."""
+    from app.market.taiwan_market_state import read_taiwan_market_volume_state
+
+    if replay is None and current_day is None and history is None:
+        state = read_taiwan_market_volume_state(db, requested_at=datetime.now(timezone.utc))
+        diagnostics = state.get("baseline_diagnostics") or {}
+        if diagnostics.get("replay_candidates") and diagnostics.get("replay_checked_at"):
+            replay = {"checked_at": diagnostics["replay_checked_at"], "candidates": diagnostics["replay_candidates"]}
+        history = diagnostics.get("historical_acquisition")
+        if state.get("next_fill") == "refresh_current_market_trade_value":
+            current_day = state.get("trade_date")
+        if not any((replay, current_day, history)):
+            return {"jobs": [], "external_call_count": 0, "remaining_dates": []}
+    obligations = [{name: value} for name, value in (
+        ("replay", replay), ("history", history), ("current_day", current_day)
+    ) if value is not None]
+    if len(obligations) == 1:
+        return _admit_volume_obligation(db, external_budget=external_budget, **obligations[0])
+    result = {"jobs": [], "requested_dates": [], "reserved_external_fetches": 0, "obligations": []}
+    for part in obligations:
+        admitted = _admit_volume_obligation(db, external_budget=external_budget - result["reserved_external_fetches"], **part)
+        result["obligations"].append({"kind": next(iter(part)), **admitted})
+        result["jobs"].extend(admitted["jobs"])
+        result["reserved_external_fetches"] += admitted.get("reserved_external_fetches", 0)
+        result["requested_dates"].extend(admitted.get("requested_dates", []))
+        if admitted.get("admission_reason"):
+            result["admission_reason"] = admitted["admission_reason"]
+    return result
+
+
+def _admit_volume_obligation(db: Session, *, external_budget: int, replay: dict | None = None,
+                             history: dict | None = None, current_day: str | None = None) -> dict:
+    from app.jobs import service
+    from app.market.taiwan_market_state import read_taiwan_market_volume_state
+
+    now = datetime.now(timezone.utc)
+    checked_at = now
+    read_args = {}
+    if replay is not None or history is not None:
+        if sum(item is not None for item in (replay, history, current_day)) != 1:
+            raise ValueError("INVALID_VOLUME_FILL_CONTEXT")
+        if replay is not None and (not isinstance(replay, dict) or not replay.get("candidates")
+                                   or not isinstance(replay["candidates"], list) or not isinstance(replay["candidates"][0], dict)):
+            raise ValueError("INVALID_VOLUME_REPLAY_CONTEXT")
+        if history is not None and (not isinstance(history, dict) or not history.get("trade_dates")
+                                    or not isinstance(history["trade_dates"], list)):
+            raise ValueError("INVALID_VOLUME_HISTORY_CONTEXT")
+        checked_at = datetime.fromisoformat(str((replay or history).get("checked_at")))
+        if checked_at.tzinfo is None or checked_at > now:
+            raise ValueError("INVALID_VOLUME_REPLAY_CUTOFF")
+        minute = replay["candidates"][0].get("comparison_minute") if replay else history.get("comparison_minute")
+        read_args = {"replay_visible_at": now, "requested_comparison_minute": minute}
+        if history is not None:
+            read_args["historical_visible_at"] = now
+    state = read_taiwan_market_volume_state(db, requested_at=checked_at, **read_args)
+    diagnostics = state.get("baseline_diagnostics") or {}
+    eligible = diagnostics.get("replay_candidates") or []
+    candidates = eligible if replay is None else [row for row in eligible if row in replay["candidates"]]
+    historical = diagnostics.get("historical_acquisition") or {}
+    if history is not None:
+        candidates = []
+        if any(history.get(key) != historical.get(key) for key in ("comparison_trade_date", "comparison_minute")):
+            historical = {}
+        else:
+            historical = {**historical, "trade_dates": [day for day in historical.get("trade_dates", []) if day in history["trade_dates"]],
+                          "checked_at": history["checked_at"]}
+    if current_day is not None:
+        if current_day != state.get("trade_date") or replay is not None:
+            raise ValueError("VOLUME_REPLAY_COMPARISON_DATE_CHANGED")
+        candidates = []
+    request = {"scope": "tw_market_indices"}
+    if candidates:
+        requested_dates = [row["trade_date"] for row in candidates]
+        jobs = []
+        target = "tw_volume_baseline:" + candidates[0]["comparison_minute"]
+        with service.job_target_transaction(db):
+            prior = db.query(JobRun.id, JobRun.status, JobRun.request_json, JobRun.result_json).filter(
+                JobRun.job_type == "market.index_summary_refresh", JobRun.target == target,
+                JobRun.status.in_((*service.ACTIVE_STATUSES, "success")),
+            ).order_by(JobRun.id.desc())
+            for job_id, status, request_json, result_json in prior:
+                covered = (json.loads(request_json).get("volume_baseline_replay") or {}).get("candidates", [])
+                result = json.loads(result_json or "{}")
+                if status == "success" and result.get("remaining_dates"):
+                    # An unverified partial result cannot discharge a date.
+                    # Suppress only completed dates and the exact receipts the worker actually materialized.
+                    covered = [row for row in covered if row["trade_date"] not in result["remaining_dates"]
+                               or row in result.get("evaluated_receipt_pairs", [])]
+                remaining = [row for row in candidates if row not in covered]
+                if len(remaining) < len(candidates):
+                    incomplete = [day for day in result.get("remaining_dates", []) if day in requested_dates]
+                    jobs.append({"job_id": job_id, "status": "partial" if incomplete else status, "deduplicated": True,
+                                 **({"remaining_dates": incomplete, "reason": "receipt_pair_previously_replayed_without_qualification"}
+                                    if incomplete else {}),
+                                 "status_url": f"/api/ai/refresh-status/{job_id}"})
+                candidates = remaining
+                if not candidates:
+                    break
+            if candidates:
+                first_day = date.fromisoformat(candidates[0]["trade_date"])
+                request.update(trade_date=first_day.isoformat(), volume_baseline_replay={"candidates": candidates})
+                args = (first_day, {"checked_at": checked_at.isoformat(), "candidates": candidates})
+                job, created = service.enqueue_job(db, job_type="market.index_summary_refresh", target=target, request=request,
+                    progress_total=len(candidates), task=run_market_index_summary_refresh_job, task_args=args, dedupe_active=True)
+                jobs.append({"job_id": job.id, "status": job.status, "deduplicated": not created,
+                             "status_url": f"/api/ai/refresh-status/{job.id}"})
+        return {"jobs": jobs, "requested_dates": requested_dates, "external_call_count": 0}
+    elif replay is None and current_day is None and historical.get("trade_dates"):
+        required_calls = historical["required_external_calls"]
+        if external_budget < required_calls:
+            return {"jobs": [], "external_call_count": 0, "admission_reason": "EXTERNAL_FETCH_BUDGET_EXHAUSTED"}
+        # One provider history request per index covers the entire original date range.
+        first_day = date.fromisoformat(historical["trade_dates"][0])
+        target = "tw_volume_history:" + historical["comparison_trade_date"] + ":" + historical["comparison_minute"]
+        request.update(trade_date=first_day.isoformat(), volume_history_dates=historical["trade_dates"])
+        job, created = service.enqueue_job(db, job_type="market.index_summary_refresh", target=target, request=request,
+            task=run_market_index_summary_refresh_job, task_args=(first_day, {"historical_acquisition": historical}), dedupe_active=True)
+        return {"jobs": [{"job_id": job.id, "status": job.status, "deduplicated": not created,
+                          "status_url": f"/api/ai/refresh-status/{job.id}"}], "requested_dates": historical["trade_dates"],
+                "admission_external_call_count": 0, "reserved_external_fetches": required_calls if created else 0}
+    elif replay is None and history is None and state.get("next_fill") == "refresh_current_market_trade_value":
+        from app.market.trading_calendar import taiwan_market_session_phase
+        phase = taiwan_market_session_phase(now)
+        if external_budget < 1:
+            return {"jobs": [], "external_call_count": 0, "remaining_dates": [], "session_phase": phase,
+                    "admission_reason": "EXTERNAL_FETCH_BUDGET_EXHAUSTED"}
+        from app.market.tw_index_volume_history import _closed_minute
+        if _closed_minute(now) is not None:
+            if external_budget < 2:
+                return {"jobs": [], "external_call_count": 0, "admission_reason": "EXTERNAL_FETCH_BUDGET_EXHAUSTED"}
+            target = "tw_volume_current:" + current_day
+            job, created = service.enqueue_job(db, job_type="market.index_summary_refresh", target=target,
+                request={**request, "volume_current_trade_date": current_day}, progress_total=1,
+                task=run_market_index_summary_refresh_job, task_args=(None, {"volume_current_trade_date": current_day}),
+                dedupe_active=True)
+            return {"jobs": [{"job_id": job.id, "status": job.status, "deduplicated": not created,
+                              "status_url": f"/api/ai/refresh-status/{job.id}"}],
+                    "reserved_external_fetches": 2 if created else 0}
+        args = ()
+    else:
+        return {"jobs": [], "external_call_count": 0, "remaining_dates": []}
+    # Share the undated endpoint's active/short-term deduplication window.
+    job, created = service.enqueue_job(
+        db, job_type="market.index_summary_refresh", target="all", request=request,
+        progress_total=1, task=run_market_index_summary_refresh_job,
+        task_args=args, dedupe_active=True, reuse_success_within_seconds=45,
+    )
+    return {"jobs": [{"job_id": job.id, "status": job.status, "deduplicated": not created,
+                      "status_url": f"/api/ai/refresh-status/{job.id}"}],
+            "requested_dates": [], "admission_external_call_count": 0, "reserved_external_fetches": int(created)}
 
 
 def run_taiwan_derivatives_refresh_job(
@@ -496,7 +787,7 @@ def run_stock_daily_metrics_history_job(
 ) -> None:
     def worker(db: Session, progress: ProgressCallback):
         progress(0, 1, "Backfilling stock daily metrics.")
-        return ensure_stock_daily_metrics(
+        result = ensure_stock_daily_metrics(
             db=db,
             stock_id=stock_id,
             start_date=start_date,
@@ -505,6 +796,19 @@ def run_stock_daily_metrics_history_job(
             sleep_seconds=sleep_seconds,
             skip_existing=skip_existing,
         )
+        dates = [date.fromisoformat(item["trade_date"]) for item in result.get("institutional_share_readback", ())
+                 if item["status"] == "qualified"]
+        if dates:
+            from app.jobs.service import SessionLocal
+            from app.jobs.tw_fixed_research import wake_after_institutional
+            # The venue owner committed its receipts. Release the read snapshot
+            # before the independent fixed-research admission rechecks evidence.
+            db.rollback()
+            result["fixed_research_dispatched"] = wake_after_institutional(
+                SessionLocal, stock_ids=[stock_id], trade_dates=dates, now=utc_now())
+        if result.get("institutional_share_postcondition_met") is False:
+            raise JobExecutionError("TPEX_INSTITUTIONAL_EXACT_SYMBOL_NOT_VERIFIED", result=result)
+        return result
 
     run_tracked_job(job_id, worker)
 

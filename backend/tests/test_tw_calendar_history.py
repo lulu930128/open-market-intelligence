@@ -378,6 +378,39 @@ def test_special_open_survives_old_writer_and_corruption_still_reacquires(tmp_pa
     request.assert_called_once()
 
 
+def test_2017_fact_book_requires_both_publications_and_all_special_notices(tmp_path, monkeypatch):
+    publication, counts = b"official daily table fixture", b"official monthly totals fixture"
+    archive = {**twse.HOLIDAY_SCHEDULE_ARCHIVES[2017], "sha256": sha256(publication).hexdigest(),
+               "trading_day_counts_sha256": sha256(counts).hexdigest()}
+    monkeypatch.setitem(twse.HOLIDAY_SCHEDULE_ARCHIVES, 2017, archive)
+    noticed = ["證券市場於106年2月18日(星期六)補行交易", "證券市場於106年6月3日(星期六)補行交易",
+               "證券市場於106年9月30日(星期六)補行交易"]
+    bodies = {archive["url"]: publication, archive["trading_day_counts_url"]: counts}
+    def acquire(url, **_):
+        return response(url, bodies[url] if url in bodies else json.dumps(news(2017, noticed)).encode())
+    def original_owner(**kwargs):
+        return twse.fetch_twse_calendar_year(**kwargs, request=acquire)
+    path = tmp_path / "year.json"
+    def initialize():
+        return refresh.initialize_taiwan_calendar_history(years=[2017], now=NOW, fetch_year=original_owner,
+                                                          cache_path=path)["results"]["2017"]
+
+    bodies[archive["trading_day_counts_url"]] += b"changed"
+    assert initialize()["error_message"] == "TWSE_CALENDAR_TRADING_DAY_COUNTS_CONTENT_CHANGED"
+    assert not cache.cached_market_holiday("tw", date(2017, 1, 25), path=path).covered
+    bodies[archive["trading_day_counts_url"]] = counts
+    last_notice = noticed.pop()
+    assert initialize()["error_message"] == "TWSE_CALENDAR_SPECIAL_OPEN_EVIDENCE_MISMATCH"
+    noticed.append(last_notice)
+    accepted = initialize()
+    assert accepted["request_count"] == 3
+    assert accepted["receipt"]["trading_day_counts_sha256"] == archive["trading_day_counts_sha256"]
+    assert cache.cached_market_holiday("tw", date(2017, 1, 25), path=path).name == "市場休市"
+    assert cache.cached_market_holiday("tw", date(2017, 1, 24), path=path).name is None
+    assert cache.cached_market_special_open("tw", date(2017, 9, 30), path=path)
+    assert initialize()["request_count"] == 0
+
+
 def test_old_year_requires_explicit_complete_session_evidence(tmp_path):
     result=refresh.initialize_taiwan_calendar_history(years=[2018],now=NOW,cache_path=tmp_path/"calendar.json",
         fetch_year=lambda **kw:year_result(2018))

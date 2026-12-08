@@ -1,6 +1,7 @@
 """Explicit HTTP inputs around the unchanged F05 research contracts."""
 from __future__ import annotations
 
+from datetime import date
 from typing import Any, Literal
 
 from pydantic import AwareDatetime, Field
@@ -61,6 +62,7 @@ class ProposalDeleteRead(FrozenInput):
 
 
 class ProposalRead(FrozenInput):
+    research_warnings: tuple[str, ...] = Field(default=(), exclude_if=lambda value: not value)
     program_analysis_supported: bool = False
     program_analysis: dict[str, Any] | None = Field(default=None, exclude_if=lambda value: value is None)
     workflow_origin: Literal["USER_NOMINATION", "AI_NOMINATION", "PROGRAM_NOMINATION", "OMI_SCREEN"] | None = None
@@ -108,9 +110,15 @@ class StockProposalGroupRead(FrozenInput):
     symbol: str
     stock_name: str | None
     scenarios: tuple[ProposalSummaryRead, ...]
+    empty_reason: Literal["no_saved_research", "no_matching_scenarios", "data_blocked", "research_state_unknown"] | None = Field(
+        default=None, exclude_if=lambda value: value is None)
+    fixed_basis: date | None = Field(default=None, exclude_if=lambda value: value is None)
+    fixed_status: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    fixed_reason_codes: tuple[str, ...] = Field(default=(), exclude_if=lambda value: not value)
 
 
 class StockProposalGroupListRead(FrozenInput):
+    watchlist: Literal["fixed"] | None = Field(default=None, exclude_if=lambda value: value is None)
     right_preparation_supported: Literal[True] = True
     event_subtype_filter_supported: Literal[True] = True
     projection: Literal["research.proposal_list.stock_grouped_summary.v1"] = "research.proposal_list.stock_grouped_summary.v1"

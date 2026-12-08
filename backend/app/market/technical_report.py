@@ -308,6 +308,7 @@ def _aggregated_indicator(
     parameters: TechnicalAnalysisParameters | None = None,
     to_date: date | None = None,
     period_input_scope: Literal["report", "research"] = "report",
+    requested_at: datetime | None = None,
 ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
     technical_parameters = parameters or get_technical_analysis_parameters()
     if period_input_scope not in {"report", "research"}:
@@ -315,7 +316,7 @@ def _aggregated_indicator(
     research_requirement = period_research_input_requirement(technical_parameters)
     interval = {"weekly": "1w", "monthly": "1mo"}[timeframe]
     to_time = (
-        datetime.combine(to_date + timedelta(days=1), datetime.min.time(), TAIPEI_TZ)
+        datetime.combine(to_date, datetime.max.time(), TAIPEI_TZ)
         if to_date is not None
         else None
     )
@@ -327,10 +328,13 @@ def _aggregated_indicator(
                else AGGREGATED_REPORT_BARS[timeframe]),
         include_partial=period_input_scope != "research",
         price_view="analysis", analysis_anchor=to_date,
+        **({"requested_at": requested_at} if requested_at is not None else {}),
     )
+    from app.market.technical_evidence import PERIOD_REPORT_METHOD_IDS, PERIOD_SCORE_METHOD_IDS
     technical = TaiwanTechnicalService().calculate(
         series,
         parameters=technical_parameters,
+        **({"method_ids": PERIOD_REPORT_METHOD_IDS} if period_input_scope == "research" else {}),
     )
     points = [
         {
@@ -361,10 +365,26 @@ def _aggregated_indicator(
         current_partial = indicators[-1]
         completed = indicators[-2] if len(indicators) > 1 else None
     if completed is not None:
+        quality = technical.input_quality
+        # The public report publishes rows and range/state as well as a score.
+        # Keep every calculated method's status; only its actual consumers
+        # determine whether the completed report can publish a decision.
+        required = (PERIOD_SCORE_METHOD_IDS if period_input_scope == "research"
+                    else PERIOD_REPORT_METHOD_IDS | {"support_resistance"})
+        methods = (quality.get("availability") or {}).get("methods", {})
+        usable = all(methods.get(name, {}).get("numeric_status") == "available"
+            and methods[name].get("research_usable") is True
+            and "OFFICIAL_FINAL_PENDING" not in methods[name].get("reason_codes", ())
+            for name in required)
+        if period_input_scope == "report":
+            window = quality.get("decision_window") or {}
+            usable = usable and window.get("eligible") is True and window.get("continuous") is True
+            quality = {**quality, "report_method_ids": sorted(required)}
+        quality = {**quality, "decision_usable": usable, "score_method_ids": sorted(PERIOD_SCORE_METHOD_IDS)}
         completed = {
             **completed,
-            "input_quality": technical.input_quality,
-            "decision_usable": technical.decision_usable,
+            "input_quality": quality,
+            "decision_usable": quality.get("decision_usable"),
         }
     chart = {
         "stock_id": stock_id,
@@ -401,26 +421,29 @@ def _daily_context(
         to_date=to_date,
         **({"requested_at": requested_at} if requested_at is not None else {}),
     ) if include_indicator else None
-    if to_date is None:
+    if to_date is None and requested_at is None:
         latest_institutional = market_service.get_latest_stock_institutional_trade(
             db,
             stock_id,
         )
         latest_margin = market_service.get_latest_stock_margin_trade(db, stock_id)
     else:
+        context_date = to_date or requested_at.astimezone(TAIPEI_TZ).date()
         institutional_rows = market_service.list_stock_institutional_trade_history(
             db=db,
             stock_id=stock_id,
-            to_date=to_date,
+            to_date=context_date,
             limit=1,
             ascending=False,
+            **({"requested_at": requested_at} if requested_at is not None else {}),
         )
         margin_rows = market_service.list_stock_margin_trade_history(
             db=db,
             stock_id=stock_id,
-            to_date=to_date,
+            to_date=context_date,
             limit=1,
             ascending=False,
+            **({"requested_at": requested_at} if requested_at is not None else {}),
         )
         latest_institutional = institutional_rows[0] if institutional_rows else None
         latest_margin = margin_rows[0] if margin_rows else None
@@ -903,6 +926,7 @@ def _build_indicator_report(
     point_count: int | None = None,
     parameters: TechnicalAnalysisParameters | None = None,
     to_date: date | None = None,
+    requested_at: datetime | None = None,
 ) -> dict[str, Any]:
     technical_parameters = parameters or get_technical_analysis_parameters()
     if indicator is None:
@@ -960,6 +984,7 @@ def _build_indicator_report(
         # The completed period indicator was already supplied by the caller.
         # This report only consumes institutional and margin context below.
         include_indicator=False,
+        **({"requested_at": requested_at} if requested_at is not None else {}),
     )
     latest_institutional = daily["institutional"]
     institutional_net = (
@@ -1309,7 +1334,7 @@ def _build_today_report(
                     description=(
                         "收盤後尚未取得 canonical session close"
                         if after_close_pending
-                        else "尚未取得今日第一筆成交或即時快照"
+                        else "今日分鐘序列目前沒有可用的 K 棒"
                     ),
                     value=0,
                     display_value="0筆",
@@ -1356,7 +1381,7 @@ def _build_today_report(
             "summary": (
                 "收盤成交尚未確認，不產生收盤後技術判斷"
                 if after_close_pending
-                else "尚未取得今日第一筆成交，日線資料暫不作盤中判斷"
+                else "等待今日分鐘 K 棒，日線資料僅供背景參考"
             ),
             "score": 0,
             "value": None,
@@ -1606,7 +1631,7 @@ def _build_today_report(
                     if session_close_confirmed
                     else "最後盤中成交"
                     if after_close
-                    else "即時價格"
+                    else "最近盤中價格"
                 ),
                 description=(
                     f"相對昨收 {_fmt_pct(change_pct)}，正式日線已發布"
@@ -1615,7 +1640,7 @@ def _build_today_report(
                     if session_close_confirmed
                     else f"相對昨收 {_fmt_pct(change_pct)}，收盤成交尚未確認"
                     if after_close
-                    else f"相對昨收 {_fmt_pct(change_pct)}，{point_count} 筆盤中資料"
+                    else f"觀測時間 {latest_point.get('time') or '未知'}，相對昨收 {_fmt_pct(change_pct)}，{point_count} 筆盤中資料"
                 ),
                 value=latest_price,
                 display_value=_fmt_price(latest_price),
@@ -1740,8 +1765,13 @@ def _build_today_report(
     elif phase == "intraday" and not coverage_analysis_usable:
         title = "盤中資料涵蓋不完整"
         badges.append(_badge("盤中涵蓋不完整", "warning"))
+        unavailable = [name for name, key in (
+            ("opening price", "open"), ("session high", "high"),
+            ("session low", "low"), ("cumulative volume", "volume"),
+        ) if stats.get(key) is None]
         warnings.append(
-            "Current intraday coverage is partial; opening, full-session range, cumulative volume, and technical score are unavailable."
+            "Current intraday coverage is partial. Unavailable: "
+            + ", ".join([*unavailable, "technical score"]) + "."
         )
     else:
         title = _title_from_score(
@@ -2420,6 +2450,7 @@ def _build_aggregated_report(
     parameters: TechnicalAnalysisParameters | None = None,
     to_date: date | None = None,
     period_input_scope: Literal["report", "research"] = "report",
+    requested_at: datetime | None = None,
 ) -> dict[str, Any]:
     technical_parameters = parameters or get_technical_analysis_parameters()
     indicator, chart = _aggregated_indicator(
@@ -2429,6 +2460,7 @@ def _build_aggregated_report(
         parameters=technical_parameters,
         to_date=to_date,
         period_input_scope=period_input_scope,
+        **({"requested_at": requested_at} if requested_at is not None else {}),
     )
     report = _build_indicator_report(
         db=db,
@@ -2438,6 +2470,7 @@ def _build_aggregated_report(
         point_count=chart.get("point_count"),
         parameters=technical_parameters,
         to_date=to_date,
+        **({"requested_at": requested_at} if requested_at is not None else {}),
     )
     period = chart.get("period") or {}
     report.setdefault("data", {})["period"] = period
@@ -2511,6 +2544,7 @@ def build_stock_technical_report(
                 parameters=technical_parameters,
                 to_date=to_date,
                 period_input_scope=period_input_scope,
+                **({"requested_at": requested_at} if requested_at is not None else {}),
             )
         )
 

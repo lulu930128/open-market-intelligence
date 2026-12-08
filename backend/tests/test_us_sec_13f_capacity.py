@@ -69,7 +69,7 @@ class USSec13FArchiveTests(unittest.TestCase):
         self.assertEqual(reported_value_usd(Decimal("1000"), date(2022, 12, 31)), 1_000_000)
         self.assertEqual(normalize_cusip(rows[0]["CUSIP"]), "037833100")
 
-        output = self._path("holdings.parquet")
+        output = self._path("issuer's holdings.parquet")
         build = build_13f_holdings_parquet(
             archive_path=path,
             output_path=output,
@@ -84,6 +84,10 @@ class USSec13FArchiveTests(unittest.TestCase):
         self.assertEqual(build.row_count, 2)
         self.assertEqual(build.distinct_cusip_count, 1)
         self.assertEqual(build.total_reported_value_usd_text, "1500")
+        metadata = query_13f_parquet([output], "SELECT DISTINCT dataset_release_id, period_key, source_sha256, "
+                                      "typeof(reported_value_usd) AS value_type FROM holdings")
+        self.assertEqual(metadata, [{"dataset_release_id": 7, "period_key": "2026Q1",
+                                    "source_sha256": inventory.sha256, "value_type": "DECIMAL(38,0)"}])
         aggregates = query_13f_parquet(
             [output],
             "SELECT cusip, sum(reported_value_usd)::VARCHAR AS value FROM holdings GROUP BY cusip",

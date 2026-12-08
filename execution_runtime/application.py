@@ -66,6 +66,12 @@ class ExecutionApplication:
     def readback(self):
         return self._runtime.readback()
 
+    def inventory_snapshot(self):
+        return self._runtime.inventory_snapshot()
+
+    def refresh_inventory(self):
+        return self._runtime.refresh_inventory()
+
     def manual_us_order(self, **parameters):
         return self._runtime.manual_us_order(**parameters)
 
@@ -105,6 +111,15 @@ class ExecutionApplication:
                                expected_revision, symbol, price):
         return self._runtime.observe_strategy_price(strategy_id, source, request_id=request_id,
             expected_revision=expected_revision, symbol=symbol, price=price)
+
+    def trade_status(self, plan_id=None):
+        return self._runtime.trade_status(plan_id)
+
+    def trade_change(self, plan_id, action, value):
+        return self._runtime.trade_change(plan_id, action, value)
+
+    def trade_market(self, plan_id, evidence):
+        return self._runtime.trade_market(plan_id, evidence)
 
     def exit_plan_create(self, value):
         return self._runtime.create_exit_plan(value)

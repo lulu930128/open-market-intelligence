@@ -160,12 +160,13 @@ def test_late_index_blocks_breadth_quote_and_index_but_not_other_venue(monkeypat
     try:
         result = acquire(scope)
         assert result.summary.external_calls == 1
-        assert "TWSE_MIS_ACQUISITIONDEADLINEEXCEEDED" in result.summary.limitations
+        assert "TWSE_MIS_ACQUISITION_DEADLINE" in result.summary.limitations
         before = guard.snapshot()
+        assert before.allowed
         assert owner.pause_if_idle() is None
         assert_denial(acquire(scope), "TWSE_MIS_PREVIOUS_TRANSPORT_IN_FLIGHT")
-        with pytest.raises(io.AcquisitionInFlight):
-            quote._default_reader(symbol, venue, 2)
+        with pytest.raises(io.AcquisitionInFlight, match="SLOT_WAIT_BUDGET_EXHAUSTED"):
+            quote._default_reader(symbol, venue, 0.03)
         diagnostics = {}
         assert breadth._fetch_messages([symbol], venue, 2, diagnostics=diagnostics) == ([], 0, 0)
         assert diagnostics["attempted_batch_count"] == 0

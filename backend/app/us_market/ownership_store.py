@@ -25,6 +25,7 @@ from app.us_market.sec_ownership import Form4Filing
 
 
 INSIDER_CONTRACT_VERSION = "omi.sec.insiders.v1"
+FORM4_MAX_PAGE_SIZE = 200
 FORM4_POSITION_LIMITATION = (
     "Form 4 reports changes and row-level post-transaction amounts; without Forms 3 and 5, "
     "this contract does not claim a complete current insider position."
@@ -344,8 +345,8 @@ def get_insider_transactions_contract(
     observation_hours: int = 24,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    if limit < 1 or limit > 200:
-        raise ValueError("Insider transaction limit must be between 1 and 200.")
+    if limit < 1 or limit > FORM4_MAX_PAGE_SIZE:
+        raise ValueError(f"Insider transaction limit must be between 1 and {FORM4_MAX_PAGE_SIZE}.")
     offset = _cursor_offset(cursor)
     normalized = symbol.strip().upper()
     filing_query = db.query(USSecOwnershipFiling).filter(
@@ -521,6 +522,7 @@ def get_insider_transactions_contract(
             status = state.status
 
     categories = [row["category"] for row in rows]
+    page_filings = [filing_by_id[key] for key in dict.fromkeys(item.filing_id for item in transactions)]
     purchase_shares = _decimal_sum_text(
         [row["shares"] for row in rows if row["category"] == "open_market_purchase"]
     )
@@ -576,7 +578,7 @@ def get_insider_transactions_contract(
                 "filing_date": _iso(filing.filing_date),
                 "source_url": filing.source_url,
             }
-            for filing in current_filings[: min(len(current_filings), 20)]
+            for filing in (page_filings or current_filings[:20])
         ],
         "pagination": {
             "limit": limit,

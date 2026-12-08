@@ -75,7 +75,7 @@ def native_run(output, *, exit_plan_effects=False, strategy_effects=False, probe
             from .service import record_startup, serve_runtime
             runtime = ExecutionRuntime(journal, account_id=None, trade_date=factory.current_day(),
                 session_factory=factory, strategy_effects=strategy_effects, native_prices=True,
-                exit_plan_effects=exit_plan_effects)
+                exit_plan_effects=exit_plan_effects, startup_id=startup_id)
             runtime.start_managed()
             serve_runtime(runtime, ExecutionApplication(runtime), settings.simulation, STATE,
                 startup=(lambda value: record_startup(STATE, startup_id, value)) if startup_id else None)

@@ -185,15 +185,21 @@ async function readApiError(response: Response) {
   }
 
   try {
+    type Detail = string | { message?: string; revision?: number } | { loc?: (string | number)[]; msg?: string }[];
     const payload = JSON.parse(text) as {
-      error?: {
-        message?: string;
-        code?: string;
-        request_id?: string | null;
-      };
-      detail?: string;
+      error?: { message?: string; code?: string; request_id?: string | null; detail?: Detail };
+      detail?: Detail;
     };
-    const message = payload.error?.message || payload.detail || text;
+    const detail = payload.error?.detail ?? payload.detail;
+    let reason = "";
+    if (typeof detail === "string") reason = detail;
+    else if (Array.isArray(detail)) {
+      reason = detail.map(({ loc, msg }) => [loc?.join("."), msg].filter(Boolean).join(" ")).join("、");
+    } else if (detail?.message || detail?.revision != null) {
+      reason = (detail.message ?? payload.error?.message ?? "請求失敗") +
+        (detail.revision == null ? "" : `（目前版本 ${detail.revision}）`);
+    }
+    const message = reason || payload.error?.message || text;
     const requestId = payload.error?.request_id || responseRequestId;
 
     return {

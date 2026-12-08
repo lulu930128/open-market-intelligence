@@ -7,6 +7,7 @@ import json
 import multiprocessing
 import os
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 
 from alembic.migration import MigrationContext
@@ -15,7 +16,7 @@ import pytest
 from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.orm import Session
 
-from app.db.models import JobRun
+from app.db.models import JobRun, USStockMaster
 from app.market_data.provider_catalog import ProviderResourceRouteV2
 from app.jobs import service as jobs
 from app.jobs import us_intraday_materializer_scheduler as scheduler
@@ -333,6 +334,68 @@ def test_scheduler_calendar_backlog_and_shared_budget(monkeypatch, now, latest):
     assert sum(c["max_external_calls"] for c in calls) == 2
     assert all(c["max_symbols"] == 2 and c["configured_symbols"] == "SSO,AAPL" for c in calls)
     assert all(0 <= (now.astimezone(owner.US_MARKET_TIMEZONE).date() - c["trade_date"]).days <= 5 for c in calls)
+
+
+def test_us_eod_empty_universe_remains_skipped(ledger):
+    _, engine = ledger
+    result = owner.reconcile_us_intraday_session(
+        configured_symbols="", trade_date=DAY, now=AFTER_HOURS,
+        session_factory=lambda: Session(engine),
+    )
+    assert result["status"] == "skipped"
+    assert result["requested_count"] == result["succeeded_count"] == 0
+    assert result["results"] == []
+
+
+def test_us_scheduler_pause_finishes_reserved_symbol_without_starting_the_next(monkeypatch):
+    pause = Event()
+    db = _db()
+    db.add(USStockMaster(symbol="SSO", exchange="NASDAQ", is_etf=True))
+    db.commit()
+    calls = []
+    platform = platform_fixture(db, {"SSO": 237, "AAPL": 390}, calls)
+    refresh = platform.refresh_intraday_bars
+
+    def refresh_then_pause(**kwargs):
+        result = refresh(**kwargs)
+        pause.set()
+        return result
+
+    def run(**kwargs):
+        return owner.reconcile_us_intraday_session(
+            **kwargs, session_factory=lambda: db, platform_factory=lambda _: platform,
+        )
+
+    window = scheduler.completed_intraday_window
+
+    def regular_fixture_window(day, *, now, session_scope):
+        if day != DAY or session_scope != "regular":
+            raise ValueError("fixture only supplies one completed regular window")
+        return window(day, now=now, session_scope=session_scope)
+
+    monkeypatch.setattr(platform, "refresh_intraday_bars", refresh_then_pause)
+    monkeypatch.setattr(scheduler.settings, "enable_us_intraday_reconciliation", True)
+    monkeypatch.setattr(scheduler.settings, "enable_us_dynamic_equity_materializer_universe", False)
+    monkeypatch.setattr(scheduler.settings, "scheduler_us_intraday_reconciliation_symbols", "SSO,AAPL")
+    monkeypatch.setattr(scheduler.settings, "scheduler_us_intraday_reconciliation_max_symbols", 2)
+    monkeypatch.setattr(scheduler.settings, "scheduler_us_intraday_reconciliation_max_external_calls", 2)
+    monkeypatch.setattr(owner, "pending_us_intraday_dates", lambda *args, **kwargs: {})
+    monkeypatch.setattr(scheduler, "completed_intraday_window", regular_fixture_window)
+    monkeypatch.setattr(scheduler, "reconcile_us_intraday_session", run)
+    monkeypatch.setattr(scheduler, "_publish_intraday_consumer_read_models", lambda _result: {})
+
+    try:
+        summary = scheduler.reconcile_us_completed_intraday_bars(now=AFTER_HOURS, should_pause=pause.is_set)
+        assert summary["status"] == "partial" and summary["reason"] == "scheduler_pause"
+        assert summary["reserved_external_call_count"] == 1
+        assert summary["scopes_checked"] == []
+        assert calls == ["SSO"]
+        job = db.query(JobRun).one()
+        assert job.status != "running"
+        assert len(json.loads(job.request_json)["attempts"]) == 1
+        assert summary["results"][0]["reason"] == "canonical_reread_incomplete"
+    finally:
+        db.close()
 
 
 def test_effective_health_is_memory_only_and_disabled_callback_no_io(monkeypatch):

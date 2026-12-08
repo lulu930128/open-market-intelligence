@@ -104,6 +104,26 @@ def test_scheduler_submits_canonical_jobs_without_claiming_completed_evidence(mo
         engine.dispose()
 
 
+def test_failed_admission_stays_due_and_next_finalized_minute_reopens_coverage(monkeypatch):
+    from app.jobs import taiwan_intraday_bar_scheduler as subject
+    engine, factory = _scheduler_db()
+    now = datetime(2026, 9, 21, 10, 0, 45, tzinfo=TAIWAN_TZ)
+    calls = []
+    monkeypatch.setattr(subject.settings, "scheduler_taiwan_intraday_bar_interval_seconds", 60)
+    def enqueue(db, **kwargs):
+        calls.append(kwargs["stock_id"])
+        if len(calls) == 1:
+            raise RuntimeError("admission unavailable")
+        return SimpleNamespace(id=len(calls), status="running"), True
+    try:
+        for elapsed in (0, 1, 2, 15):
+            subject.collect_taiwan_intraday_bars(now=now + timedelta(seconds=elapsed),
+                session_factory=factory, universe_resolver=lambda db: {"symbols": ["3105"]}, enqueuer=enqueue)
+        assert calls == ["3105"] * 3
+    finally:
+        engine.dispose()
+
+
 def test_intraday_bar_scheduler_registers_coalesced_command_owners():
     scheduler = _FakeScheduler()
     assert add_taiwan_intraday_bar_jobs(scheduler)
@@ -393,7 +413,7 @@ def test_intraday_target_universe_merges_tier_a_sources_and_keeps_etf() -> None:
             lease_symbols=["0050"],
         )
 
-        assert universe["symbols"] == ["2330", "3711", "0050"]
+        assert universe["symbols"] == ["3711", "2330", "0050"]
         assert universe["eligible_count"] == 4
         assert universe["selected_count"] == 3
         assert universe["skipped_count"] == 1

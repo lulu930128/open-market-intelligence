@@ -194,9 +194,9 @@ def _target(strategy, target, request_id, reason):
     return strategy
 
 
-def replay(records, reviews):
+def replay(records, reviews, *, initial=None):
     """Same deterministic validation on append and startup; no database/cache."""
-    strategies = {}
+    strategies = {} if initial is None else dict(initial)
     for kind, occurred_at, payload in records:
         require(kind in KINDS, "UNSUPPORTED_STRATEGY_EVENT")
         require(type(payload) is dict and type(payload.get("strategy_version")) is int
@@ -296,7 +296,8 @@ def replay(records, reviews):
                     and strategy.exit_reason != "STOP" and strategy.rules.enabled, "STRATEGY_EXIT_PURPOSE_MISMATCH")
                 validate_market(payload["market"], strategy.entry.symbol)
                 expected_command = command_for(strategy, exit_command(strategy, command.quantity, command.trade_date),
-                    command.quantity, purpose, payload["market"], stamp(occurred_at))
+                    command.quantity, purpose, payload["market"], stamp(occurred_at),
+                    historical_market=command.price_type == "MARKET")
             else:
                 purpose = strategy.exit_reason or ""
                 expected_command = exit_command(strategy, command.quantity, command.trade_date)
@@ -352,12 +353,12 @@ def quantities(strategy, entry, exits, trade_date=None):
                and o["submit_stage"] != "NOT_SENT"]
     return {"state": lifecycle, "entry_filled": entered, "exit_filled": exited,
             "entry_remaining": remaining, "effective_position": effective,
-            "protected_quantity": effective, "reserved_exit_quantity": reserved,
+            "protected_quantity": None, "reserved_exit_quantity": reserved,
             "available_exit_quantity": available, "target_position": target,
             "entry_session": "PRIOR_SESSION" if prior_session else "CURRENT_SESSION",
             "entry_cancel_eligible": not prior_session,
             "position_basis": "BROKER_CUMULATIVE" if entry.get("fill_status") == "BROKER_CUMULATIVE" else "UNQUALIFIED" if not known else "STRATEGY_FILL_LINEAGE_NOT_ACCOUNT_INVENTORY",
-            "protection_guaranteed": False, "exit_order_type": "MARKET_WHEN_LEGAL_ELSE_AGGRESSIVE_LIMIT_ROD" if strategy.rules.enabled else "LOCAL_LIMIT_ROD",
+            "protection_guaranteed": False, "exit_order_type": "AGGRESSIVE_LIMIT_ROD" if strategy.rules.enabled else "LOCAL_LIMIT_ROD",
             "exit_fill_guaranteed": False,
             "trigger_state": "TRIGGERED" if target is not None else "NOT_TRIGGERED",
             "exit_execution_state": "FILLED" if committed and exited == committed else

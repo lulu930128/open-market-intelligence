@@ -1,5 +1,5 @@
 import time
-from datetime import date, timedelta
+from datetime import date, timedelta, timezone
 
 from sqlalchemy import func
 from sqlalchemy.orm import Session
@@ -9,12 +9,14 @@ from app.db.models import (
     InstitutionalTradeDaily,
     MarginTradingDaily,
     MarketDailyPrice,
+    RawFetchResult,
     SourceRegistry,
     StockMaster,
 )
 from app.market.backfill import backfill_tpex_trading_stock, backfill_twse_stock_day
 from app.market.trading_calendar import taiwan_today
 from app.pipelines.fetch_pipeline import refresh_source
+from app.parsers.tpex_institutional_trade import TPEX_DAILY_SHARES_VERSION
 
 
 SUPPORTED_PARSER_MODELS = {
@@ -214,16 +216,16 @@ def _source_has_date_rows(
     db: Session,
     source: SourceRegistry,
     trade_date: date,
+    *, require_tpex_shares: bool = False,
 ) -> bool:
     model = _metric_model_for_source(source)
-
-    return (
-        db.query(model.id)
-        .filter(model.source_id == source.id)
-        .filter(model.trade_date == trade_date)
-        .first()
-        is not None
-    )
+    query = db.query(model.id).filter(model.trade_date == trade_date)
+    if require_tpex_shares and source.parser_type == "tpex_institutional_trade":
+        query = query.join(RawFetchResult, RawFetchResult.id == model.raw_result_id).filter(
+            RawFetchResult.source_id == source.id, RawFetchResult.parser_version == TPEX_DAILY_SHARES_VERSION)
+    else:
+        query = query.filter(model.source_id == source.id)
+    return query.first() is not None
 
 
 def _source_row_count(
@@ -345,7 +347,7 @@ def ensure_daily_metrics(
     skip_existing: bool = True,
     parser_types: list[str] | tuple[str, ...] | None = None,
     required_trade_dates: list[date] | tuple[date, ...] | None = None,
-    checkpoint=None, resume_state: dict | None = None,
+    checkpoint=None, resume_state: dict | None = None, require_tpex_shares: bool = False,
 ) -> dict:
     if end_date < start_date:
         raise ValueError("end_date must be greater than or equal to start_date.")
@@ -408,7 +410,7 @@ def ensure_daily_metrics(
             if item_index <= state.completed:
                 continue
             totals_before = state.totals.copy()
-            if skip_existing and _source_has_date_rows(db=db, source=source, trade_date=trade_date):
+            if skip_existing and _source_has_date_rows(db, source, trade_date, require_tpex_shares=require_tpex_shares):
                 row_count = _source_row_count(db=db, source=source, trade_date=trade_date)
                 state.totals["metric_skipped_existing_count"] += 1
                 results.append(
@@ -661,6 +663,7 @@ def ensure_stock_daily_metrics(
         end_date=end_date,
         sleep_seconds=sleep_seconds,
     )
+    require_shares = "tpex_institutional_trade" in parser_types
     result = ensure_daily_metrics(
         db=db,
         start_date=start_date,
@@ -669,10 +672,40 @@ def ensure_stock_daily_metrics(
         sleep_seconds=sleep_seconds,
         skip_existing=skip_existing,
         parser_types=parser_types,
+        require_tpex_shares=require_shares,
     )
     result["stock_id"] = stock_id
     result["market"] = market
     result["market_daily_price"] = market_daily_price_result
+    if require_shares:
+        rows = (db.query(InstitutionalTradeDaily, RawFetchResult.parser_version, RawFetchResult.fetched_at)
+                .join(SourceRegistry, SourceRegistry.id == InstitutionalTradeDaily.source_id)
+                .join(RawFetchResult, RawFetchResult.id == InstitutionalTradeDaily.raw_result_id)
+                .filter(SourceRegistry.parser_type == "tpex_institutional_trade", InstitutionalTradeDaily.stock_id == stock_id,
+                        InstitutionalTradeDaily.trade_date.between(start_date, end_date)).all())
+        observed = {row.trade_date: (row, version, stamp) for row, version, stamp in rows}
+        readback = []
+        for day in result.get("trade_dates", ()):
+            row, version, stamp = observed.get(day, (None, None, None))
+            # Legacy rankings never carry aggregate dealer buy/sell in shares.
+            exact = version == TPEX_DAILY_SHARES_VERSION and row.dealer_buy is not None and row.dealer_sell is not None
+            received = stamp.replace(tzinfo=timezone.utc) if stamp and stamp.tzinfo is None else stamp
+            visible = max(row.created_at, row.updated_at) if row else None
+            if visible and visible.tzinfo is None:
+                visible = visible.replace(tzinfo=timezone.utc)
+            readback.append({
+                "trade_date": day.isoformat(), "status": "qualified" if exact else "unknown",
+                "reason": None if exact else "TPEX_INSTITUTIONAL_EXACT_SYMBOL_NOT_VERIFIED",
+                "raw_result_id": row.raw_result_id if row else None,
+                "received_at": received.isoformat() if received else None,
+                "canonical_available_at": visible.isoformat() if visible else None,
+                "foreign_net_shares": row.foreign_investor_net if exact else None,
+                "trust_net_shares": row.investment_trust_net if exact else None,
+            })
+        result["institutional_share_readback"] = readback
+        result["institutional_share_postcondition_met"] = all(item["status"] == "qualified" for item in readback) if readback else None
+        if result["status"] == "success" and result["institutional_share_postcondition_met"] is False:
+            result["status"] = "partial_success"
 
     return result
 

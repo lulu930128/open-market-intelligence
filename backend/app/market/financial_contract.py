@@ -18,7 +18,7 @@ from app.db.models import (
     TaiwanFinancialParseRun,
     TaiwanFinancialStatementFact,
 )
-from app.market.financial_parse_runs import canonical_parse_run_id_for_filing
+from app.market.financial_parse_runs import canonical_parse_run_id_for_filing, get_canonical_parse_run
 from app.market.financial_metric_normalization import (
     DerivedFinancialMetric,
     NormalizedPeriodFact,
@@ -215,6 +215,7 @@ def build_legacy_financial_contract(
 def _derived_payload(item: DerivedFinancialMetric) -> dict[str, Any]:
     return {
         "metric_code": item.metric_code,
+        "calculation_method": item.calculation_method,
         "period": f"{item.fiscal_year}Q{item.fiscal_quarter}",
         "period_end": item.period_end.isoformat(),
         "value": item.value,
@@ -315,6 +316,10 @@ def build_normalized_financial_contract(
         and _period_ordinal(item.fiscal_year, item.fiscal_quarter)
         >= _period_ordinal(ttm.fiscal_year, ttm.fiscal_quarter) - 3
     ]
+    end_ordinal = _period_ordinal(ttm.fiscal_year, ttm.fiscal_quarter)
+    expected_ttm_periods = [
+        f"{ordinal // 4}Q{ordinal % 4 + 1}" for ordinal in range(end_ordinal - 3, end_ordinal + 1)
+    ] if ttm.fiscal_year and ttm.fiscal_quarter else []
     contract["derived"] = {
         "status": ttm.status,
         "single_quarter_eps": [_derived_payload(item) for item in discrete],
@@ -340,6 +345,7 @@ def build_normalized_financial_contract(
         "ttm_eps_status": ttm.status,
         "ttm_rounding_tolerance": ttm.rounding_tolerance,
         "ttm_periods": ttm_periods,
+        "ttm_missing_qualified_periods": [period for period in expected_ttm_periods if period not in ttm_periods],
         "input_fact_ids": list(ttm.input_fact_ids),
         "action_ids": list(ttm.action_ids),
         "issue_codes": list(ttm.issue_codes),
@@ -440,17 +446,43 @@ def _period_ordinal(fiscal_year: int, fiscal_quarter: int) -> int:
     return fiscal_year * 4 + fiscal_quarter - 1
 
 
-def _lineage_action_ids(value: str) -> tuple[str, ...]:
+def _normalized_lineage(value: str) -> dict[str, Any]:
     try:
         payload = json.loads(value)
     except (TypeError, json.JSONDecodeError):
-        return ()
-    if not isinstance(payload, dict):
-        return ()
-    values = payload.get("corporate_action_ids")
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _lineage_action_ids(lineage: dict[str, Any]) -> tuple[str, ...]:
+    values = lineage.get("corporate_action_ids")
     if not isinstance(values, list):
         return ()
     return tuple(str(item) for item in values if item is not None)
+
+
+def _ttm_basis_reviews(fact_ids: list[str], lineage_by_fact: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    """Publish the reviewed basis of the actual TTM inputs, once per evidence package."""
+    reviews = {}
+    for fact_id in fact_ids:
+        lineage = lineage_by_fact.get(fact_id, {})
+        assessment = lineage.get("share_basis_assessment")
+        package_hash = lineage.get("package_hash")
+        if (not package_hash or lineage.get("review_status") != "approved"
+                or not isinstance(assessment, dict) or not assessment.get("rationale")):
+            continue
+        review = reviews.setdefault(package_hash, {
+            "package_hash": package_hash, "reviewed_at": lineage.get("reviewed_at"),
+            "rationale": assessment["rationale"], "documents": {}, "input_fact_ids": [],
+        })
+        review["input_fact_ids"].append(fact_id)
+        document_ids = set(assessment.get("evidence_document_ids") or [])
+        for document in lineage.get("evidence_documents") or []:
+            if isinstance(document, dict) and document.get("document_id") in document_ids:
+                review["documents"][document["document_id"]] = {
+                    key: document.get(key) for key in ("document_id", "url", "content_hash", "content_hash_status")
+                }
+    return [{**review, "documents": list(review["documents"].values())} for review in reviews.values()]
 
 
 def _json_string_list(value: str) -> tuple[str, ...]:
@@ -568,6 +600,53 @@ def _apply_blocking_basis_assessment(
     return contract
 
 
+def read_reported_quarter_filing(
+    db: Session, *, stock_id: str, fiscal_year: int, quarter: int, as_of: datetime,
+) -> dict[str, Any] | None:
+    """Return the actual filing visible at the cutoff, with reviewed, as-filed EPS only."""
+    if not inspect(db.connection()).has_table(TaiwanFinancialFiling.__tablename__):
+        return None
+    filing = (
+        db.query(TaiwanFinancialFiling)
+        .join(SourceRegistry, SourceRegistry.id == TaiwanFinancialFiling.source_id)
+        .filter(
+            TaiwanFinancialFiling.stock_id == stock_id,
+            TaiwanFinancialFiling.fiscal_year == fiscal_year,
+            TaiwanFinancialFiling.fiscal_quarter == quarter,
+            TaiwanFinancialFiling.filing_kind == "mops_ixbrl_financial_report",
+            TaiwanFinancialFiling.known_at <= as_of,
+            TaiwanFinancialFiling.fetched_at <= as_of,
+            TaiwanFinancialFiling.raw_result_id.is_not(None),
+            SourceRegistry.reliability_level.in_(TRUSTED_NORMALIZED_SOURCE_LEVELS),
+        )
+        .order_by(TaiwanFinancialFiling.known_at.desc(), TaiwanFinancialFiling.id.desc())
+        .first()
+    )
+    if filing is None:
+        return None
+    run = get_canonical_parse_run(db, filing_id=filing.id, reviewed_as_of=as_of)
+    facts = [] if run is None else (
+        db.query(TaiwanFinancialStatementFact)
+        .filter_by(filing_id=filing.id, parse_run_id=run.id, metric_code="basic_eps",
+                   fiscal_year=fiscal_year, fiscal_quarter=quarter, presentation_role="current_period")
+        .order_by(TaiwanFinancialStatementFact.period_start, TaiwanFinancialStatementFact.id)
+        .all()
+    )
+    return {
+        "filing_id": filing.id, "raw_result_id": filing.raw_result_id, "source_id": filing.source_id,
+        "source_document_id": filing.source_document_id, "content_hash": filing.content_hash,
+        "filed_at": _iso_utc(filing.filed_at), "fetched_at": _iso_utc(filing.fetched_at),
+        "parse_run_id": run.id if run else None, "period": f"{fiscal_year}Q{quarter}",
+        "reported_basic_eps": [
+            {"fact_id": row.id, "value": str(row.source_value), "unit": row.source_unit,
+             "period_scope": row.period_scope, "period_start": _json_value(row.period_start),
+             "period_end": _json_value(row.period_end), "consolidation_scope": row.consolidation_scope,
+             "share_basis_id": row.source_share_basis_id}
+            for row in facts
+        ],
+    }
+
+
 def build_database_financial_contract(
     db: Session,
     *,
@@ -617,6 +696,14 @@ def build_database_financial_contract(
     bind = db.get_bind()
     if bind is None or not inspect(bind).has_table("tw_financial_normalized_fact"):
         return baseline
+    latest_legacy = financial_history[-1] if financial_history else None
+    if latest_legacy is not None and (mode == "current_comparable" or as_of is not None):
+        filing = read_reported_quarter_filing(
+            db, stock_id=stock_id, fiscal_year=_value(latest_legacy, "fiscal_year"),
+            quarter=_value(latest_legacy, "quarter"), as_of=as_of or datetime.now(timezone.utc),
+        )
+        if filing is not None:
+            baseline["as_reported"]["official_filing"] = filing
     if inspect(bind).has_table("tw_financial_basis_assessment"):
         assessment_query = (
             db.query(TaiwanFinancialBasisAssessment)
@@ -778,6 +865,8 @@ def build_database_financial_contract(
             )
 
     normalized_facts = []
+    lineage_by_fact = {}
+    fact_sources = {}
     for (
         normalized,
         fact,
@@ -793,6 +882,9 @@ def build_database_financial_contract(
         )
         has_conflict = conflict_code in conflicts
         decimal_places = source_decimal_places(fact.source_value_text)
+        lineage = _normalized_lineage(normalized.lineage_json)
+        fact_sources[str(fact.id)] = _source_name
+        lineage_by_fact[str(fact.id)] = lineage
         normalized_facts.append(
             NormalizedPeriodFact(
             source_fact_id=str(fact.id),
@@ -812,7 +904,7 @@ def build_database_financial_contract(
             normalization_version=normalized.normalization_version,
             normalization_mode=normalized.normalization_mode,
             decision_usable=normalized.decision_usable and not has_conflict,
-            action_ids=_lineage_action_ids(normalized.lineage_json),
+            action_ids=_lineage_action_ids(lineage),
             issue_codes=(
                 ("normalized_source_conflict",)
                 if has_conflict
@@ -845,6 +937,11 @@ def build_database_financial_contract(
         price_basis=price_basis,
         extra_issues=conflicts,
     )
+    derived = contract["derived"]
+    if derived.get("ttm_eps_status") == "ready":
+        ttm_inputs = list(dict.fromkeys(derived.get("input_fact_ids") or []))
+        derived["ttm_input_sources"] = sorted({fact_sources[key] for key in ttm_inputs if key in fact_sources})
+        contract["quality"]["ttm_basis_reviews"] = _ttm_basis_reviews(ttm_inputs, lineage_by_fact)
     if daily_close_resolution is not None:
         contract["valuation"].update(
             daily_close_resolution.valuation_context()

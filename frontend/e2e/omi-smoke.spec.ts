@@ -3398,7 +3398,7 @@ type MockOmiApiOptions = {
 };
 
 async function mockOmiApi(page: Page, options: MockOmiApiOptions = {}) {
-  const portfolioHoldingsPayload = options.portfolioHoldingsPayload ?? [];
+  const portfolioHoldingsPayload = options.portfolioHoldingsPayload ?? { holdings: [] };
   const taiwanWatchlistTree = options.taiwanWatchlistTree ?? [];
   const taiwanWatchlistItems = options.taiwanWatchlistItems ?? [];
   const taiwanRankingRows = options.taiwanRankingRows ?? [];
@@ -9801,6 +9801,79 @@ test.describe("OMI dashboard smoke", () => {
     await expect.poll(() => refreshRequests().length).toBe(1);
     await page.getByTestId("watchlist-ranking-reload").click();
     await expect.poll(() => refreshRequests().length).toBe(2);
+  });
+
+  test("edit a scoped short with unknown cost and read back its revision", async ({ page }) => {
+    await mockOmiApi(page);
+    let failRead = true;
+    let row = {
+      id: 41, market: "tw", symbol: "2303", symbol_name: "聯電", quantity: 1,
+      account_ref: "kgi-tw-fixture", position_type: "short_selling", side: "short", quantity_unit: "SHARES",
+      revision: 3, reconciliation_status: "observed", evidence: {}, cost_amount: null, currency: "TWD",
+      average_cost: null, source: "kgi_native", source_updated_at: null, note: null, tags: null,
+      strategy_horizon: null, opened_at: null, is_active: true, position_context: {},
+      created_at: "2026-12-03T00:00:00Z", updated_at: "2026-12-03T00:00:00Z",
+    };
+    const writes: Record<string, unknown>[] = [];
+    await page.route(/\/portfolio\/holdings(?:\/.*)?$/, async (route) => {
+      if (route.request().method() === "PATCH") {
+        expect(new URL(route.request().url()).pathname).toMatch(/holdings\/41$/);
+        writes.push(route.request().postDataJSON());
+        if (writes.length === 1) {
+          await route.fulfill({ status: 422, json: { error: { message: "Request validation failed.", detail: [{ loc: ["body", "quantity"], msg: "請核對股數" }] } } });
+          return;
+        }
+        row = { ...row, revision: 4, quantity: 1000, source: "manual", reconciliation_status: "conflict" };
+        if (writes.length === 2) return route.abort("failed");
+        expect(writes[2]).toEqual(writes[1]);
+        expect(writes[2].operation_id).toBeTruthy();
+        await route.fulfill({ json: row });
+        return;
+      }
+      if (writes.length === 3 && failRead) {
+        failRead = false;
+        return route.fulfill({ status: 503, json: { detail: "read failed" } });
+      }
+      await route.fulfill({ json: { holdings: [row], revision: row.revision } });
+    });
+    await page.goto("/", { waitUntil: "domcontentloaded" });
+    const edit = page.getByRole("button", { name: "修改", exact: true });
+    await edit.click();
+    await expect(page.getByLabel("部位類別與方向")).toHaveValue("short_selling");
+    await page.getByLabel("數量（股）", { exact: true }).fill("1000");
+    await page.getByRole("button", { name: "儲存修改" }).click();
+    await expect(page.getByText(/請核對股數/)).toBeVisible();
+    await page.getByRole("button", { name: "儲存修改" }).click();
+    await expect.poll(() => writes.length).toBe(2);
+    await page.getByRole("button", { name: "儲存修改" }).click();
+    await expect(page.getByText(/已儲存版本 4，清單尚未確認/)).toBeVisible();
+    await page.getByRole("button", { name: "重載", exact: true }).first().click();
+    await expect(page.getByText(/已儲存版本 4，目前顯示版本 4。券商回報仍有衝突/)).toBeVisible();
+    await expect(page.getByText("融券空單 · 1,000 股")).toBeVisible();
+    expect(writes[1]).toMatchObject({ expected_revision: 3, side: "short", quantity: "1000", cost_amount: null });
+  });
+
+  test("portfolio sync retains partial after recovering the failed list read", async ({ page }) => {
+    await mockOmiApi(page);
+    let fail = false;
+    await page.route(/\/portfolio\/holdings(?:\/.*)?$/, async (route) => {
+      if (route.request().method() === "POST") {
+        fail = true;
+        return route.fulfill({ json: { market: "tw", source: "kgi_native", revision: 5, status: "partial",
+          updated_count: 1, closed_count: 0, unresolved_count: 1, warnings: ["保留來源限制"] } });
+      }
+      if (fail) {
+        fail = false;
+        return route.fulfill({ status: 503, json: { detail: "read failed" } });
+      }
+      return route.fulfill({ json: { holdings: [], revision: 5 } });
+    });
+    await page.goto("/", { waitUntil: "domcontentloaded" });
+    await page.getByRole("button", { name: "同步凱基", exact: true }).click();
+    await expect(page.getByText(/保留來源限制 · 清單讀回失敗/).first()).toBeVisible();
+    await page.getByRole("button", { name: "重載", exact: true }).first().click();
+    await expect(page.getByText(/部分回報，缺列保留 · .*保留來源限制$/).first()).toBeVisible();
+    await expect(page.getByText(/保留來源限制 · 清單讀回失敗/)).toHaveCount(0);
   });
 
   test("malformed portfolio payload stays contained", async ({ page }) => {

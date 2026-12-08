@@ -14,6 +14,18 @@ ACTUAL_TRADE_SESSIONS = frozenset(
     {"regular", "closing_auction", "close_resolution", "post_close"}
 )
 AUCTION_SESSIONS = frozenset({"preopen", "closing_auction"})
+
+
+def actual_quote_ohl(row: Mapping[str, Any]) -> dict[str, float]:
+    """Session OH(L) reported alongside the actual price in this component."""
+    if (row.get("price_source") != "z" or row.get("has_actual_trade") is not True
+            or not row.get("as_of") or row["as_of"] != row.get("price_as_of")):
+        return {}
+    return {key: value for key in ("open_price", "high_price", "low_price")
+            if isinstance(value := row.get(key), (int, float)) and not isinstance(value, bool)
+            and isfinite(value) and value > 0}
+
+
 BREADTH_COVERAGE_REASON_KEYS = (
     "advance",
     "decline",

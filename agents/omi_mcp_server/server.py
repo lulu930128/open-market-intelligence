@@ -1454,6 +1454,16 @@ EXIT_PLAN_TOOL = {
 }
 
 
+# This stdio adapter has no trusted app-origin mutation channel.
+TRADE_PLAN_READ = {
+    "name": "omi.trade_plans", "title": "讀取台股交易計畫與券商持倉",
+    "description": "唯讀。保留未對帳、未管理量、逐筆控制回執與委託狀態。變更請使用交易工作台。",
+    "inputSchema": {"type": "object", "additionalProperties": False,
+                    "properties": {"plan_id": {"type": "string", "pattern": "^[A-Za-z0-9_:-][A-Za-z0-9_:.-]*$"}}},
+    "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
+}
+
+
 PUBLIC_TOOLS = [
     _augment_market_payload_control_schema(tool)
     for tool in [
@@ -1465,6 +1475,7 @@ PUBLIC_TOOLS = [
         READ_TAIWAN_CHART_TOOL,
         *WORKSPACE_TOOLS,
         EXIT_PLAN_TOOL,
+        TRADE_PLAN_READ,
     ]
 ]
 INTERNAL_TOOLS = [_augment_market_payload_control_schema(tool) for tool in INTERNAL_TOOLS]
@@ -1678,6 +1689,7 @@ def _backend_public_tools() -> list[dict[str, Any]]:
         READ_TAIWAN_CHART_TOOL,
         *WORKSPACE_TOOLS,
         EXIT_PLAN_TOOL,
+        TRADE_PLAN_READ,
     ]
     return (
         [*public_tools, *INTERNAL_TOOLS]
@@ -1940,6 +1952,12 @@ def _looks_like_jp_intraday_request(arguments: dict[str, Any]) -> bool:
 
 
 def _default_allow_external_fetch(arguments: dict[str, Any]) -> bool:
+    if "refresh_if_missing" in arguments:
+        if "allow_external_fetch" in arguments:
+            raise ValueError("Supply only one of refresh_if_missing and allow_external_fetch")
+        if not isinstance(arguments["refresh_if_missing"], bool):
+            raise ValueError("refresh_if_missing must be a boolean")
+        return arguments["refresh_if_missing"]
     if "allow_external_fetch" in arguments:
         return _bool_arg(arguments, "allow_external_fetch", False)
 
@@ -2253,6 +2271,16 @@ def _call_exit_plan(arguments):
 
 
 def _call_tool(name: str, arguments: dict[str, Any]) -> Any:
+    if name == "omi.trade_plans":
+        if set(arguments) - {"plan_id"}:
+            raise ValueError("Read only.")
+        path = "/api/research/conditional-candidates/trade-plans"
+        if "plan_id" in arguments:
+            pid = _require(arguments, "plan_id")
+            if not isinstance(pid, str) or pid in (".", ".."):
+                raise ValueError("Invalid plan_id.")
+            path += "/" + quote(pid, safe="")
+        return _api_get(path)
     if name == "omi.exit_plan":
         return _call_exit_plan(arguments)
     if name in WORKSPACE_ROUTES:

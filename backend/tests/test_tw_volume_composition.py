@@ -35,6 +35,50 @@ def evidence():
     return volume, {"markets": markets}
 
 
+@pytest.mark.parametrize("conflict", [None, "raw_receipt_id", "content_hash", "trade_value", "event_at", "provider"])
+def test_minute_delta_uses_exact_persisted_amount_receipt_despite_bucket_rounding(conflict):
+    state, breadth = evidence()
+    selected = breadth["markets"]
+    for item in selected.values():
+        item["source"] = item["lineage"]["source"]
+        item["as_of"] = item["lineage"]["event_at"] = "2026-09-14T09:06:37+08:00"
+    state["markets"] = [
+        {**deepcopy(item), "as_of": state["as_of"], "cumulative_trade_value": item["trade_value"],
+         "component_raw_result_ids": [item["lineage"]["raw_receipt_id"]]}
+        for item in selected.values()
+    ]
+    state["current_cumulative_trade_value"] = sum(item["trade_value"] for item in selected.values())
+    state["previous_minute_cumulative_trade_value"] = state["current_cumulative_trade_value"] - 123
+    state["one_minute_trade_value_change"] = 123
+    if conflict == "trade_value":
+        selected["TPEX"]["trade_value"] += 1
+    elif conflict == "event_at":
+        selected["TPEX"]["lineage"][conflict] = "2026-09-14T09:06:39+08:00"
+    elif conflict:
+        selected["TPEX"]["lineage"][conflict] = "another"
+    result = compose_taiwan_market_volume_state(state, current_components=selected, breadth=None)
+    assert result["as_of"] == "2026-09-14T09:06:37+08:00"
+    assert result["one_minute_trade_value_change"] == (None if conflict else 123)
+
+
+def test_adjacent_vendor_amount_keeps_its_scope_when_unrelated_breadth_origin_rotates():
+    import json
+    from types import SimpleNamespace
+    from app.market.taiwan_market_state import _row_trade_value_source_identity
+
+    owner = {"domain": "market_trade_value", "owns_trade_value": True,
+             "provider": "fugle_marketdata", "source": "fugle_http_index_quote", "scope": "venue_regular_market"}
+    evidence = {key: owner[key] for key in ("provider", "source", "scope")}
+    def row(source, scope, amount_evidence):
+        return SimpleNamespace(source=source, breadth_scope=scope, breadth_snapshot_as_of=None,
+            component_sources_json=json.dumps([{**owner, "trade_value_evidence": amount_evidence}]))
+    previous = row("twse_mis_live_breadth", "full_market_registered_stock_universe", evidence)
+    current = row("twse_mis_index_snapshot", None, evidence)
+    assert _row_trade_value_source_identity(previous) == _row_trade_value_source_identity(current) == (
+        "fugle_marketdata", "fugle_http_index_quote", "venue_regular_market")
+    assert _row_trade_value_source_identity(row("twse_mis_index_snapshot", None, {**evidence, "scope": "other"})) is None
+
+
 def test_fallback_recomputes_ratio_warning_and_ai_parity_without_mutation():
     volume, breadth = evidence()
     original = deepcopy((volume, breadth))
@@ -190,6 +234,8 @@ def test_partial_estimate_never_qualifies_same_time_pace(branch, venue, defect):
     assert result["trade_value_qualification"]["decision_usable"] is False
     assert result["trade_value_qualification"]["reason_codes"]
     assert result["trade_value_status"] == "best_effort"
+    assert result["missing"] == ["market_volume.qualified_current_trade_value"]
+    assert result["next_fill"] == "refresh_current_market_trade_value"
     assert (volume, breadth) == original
 
 
@@ -367,3 +413,83 @@ def test_official_index_value_owner_retains_existing_authority_alias():
     finally:
         db.close()
         db.bind.dispose()
+
+
+@pytest.mark.parametrize("defect", [None, "other_minute", "one_venue", "other_scope", "missing_receipt"])
+def test_replay_candidate_requires_qualified_pair_at_exact_amount_minute(monkeypatch, defect):
+    from datetime import datetime
+    from app.market import tw_current_market_platform as platform
+    from app.market.taiwan_market_state import _same_minute_replay_receipts
+
+    minute = datetime.fromisoformat("2026-11-09T11:40:00+08:00")
+    items = {}
+    for market, rid in (("TWSE", 101), ("TPEX", 102)):
+        event = minute.replace(second=53).isoformat()
+        lineage = dict(event_at=event, raw_receipt_id=f"raw_fetch_result:{rid}", content_hash="proof",
+                       provider="fugle_marketdata", source="fugle_http_index_quote")
+        items[market] = dict(market=market, scope="venue_regular_market", currency="TWD", trade_value_unit="TWD",
+            trade_value=100, trade_date="2026-11-09", as_of=event, lineage=lineage, provider=lineage["provider"],
+            source=lineage["source"], trade_value_semantics="vendor_cumulative_trade_value",
+            trade_value_is_estimate=False, official_flag=False)
+    identities = {k: _volume_comparison_identity(v) for k, v in items.items()}
+    if defect == "one_venue":
+        items["TPEX"] = {}
+    elif defect == "other_scope":
+        items["TWSE"]["scope"] = "other"
+    elif defect == "missing_receipt":
+        items["TPEX"]["lineage"]["raw_receipt_id"] = None
+    elif defect == "other_minute":
+        items["TPEX"]["as_of"] = items["TPEX"]["lineage"]["event_at"] = minute.replace(minute=39).isoformat()
+    def read(db, *, index_id, minute, as_of):
+        assert as_of >= minute
+        return items["TWSE" if index_id == "TAIEX" else "TPEX"]
+    monkeypatch.setattr(platform, "read_taiwan_market_minute_replay_amount", read)
+    assert _same_minute_replay_receipts(None, minute, identities, as_of=minute) == (
+        {} if defect else {"TWSE": 101, "TPEX": 102})
+
+
+def test_dated_volume_job_rebuild_is_visible_only_with_original_receipts(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from hashlib import sha256
+    import json
+
+    from app.db.models import RawFetchResult, TaiwanCurrentIndexSnapshot
+    from app.jobs.backfill_tasks import _replay_volume_window
+    from app.market.taiwan_market_state import read_taiwan_market_volume_state
+    from test_tw_current_market_platform import _db
+    from test_tw_fugle_amount_r4 import RECEIPTS, replay
+
+    db, engine = _db()
+    try:
+        for fixture in RECEIPTS:
+            replay(db, monkeypatch, fixture)
+            data = json.loads(fixture["raw_text"])
+            data["date"] = "2026-10-30"
+            for key in ("openTime", "closeTime", "highTime", "lowTime", "lastUpdated"):
+                data[key] += 86_400_000_000
+            data["total"]["time"] += 86_400_000_000
+            raw = json.dumps(data)
+            received = datetime.fromisoformat(fixture["received_at"]) + timedelta(days=1)
+            replay(db, monkeypatch, {**fixture, "raw_text": raw, "content_hash": sha256(raw.encode()).hexdigest(),
+                                     "received_at": received.isoformat()})
+        t0 = datetime.fromisoformat("2026-10-30T11:10:53+08:00")
+        state = read_taiwan_market_volume_state(db, requested_at=t0)
+        pair, = state["baseline_diagnostics"]["replay_candidates"]
+        assert pair["trade_date"] == "2026-10-29" and pair["comparison_minute"] == "11:10"
+        result = _replay_volume_window(db, 42, {"checked_at": t0.isoformat(), "candidates": [pair]}, lambda *_: None)
+        assert result["status"] == "completed" and result["remaining_dates"] == []
+        pit = read_taiwan_market_volume_state(db, requested_at=t0)
+        assert pit["same_time_baseline_5d"]["sample_days"] == 0
+        resume = read_taiwan_market_volume_state(db, requested_at=t0, replay_visible_at=datetime.now(timezone.utc))
+        assert resume["same_time_baseline_5d"]["sample_days"] == 1
+        assert resume["comparison_minute"] == "11:10" and resume["trade_date"] == "2026-10-30"
+        rid = pair["component_raw_result_ids"]["TPEX"]
+        db.get(RawFetchResult, rid).fetched_at = t0 + timedelta(seconds=5)
+        db.query(TaiwanCurrentIndexSnapshot).filter_by(raw_result_id=rid).update({"fetched_at": t0 + timedelta(seconds=5)})
+        db.commit()
+        future = read_taiwan_market_volume_state(db, requested_at=t0, replay_visible_at=datetime.now(timezone.utc))
+        assert future["same_time_baseline_5d"]["sample_days"] == 0
+        assert not future["baseline_diagnostics"]["replay_candidates"]
+    finally:
+        db.close()
+        engine.dispose()

@@ -17,12 +17,16 @@ from app.ai.schemas import AiAskRequest
 from app.db.models import StockMaster
 
 
-@pytest.mark.parametrize("budget,capabilities,expected", [
-    ({}, ["technical.relative_strength", "technical.price_map"], 45),
-    ({"max_total_seconds": 12}, ["technical.relative_strength", "technical.price_map"], 12),
-    ({}, ["technical.price_map"], 25),
+@pytest.mark.parametrize("budget,capabilities,expected,mode,realtime", [
+    ({}, ["technical.relative_strength", "technical.price_map"], 45, "data_only", "cache_only"),
+    ({"max_total_seconds": 12}, ["technical.relative_strength", "technical.price_map"], 12, "data_only", "cache_only"),
+    ({}, ["technical.price_map"], 25, "data_only", "cache_only"),
+    ({}, ["fundamentals.financials", "technical.structure", "quote.snapshot"], 45, "full", "cache_only"),
+    ({"max_total_seconds": 12}, ["fundamentals.financials", "technical.structure", "quote.snapshot"], 12, "full", "cache_only"),
+    ({}, ["fundamentals.financials", "technical.structure", "quote.snapshot"], 45, "full", "prefer_live"),
+    ({"max_total_seconds": 12}, ["fundamentals.financials", "technical.structure", "quote.snapshot"], 12, "full", "prefer_live"),
 ])
-def test_selected_price_map_graph_honors_read_and_caller_budget(db, dependencies, budget, capabilities, expected):
+def test_selected_price_map_graph_honors_read_and_caller_budget(db, dependencies, budget, capabilities, expected, mode, realtime):
     from app.ai import ask as ask_module
     StockMaster.__table__.create(db.get_bind())
     db.add(StockMaster(stock_id="2328",stock_name="fixture",market="TWSE",instrument_type="stock"))
@@ -32,8 +36,9 @@ def test_selected_price_map_graph_honors_read_and_caller_budget(db, dependencies
         observed.append(kw["market_data_params"]["read_budget_seconds"])
         return read(db, dependencies, capabilities)
     request = AiAskRequest(contract_version="omi.decision.v4", question="2328 selected Taiwan research",
-        target={"type":"tw_stock","id":"2328"}, mode="data_only", output="evidence_only",
-        selection={"include":capabilities}, tool_budget=budget, realtime_policy="cache_only",
+        target={"type":"tw_stock","id":"2328"}, mode=mode,
+        output="decision_with_evidence" if mode == "full" else "evidence_only",
+        selection={"include":capabilities}, tool_budget=budget, realtime_policy=realtime,
         allow_llm=False, allow_external_fetch=False, allow_write=False)
     with patch.object(ask_module.tools, "read_stock_context", side_effect=inspect), \
          patch.object(ask_module.portfolio_service, "get_position_context_for_scope", return_value={}):
@@ -96,6 +101,80 @@ def read(db, dependencies, capabilities, **params):
 
 def nodes(result):
     return [item["node"] for item in result["read_execution"]["nodes"]]
+
+
+@pytest.mark.parametrize("chart", [{}, {"points": None}])
+def test_exhausted_structure_fallback_keeps_unknown_volatility_and_reader_errors(db, dependencies, chart):
+    dependencies.build_tw_stock_technical_evidence.side_effect = TimeoutError("canonical read exhausted")
+    dependencies.build_stock_technical_report.side_effect = TimeoutError("report read exhausted")
+    dependencies.market_service.list_stock_ohlc_chart_data.return_value = chart
+    with patch.object(taiwan_stock, "build_database_financial_contract", return_value={}):
+        result = read(db, dependencies, ["technical.structure", "fundamentals.financials", "quote.snapshot"],
+                      defer_structure_reports=True)
+    assert {"read_node.technical_evidence", "read_node.technical_reports"} <= set(result["missing"])
+    assert result["data"]["compact"]["freshness_by_capability"]["technical.structure"]["reason_code"] == "READ_NODE_UNAVAILABLE"
+    assert result["data"]["chart"]["points"] == []
+    assert result["data"]["decision_evidence"]["recent_volatility"]["label"] == "unknown"
+
+
+@pytest.mark.parametrize("v2_status,report_fields", [
+    ("ready", False), ("partial", False), ("missing_lineage", False), (None, False), ("ready", True),
+])
+def test_v4_mixed_structure_reads_legacy_reports_only_if_needed(db, dependencies, v2_status, report_fields):
+    caps = ["fundamentals.financials", "quote.snapshot", "technical.structure"]
+    selection = {"required": caps}
+    if report_fields:
+        selection["fields"] = {"technical.structure": ["analysis", "reports"]}
+    request = AiAskRequest(contract_version="omi.decision.v4", question="3711 財報、報價與技術結構",
+        target={"type": "tw_stock", "id": "3711"}, mode="full", output="decision_with_evidence",
+        realtime_policy="cache_only", payload_level="standard", selection=selection)
+    plan = query_plan.build_query_plan(payload=request, scope_type="stock", target_market="TW",
+                                      question_intent="trend_view", effective_mode="full")
+    assert ("technical_reports" in plan.required_readers) is report_fields
+    params = ask_execution._market_data_params(request, policy={"query_plan": plan.as_dict()})
+    if v2_status:
+        dependencies.build_tw_stock_technical_evidence.return_value = {"structure_v2": {
+            "kind": "tw_technical_current_state_v2", "decision_usable": v2_status == "ready",
+            "status": "ready" if v2_status == "ready" else "partial",
+            "lineage": {"dataset_id": "tw.daily.ohlcv", "series_revision": "v2-test",
+                        "latest_component": {"event_at": "2026-09-28T13:30:00+08:00"}},
+        }}
+        if v2_status == "missing_lineage":
+            dependencies.build_tw_stock_technical_evidence.return_value["structure_v2"].pop("lineage")
+    with patch.object(taiwan_stock, "build_database_financial_contract", return_value={}):
+        result = taiwan_stock.read_stock_context(db, "3711", dependencies=dependencies, market_data_params=params)
+    ran = nodes(result)
+    assert {"technical_evidence", "financials", "quote"} <= set(ran)
+    if not report_fields:
+        assert dependencies.build_tw_stock_technical_evidence.call_args.kwargs["technical_scope"] == {"intervals": ["1d"]}
+    fallback = v2_status in {None, "missing_lineage"}
+    assert ("technical_reports" in ran) is (report_fields or fallback)
+    assert ("daily" in ran) is (report_fields or fallback)
+    assert dependencies.build_stock_technical_report.call_count == (3 if report_fields or fallback else 0)
+    if fallback:
+        assert ran.index("technical_evidence") < ran.index("technical_reports")
+    if report_fields or fallback:
+        value, _ = capability_contract.project_selected_data(response={
+            "target": request.target, "result": result,
+        }, selection=plan.selection)
+        projected = value["technical.structure"]
+        report = result["data"]["compact"]["technical"]
+        if report_fields:
+            assert projected["reports"] == report["reports"] and projected["analysis"] == report["analysis"]
+        if fallback:
+            assert projected["quality"]["canonical_structure_independent"] is False
+    if v2_status == "partial":
+        assert result["data"]["compact"]["freshness_by_capability"]["technical.structure"]["decision_usable"] is False
+
+
+@pytest.mark.parametrize("requested,scope", [
+    (["technical.structure", "technical.indicators"], None),
+    (["technical.structure"], {"intervals": ["1w", "1mo"], "calculation_limit": 1800}),
+])
+def test_v4_projected_structure_preserves_selected_indicator_intervals(db, dependencies, requested, scope):
+    read(db, dependencies, requested, defer_structure_reports=True,
+         capability_parameters={"technical.structure": scope} if scope else {})
+    assert dependencies.build_tw_stock_technical_evidence.call_args.kwargs["technical_scope"] == scope
 
 
 def test_only_intraday_timeout_override_changes_default_budget():

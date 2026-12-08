@@ -240,7 +240,7 @@ def align_right_price_map(item, signal, *, blocked=()):
     return signal.model_copy(update={"right_trend": signal.right_trend.model_copy(update={"fibonacci": fib})})
 
 
-def build_price_research(item, signal, settings, *, blocked=()):
+def build_price_research(item, signal, settings, *, blocked=(), fixed_research=False):
     """Price-first alternatives survive formal sizing and target-count failures."""
     right = signal.right_trend is not None
     consolidation = signal.consolidation is not None
@@ -330,7 +330,7 @@ def build_price_research(item, signal, settings, *, blocked=()):
             reasons.append("SCREENING_LIQUIDITY_HISTORY_UNKNOWN")
         if shares is not None and shares < 2:
             reasons.append("SCREENING_RISK_BUDGET_TOO_SMALL")
-        if sign == -1 and max(close, entry) >= 200:
+        if not fixed_research and sign == -1 and max(close, entry) >= 200:
             reasons.append("SHORT_PRICE_CAP")
         invalidated = sign*(close-invalidation) < 0
         if invalidated:

@@ -61,7 +61,7 @@ def test_shared_announcement_receipt_reparses_symbols_without_new_io_or_new_time
     assert after["fetched_at"] == before["fetched_at"]
     assert after["last_attempt_at"] == before["last_attempt_at"]
     assert {x["stock_id"] for x in after["entries"]} == {"2330", "2317"}
-    assert {x["lineage"]["fetched_at"] for x in after["entries"]} == {FETCHED.isoformat().replace("+00:00", "Z")}
+    assert {datetime.fromisoformat(x["lineage"]["fetched_at"]) for x in after["entries"]} == {FETCHED}
     assert not events.read_taiwan_instrument_event_evidence(instrument=second_instrument,
         available_at=FETCHED - timedelta(seconds=1), path=target)["events"]
 
@@ -122,7 +122,7 @@ def test_only_complete_canonical_day_range_skips_duplicate_history_read(monkeypa
     bars = _evidence("1309").bars
     start = readiness.mid_swing_history_requirement(CUTOFF)["from_date"]
     dates = [start + timedelta(days=i) for i in range((CUTOFF - start).days + 1)]
-    missing = next(day for day in dates if is_taiwan_trading_day(day))
+    missing = bars.expected_sessions[-5]  # Inside the actual seed even when the maximum read limit is unused.
     states = tuple(resolve_taiwan_daily_day_state(instrument=bars.instrument, trade_date=day,
         market_open=is_taiwan_trading_day(day)) for day in dates if not omit_session or day != missing)
     reader = Mock(return_value=bars.model_copy(update={"day_states": states}))
@@ -299,7 +299,23 @@ def test_claim_commit_exhaustion_never_dispatches_or_spends_attempt(sessions, mo
         assert out["dispatch"]["charged_operations"] == out["dispatch"]["steps"] == 0
         assert out["dispatch"]["not_dispatched"]["status"] == "budget_deferred"
         assert out["next_action"] == "NEXT_PRODUCER_VISIT_CONTINUES_SAME_JOB"
+        assert out["next_retry_at"] is None and not out.get("operation_retry_at")
         assert out["dispatch"]["deadline_reached"]
+        db.refresh(job)
+        assert json.loads(job.result_json)["attempts"] == initial
+
+        # A fresh slice can consume the original dates immediately on the same
+        # Job. Only its actual acquisition increments the date claim.
+        ticks[0] = 0
+        monkeypatch.setattr(db, "commit", commit)
+        repair.jobs.complete_job(db, job.id, result=out)
+        continued = repair.continue_existing_historical_input_repair(
+            db, stock_id="2330", now=NOW, basis=BASIS, repair_scope="mid_swing", operation_budget=2)
+        assert continued["submitted"] and continued["job_id"] == job.id
+        resumed = repair.repair_taiwan_historical_input_job_step(db, job.id, clock=lambda: NOW)
+        assert calls == [("daily_backfill", ["2026-08-20"])] and resumed["status"] == "repaired"
+        assert resumed["attempts"][key]["date_attempts"]["2026-08-20"]["count"] == 1 + int(existing_attempt)
+        assert db.query(JobRun).count() == 1
 
 
 def budget_timeout_state():
@@ -359,11 +375,11 @@ def test_budget_recovery_rejects_unproven_or_denied_receipt(sessions, monkeypatc
         assert db.get(JobRun, job.id).result_json == before
 
 
-def test_active_daily_owner_reuses_pending_receipt_without_rebuilding(sessions, monkeypatch):
+def test_same_scope_active_owner_reuses_pending_receipt_without_rebuilding(sessions, monkeypatch):
     reads = prepare_fixture(monkeypatch, ["2026-08-20"], [])
     with sessions() as db:
         admitted = repair.admit_taiwan_historical_input_repair(db, stock_id="2330", basis=BASIS,
-            input_revision=1, now=NOW)
+            input_revision=1, now=NOW, repair_scope="mid_swing")
         reads.reset_mock()
         budget = {"remaining_calls": 2, "batch_steps": 2, "deadline": float("inf")}
         out = repair.prepare_taiwan_mid_swing_history(db, stock_id="2330", basis=BASIS,
@@ -376,6 +392,8 @@ def test_active_daily_owner_reuses_pending_receipt_without_rebuilding(sessions, 
 def test_scheduler_reserves_one_complete_stock_without_split_rounds(harness, monkeypatch):
     from app.jobs import scheduler
     harness.symbols = ["2330", "2317"]
+    harness.score.return_value = {"decision_usable": False, "missing": ["DAILY_HISTORY_GAP"],
+                                  "qualified_directions": []}
     harness.now = harness.now.replace(hour=18, minute=0)
     monkeypatch.setattr(scheduler.settings, "taiwan_swing_research_external_calls", 2)
     monkeypatch.setattr(scheduler.settings, "taiwan_mid_swing_history_external_calls", 64)

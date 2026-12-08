@@ -280,26 +280,34 @@ def ask(
     # Account context is opt-in. A resolved public-market symbol does not
     # authorize reading its saved holding (including evidence-only requests).
     account_context_requested = (
-        scope_type == "portfolio"
-        or decision_core.requests_saved_position_context(payload.question)
+        decision_core.requests_saved_position_context(payload.question)
         or "position_risk_decision" in payload.intents
     )
     if (
         not payload.position_context
         and account_context_requested
         and not resolution.clarification_required
+        and scope_type in {"stock", "us_stock", "jp_stock", "kr_stock"}
+        and decision_core.extract_position_entry_price(payload.question)[0] is None
     ):
-        try:
-            saved_position_context = portfolio_service.get_position_context_for_scope(
-                db,
-                scope_type=scope_type,
-                scope_id=resolution.selected_scope_id,
-            )
-        except portfolio_service.PortfolioError as exc:
-            saved_position_context = {}
-            warnings.append(f"Portfolio position context skipped: {exc}")
-        if saved_position_context:
-            payload = payload.model_copy(update={"position_context": saved_position_context})
+        saved_position_context = {}
+        lookup_status = "access_blocked"
+        if server_policy is None or server_policy.trust_source not in {"", "untrusted"}:
+            try:
+                saved_position_context = portfolio_service.get_position_context_for_scope(
+                    db,
+                    scope_type=scope_type,
+                    scope_id=resolution.selected_scope_id,
+                    **{key: payload.market_data_params[key] for key in ("account_ref", "position_type")
+                       if payload.market_data_params.get(key)},
+                )
+                lookup_status = "no_match"
+            except portfolio_service.PortfolioError as exc:
+                lookup_status = "read_failed"
+                warnings.append(f"Portfolio position context skipped: {exc}")
+        payload = payload.model_copy(update={"position_context": saved_position_context or {
+            "lookup_status": lookup_status, "source": "portfolio_holding",
+        }})
     question_stage = ask_stages.build_question_stage(
         payload=payload,
         scope_type=scope_type,
@@ -342,7 +350,8 @@ def ask(
         else news_selection
     )
     if payload.contract_version == "omi.decision.v4":
-        atlas_selection = atlas_intelligence.plan(atlas_selection, payload.question, scope_type, resolution.selected_market)
+        atlas_selection = atlas_intelligence.plan(atlas_selection, payload.question, scope_type,
+                                                 resolution.selected_market, target_id=resolution.selected_scope_id)
     if atlas_selection != user_selection:
         payload = payload.model_copy(update={"selection": atlas_selection})
 
@@ -356,9 +365,10 @@ def ask(
     )
     default_command_seconds = policy["tool_budget"]["max_total_seconds"]
     technical_read_seconds = None
-    if (execution_plan.target_type == "tw_stock" and effective_mode == "data_only"
-            and "max_total_seconds" not in (payload.tool_budget or {})
-            and not execution_plan.external_refresh_allowed):
+    if (execution_plan.target_type == "tw_stock"
+            and ((effective_mode == "data_only" and not execution_plan.external_refresh_allowed)
+                 or (effective_mode == "full" and not policy["can_external_fetch"]))
+            and "max_total_seconds" not in (payload.tool_budget or {})):
         from app.ai.capability_resolution_registry import TW_STOCK_READ_NODES
         from app.market.technical_read_contract import TechnicalReadScope
         parameters = execution_plan.selection.get("parameters") or {}
@@ -559,7 +569,8 @@ def ask(
             db=db,
             **kwargs,
         ),
-        execute_index_fill=lambda **kwargs: agentic_tools.execute_tool_plan(db=db, **kwargs),
+        execute_registered_fill=lambda **kwargs: agentic_tools.execute_tool_plan(db=db, **kwargs),
+        read_macro_for_fill=lambda sid: agentic_tools.read_us_macro_context(db=db, series_id=sid, market_data_params={"limit": 1}),
         run_tw_watchlist_tool_session=lambda **kwargs: agentic_tools.run_tw_watchlist_tool_session(
             db=db,
             **kwargs,
@@ -685,7 +696,7 @@ def ask(
             result, db=db, stock_id=response_target["id"], selection=execution_plan.selection, scope_type=scope_type,
         )
     if payload.contract_version == "omi.decision.v4" and scope_type in atlas_intelligence.SCOPES:
-        atlas_intelligence.attach(result, execution_plan.selection)
+        atlas_intelligence.attach(result, execution_plan.selection, target=response_target)
     assembled = ask_stages.assemble_response_analysis(
         result=result,
         freshness_result=freshness_result,

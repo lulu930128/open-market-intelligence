@@ -63,7 +63,8 @@ def read_tw_index_context(
     dependencies: TaiwanIndexDependencies,
 ) -> dict[str, Any]:
     normalized_index_id = index_id.strip().upper()
-    calendar_status = build_taiwan_calendar_status(now=dependencies.now())
+    requested_at = dependencies.now()
+    calendar_status = build_taiwan_calendar_status(now=requested_at)
     missing: list[str] = []
     warnings: list[str] = [
         "Taiwan index context uses market index evidence, not stock_master or individual stock daily tables.",
@@ -88,6 +89,7 @@ def read_tw_index_context(
                 interval=interval,
                 limit=max(chart_bars, 1),
                 include_partial=True,
+                requested_at=requested_at,
             )
         except ValueError:
             raise
@@ -122,7 +124,7 @@ def read_tw_index_context(
         requested_interval = requested_intraday_interval(market_data_params, default="1m")
         requested_trade_date = parse_market_trade_date((market_data_params or {}).get("trade_date"))
         session_scope, expected_trade_date, _ = taiwan_requested_bar_scope(
-            requested_trade_date, requested_at=dependencies.now(),
+            requested_trade_date, requested_at=requested_at,
         )
         try:
             intraday_series = dependencies.read_taiwan_index_intraday_bars(
@@ -130,7 +132,7 @@ def read_tw_index_context(
                 index_id=normalized_index_id,
                 interval=requested_interval,
                 trade_date=requested_trade_date,
-                requested_at=dependencies.now(),
+                requested_at=requested_at,
             )
             intraday = project_taiwan_bar_series(
                 intraday_series,
@@ -170,7 +172,10 @@ def read_tw_index_context(
     summary_payload: dict[str, Any] = {}
     index_snapshot: dict[str, Any] | None = None
     try:
-        summary_payload = dependencies.get_market_index_summary(db, force_refresh=False)
+        summary_payload = dependencies.get_market_index_summary(
+            db, force_refresh=False, requested_at=requested_at, indices_only=True,
+            include_trade_value=True,
+        )
         for item in summary_payload.get("indices", []):
             if not isinstance(item, dict):
                 continue
@@ -205,7 +210,9 @@ def read_tw_index_context(
 
     contributions: dict[str, Any] | None = None
     try:
-        contributions_payload = dependencies.get_market_index_contributions(normalized_index_id, limit=10)
+        contributions_payload = dependencies.get_market_index_contributions(
+            normalized_index_id, limit=10, db=db, allow_provider_io=False,
+        )
         contributions = {
             key: _json_value(value)
             for key, value in contributions_payload.items()
@@ -267,7 +274,7 @@ def read_tw_index_context(
 
     envelope = {
         "kind": "tw_index_context",
-        "generated_at": dependencies.now(),
+        "generated_at": requested_at,
         "as_of": as_of,
         "scope": {"index_id": normalized_index_id},
         "data": {

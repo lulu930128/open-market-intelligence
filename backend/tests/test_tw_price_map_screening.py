@@ -487,17 +487,19 @@ def official_daily(db, *, basis=BASIS, receipt_at=None):
     """Qualify existing fixture rows through the real canonical official reader."""
     from app.db.models import RawFetchResult
     from app.sources.defaults import TWSE_DAILY_TRADING_SOURCE_NAME
+    from app.market.providers.tw_official_daily import TWSE_DAILY_PARSER_VERSION
     source = db.query(SourceRegistry).one()
     source.source_name = TWSE_DAILY_TRADING_SOURCE_NAME
     source.reliability_level = "official"
     fetched_at = receipt_at or datetime.combine(basis, datetime.min.time(), tzinfo=TAIWAN_TZ).replace(hour=16)
     raw = RawFetchResult(source_id=source.id, fetched_at=fetched_at.astimezone(timezone.utc), content_hash="daily-receipt",
-        parser_version="fixture.v1", status_code=200, raw_text="[]")
+        parser_version=TWSE_DAILY_PARSER_VERSION, status_code=200, raw_text="[]")
     db.add(raw)
     db.flush()
     db.execute(update(MarketDailyPrice).values(raw_result_id=raw.id, trade_date=basis,
         open_price=100, high_price=110, low_price=90, close_price=100,
-        official=True, release_status="official_final", finalization="final"))
+        trade_volume=10000, trade_value=1000000, transaction_count=20,
+        authority="exchange", official=True, release_status="released", finalization="final"))
     db.commit()
 
 
@@ -524,7 +526,7 @@ def test_completed_daily_weekend_positions_and_negative_quality(sessions):
         assert result["coverage"]["eligible_symbols"] == 2
         assert result["coverage"]["matched_symbols"] == 1
         assert result["coverage"]["no_match_symbols"] == 1
-        assert result["coverage"]["excluded_reason_counts"] == {"COMPLETED_DAILY_NOT_FINALIZED": 1, "SNAPSHOT_NOT_COMPUTED": 1}
+        assert result["coverage"]["excluded_reason_counts"] == {"DAILY_FULL_SHARES_OR_RELEASE_UNQUALIFIED": 1, "SNAPSHOT_NOT_COMPUTED": 1}
         assert inside["rows"][0]["relation"] == "within_zone"
         assert inside["rows"][0]["reaction"] is None
         obs = result["rows"][0]["observation"]
@@ -678,7 +680,7 @@ def test_producer_next_session_correction_and_external_version_republish(session
             db.commit()
         assert run()["published"] == 1
         corporate = "calendar-or-corporate-corrected"
-        assert run()["published"] == 1
+        assert run()["equivalent_revisions"] == 1  # Unrelated dirty hint; geometry is still current.
         parameters = replace(parameters, rsi_period=parameters.rsi_period + 1)
         assert run()["published"] == 1
         with sessions() as db:
@@ -731,7 +733,7 @@ def test_source_health_updates_do_not_invalidate_geometry_but_source_semantics_d
         assert read_input_revisions(db, ["2330"])["2330"] > stable
         assert "SNAPSHOT_REVISION_STALE" in scan(db)["missing"]
 
-def test_busy_publication_preserves_existing_lease_for_next_turn(sessions, monkeypatch):
+def test_busy_publication_releases_owned_claim_for_next_turn(sessions, monkeypatch):
     from sqlite3 import OperationalError as Busy
     from sqlalchemy.exc import OperationalError
     from app.jobs import taiwan_price_map_snapshot_scheduler as producer
@@ -749,7 +751,5 @@ def test_busy_publication_preserves_existing_lease_for_next_turn(sessions, monke
         assert result["failed"] == 1 and result["published"] == 0
     with sessions() as db:
         row = db.get(TaiwanPriceMapSnapshot, ("2330", "daily"))
-        assert row.status == "building" and row.error_code is None
-    assert producer.produce_taiwan_price_map_snapshots(**options)["attempted"] == 0
-    now[0] += timedelta(minutes=6)
+        assert row.status == "failed" and row.error_code == "SQLITE_PUBLICATION_BUSY"
     assert producer.produce_taiwan_price_map_snapshots(**options)["published"] == 1

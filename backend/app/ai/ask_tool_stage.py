@@ -45,7 +45,8 @@ def execute_tool_stages(
     run_crypto_asset_tool_session: Callable[..., dict[str, Any]] | None = None,
     run_regional_market_tool_session: Callable[..., dict[str, Any]] | None = None,
     run_resource_asset_tool_session: Callable[..., dict[str, Any]] | None = None,
-    execute_index_fill: Callable[..., tuple[list[dict[str, Any]], list[str]]] | None = None,
+    execute_registered_fill: Callable[..., tuple[list[dict[str, Any]], list[str]]] | None = None,
+    read_macro_for_fill: Callable[[str], dict] | None = None,
 ) -> ToolStageState:
     query_plan = query_plan or {}
     tool_plan: dict[str, Any] = {}
@@ -157,6 +158,8 @@ def execute_tool_stages(
                 ),
                 session_scope=us_session_scope,
                 intraday_interval=us_intraday_interval,
+                corporate_action_params={**(((query_plan.get("selection") or {}).get("parameters") or {}).get("corporate.actions") or {}),
+                                         "bars": us_market_params.get("bars", 90)},
                 force_selected_capabilities=continuation_selected,
                 progress_callback=progress_callback,
             ),
@@ -263,6 +266,12 @@ def execute_tool_stages(
         tw_refresh_capabilities = tuple(dict.fromkeys((*tw_refresh_capabilities, "technical.indicators")))
     if (
         scope_type == "stock"
+        and not (
+            query_plan.get("reader_profile") == "capability_graph"
+            and selected_v4_capabilities
+            and all(cap.startswith("quote.") or cap in {"target.identity", "data.freshness"}
+                    for cap in selected_v4_capabilities)
+        )
         and refresh_before_answer_enabled(payload)
         and payload.allow_external_fetch
         and policy.get("can_external_fetch") is True
@@ -299,11 +308,15 @@ def execute_tool_stages(
         warnings.extend(tool_session.get("warnings") or [])
         current_freshness = tool_session.get("freshness") or current_freshness
 
-    # Index acquisition is an explicit signed fill action. A normal index read
-    # never enqueues or fetches, even when intraday evidence is missing.
+    index_fill = scope_type == "tw_index" and continuation_selected and "intraday.bars" in (selected_v4_capabilities or ())
+    market_target = resolution_target(resolution) if scope_type == "market" else {}
+    volume_fill = (scope_type == "market" and "market.volume_state" in (selected_v4_capabilities or ())
+                   and str(market_target.get("market") or market_target.get("id") or "TW").upper() == "TW"
+                   and policy.get("can_market_cache_refresh") is True)
+    macro_caps = {"macro.observations", "macro.series"}.intersection(selected_v4_capabilities or ())
+    macro_fill = scope_type == "us_macro" and bool(macro_caps) and read_macro_for_fill is not None
     if (
-        scope_type == "tw_index" and continuation_selected and execute_index_fill is not None
-        and "intraday.bars" in (selected_v4_capabilities or ())
+        (index_fill or volume_fill or macro_fill) and execute_registered_fill is not None
         and refresh_before_answer_enabled(payload)
         and payload.allow_external_fetch and policy.get("can_external_fetch") is True
         and query_plan.get("realtime_policy") != "cache_only"
@@ -315,23 +328,48 @@ def execute_tool_stages(
         deadline = policy.get("request_deadline_monotonic")
         if deadline is not None:
             budget["max_total_seconds"] = min(budget["max_total_seconds"], max(0.0, deadline - monotonic()))
-        index_plan = {"provider": "capability_registry", "tool_plan": [{
-            "tool": "tw.refresh_index_intraday_bars",
-            "args": {
+        if macro_fill:
+            from app.ai.scope_resolution import request_macro_series
+            from app.ai.market_payload_contract import bounded_int_param
+
+            series_id = resolution_target(resolution).get("id")
+            steps = []
+            selected_series = (series_id,) if series_id else request_macro_series(payload)
+            pending = payload.market_data_params.get("macro_pending_series") if continuation_selected else None
+            for sid in selected_series:
+                if pending is not None and sid not in pending:
+                    continue
+                context = read_macro_for_fill(sid)["data"]
+                if context["freshness"].get("latest_period_verified") and context["series"]["metadata_status"] == "ready":
+                    continue
+                steps.append({"tool": "us.refresh_macro_series", "args": {
+                    "series_id": sid, "provider": "fred", "requested_capabilities": sorted(macro_caps),
+                    "observations": bounded_int_param(payload.market_data_params, ("limit", "observations", "bars"),
+                                                      default=120, minimum=1, maximum=240),
+                }, "reason": "Refresh the selected FRED series and reread its local evidence."})
+        elif volume_fill:
+            step = {"tool": "market.index_summary_refresh", "args": {
+                "requested_capabilities": ["market.volume_state"],
+                "volume_baseline_replay": regional_params.get("volume_baseline_replay"),
+                "volume_current_trade_date": regional_params.get("volume_current_trade_date"),
+                "volume_history_acquisition": regional_params.get("volume_history_acquisition"),
+            }, "reason": "Replay qualified Taiwan same-minute historical receipts."}
+        else:
+            step = {"tool": "tw.refresh_index_intraday_bars", "args": {
                 "index_id": require_scope_id(payload, "tw_index"),
                 "trade_date": regional_params.get("trade_date"),
                 "requested_interval": requested_intraday_interval(regional_params, default="1m") or "1m",
                 "requested_capabilities": ["intraday.bars"],
                 "policy": query_plan.get("realtime_policy") or "prefer_live",
             },
-            "reason": "Explicit selected index intraday fill.",
-        }]}
-        tool_plan = index_plan
-        tool_runs, index_warnings = execute_index_fill(
-            plan=index_plan, budget=budget,
+            "reason": "Explicit selected index intraday fill."}
+        tool_plan = {"provider": "capability_registry", "tool_plan": steps if macro_fill else [step]}
+        tool_runs, fill_warnings = execute_registered_fill(
+            plan=tool_plan, budget=budget,
             can_external_fetch=True, progress_callback=progress_callback,
+            **({"tw_volume_replay_selected": True} if volume_fill else {}),
         )
-        warnings.extend(index_warnings)
+        warnings.extend(fill_warnings)
 
     if (
         scope_type == "watchlist"

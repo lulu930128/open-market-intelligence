@@ -1,7 +1,9 @@
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field
+
+from app.ai.public_contract import CONTINUATION_SCHEMA
 
 
 class AiToolRead(BaseModel):
@@ -22,6 +24,7 @@ class AiRefreshStatusRead(BaseModel):
     job_type: Literal[
         "ai.tool_refresh", "tw.bootstrap_intraday_base_1m",
         "market.twse_daily_price_backfill", "market.tpex_daily_price_backfill",
+        "market.index_summary_refresh",
     ] = "ai.tool_refresh"
     status: str
     operation_status: str
@@ -115,29 +118,7 @@ class AiAskRequest(BaseModel):
     )
     continuation: dict[str, Any] = Field(
         default_factory=dict,
-        description=(
-            "Optional v4 continuation input such as a prior fill plan id and selected "
-            "fill action ids. Backend revalidates every action."
-        ),
-        json_schema_extra={
-            "type": "object",
-            "properties": {
-                "plan_id": {"type": "string"},
-                "plan_action_ids": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "maxItems": 32,
-                    "uniqueItems": True,
-                },
-                "selected_action_ids": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "maxItems": 8,
-                    "uniqueItems": True,
-                },
-            },
-            "additionalProperties": False,
-        },
+        json_schema_extra=CONTINUATION_SCHEMA,
     )
     payload_level: str | None = Field(
         default=None,
@@ -159,7 +140,9 @@ class AiAskRequest(BaseModel):
     )
     allow_llm: bool = False
     allow_write: bool = False
-    allow_external_fetch: bool = False
+    allow_external_fetch: bool = Field(
+        default=False, validation_alias=AliasChoices("allow_external_fetch", "refresh_if_missing"),
+    )
     tool_budget: dict[str, Any] = Field(default_factory=dict)
     refresh_policy: dict[str, Any] = Field(
         default_factory=lambda: {

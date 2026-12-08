@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field
 PRICE_MAP_KIND = "tw_stock_price_map"
 PRICE_MAP_VERSION = "tw.stock.price_map.v4"
 METHODOLOGY_ID = "tw_stock_price_map_confluence"
-METHODOLOGY_VERSION = "3.2.0"
+METHODOLOGY_VERSION = "3.3.0"
 
 
 PriceMapStatus = Literal[
@@ -42,6 +42,9 @@ class StockPriceMapLevelRead(BaseModel):
     evidence_state: str
     distance_pct: float | None = None
     source_ref: dict[str, Any]
+    research_usable: bool = False
+    reason_codes: list[str] = Field(default_factory=list)
+    input_from: date | None = None
     limitations: list[str] = Field(default_factory=list)
 
 

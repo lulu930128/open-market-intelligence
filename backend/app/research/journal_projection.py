@@ -13,6 +13,7 @@ from .trade_proposal import FrozenInput, ProposalVersion, utc_text
 
 
 class ProposalSummaryRead(FrozenInput):
+    research_summary: dict | None = None
     stage_supported: bool = False
     revise_supported: bool = False
     creation_id: str
@@ -156,7 +157,7 @@ def projection_row(version: ProposalVersion):
         symbol=version.symbol,
         origin=origin,
         fields=json.dumps(fields),
-        summary_json=summary.model_dump_json(),
+        summary_json=summary.model_dump_json(exclude={"research_summary"}),
         source_id=source.get("creation_id"),
         source_hash=source.get("evidence_hash"),
         managed_until=str(version.planned_trade_dates[-1])

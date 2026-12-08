@@ -18,6 +18,8 @@ TW_INDEX_INTRADAY_DATASET_ID = "tw.market_index.intraday"
 TW_CURRENT_BREADTH_DATASET_ID = "tw.market_breadth.current"
 TW_CURRENT_INDEX_CAPABILITY_ID = "market.index.snapshot"
 TW_INDEX_INTRADAY_CAPABILITY_ID = "market.index.intraday"
+FUGLE_INDEX_TURNOVER_INTRADAY_SOURCE = "fugle_intraday_index_minute_turnover"
+FUGLE_INDEX_TURNOVER_HISTORY_SOURCE = "fugle_historical_index_minute_turnover"
 TW_CURRENT_BREADTH_CAPABILITY_ID = "market.breadth.current"
 # One scan window per venue matches the current-breadth freshness contract.
 TW_CURRENT_BREADTH_WINDOW_SECONDS = 60
@@ -57,6 +59,7 @@ def _descriptor(
     max_external_calls: int = 1,
     max_subscriptions: int = 0,
     max_timeout_seconds: int = 20,
+    max_range_days: int = 1,
 ) -> ProviderCapabilityDescriptorV2:
     return ProviderCapabilityDescriptorV2(
         provider_key=provider,
@@ -77,7 +80,7 @@ def _descriptor(
         max_external_calls_per_attempt=max_external_calls,
         max_subscriptions_per_attempt=max_subscriptions,
         max_symbols_per_call=1,
-        max_range_days=1,
+        max_range_days=max_range_days,
         health_ttl_seconds=60,
         allow_unknown_health=True,
         limitations=limitations,
@@ -140,7 +143,7 @@ FUGLE_HTTP_CURRENT_INDEX_DESCRIPTOR = _descriptor(
     provider="fugle_marketdata", capability=TW_CURRENT_INDEX_CAPABILITY_ID,
     dataset=TW_CURRENT_INDEX_DATASET_ID, resource="tw.fugle.index.http_quote",
     authority=AuthorityClass.VENDOR, scopes=("TAIEX", "TPEX"), priority=6,
-    live=True, sessions=_FUGLE_MATERIALIZABLE_SESSIONS,
+    live=True, sessions=_LIVE_SESSIONS,
     limitations=("API_KEY_REQUIRED", "VENDOR_NOT_OFFICIAL", "VENUE_REGULAR_MARKET_SCOPE"),
 )
 
@@ -181,6 +184,24 @@ TW_CURRENT_INDEX_DESCRIPTORS = (
 TW_CURRENT_BREADTH_DESCRIPTORS = (TWSE_MIS_CURRENT_BREADTH_DESCRIPTOR,)
 
 TW_CURRENT_SOURCE_BINDINGS = (
+    TaiwanCurrentSourceBinding(
+        descriptor=_descriptor(provider="fugle_marketdata", capability=TW_CURRENT_INDEX_CAPABILITY_ID,
+            dataset=TW_CURRENT_INDEX_DATASET_ID, resource="tw.fugle.index.intraday_candles",
+            authority=AuthorityClass.VENDOR, scopes=("TAIEX", "TPEX"), priority=6, live=False,
+            sessions=_LIVE_SESSIONS, limitations=("COMPLETED_MINUTE_PREFIX_ONLY",)),
+        source=FUGLE_INDEX_TURNOVER_INTRADAY_SOURCE, parser_version="fugle.index.intraday.turnover.v1",
+        auth_type="api_key", index_scope_symbols=(("TAIEX", "IX0001"), ("TPEX", "IX0043")),
+        trade_value_scope="venue_regular_market", trade_value_semantics="vendor_cumulative_trade_value",
+    ),
+    TaiwanCurrentSourceBinding(
+        descriptor=_descriptor(provider="fugle_marketdata", capability=TW_INDEX_INTRADAY_CAPABILITY_ID,
+            dataset=TW_INDEX_INTRADAY_DATASET_ID, resource="tw.fugle.index.historical_candles",
+            authority=AuthorityClass.VENDOR, scopes=("TAIEX", "TPEX"), priority=6, live=False,
+            sessions=_LIVE_SESSIONS, limitations=("COMPLETED_MINUTE_PREFIX_ONLY",), max_range_days=365),
+        source=FUGLE_INDEX_TURNOVER_HISTORY_SOURCE, parser_version="fugle.index.minute.turnover.v1",
+        auth_type="api_key", index_scope_symbols=(("TAIEX", "IX0001"), ("TPEX", "IX0043")),
+        trade_value_scope="venue_regular_market", trade_value_semantics="vendor_cumulative_trade_value",
+    ),
     TaiwanCurrentSourceBinding(
         descriptor=FUGLE_HTTP_CURRENT_INDEX_DESCRIPTOR,
         source="fugle_http_index_quote", parser_version="fugle.http.index.quote.v1",

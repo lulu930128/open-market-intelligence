@@ -259,7 +259,7 @@ def test_failed_anchor_can_yield_only_to_a_new_confirmed_structure():
 def test_observation_monitor_replays_current_completed_bars_with_frozen_settings(monkeypatch):
     import json
     from datetime import datetime, timezone
-    from app.market import tw_bar_service, tw_technical_service, technical_parameters
+    from app.market import tw_bar_service, tw_technical_service, technical_parameters, technical_evidence
     from app.research import proposal_monitor, observation_screening
     rows, pivots = history()
     signal = left(screen(rows, pivots))
@@ -272,7 +272,13 @@ def test_observation_monitor_replays_current_completed_bars_with_frozen_settings
     before = signal.model_dump_json()
     parameters = SimpleNamespace(**vars(PARAMETERS), revision="fixed")
     monkeypatch.setattr(technical_parameters, "get_technical_analysis_parameters", lambda: parameters)
-    monkeypatch.setattr(tw_bar_service.TaiwanBarService, "read_bars", lambda self, **kwargs: rows)
+    # The frozen fixture contains only reversal parameters. Exercise the same
+    # seed owner as screening and verify the monitor consumes its exact limit.
+    monkeypatch.setattr(technical_evidence, "daily_research_seed_bars", lambda p: 731 if p is parameters else 0)
+    def read_bars(self, **kwargs):
+        assert kwargs["limit"] == 731 and not kwargs["include_partial"]
+        return rows
+    monkeypatch.setattr(tw_bar_service.TaiwanBarService, "read_bars", read_bars)
     monkeypatch.setattr(tw_technical_service.TaiwanTechnicalService, "calculate", lambda self, *a, **kw: SimpleNamespace(decision_usable=True))
     monkeypatch.setattr(observation_screening, "_event_points", lambda *a: rows)
     days = [p["time"] for p in rows]

@@ -404,7 +404,7 @@ def test_status_redacts_and_pins_cache_only_resume(env, monkeypatch):
             requested_interval="5m",
         )["arguments"]
         assert resume["realtime_policy"] == "cache_only"
-        assert resume["allow_external_fetch"] is False
+        assert resume["refresh_if_missing"] is False
         params = ask_execution._tw_market_data_params(AiAskRequest.model_validate(resume))
         assert params["trade_date"] == "2026-09-16"
         assert params["include_intraday"] is True

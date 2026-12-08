@@ -118,6 +118,9 @@ class Command:
             require(type(self.price) is str and decimal(self.price) > 0, "INVALID_LIMIT_PRICE")
 
 
+TW_UNALLOCATED_ORDER_IDS = frozenset({"", "0000"})
+
+
 @dataclass(frozen=True)
 class BrokerKey:
     account_id: str
@@ -127,6 +130,9 @@ class BrokerKey:
     def validate(self) -> None:
         identifier(self.account_id)
         identifier(self.order_id)
+        # The sentinel belongs to the TW adapter; UsBrokerKey shares the base checks.
+        require(type(self) is not BrokerKey or self.order_id not in TW_UNALLOCATED_ORDER_IDS,
+                "BROKER_ORDER_ID_UNAVAILABLE")
         day(self.trade_date)
 
     @property
@@ -154,6 +160,36 @@ class Observation:
     price_type: str | None = None
     market_fill_id: str | None = field(default=None, kw_only=True)
     order_sequence_only: bool = field(default=False, kw_only=True)
+    sdk_session_ref: str | None = field(default=None, kw_only=True)
+
+    @property
+    def is_unallocated_order_event(self) -> bool:
+        return (type(self.key) is BrokerKey and self.key.order_id in TW_UNALLOCATED_ORDER_IDS
+                and self.source == "Order.set_event" and self.kind in {"PENDING", "REJECTED"})
+
+    def validate_order_identity(self) -> None:
+        if not self.is_unallocated_order_event:
+            self.key.validate()
+            return
+        # Older callbacks already used the same payload, with a blank or
+        # sentinel order_id. Accept only the normalized pre-allocation shape.
+        identifier(self.key.account_id)
+        day(self.key.trade_date)
+        require(type(self.source_time) is str, "BROKER_TIME_UNAVAILABLE")
+        if self.source_time or self.kind != "REJECTED":
+            parse_stamp(self.key.trade_date, self.source_time)
+        identifier(self.symbol)
+        require(type(self.seqno) is str, "INVALID_ORDER_SEQUENCE")
+        if self.sdk_session_ref is not None:
+            identifier(self.sdk_session_ref)
+        require(self.action in {"Buy", "Sell"}
+                and self.condition in {"CASH", "MARGIN", "SHORT_SELLING", "CASH_SELLING"}
+                and self.lot in {"Common", "Odd", "Odd_AfterMarket"}, "UNSUPPORTED_BROKER_MAPPING")
+        require(type(self.quantity) is int and self.quantity >= 0, "INVALID_BROKER_QUANTITY")
+        require(type(self.price) is str and decimal(self.price) >= 0
+                and self.price_type in {None, "MKT"}, "INVALID_BROKER_NUMBER")
+        require(self.market_fill_id is None and self.order_sequence_only is False
+                and self.remaining is None and self.cumulative is None, "INVALID_UNALLOCATED_ORDER_EVENT")
 
     @property
     def fill_key(self):
@@ -167,6 +203,8 @@ class Observation:
             result.pop("market_fill_id")
         if not self.order_sequence_only:
             result.pop("order_sequence_only")
+        if self.sdk_session_ref is None:
+            result.pop("sdk_session_ref")
         return result
 
     @property
@@ -176,8 +214,13 @@ class Observation:
 
 def observation_from(payload: dict) -> Observation:
     from .us_contracts import UsObservation
-    kind = UsObservation if payload["key"].get("market") == "US" else Observation
-    return kind(**{**payload, "key": broker_key_from(payload["key"])})
+    key = payload["key"]
+    if "market" in key:
+        kind = UsObservation if key["market"] == "US" else Observation
+        return kind(**{**payload, "key": broker_key_from(key)})
+    observation = Observation(**{**payload, "key": BrokerKey(**key)})
+    observation.validate_order_identity()
+    return observation
 
 
 def command_from(payload: dict):

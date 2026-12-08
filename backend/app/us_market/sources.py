@@ -612,6 +612,7 @@ def fetch_fred_series_observations_payload(
     timeout_seconds: int,
     observation_start: date | None = None,
     observation_end: date | None = None,
+    latest_limit: int | None = None,
 ) -> tuple[dict[str, Any], str]:
     return fred.fetch_fred_series_observations_payload(
         series_id=series_id,
@@ -619,6 +620,7 @@ def fetch_fred_series_observations_payload(
         observation_start=observation_start,
         observation_end=observation_end,
         timeout_seconds=timeout_seconds,
+        latest_limit=latest_limit,
     )
 
 

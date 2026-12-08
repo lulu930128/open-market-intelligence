@@ -400,25 +400,52 @@ class TaiwanIntradayBarRepository:
         cutoff = datetime.combine(start.date(), TAIWAN_CLOSING_AUCTION_TIME, start.tzinfo)
         return {start + timedelta(minutes=i): refs for i in range((cutoff - start) // timedelta(minutes=1))}
 
+    def _minute_report(self, instrument, start, end, as_of, *, provider, source, received_since):
+        """One dated provider report linked to this instrument's actual persisted 1m bars."""
+        binding = intraday_source_binding(provider=provider, source=source)
+        bar, lineage, raw = MarketIntradayBar, MarketIntradayBarLineage, RawFetchResult
+        return (self._db.query(raw).select_from(bar).join(lineage, lineage.bar_id == bar.id)
+            .join(raw, raw.id == lineage.raw_result_id).join(SourceRegistry, SourceRegistry.id == raw.source_id)
+            .filter(bar.provider == provider, bar.stock_id == instrument.symbol, bar.interval == "1m",
+                    bar.market == instrument.venue,
+                    bar.bar_time >= start.replace(tzinfo=None), bar.bar_time <= end.replace(tzinfo=None),
+                    bar.source == source, lineage.provider == provider, lineage.source == source,
+                    bar.source_id == raw.source_id, lineage.source_id == raw.source_id,
+                    SourceRegistry.source_name == source, raw.parser_version == binding.parser_version,
+                    raw.fetched_at >= _as_utc(received_since).replace(tzinfo=None),
+                    raw.fetched_at <= _as_utc(as_of).replace(tzinfo=None), raw.status_code == 200,
+                    raw.error_message.is_(None))
+            .order_by(bar.bar_time.desc()).first())
+
     def _reconciled_intraday_prefix(self, instrument, start, close, as_of, bars):
         if not bars or as_of <= start or instrument.instrument_type is not InstrumentType.STOCK:
             return {}
         from app.market.tw_current_market_repository import read_breadth_price_states
-        from app.market.tw_intraday_capabilities import NSTOCK_INTRADAY_SOURCE
+        from app.market.tw_intraday_capabilities import NSTOCK_INTRADAY_PROVIDER, NSTOCK_INTRADAY_SOURCE
         sources = [b for b in bars if b.lineage.source == NSTOCK_INTRADAY_SOURCE and b.lineage.raw_receipt_id]
-        if not sources or len({b.start_at for b in bars}) >= (min(as_of, close) - start) // timedelta(minutes=1):
+        if len({b.start_at for b in bars}) >= (min(as_of, close) - start) // timedelta(minutes=1):
             return {}
-        source = max(sources, key=lambda b: (b.start_at, b.lineage.fetched_at)).lineage
+        if sources:
+            source = max(sources, key=lambda b: (b.start_at, b.lineage.fetched_at)).lineage
+            received, vendor_id, vendor_hash = source.fetched_at, source.raw_receipt_id, source.content_hash
+        else:
+            # The canonical series can select Fugle for every price bar. Its
+            # independent NStock corroboration remains in the original receipt store.
+            report = self._minute_report(instrument, start, min(as_of, close), as_of,
+                provider=NSTOCK_INTRADAY_PROVIDER, source=NSTOCK_INTRADAY_SOURCE, received_since=start)
+            if report is None:
+                return {}
+            received, vendor_id, vendor_hash = _as_utc(report.fetched_at), f"raw_fetch_result:{report.id}", report.content_hash
         states = read_breadth_price_states(self._db, venue=instrument.venue, trade_date=start.date(),
                                            symbols=(instrument.symbol,), requested_at=as_of)
         value = states.get(instrument.symbol)
-        if not value or value["lineage"]["source"] != "twse_mis_live_breadth" or not source.fetched_at:
+        if not value or value["lineage"]["source"] != "twse_mis_live_breadth" or not received:
             return {}
-        if value["price_as_of"] > source.fetched_at:
+        if value["price_as_of"] > received:
             # A later print cannot reconcile a minute report already received.
             # Retrieve the exchange evidence visible when that report arrived.
             earlier = read_breadth_price_states(self._db, venue=instrument.venue, trade_date=start.date(),
-                symbols=(instrument.symbol,), requested_at=source.fetched_at).get(instrument.symbol)
+                symbols=(instrument.symbol,), requested_at=received).get(instrument.symbol)
             if (not earlier or value.get("previous_close") is None or
                     value["previous_close"] != earlier.get("previous_close") or
                     value.get("cumulative_volume_lots") is None or earlier.get("cumulative_volume_lots") is None or
@@ -427,13 +454,13 @@ class TaiwanIntradayBarRepository:
             value = earlier
         if not value or value["lineage"]["source"] != "twse_mis_live_breadth":
             return {}
-        identities = [value["lineage"]["raw_receipt_id"], source.raw_receipt_id]
+        identities = [value["lineage"]["raw_receipt_id"], vendor_id]
         if not all(ref and ref.startswith("raw_fetch_result:") and ref.partition(":")[2].isdecimal()
                    for ref in identities):
             return {}
         raw = [self._db.get(RawFetchResult, int(ref.partition(":")[2])) for ref in identities]
         if (not all(raw) or raw[0].content_hash != value["lineage"]["content_hash"]
-                or raw[1].content_hash != source.content_hash):
+                or raw[1].content_hash != vendor_hash):
             return {}
         return _verified_intraday_prefix(instrument, start, as_of, bars, *raw)
 
@@ -459,19 +486,8 @@ class TaiwanIntradayBarRepository:
         receipts = []
         for provider, source in ((FUGLE_INTRADAY_PROVIDER, FUGLE_HTTP_INTRADAY_SOURCE),
                                  (NSTOCK_INTRADAY_PROVIDER, NSTOCK_INTRADAY_SOURCE)):
-            binding = intraday_source_binding(provider=provider, source=source)
-            bar, lineage, raw = MarketIntradayBar, MarketIntradayBarLineage, RawFetchResult
-            candidate = (self._db.query(raw).select_from(bar).join(lineage, lineage.bar_id == bar.id)
-                .join(raw, raw.id == lineage.raw_result_id).join(SourceRegistry, SourceRegistry.id == raw.source_id)
-                .filter(bar.provider == provider, bar.stock_id == instrument.symbol, bar.interval == "1m",
-                        bar.bar_time >= start.replace(tzinfo=None), bar.bar_time <= close.replace(tzinfo=None),
-                        bar.source == source, lineage.provider == provider, lineage.source == source,
-                        bar.source_id == raw.source_id, lineage.source_id == raw.source_id,
-                        SourceRegistry.source_name == source, raw.parser_version == binding.parser_version,
-                        raw.fetched_at >= _as_utc(close).replace(tzinfo=None),
-                        raw.fetched_at <= _as_utc(as_of).replace(tzinfo=None), raw.status_code == 200,
-                        raw.error_message.is_(None))
-                .order_by(bar.bar_time.desc()).first())
+            candidate = self._minute_report(instrument, start, close, as_of, provider=provider, source=source,
+                                            received_since=close)
             if candidate is None:
                 return self._reconciled_intraday_prefix(instrument, start, close, as_of, bars)
             if not candidate.raw_text or sha256(candidate.raw_text.encode()).hexdigest() != candidate.content_hash:

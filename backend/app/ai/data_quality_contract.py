@@ -300,7 +300,7 @@ def _current_session_identity_summary(value: Any) -> dict[str, Any]:
     }
 
 
-def _unit_summary(value: Any) -> dict[str, Any]:
+def _unit_summary(value: Any, *, check_result_volume_units: bool = False) -> dict[str, Any]:
     declared_unit_values = _iter_values(value, keys=UNIT_KEYS)
     units = {
         str(raw_value).strip()
@@ -315,9 +315,13 @@ def _unit_summary(value: Any) -> dict[str, Any]:
     volume_fields = {
         key
         for key, raw_value in _iter_values(value, keys=VOLUME_KEYS)
-        if raw_value is not None
+        if raw_value is not None and not (check_result_volume_units and isinstance(raw_value, (dict, list)))
     }
     missing_unit_fields: list[str] = []
+    if check_result_volume_units and isinstance(value, dict):
+        if any(isinstance(row, dict) and row.get("volume") is not None and not row.get("volume_unit")
+               for row in value.get("results") or []):
+            missing_unit_fields.append("volume")
     share_volume_fields = volume_fields & {
         "base_volume",
         "total_volume",
@@ -573,20 +577,24 @@ def _is_expected_market_session_boundary(
     )
 
 
-def _complete_tw_minute_window(value: Any, points: list[dict[str, Any]]) -> tuple[datetime, datetime] | None:
-    """A complete canonical window already accounts for minutes without trades."""
+def _tw_minute_coverage_window(
+    value: Any, points: list[dict[str, Any]]
+) -> tuple[datetime, datetime, int] | None:
+    """Canonical 1m counts cover the finalized session prefix, including off-screen buckets."""
     if not isinstance(value, dict):
         return None
     series = _dict(value.get("series")).get("1m", value)
     if not isinstance(series, dict) or series.get("interval") != "1m":
         return None
     series_points = series.get("points")
-    if not points or not isinstance(series_points, list) or not series_points or series_points[0] is not points[0]:
+    if not isinstance(series_points, list) or (points and (not series_points or series_points[0] is not points[0])):
         return None
     coverage = _dict(series.get("series_coverage"))
     day = coverage.get("trade_date")
     expected = coverage.get("expected_bucket_count")
     actual_bars = coverage.get("snapshot_bar_count")
+    observed = coverage.get("observed_bucket_count")
+    missing = coverage.get("missing_bucket_count")
     if (
         coverage.get("contract_version") != "tw.bar.current_session_coverage.v2"
         or not day or str(day) != str(series.get("expected_trade_date"))
@@ -594,10 +602,11 @@ def _complete_tw_minute_window(value: Any, points: list[dict[str, Any]]) -> tupl
         or series.get("effective_interval", "1m") != "1m"
         or series.get("interval_status", "ready") != "ready"
         or type(expected) is not int or expected <= 0
-        or type(actual_bars) is not int or not 0 < actual_bars < expected
-        or coverage.get("observed_bucket_count") != expected
-        or coverage.get("missing_bucket_count") != 0
-        or coverage.get("missing_ranges")
+        or type(actual_bars) is not int or actual_bars < 0
+        or type(observed) is not int or not 0 <= observed <= expected
+        or type(missing) is not int or missing != expected - observed
+        or bool(missing) != bool(coverage.get("missing_ranges"))
+        or (not missing and actual_bars >= expected)
     ):
         return None
     start, end = (_parse_datetime(coverage.get(key)) for key in ("expected_from", "expected_to"))
@@ -605,7 +614,7 @@ def _complete_tw_minute_window(value: Any, points: list[dict[str, Any]]) -> tupl
         return None
     if start.date().isoformat() != str(day) or end.date() != start.date() or end <= start:
         return None
-    return start, end
+    return start, end, missing
 
 
 def _continuity_summary(value: Any, *, market: str) -> dict[str, Any]:
@@ -623,10 +632,12 @@ def _continuity_summary(value: Any, *, market: str) -> dict[str, Any]:
     observed_seconds: list[float] = []
     has_auction_close_evidence = _has_taiwan_auction_close_evidence(value)
     market_events = _market_session_events(value)
-    verified_window = (
-        _complete_tw_minute_window(value, points)
+    coverage_window = (
+        _tw_minute_coverage_window(value, points)
         if expected_seconds == 60 and market.strip().upper() in {"TW", "TAIWAN"} else None
     )
+    if coverage_window:
+        gap_count = coverage_window[2]
     covered_sparse_gap_count = 0
     for previous, current in zip(timestamps, timestamps[1:]):
         delta = (current - previous).total_seconds()
@@ -637,12 +648,13 @@ def _continuity_summary(value: Any, *, market: str) -> dict[str, Any]:
             non_monotonic_count += 1
             continue
         if (
-            verified_window and delta > 60 and delta % 60 == 0
+            coverage_window and delta > 60 and delta % 60 == 0
             and previous.tzinfo and current.tzinfo
             and previous.second == current.second == previous.microsecond == current.microsecond == 0
-            and verified_window[0] <= previous < current < verified_window[1]
+            and coverage_window[0] <= previous < current <= coverage_window[1]
         ):
-            covered_sparse_gap_count += 1
+            if not coverage_window[2]:
+                covered_sparse_gap_count += 1
             continue
         if expected_seconds and delta > expected_seconds * 3:
             if _is_expected_market_session_boundary(
@@ -717,7 +729,7 @@ def _continuity_summary(value: Any, *, market: str) -> dict[str, Any]:
         issues.append("insufficient_series_points")
     status = (
         "unknown"
-        if not timestamps
+        if not timestamps and not coverage_window
         else "partial"
         if issues
         else "continuous_with_market_halt"
@@ -739,7 +751,9 @@ def _continuity_summary(value: Any, *, market: str) -> dict[str, Any]:
         "overnight_session_gap_count": overnight_session_gap_count,
         "market_halt_gap_count": market_halt_gap_count,
         "gap_reason": (
-            "market_halt"
+            "missing_expected_minutes"
+            if coverage_window and coverage_window[2]
+            else "market_halt"
             if market_halt_gap_count
             else "session_boundary"
             if overnight_session_gap_count
@@ -921,6 +935,12 @@ def _semantic_payload_empty(capability_id: str, payload: Any) -> bool:
     ):
         return True
     if capability_id == "ownership.distribution":
+        if isinstance(payload, dict) and payload.get("contract_version") == "omi.sec.13f.v1":
+            return not any(
+                isinstance(row, dict) and row.get("report_quarter") and row.get("source_release_id")
+                and any(row.get(field) is not None for field in ("reported_long_shares", "reported_long_value_usd"))
+                for row in payload.get("quarters") or ()
+            )
         rows = (
             payload
             if isinstance(payload, list)
@@ -1069,6 +1089,12 @@ def _canonical_release_status(
 ) -> str:
     if applicability_status == "not_applicable":
         return "not_applicable"
+    if capability_id == "diagnostics.source_health" and isinstance(payload, dict):
+        snapshot_freshness = _dict(payload.get("freshness"))
+        if "newest_checked_at" in snapshot_freshness:
+            # This is the operational snapshot. Individual monitored datasets
+            # have independent publication windows, even in the same snapshot.
+            return "released" if snapshot_freshness["newest_checked_at"] else "unknown"
     if capability_id == "quote.snapshot" and isinstance(payload, dict):
         selected = payload.get("selected_candidate")
         selected_candidates = [
@@ -1103,6 +1129,15 @@ def _canonical_coverage_status(
     payload_included: bool,
     continuity: dict[str, Any],
 ) -> str:
+    if (capability_id == "news.changes" and isinstance(payload, dict)
+            and payload.get("profile") == "change_feed_v1"):
+        if not payload_included or payload.get("status") in {"unavailable", "incompatible"}:
+            return "missing"
+        status = _dict(payload.get("coverage")).get("status")
+        return {"full": "complete", "partial": "partial", "missing": "missing"}.get(status, "unknown")
+    if (capability_id == "ownership.distribution" and isinstance(payload, dict)
+            and payload.get("contract_version") == "omi.sec.13f.v1"):
+        return {"current": "complete", "partial": "partial", "missing": "missing"}.get(payload.get("status"), "unknown")
     if (capability_id == "events.upcoming" and isinstance(payload, dict)
             and payload.get("source") == "us_corporate_events"):
         status = payload.get("status")
@@ -1352,6 +1387,8 @@ def _financial_semantic_quality(
         for issue in quality.get("issues") or []
         if str(issue).strip()
     ]
+    if _dict(financial_contract.get("target")).get("market") == "US":
+        issues.extend(str(issue) for issue in quality.get("decision_blocking_issues") or [] if issue)
     issues.append("financial_contract_decision_blocked")
     return {
         "source": "payload.semantic_quality",
@@ -1449,6 +1486,13 @@ def _payload_semantic_quality(
     if explicit_status == "unknown":
         explicit_status = "missing" if facts_usable is False else "partial"
     status_class = _status_class(explicit_status)
+    if (capability_id == "news.changes" and payload.get("profile") == "change_feed_v1"
+            and explicit_status == "ready_empty" and payload.get("items") == []
+            and not payload.get("missing") and _dict(payload.get("pagination")).get("head_cursor")
+            and _dict(payload.get("coverage")).get("status") in {"full", "partial"}):
+        # A completed cursor read attests the empty journal page. Source freshness
+        # and registry coverage still qualify what this says about company news.
+        status_class = _status_class("valid_empty")
     # Session-close finality is a dataset-specific axis, not a generic status.
     # A pending official-daily reconciliation does not block this evidence.
     if (
@@ -1509,6 +1553,34 @@ def _quality_for_capability(
         _technical_indicator_clock_payload(payload)
         if capability_id == "technical.indicators" else metadata_payload
     )
+    source_metadata = metadata_payload
+    if capability_id == "fundamentals.financials" and market.upper() == "US" and isinstance(payload, dict):
+        financial = _dict(payload.get("financial_contract"))
+        sec_ref = next((ref for ref in _list(financial.get("source_refs"))
+                        if isinstance(ref, dict) and ref.get("type") == "sec_filing_fact"), {})
+        source_metadata = {"selected_source": sec_ref.get("type"), "selected_provider": sec_ref.get("provider")}
+        normalized = _dict(financial.get("normalized"))
+        facts = _list(normalized.get("facts")) or [fact for rows in _dict(normalized.get("metrics")).values()
+                                                    for fact in _list(rows)]
+        reporting = [fact for fact in facts if isinstance(fact, dict) and fact.get("period_end")
+                     and fact.get("period_scope") in {"ytd_3m", "discrete_3m", "ytd_6m", "ytd_9m", "annual_12m"}]
+        latest_period = max((str(f["period_end"]) for f in reporting), default=None)
+        filed_date = max((str(f["filed_date"]) for f in reporting
+                          if str(f["period_end"]) == latest_period and f.get("filed_date")), default=None)
+        clock_payload = {"as_of": latest_period, "release_at": filed_date}
+    if capability_id == "diagnostics.source_health" and isinstance(payload, dict):
+        checked_at = _dict(payload.get("freshness")).get("newest_checked_at") or payload.get("as_of")
+        clock_payload = {"as_of": checked_at, "event_time": checked_at}
+    if capability_id == "fundamentals.financials" and market.upper() == "TW" and isinstance(payload, dict):
+        contract = _dict(payload.get("financial_contract"))
+        filing = _dict(_dict(contract.get("as_reported")).get("official_filing"))
+        latest = _dict(payload.get("latest_financial"))
+        if filing.get("period") and filing["period"] == latest.get("period"):
+            clock_payload = {
+                "as_of": contract.get("as_of"),
+                "released_at": latest.get("released_at"),
+                "fetched_at": filing.get("fetched_at"),
+            }
     if capability_id == "market.indices" and isinstance(payload, dict) and "mixed_trade_dates" in payload:
         clock_payload = {key: payload.get(key) for key in ("as_of", "trade_date", "event_time", "fetched_at")}
     if capability_id in {"market.hot_groups", "market.sectors"} and isinstance(payload, dict) and "observed_trade_date" in payload:
@@ -1646,7 +1718,10 @@ def _quality_for_capability(
 
     temporal = _temporal_summary(payload)
     current_session_identity = _current_session_identity_summary(payload)
-    units = _unit_summary(payload)
+    units = _unit_summary(
+        payload, check_result_volume_units=market.upper() == "US"
+        and capability_id in {"watchlist.radar", "watchlist.ranking"},
+    )
     continuity = (
         _continuity_summary(payload, market=market)
         if capability_id == "intraday.bars"
@@ -2040,11 +2115,11 @@ def _quality_for_capability(
             keys={"source_grade"},
         ),
         "selected_provider": metadata_value(
-            metadata_payload,
+            source_metadata,
             keys={"selected_provider", "provider"},
         ),
         "selected_source": metadata_value(
-            metadata_payload,
+            source_metadata,
             keys={"selected_source", "source"},
         ),
         "selection_reason": metadata_value(
