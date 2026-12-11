@@ -290,6 +290,65 @@ class TradeHttpTests(unittest.TestCase):
             finally:
                 h.close()
 
+    def test_fixed_draft_routes_and_older_native_fail_closed(self):
+        from contextlib import ExitStack
+        from app.routers import conditional_candidates as routes
+        from app.research.manual_desk_service import ManualDeskService
+        from app.research.candidate_control import ControlUnavailable
+
+        app = FastAPI()
+        app.include_router(routes.router, prefix="/fixture")
+        client = OfflineClient(app)
+        with TemporaryDirectory() as root, ExitStack() as cleanup:
+            h = ExitHarness(Path(root) / "journal.sqlite")
+            cleanup.callback(h.close)
+            status = {}
+            sent = []
+
+            def control(value):
+                if value["operation"] == "status":
+                    return status
+                argv = value["request"]["argv"]
+                sent.append(argv)
+                if argv[0].startswith("desk-protection"):
+                    raise ControlUnavailable("EXECUTOR_RESPONSE_UNKNOWN")
+                return dispatch(h.app, value["request"], selected_account=h.runtime.account_id)
+
+            with patch.object(exit_plans, "ExitPlanService", return_value=ExitPlanService(control=control)), \
+                    patch.object(routes, "ManualDeskService", return_value=ManualDeskService(control=control)):
+                spec = dict(plan_id="entry", account_ref=client.get("/fixture/trade-plans").json()["account_ref"],
+                            symbol="8227", venue="TPEX", lot="Common", quantity=2000, valid_from=h.day,
+                            entry_limit="199", position_type="cash")
+                row = client.post("/fixture/trade-plans", json=spec).json()
+                plan = dict(plan=dict(spec, entry_limit="198"), reason="edit", request_id="rev",
+                            expected_digest=row["digest"], expected_revision=1)
+                rules = dict(enabled=False, exit_limit_price="190", stop_loss="190")
+                order = dict(market="TW", request_id="edit", expected_revision=1, rules=rules)
+                path = "/fixture/trade-plans/entry/revise-draft"
+                protection = "/fixture/desk/executions/entry/protection-draft"
+                sent.clear()
+                for route, body in ((path, plan), (protection, order)):
+                    self.assertEqual(client.post(route, json=dict(body, caller="app", approved=True)).status_code, 422)
+                    blocked = client.post(route, json=body)
+                    self.assertEqual(blocked.status_code, 503)
+                    self.assertEqual(blocked.json()["detail"]["code"], "NATIVE_DRAFT_REVISIONS_UNAVAILABLE")
+                self.assertFalse(sent)
+                status["draft_revision_contract"] = "omi.draft-revisions.v1"
+                for enabled in (True, 0, "false", None):
+                    bad = dict(order, rules=dict(rules, enabled=enabled))
+                    self.assertEqual(client.post(protection, json=bad).status_code, 422)
+                self.assertFalse(sent)
+                unknown = client.post(protection, json=order)
+                self.assertEqual(unknown.status_code, 503)
+                self.assertEqual(unknown.json()["detail"]["code"], "EXECUTOR_RESPONSE_UNKNOWN")
+                self.assertEqual([v[0] for v in sent], ["desk-protection-draft"])
+                revised = client.post(path, json=plan)
+                self.assertEqual(revised.status_code, 200, revised.json())
+                self.assertEqual(sent[-1][:3], ["trade-change", "entry", "revise-draft"])
+                self.assertEqual(revised.json()["state"], "DRAFT")
+                self.assertEqual(revised.json()["revision"], 2)
+                self.assertFalse(h.broker.attempts)
+
     def test_odd_acceptance_change_uses_calendar(self):
         from datetime import date
         for day, expected in ((date(2026,12,4), (9,0)), (date(2026,12,7), (8,30))):

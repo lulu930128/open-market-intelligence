@@ -89,7 +89,7 @@ def test_backend_preserves_explicit_native_rejection(monkeypatch):
 def test_actual_asgi_not_attempted_envelope_and_exact_durable_pin(desk, pipeline):
     stage = pipeline("POST", "/desk/draft", draft_body()).json()
     def missing(request):
-        assert request == {"operation": "status"}
+        assert request == {"operation": "status", "market": "TW"}
         raise ControlUnavailable("EXECUTOR_UNAVAILABLE", error_type="FileNotFoundError")
     desk.state["exchange"] = missing
     result = pipeline("POST", "/desk/staged/" + stage["id"] + "/confirm", selection(stage))
@@ -105,7 +105,7 @@ def test_actual_asgi_not_attempted_envelope_and_exact_durable_pin(desk, pipeline
     assert current["revision"] == stage["revision"] + 1 and current["digest"] != stage["digest"]
     assert current["manual_stage"] == {**stage["manual_stage"],
         "submission_attempt": result.json()["error"]["detail"]["submission_attempt"]}
-    assert current["lifecycle"] == "STAGED" and desk.calls == [{"operation": "status"}]
+    assert current["lifecycle"] == "STAGED" and desk.calls == [{"operation": "status", "market": "TW"}]
     assert desk.sdk.broker.attempts == [] and desk.app.list() == []
 
 
@@ -139,10 +139,10 @@ def test_not_attempted_commit_fences_another_confirm_still_in_readiness(desk, pi
     original = desk.state["exchange"]
 
     def overlapping_ready_read(request):
-        assert request == {"operation": "status"}
+        assert request == {"operation": "status", "market": "TW"}
         ready = original(request)
         def refuse(other_request):
-            assert other_request == {"operation": "status"}
+            assert other_request == {"operation": "status", "market": "TW"}
             raise ControlUnavailable("EXECUTOR_UNAVAILABLE")
         desk.state["exchange"] = refuse
         second = pipeline("POST", "/desk/staged/" + stage["id"] + "/confirm", selection(stage))
@@ -172,7 +172,7 @@ def test_failed_not_attempted_write_never_emits_a_durable_receipt(desk, pipeline
         raise RuntimeError("fixture rollback before commit")
 
     def unavailable(value):
-        assert value == {"operation": "status"}
+        assert value == {"operation": "status", "market": "TW"}
         raise ControlUnavailable("EXECUTOR_UNAVAILABLE")
 
     monkeypatch.setattr(candidate_store, "append", reject_after_append)
@@ -245,7 +245,7 @@ def test_unqualified_busy_readiness_never_stages_a_send(desk, pipeline, admissio
     def exchange(request):
         calls.append(request["operation"])
         status = original(request)
-        assert request == {"operation": "status"}
+        assert request == {"operation": "status", "market": "TW"}
         return {**status, "connection": {"ready": False, "foreground_admission": admission}}
     desk.state["exchange"] = exchange
     result = pipeline("POST", "/desk/staged/" + stage["id"] + "/confirm", selection(stage))

@@ -60,6 +60,51 @@ class DeskProtectionTests(unittest.TestCase):
                 self.assertEqual(final["reserved_exit_quantity"], 1000, final)
                 self.assertTrue(runtime.verify())
 
+    def test_inactive_draft_revision_does_not_run_effects(self):
+        from unittest.mock import patch
+        from execution_runtime.application import ExecutionApplication
+        from execution_runtime.headless import dispatch
+        import json
+
+        with TemporaryDirectory() as root:
+            with ExecutionRuntime(Path(root) / "draft.sqlite", account_id=ACCOUNT, trade_date=DAY,
+                    session_factory=DualFactory(), clock=lambda: NOW, strategy_effects=False) as runtime:
+                rules = asdict(StrategyRules("90", "110", "90", enabled=False))
+                selection = dict(candidate_id="draft", candidate_revision=1, pending_id="draft",
+                                 pending_revision=1, pending_digest="b" * 64)
+                order = runtime.desk_submit(dict(symbol="TEST", action="Buy", condition="CASH", lot="Common",
+                    quantity_shares=1000, price="100", protection=rules), selection)
+                eid = order["execution"]["execution_id"]
+                app = ExecutionApplication(runtime)
+
+                def revise(request="draft", revision=1, **changes):
+                    argv = ["desk-protection-draft", "--market", "TW", "--execution-id", eid,
+                            "--rules-json", json.dumps(dict(rules, **changes)), "--request-id", request,
+                            "--expected-revision", str(revision)]
+                    return dispatch(app, {"id": "fixture", "argv": argv}, selected_account=ACCOUNT)["result"]
+
+                idle(runtime)
+                with patch.object(runtime, "_wake_strategies") as wake, patch.object(runtime, "_evaluate_latest_prices") as evaluate:
+                    for _ in range(2):
+                        state = revise(stop_loss="89")["protection"]
+                        self.assertEqual(state["strategy_revision"], 2)
+                        self.assertIs(state["rules"]["enabled"], False)
+                        self.assertEqual(state["source_snapshot"]["source_id"], "draft")
+                    with self.assertRaisesRegex(ValueError, "IDEMPOTENCY_CONFLICT"):
+                        revise(stop_loss="88")
+                    with self.assertRaisesRegex(ValueError, "STALE_STRATEGY_REVISION"):
+                        revise("stale")
+                    with self.assertRaisesRegex(ValueError, "DISABLED_PROTECTION_REQUIRED"):
+                        revise("enable", 2, enabled=True)
+                    with patch.object(runtime, "strategy_effects", True), self.assertRaisesRegex(ValueError, "INACTIVE_PROTECTION_REQUIRED"):
+                        revise("legacy", 2)
+                    wake.assert_not_called()
+                    evaluate.assert_not_called()
+                runtime.desk_protection("TW", eid, dict(rules, enabled=True), "app", 2)
+                with self.assertRaisesRegex(ValueError, "INACTIVE_PROTECTION_REQUIRED"):
+                    revise("race", 3)
+                self.assertTrue(runtime.desk_order("TW", eid)["protection"]["rules"]["enabled"])
+
     def test_short_direction_and_user_revision_keep_entry_identity(self):
         with TemporaryDirectory() as root:
             factory = DualFactory()

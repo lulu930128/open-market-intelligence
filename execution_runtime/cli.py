@@ -4,7 +4,6 @@ import argparse
 import json
 from dataclasses import replace
 
-from .contracts import BrokerKey
 from .review import draft_from
 from .strategy import SourceSnapshot, StrategyRules
 
@@ -54,11 +53,13 @@ def parser():
     stage.add_argument("--market", choices=("TW", "US"), required=True)
     stage.add_argument("--intents", required=True)
     routes.add_parser("desk-statement").add_argument("--trade-date", required=True)
-    for name in ("desk-order", "desk-cancel", "desk-protection"):
+    for name in ("desk-order", "desk-cancel", "desk-protection", "desk-protection-draft"):
         desk = routes.add_parser(name)
-        desk.add_argument("--market", choices=("TW", "US"), required=True)
+        # The gateway can resolve a legacy execution-id-only request. The worker
+        # always receives an explicit market (also required by direct stdin).
+        desk.add_argument("--market", choices=("TW", "US"))
         desk.add_argument("--execution-id", required=True)
-        if name == "desk-protection":
+        if name in {"desk-protection", "desk-protection-draft"}:
             desk.add_argument("--rules-json", required=True)
             desk.add_argument("--request-id", required=True)
             desk.add_argument("--expected-revision", type=int, required=True)
@@ -136,6 +137,8 @@ def parser():
 
 def run(application, argv, *, selected_account=None):
     args = parser().parse_args(argv)
+    if hasattr(args, "market") and args.market is None:
+        raise ValueError("MARKET_REQUIRED")
     if args.route == "trade-status":
         return application.trade_status(args.plan_id)
     if args.route == "trade-change":
@@ -171,8 +174,9 @@ def run(application, argv, *, selected_account=None):
         return application.desk_statement(args.trade_date)
     if args.route in {"desk-order", "desk-cancel"}:
         return getattr(application, args.route.replace("-", "_"))(args.market, args.execution_id)
-    if args.route == "desk-protection":
-        return application.desk_protection(args.market, args.execution_id, json_value(args.rules_json), args.request_id, args.expected_revision)
+    if args.route in {"desk-protection", "desk-protection-draft"}:
+        revise = application.desk_protection_draft if args.route == "desk-protection-draft" else application.desk_protection
+        return revise(args.market, args.execution_id, json_value(args.rules_json), args.request_id, args.expected_revision)
     if args.route == "draft":
         return application.draft(_draft(args.draft_json, selected_account))
     if args.route == "candidate-prepare":
@@ -186,8 +190,8 @@ def run(application, argv, *, selected_account=None):
     if args.route == "cancel":
         if selected_account is not None and args.account_id != "SELECTED":
             raise ValueError("SELECTED_ACCOUNT_ALIAS_REQUIRED")
-        return application.cancel(args.execution_id, BrokerKey(selected_account or args.account_id, args.trade_date,
-                                                              args.broker_order_id))
+        key = application.broker_key(selected_account or args.account_id, args.trade_date, args.broker_order_id)
+        return application.cancel(args.execution_id, key)
     if args.route.startswith("strategy-"):
         if args.route == "strategy-status":
             return application.strategy_status(args.identity)

@@ -6,7 +6,7 @@ import json
 from execution.validation import identifier, require
 from .contracts import BrokerKey, command_payload, decimal, digest
 from .position import allocate, exit_side, facts, scope
-from .protection import occupied, validate_market, in_window
+from .protection import needs_reconciliation, occupied, validate_market, in_window
 from .review import stamp
 from .storage import state_from
 from .trade_plan import normalize, replay
@@ -17,6 +17,43 @@ def pending(c, order):
 
 
 class TradeLifecycle:
+    def _entry_can_still_fill(self, con, command):
+        order = self._exit_order_status(con, command.execution_id)
+        return pending(command, order) or needs_reconciliation(order)
+
+    @staticmethod
+    def _stop_quote_key(symbol):
+        # TW plan risk always follows the Common tape. Order sizing stays in Trade.terms.
+        return symbol, False
+
+    @staticmethod
+    def _stop_rule(t):
+        if t.authorized and t.protection and not t.stopped and t.spec["stop_loss"]:
+            return t.key[1], decimal(t.spec["stop_loss"])
+        return None
+
+    @staticmethod
+    def _stop_crossed(rule, price):
+        side, threshold = rule
+        return price <= threshold if side == "cash" else price >= threshold
+
+    def _stop_levels(self, con):
+        # Negative filter only. Refresh on committed fills, including late fills,
+        # without waiting for a subscription refresh or a new inventory snapshot.
+        levels = defaultdict(set)
+        for t in self._trades(con).values():
+            rule = self._stop_rule(t)
+            if rule and self._plan_lineage(con, t):
+                levels[self._stop_quote_key(t.key[0])].add(rule)
+        return dict(levels)
+
+    def _possible_trade_stop(self, key, tick):
+        rules = self._trade_stop_levels.get(key)
+        if not rules or not tick.get("trade_progress"):
+            return False
+        price = decimal(tick["price"])
+        return any(self._stop_crossed(rule, price) for rule in rules)
+
     def _trade_records(self, con):
         return [
             (r[0], json.loads(r[1]))
@@ -32,6 +69,8 @@ class TradeLifecycle:
         self._append(
             con, "TRADE_PLAN", None, dict(version=1, plan_id=pid, action=action, **fields), occurred_at=at
         )
+        if action in ("arm", "revise", "enable-protection", "disable-protection", "stop"):
+            self._stop_rule_changes.add(con)
 
     def _current_inventory(self):
         r = (self._cash_inventory or {}).get("receipt")
@@ -67,6 +106,15 @@ class TradeLifecycle:
             for purpose, c in t.claims
         ]
 
+    def _confirmed_shares(self, con, command):
+        return state_from(json.loads(self._row(con, command.execution_id)["state"])).cumulative_filled
+
+    def _plan_lineage(self, con, t):
+        qty = t.spec["quantity"] if t.spec["position_id"] else 0
+        for purpose, command in t.claims:
+            qty += self._confirmed_shares(con, command) * (1 if purpose == "ENTRY" else -1)
+        return max(0, qty)
+
     def _allocations(self, con, trades, *, record=False):
         receipt = self._current_inventory()
         account = self._account_ref(con)
@@ -80,24 +128,18 @@ class TradeLifecycle:
         # Only cumulative shares belong in the allocation equation. Replaying
         # cancellation proofs for every historic order on each tick is both
         # unnecessary and expensive. Dispatch still checks exact terminal proof.
-        def filled(command):
-            return state_from(json.loads(self._row(con, command.execution_id)["state"])).cumulative_filled
-
         owners = defaultdict(dict)
         for sid, s in self._strategies(con).items():
             if s.entry.account_id != self.account_id:
                 continue
             owners[scope(s.entry)]["strategy/" + sid] = (
-                filled(s.entry) - sum(filled(c) for c in s.exits),
+                self._confirmed_shares(con, s.entry) - sum(self._confirmed_shares(con, c) for c in s.exits),
                 s.rules.enabled,
             )
         for pid, t in trades.items():
             if not t.authorized or t.spec["account_ref"] != account:
                 continue
-            qty = t.spec["quantity"] if t.spec["position_id"] else 0
-            for purpose, command in t.claims:
-                qty += filled(command) * (1 if purpose == "ENTRY" else -1)
-            owners[t.key]["plan/" + pid] = (max(0, qty), True)
+            owners[t.key]["plan/" + pid] = (self._plan_lineage(con, t), True)
         result = {}
         for key in sorted(set(observed) | set(old) | set(owners)):
             prior = old.get(key, {})
@@ -345,21 +387,27 @@ class TradeLifecycle:
             entry = "HELD"
         elif t.expired(self.trade_date):
             entry = "EXPIRED"
+        elif any(o["rollover_fill_gap"] for o in orders if o["purpose"] == "ENTRY"):
+            entry = "RECONCILING"
+        elif reserved and entered + reserved > t.spec["quantity"]:
+            entry = "RECONCILING"
+            reasons.append("ENTRY_RESERVATION_EXCEEDS_TARGET")
         elif reserved:
             entry = "WAITING_FILL"
         elif not remaining:
             entry = "FILLED"
+        elif market.get("trade_date") != self.trade_date or "SESSION_UNAVAILABLE" in reasons:
+            entry = "WAITING_SESSION"
         elif not market.get("targets", {}).get(t.spec["entry_limit"]):
             entry = "WAITING_VALID_PRICE"
-        elif not t.entry_active(self.trade_date) or not in_window(market, t.spec["lot"], now):
+        elif market.get("reasons") or not t.terms("ENTRY", remaining, self.trade_date, now):
             entry = "WAITING_SESSION"
         else:
             entry = "WAITING_ENTRY"
         monitoring_blocked = bool(reasons)
-        if any(
-            o["reconcile_required"] and not o["terminal_proven"] and not o["rejection_proven"] for o in orders
-        ):
+        if any(needs_reconciliation(o) for o in orders):
             reasons.append("ORDER_RECONCILIATION_REQUIRED")
+            reasons.extend(sorted({o["rollover_fill_gap"] for o in orders if o["rollover_fill_gap"]}))
         if any(
             o.get("rejection_proven") and o["trade_date"] == self.trade_date and o["revision"] == t.revision
             for o in orders
@@ -367,8 +415,14 @@ class TradeLifecycle:
             reasons.append("BROKER_REJECTED_WAITING_NEW_REVISION_OR_SESSION")
         if managed and not pos.get("limits", {}).get(t.spec["lot"]):
             reasons.append("EXIT_CAPACITY_UNAVAILABLE")
+        stop_evidence = self._tw_stop_price_evidence(t.key[0], t.spec["lot"], now)
+        stop_evidence["exit_capacity"] = {
+            "lot_limit_shares": pos.get("limits", {}).get(t.spec["lot"]),
+            "managed_shares": managed,
+            "basis": "BROKER_MIN_SALEQTY_AORDQTY_BEFORE_LOCAL_RESERVATIONS",
+        }
         if managed and t.spec["stop_loss"] and not t.stopped:
-            if not self.price_source_status(t.key[0], t.spec["lot"] == "Odd").get("native_qualified"):
+            if not stop_evidence["qualified_within_5s"]:
                 monitoring_blocked = True
                 reasons.append("STOP_TICK_UNQUALIFIED")
         working = sum(
@@ -412,14 +466,14 @@ class TradeLifecycle:
             else None,
             protection_enabled=enabled,
             stop_monitoring_ready=stop_ready,
+            stop_monitoring_evidence=stop_evidence,
             tp_working_quantity=working,
             tp_orders=[o for o in orders if o["purpose"].startswith("TP:")],
             protection_ready=bool(enabled and managed and (stop_ready or working >= managed)),
             stop_triggered=t.stopped,
             trigger=t.trigger,
             has_outstanding_orders=any(
-                pending(c, o)
-                or (o["reconcile_required"] and not o["terminal_proven"] and not o["rejection_proven"])
+                pending(c, o) or needs_reconciliation(o)
                 for (_, c), o in zip(t.claims, orders)
             ),
             archived=t.state == "ARCHIVED",
@@ -456,6 +510,7 @@ class TradeLifecycle:
     def trade_change(self, pid, action, value):
         require(self.market == "TW", "TW_REQUIRED")
         identifier(pid)
+        draft_only = action == "revise-draft"
         with self._transaction() as con:
             trades = self._trades(con)
             t = trades.get(pid)
@@ -470,6 +525,10 @@ class TradeLifecycle:
                     self._trade_event(con, pid, action, plan=spec, submitted=value)
             else:
                 require(t is not None, "TRADE_PLAN_NOT_FOUND")
+                if draft_only:
+                    # Check under the same writer lock as replay and the revision/digest pin.
+                    require(t.state == "DRAFT" and not t.authorized, "UNAUTHORIZED_DRAFT_REQUIRED")
+                    action = "revise"  # preserve the existing event and receipt vocabulary
                 prior = t.requests.get(value.get("request_id"))
                 if prior:
                     require(
@@ -518,7 +577,8 @@ class TradeLifecycle:
                     updated = self._trades(con)  # validate transition, digest and revision before commit
                     if action == "arm" and t.spec["position_id"]:
                         self._allocations(con, updated, record=True)
-        self._wake_strategies()
+        if not draft_only:
+            self._wake_strategies()
         return self.trade_status(pid)
 
     def trade_market(self, pid, evidence):
@@ -536,23 +596,15 @@ class TradeLifecycle:
         self._wake_strategies()
         return {"strategy_id": pid, "market_evidence": evidence}
 
-    def _trade_tick(self, con, key, tick):
-        if not tick.get("trade_progress"):
+    def _trade_tick(self, con, key, tick, *, generation=None):
+        if key != self._stop_quote_key(tick["symbol"]) or tick["odd_lot"] or not tick.get("trade_progress"):
             return
         trades = self._trades(con)
         positions = None
+        price = decimal(tick["price"])
         for pid, t in trades.items():
-            stop = t.spec["stop_loss"]
-            if (
-                not stop
-                or not t.protection
-                or not t.authorized
-                or t.stopped
-                or (t.key[0], t.spec["lot"] == "Odd") != key
-            ):
-                continue
-            price = decimal(tick["price"])
-            if not (price <= decimal(stop) if t.key[1] == "cash" else price >= decimal(stop)):
+            rule = self._stop_rule(t)
+            if t.key[0] != key[0] or not rule or not self._stop_crossed(rule, price):
                 continue
             if positions is None:
                 positions = self._allocations(con, trades)
@@ -561,7 +613,13 @@ class TradeLifecycle:
                 pos.get(field, {}).get("plan/" + pid) for field in ("allocations", "pending_inventory")
             ):
                 continue
-            self._trade_event(con, pid, "stop", tick={**tick, "session_generation": self.session.generation})
+            _, meta = self._tick_provenance[key]
+            self._trade_event(con, pid, "stop", tick={
+                **tick, "quote_lot": "Common", "execution_lot": t.spec["lot"],
+                "stop_loss": t.spec["stop_loss"], "quote_epoch": meta["quote_epoch"],
+                "tick_id": meta["tick_id"], "volume": meta["volume"], "delay_time": meta["delay_time"],
+                "session_generation": self.session.generation if generation is None else generation,
+            })
             self._stop_transactions.add(con)
 
     def _trade_candidate(self, con, pid, t, positions, *, exclude=None, now):
@@ -614,11 +672,7 @@ class TradeLifecycle:
         if any(o["filled_shares"] for purpose, _, o in rows if purpose != "ENTRY"):
             return None
         entries = [(c, o) for purpose, c, o in rows if purpose == "ENTRY"]
-        if any(
-            pending(c, o)
-            or (o["reconcile_required"] and not o["terminal_proven"] and not o.get("rejection_proven"))
-            for c, o in entries
-        ):
+        if any(pending(c, o) or needs_reconciliation(o) for c, o in entries):
             return None
         amount = t.spec["quantity"] - sum(o["filled_shares"] for _, o in entries)
         if amount > 0 and t.terms("ENTRY", amount, self.trade_date, now):
@@ -671,17 +725,23 @@ class TradeLifecycle:
                         self._trade_event(con, pid, "end", reason=reason)
                         t.ended = reason
                 reserved = sum(pending(c, o) for purpose, c, o in rows if purpose != "ENTRY")
+                # A dated Deal may arrive after today's residual was claimed.
+                # Cancel only today's excess through the normal ACK/terminal
+                # path. The next pass recomputes all fills, including the race.
+                exposure = defaultdict(int)
                 for purpose, c, o in rows:
-                    obsolete = (
-                        not t.entry_active(self.trade_date) or c.revision < self._last_rule_revision(t)
-                        if purpose == "ENTRY"
-                        else not t.protection
-                        or (managed is not None and reserved > managed)
-                        or (
-                            purpose.startswith("TP:")
-                            and (t.stopped or c.revision < self._last_rule_revision(t))
-                        )
-                    )
+                    exposure[purpose] += occupied(c, o)
+                revision = self._last_rule_revision(t)
+                for purpose, c, o in rows:
+                    if purpose == "ENTRY":
+                        obsolete = (not t.entry_active(self.trade_date) or c.revision < revision
+                                    or exposure[purpose] > t.spec["quantity"])
+                    else:
+                        obsolete = not t.protection or (managed is not None and reserved > managed)
+                        if purpose.startswith("TP:") and not obsolete:
+                            index = int(purpose.split(":")[1])
+                            obsolete = (t.stopped or c.revision < revision
+                                        or exposure[purpose] > t.spec["targets"][index]["quantity"])
                     if (
                         obsolete
                         and pending(c, o)

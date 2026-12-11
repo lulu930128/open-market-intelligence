@@ -11,7 +11,7 @@ from app.market.trading_calendar import (
 )
 from app.market.taiwan_price_rules import normalize_taiwan_stock_price
 from app.market_data.contracts import AuthorityClass, RegulatoryFlag
-from .candidate_control import ControlUnavailable, command, request_control
+from .candidate_control import ControlUnavailable, command, request_control, require_draft_revisions
 
 
 logger = logging.getLogger(__name__)
@@ -203,6 +203,8 @@ class ExitPlanService:
         return command(self.control, ["trade-status", *([plan_id] if plan_id else [])])
 
     def trade_change(self, plan_id, action, value):
+        if action == "revise-draft":
+            require_draft_revisions(self.control)
         return command(self.control, ["trade-change", plan_id, action, "--value", json.dumps(value, allow_nan=False)])
 
     def create(self, value):

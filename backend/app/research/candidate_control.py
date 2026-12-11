@@ -7,6 +7,13 @@ from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parents[3]
 
+# A transport exception is not broker rejection, even on older control
+# processes that serialized every exception as ExecutionRejected.
+_TRANSPORT_UNKNOWN = {"EXECUTOR_RESPONSE_UNKNOWN", "EXECUTOR_UNAVAILABLE",
+    "MARKET_RESPONSE_UNKNOWN_DO_NOT_RESEND", "MARKET_WORKER_UNAVAILABLE",
+    "MARKET_JOURNAL_LOOKUP_UNAVAILABLE", "CONTROL_FAILED", "SUBMIT_RESULT_UNKNOWN",
+    "CANCEL_RESPONSE_UNKNOWN", "US_CANCEL_RESPONSE_UNKNOWN"}
+
 
 class ControlUnavailable(RuntimeError):
     def __init__(self, code, *, error_type=None):
@@ -35,6 +42,10 @@ class ControlRejected(ControlUnavailable):
 
 def request_control(value):
     arguments = [str(ROOT / ".venv-kgi/Scripts/python.exe"), "-B", "-m", "execution_runtime.control", value["operation"]]
+    if "market" in value:
+        if value["market"] not in ("TW", "US"):
+            raise ValueError("INVALID_EXECUTION_MARKET")
+        arguments += ["--market", value["market"]]
     if value["operation"] == "command":
         arguments += ["--request-json", json.dumps(value["request"], ensure_ascii=True, allow_nan=False)]
     try:
@@ -57,7 +68,7 @@ def request_control(value):
             # Legacy control clients reported local timeout/identity failures as
             # ExecutionRejected without a Native code. Never infer rejection.
             code = "EXECUTOR_RESPONSE_UNKNOWN" if kind == "ExecutionRejected" else "EXECUTOR_UNAVAILABLE"
-        if kind == "ExecutionRejected" and code not in {"EXECUTOR_RESPONSE_UNKNOWN", "EXECUTOR_UNAVAILABLE"}:
+        if kind == "ExecutionRejected" and code not in _TRANSPORT_UNKNOWN:
             raise ControlRejected(code, error_type=error_type)
         raise ControlUnavailable(code, error_type=error_type)
     if "result" not in response:
@@ -65,8 +76,19 @@ def request_control(value):
     return response["result"]
 
 
-def command(control, argv):
-    response = control({"operation": "command", "request": {"id": str(uuid4()), "argv": argv}})
+def require_draft_revisions(control, market="TW"):
+    # During rolling adoption an older Native must never receive a full revision.
+    # This check is for compatibility only. Native enforces the state atomically.
+    status = control({"operation": "status", "market": market})
+    if not isinstance(status, dict) or status.get("draft_revision_contract") != "omi.draft-revisions.v1":
+        raise ControlUnavailable("NATIVE_DRAFT_REVISIONS_UNAVAILABLE")
+
+
+def command(control, argv, *, market=None):
+    response = control({"operation": "command", **({"market": market} if market else {}),
+                        "request": {"id": str(uuid4()), "argv": argv}})
     if not response.get("ok"):
+        if response.get("error") in _TRANSPORT_UNKNOWN:
+            raise ControlUnavailable(response["error"])
         raise ControlRejected(response.get("error", "EXECUTOR_COMMAND_FAILED"))
     return response["result"]

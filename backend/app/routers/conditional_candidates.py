@@ -4,7 +4,7 @@ from decimal import Decimal
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
@@ -69,6 +69,14 @@ class DeskProtection(DeskMarket):
     expected_revision: int = Field(gt=0, strict=True)
 
 
+class DraftRules(OrderProtection):
+    enabled: StrictBool = Field(..., description="Must be false. Native also checks current strategy effects.")
+
+
+class DraftProtection(DeskProtection):
+    rules: DraftRules
+
+
 def desk_call(method, *args, db=None, **kwargs):
     try:
         return getattr(ManualDeskService(db), method)(*args, **kwargs)
@@ -121,8 +129,9 @@ def desk_draft(request: DeskDraft, db: Session = Depends(get_db)):
 
 
 @router.get("/desk/staged")
-def desk_staged(after: str = "", limit: int = Query(100, ge=1, le=100), db: Session = Depends(get_db)):
-    return desk_call("staged", after=after, limit=limit, db=db)
+def desk_staged(after: str = "", limit: int = Query(100, ge=1, le=100),
+               market: Literal["TW", "US"] | None = None, db: Session = Depends(get_db)):
+    return desk_call("staged", after=after, limit=limit, market=market, db=db)
 
 
 @router.get("/desk/staged/{identity}")
@@ -137,27 +146,27 @@ def desk_stage_confirm(identity: str, request: Approve, db: Session = Depends(ge
 
 
 @router.get("/desk/order-reports")
-def desk_orders():
-    return desk_call("readback")
+def desk_orders(market: Literal["TW", "US"] | None = None):
+    return desk_call("readback", market=market)
 
 
 @router.get("/desk/fills")
-def desk_fills():
-    return desk_call("fills")
+def desk_fills(market: Literal["TW", "US"] | None = None):
+    return desk_call("fills", market=market)
 
 
 @router.get("/desk/inventory")
-def desk_inventory():
-    return desk_call("inventory")
+def desk_inventory(market: Literal["TW", "US"] | None = None):
+    return desk_call("inventory", market=market)
 
 
 @router.get("/desk/status")
-def desk_status():
-    return desk_call("status")
+def desk_status(market: Literal["TW", "US"] | None = None):
+    return desk_call("status", market=market)
 
 
 @router.get("/desk/executions/{identity}")
-def desk_order(identity: str, market: Literal["TW", "US"]):
+def desk_order(identity: str, market: Literal["TW", "US"] | None = None):
     return desk_call("order", identity, market=market)
 
 
@@ -166,21 +175,28 @@ def desk_cancel_order(identity: str, request: DeskMarket):
     return desk_call("cancel_order", identity, market=request.market)
 
 
+@router.post("/desk/executions/{identity}/protection-draft")
+def desk_protection_draft(identity: str, request: DraftProtection):
+    if request.rules.enabled:
+        raise HTTPException(422, detail={"code": "DISABLED_PROTECTION_REQUIRED"})
+    return desk_call("protection_draft", identity, **request.model_dump(mode="json"))
+
+
 @router.post("/desk/executions/{identity}/protection")
 def desk_protection(identity: str, request: DeskProtection):
     return desk_call("protection", identity, **request.model_dump(mode="json"))
 
 
 @router.post("/desk/reviews/{identity}/confirm")
-def desk_confirm(identity: str, request: Approve):
+def desk_confirm(identity: str, request: Approve, market: Literal["TW", "US"] | None = None):
     return desk_call("confirm", identity, expected_revision=request.expected_revision,
-                     expected_digest=request.expected_digest)
+                     expected_digest=request.expected_digest, market=market)
 
 
 @router.post("/desk/executions/{identity}/cancel")
-def desk_cancel(identity: str, request: DeskCancel):
+def desk_cancel(identity: str, request: DeskCancel, market: Literal["TW", "US"] | None = None):
     return desk_call("cancel", identity, trade_date=request.trade_date.isoformat(),
-                     broker_order_id=request.broker_order_id)
+                     broker_order_id=request.broker_order_id, market=market)
 
 
 @router.get("/{identity}")

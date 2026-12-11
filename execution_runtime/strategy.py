@@ -1,8 +1,7 @@
 """Pure mutable-strategy contracts/replay/projections, never a broker ledger.
 
-Broker quantities come from the runtime's existing order/fill facts. An exit
-claim reserves its entire quantity until actual fills consume it. Cancellation,
-rejection or UNKNOWN never makes an uncertain reservation reusable.
+Broker quantities come from the runtime's existing order/fill facts. TW ROD
+expiry releases unused capacity while preserving fills and scoped uncertainty.
 """
 
 from dataclasses import asdict, dataclass, field, replace
@@ -12,7 +11,7 @@ from execution.validation import identifier, integer, money, require
 from .contracts import Command, command_from, decimal, digest, encoded
 from .review import stamp
 from .research_management import validate_management, validate_plan, effective_rules
-from .protection import POLICY, command_for, occupied, validate_market
+from .protection import POLICY, command_for, needs_reconciliation, occupied, validate_market
 
 
 STRATEGY_VERSION = 1
@@ -319,9 +318,14 @@ def quantities(strategy, entry, exits, trade_date=None):
     known = entry["filled_shares"] is not None and all(o["filled_shares"] is not None for o in exits)
     entered = entry["filled_shares"] if entry["filled_shares"] is not None else entry.get("confirmed_filled_shares", 0)
     exited = sum(o["filled_shares"] if o["filled_shares"] is not None else o.get("confirmed_filled_shares", 0) for o in exits)
-    committed = sum(occupied(c, o) if strategy.rules.enabled or strategy.exit_policies.get(c.execution_id) == POLICY else
+    committed = sum(occupied(c, o) if o.get("rod_expired") or strategy.rules.enabled or strategy.exit_policies.get(c.execution_id) == POLICY else
         (0 if o["submit_stage"] == "NOT_SENT" else c.quantity) for c, o in zip(strategy.exits, exits))
-    require(0 <= exited <= committed <= entered, "STRATEGY_QUANTITY_CONFLICT")
+    # A late prior-day exit may make today's still-working protection excessive.
+    # Expose that reservation to the existing excess-cancel path. Claim-time
+    # backing is verified separately against the Journal prefix.
+    excess = committed > entered and any(o.get("rod_expired") for o in exits)
+    require(0 <= exited <= min(committed, entered) and (committed <= entered or excess),
+            "STRATEGY_QUANTITY_CONFLICT")
     effective, reserved = entered - exited, committed - exited
     if entered == strategy.entry.quantity:
         remaining = 0
@@ -336,8 +340,9 @@ def quantities(strategy, entry, exits, trade_date=None):
         remaining = None
     target = strategy.target_position
     available = max(0, effective - reserved - target) if target is not None and entry["filled_shares"] is not None else 0
-    unresolved = (entry["reconcile_required"] and not entry.get("terminal_proven")) or any(
-        o["reconcile_required"] and not o.get("terminal_proven") for o in exits)
+    unresolved = excess or (entry["reconcile_required"] and not entry.get("terminal_proven")) or any(
+        needs_reconciliation(o) if o.get("rod_expired") else o["reconcile_required"] and not o.get("terminal_proven")
+        for o in exits)
     if target is None:
         lifecycle = ("RECONCILING" if entry["state"] in {"UNKNOWN", "RECONCILING"} else
                      "ENTRY_ACTIVE" if not entered else "CLOSED" if effective == 0 and remaining == 0 and reserved == 0 and not unresolved

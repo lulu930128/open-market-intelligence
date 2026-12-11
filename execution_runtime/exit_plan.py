@@ -6,6 +6,7 @@ from datetime import datetime
 from execution.validation import identifier, integer, money, require
 from .contracts import command_from, Command, command_payload, day, decimal, digest
 from .review import stamp
+from .protection import rod_released
 
 
 VERSION = 1
@@ -181,6 +182,9 @@ def replay(records):
 
 
 def terminal(order):
+    """Finished for leg allocation only. Preserve the independent broker state."""
+    if order.get("rod_expired") or order.get("rollover_fill_gap"):
+        return rod_released(order)
     return (order["submit_stage"] == "NOT_SENT" or
             bool(order["broker_order_id"]) and (not order["reconcile_required"] or order.get("prior_day_terminal_proven", False))
             and order["state"] in {"FILLED", "CANCELLED"})

@@ -1,6 +1,7 @@
 "use client";
 
 import TradePlans from "./TradePlans";
+import MarketConnections from "./MarketConnections";
 import Link from "next/link";
 import { useRef, useState } from "react";
 import { ApiError, fetchJson, requestJson } from "@/lib/api";
@@ -99,6 +100,7 @@ export default function ExitPlans() {
   return <main className={styles.page}>
     <header className={styles.header}><div><h1>持股退出計畫</h1><p>固定限價、固定股數；每日委託與成交分開核對。</p></div>
       <Link href="/order-desk">返回交易工作台</Link></header>
+    <MarketConnections />
     <TradePlans />
     <p className={styles.notice}>新計畫預設關閉。啟用後，每個合法交易日於可申報時段預掛 ROD；限價未觸及也會送出委託。缺少當日官方價格證據、可用庫存或前日終結證據時會等待。</p>
     {error && <p role="alert" className={styles.error}>{error}</p>}

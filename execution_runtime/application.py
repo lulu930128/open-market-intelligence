@@ -35,6 +35,9 @@ class ExecutionApplication:
     def desk_cancel(self, market, execution_id):
         return self._runtime.desk_cancel(market, execution_id)
 
+    def desk_protection_draft(self, market, execution_id, rules, request_id, expected_revision):
+        return self._runtime.desk_protection_draft(market, execution_id, rules, request_id, expected_revision)
+
     def desk_protection(self, market, execution_id, rules, request_id, expected_revision):
         return self._runtime.desk_protection(market, execution_id, rules, request_id, expected_revision)
 
@@ -80,6 +83,9 @@ class ExecutionApplication:
 
     def manual_us_cancel(self, request_id):
         return self._runtime.manual_us_cancel(request_id)
+
+    def broker_key(self, account_id, trade_date, order_id):
+        return self._runtime._key(account_id, trade_date, order_id)
 
     def cancel(self, execution_id, key: BrokerKey):
         require(type(key) in {BrokerKey, UsBrokerKey}, "INVALID_BROKER_KEY")

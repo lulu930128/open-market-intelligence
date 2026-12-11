@@ -4,6 +4,11 @@ from dataclasses import dataclass
 from .contracts import BrokerKey, QueryBatch, SourceRead, decimal
 
 
+def deal_echo_key(item):
+    """Within one exact broker key, match an order echo without minting a fill ID."""
+    return item.seqno, item.quantity, item.source_time, decimal(item.price)
+
+
 @dataclass(frozen=True)
 class BrokerFact:
     source: str
@@ -264,11 +269,11 @@ def project(*, trade_date, generation, queried_at, received_at, batch: QueryBatc
                 "MARKET" if item.price_type == "MKT" else None)
 
         deals = {}
-        dated_trades = {(o.seqno, o.quantity, o.source_time, decimal(o.price)) for o, _, _ in records if o.market_fill_id}
+        dated_trades = {deal_echo_key(o) for o, _, _ in records if o.market_fill_id}
         for row in records:
             item = row[0]
             if item.kind == "DEAL":
-                if not item.market_fill_id and (item.seqno, item.quantity, item.source_time, decimal(item.price)) in dated_trades:
+                if not item.market_fill_id and deal_echo_key(item) in dated_trades:
                     # Preserve the order-level echo in the order facts. It
                     # cannot identify one of several exchange executions.
                     continue

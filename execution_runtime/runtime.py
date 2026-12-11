@@ -1,6 +1,6 @@
 """One execution transaction/session owner, independent of the OMI app lifecycle."""
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from collections import deque
 from copy import deepcopy
 from dataclasses import asdict, replace
@@ -18,7 +18,7 @@ from execution.validation import identifier, instant, require
 from .contracts import BrokerKey, Command, Observation, QueryBatch, ReportDiagnostic, SessionRecoveryRequired, SessionTransportError, SourceRead, command_from, command_payload, decimal, digest, encoded, observation_from
 from .contracts import CancelNotSent, CANCEL_NOT_SENT_REASONS, SUBMIT_NOT_SENT_REASONS
 from .connection_windows import ConnectionWindows
-from .kgi import KgiSessionOwner, UsSessionView, callback_observation, get, price_observation, price_session_flags, rejected_price_time
+from .kgi import KgiSessionOwner, UsSessionOwner, UsSessionView, callback_observation, get, price_observation, price_session_flags, rejected_price_time
 from .us_contracts import UsBrokerKey, UsCommand, UsObservation
 from .storage import Journal, OwnerLease, state_from, state_payload
 from .review import Draft, draft_payload, REVIEW_VERSION, expected, replay, snapshot, stamp
@@ -26,12 +26,13 @@ from .exit_plan import (VERSION as EXIT_PLAN_VERSION, plan_from as exit_plan_fro
     validate_market as validate_exit_market, admission as exit_admission, leg_status as exit_leg_status,
     terminal as exit_terminal, daily_command as exit_daily_command)
 from .trade_runtime import TradeLifecycle, pending
+from .read_projection import deal_echo_key
 from .position import scope, exit_side
 from .candidate import validate_binding
 from .strategy import (CONSENT_POLICY, STRATEGY_VERSION, SourceSnapshot, StrategyRules, price_trigger, managed_trigger, exit_unit, holding_status,
                        exit_command, quantities, replay as replay_strategies, source_payload)
 from .research_management import position_facts, management_view, effective_rules
-from .protection import POLICY as PROTECTION_POLICY, command_for, occupied, validate_market as validate_protection_market
+from .protection import POLICY as PROTECTION_POLICY, command_for, occupied, rod_expired, validate_market as validate_protection_market
 
 
 FOREGROUND_WAIT_SECONDS = 15.0
@@ -56,18 +57,20 @@ class ExecutionRuntime(TradeLifecycle):
 
     def __init__(self, journal_path, *, account_id, trade_date, session_factory,
                  clock=None, fault=None, strategy_effects=True, native_prices=False, _parent=None, _session=None,
-                 connection_windows=None, monotonic=None, exit_plan_effects=False, startup_id=None):
+                 connection_windows=None, monotonic=None, exit_plan_effects=False, startup_id=None, market=None):
         self.path = Path(journal_path).resolve()
         self.account_id, self.trade_date = account_id, trade_date
         self._parent = _parent
-        self.market = "US" if _parent is not None else "TW"
+        require(market in {None, "US", "TW"} and (market is None or _parent is None), "COMMAND_SESSION_MISMATCH")
+        self._market_scope = market
+        self.market = market or ("US" if _parent is not None else "TW")
         require((_parent is None) == (_session is None), "INVALID_SHARED_SESSION")
         require(_parent is None or type(_session) is UsSessionView, "INVALID_SHARED_SESSION")
         self.us_runtime = None
         self._us_events = deque(maxlen=256)
         self._us_event_overflow = False
         self._clock = clock or (lambda: datetime.now(timezone.utc))
-        self._connection_windows = connection_windows or ConnectionWindows()
+        self._connection_windows = connection_windows or ConnectionWindows(market)
         self._monotonic = monotonic or time.monotonic
         self._blocked_windows = set()
         self._blocked_reassessment = None
@@ -113,6 +116,7 @@ class ExecutionRuntime(TradeLifecycle):
         self._prices = {}
         self._deferred_ticks = deque()
         self._tick_provenance = {}
+        self._last_tw_progress = {}
         self._subscription_view = (None, None, ())
         self._price_session_flags = {}
         self._price_error = None
@@ -126,18 +130,28 @@ class ExecutionRuntime(TradeLifecycle):
         self._protection_waiting = False
         self._protection_failures = {}
         self._stop_transactions = set()
+        self._stop_rule_changes = set()
+        self._trade_stop_levels = {}
         self._stop_epoch = 0
         self._last_stop_commit = None
-        self.session = _session or KgiSessionOwner(session_factory, account_id, trade_date, self._callback,
-                                       self._native_price if native_prices else None, self._session_bound,
-                                       startup_id=startup_id)
-        self.environment = _session.context.environment if _session is not None else None
+        owner_type = UsSessionOwner if market == "US" else KgiSessionOwner
+        self.session = _session or owner_type(session_factory, account_id, trade_date, self._callback,
+                                       self._native_price if native_prices and market != "US" else None, self._session_bound,
+                                       startup_id=startup_id, quote_clock=self._now, market=market)
+        self.environment = _session.context.environment if _session is not None else "PRODUCTION" if market == "US" else None
+        if market == "US":
+            self.session._us_on_event = self._enqueue_us_event
+            self.session._us_on_price = self._native_price if native_prices else None
 
     def _session_bound(self, binding):
+        if self._market_scope == "US":
+            require(binding.us.environment == self.environment, "US_ENVIRONMENT_MISMATCH")
         if self._managed:
             self.account_id, self.trade_date = binding.account_id, binding.trade_date
             if not self._started:
                 self._open_journal()  # Replay before attaching vendor callbacks.
+        if self._market_scope:
+            return
         if binding.us is not None and binding.us.trade_date is not None:
             if self.us_runtime is None:
                 child = ExecutionRuntime(self.path.with_name(self.path.stem + ".us.sqlite"),
@@ -276,6 +290,14 @@ class ExecutionRuntime(TradeLifecycle):
                         "wait_seconds": round(time.monotonic() - started, 3)}
                 self._foreground_condition.notify_all()
 
+    def _connection_demand(self):
+        result = self._connection_windows.evaluate(self._now())
+        if self._market_scope is None:
+            return result
+        local = result["markets"][self.market]
+        return {"required_online": local["required_online"], "markets": {self.market: local},
+                "active_windows": [local["window_id"]] if local["required_online"] else []}
+
     def connection_status(self):
         """Memory projection only: no SDK lock, IO, login, Journal or health probe."""
         read = self._last_broker_read
@@ -296,7 +318,7 @@ class ExecutionRuntime(TradeLifecycle):
                     self.session.connected and self.session.date_matches() and busy is None,
                 "busy": busy, "retry_attempt": self._retry_attempt, "retry_at": self._retry_at,
                 "last_error": self._last_connection_error, "last_broker_read": read}
-        result["schedule"] = self._connection_windows.evaluate(self._now())
+        result["schedule"] = self._connection_demand()
         with owner._foreground_condition:
             pending = len(owner._foreground_waiters)
             capacity = pending < 4 and not owner._protection_pending.is_set()
@@ -317,9 +339,9 @@ class ExecutionRuntime(TradeLifecycle):
         result["login_recovery"] = dict(self._login_recovery) if self._login_recovery is not None else None
         if self._parent is None:
             result["us"] = self.session.us_status()
-            if self.session.bound and self.session._binding.us is not None and not self.session.date_matches():
+            if self.market == "TW" and self.session.bound and self.session._binding.us is not None and not self.session.date_matches():
                 result["date_block_reason"] = "TW_MARKET_REBIND_UNQUALIFIED"
-        else:
+        if self.market == "US":
             result.update(live_execution="MANUAL", date_basis="CLIENT_SUBMISSION_UTC"
                           if self.environment == "PRODUCTION" else "FIXTURE", broker_business_date=None)
         return result
@@ -329,6 +351,9 @@ class ExecutionRuntime(TradeLifecycle):
         with self._connection_intent_lock:
             self._desired = "OFFLINE"
             self._manual_demand_until = 0.0
+            if self._actual != "OFFLINE" and not (
+                    self._actual == "BLOCKED" and self._last_connection_error == "KGI_SESSION_CLOSE_UNVERIFIED"):
+                self._actual = "STOPPING"
             self._lifecycle_stop.set()
         if reason is not None:
             self.stop_reason = reason
@@ -336,8 +361,6 @@ class ExecutionRuntime(TradeLifecycle):
         self._strategy_wake.set()
         with self._foreground_condition:
             self._foreground_condition.notify_all()
-        if self._actual != "OFFLINE":
-            self._actual = "STOPPING"
 
     def _manual_connection_required(self):
         return (self._desired == "ONLINE" and not self._lifecycle_stop.is_set()
@@ -363,11 +386,19 @@ class ExecutionRuntime(TradeLifecycle):
 
     @serialized
     def probe_us(self, symbol):
-        require(self._parent is None and self._started, "US_PROBE_REQUIRES_ROOT_OWNER")
+        require(self._market_scope != "TW" and self._parent is None and self._started, "US_PROBE_REQUIRES_ROOT_OWNER")
         return {**self.session.us_probe(symbol), "observed_at": self._now().isoformat()}
+
+    def _market_target(self, market):
+        require(market in {"TW", "US"} and (self._market_scope is None or self.market == market),
+                "COMMAND_SESSION_MISMATCH")
+        return self if self.market == market else self.us_runtime
 
     def _manual_us_context(self):
         require(self._parent is None and self._started, "RUNTIME_NOT_STARTED")
+        if self._market_scope == "US":
+            self.session._us_active()
+            return self
         self.session.ensure_us_execution()
         self.trade_date = self.session.trade_date
         require(self.us_runtime is not None, "US_ACCOUNT_UNAVAILABLE")
@@ -381,11 +412,13 @@ class ExecutionRuntime(TradeLifecycle):
         require(len(matches) <= 1, "REVIEW_IDEMPOTENCY_CONFLICT")
         return matches[0] if matches else None
 
-    def _manual_us_output(self, child, review):
+    def _manual_us_output(self, child, review, *, read_broker=True):
         command = review.draft.command
         value = child.review_status(review.draft.review_id)
         broker = {"available": False, "reason": "NOT_SUBMITTED", "resend": False}
-        if value["execution"] is not None:
+        if value["execution"] is not None and not read_broker:
+            broker["reason"] = "JOURNAL_ONLY"
+        if value["execution"] is not None and read_broker:
             execution = value["execution"]
             try:
                 broker = self.session.us_order_readback(command, original_id=execution["original_order_id"],
@@ -446,12 +479,14 @@ class ExecutionRuntime(TradeLifecycle):
 
     @serialized
     def manual_us_status(self, request_id=None):
-        child = self._manual_us_context()
+        child = self if self._market_scope == "US" else self._manual_us_context()
         if request_id is None:
             return {"market": "US", "environment": child.environment, "account": "SELECTED_US",
                     **self.session.us_status(), "order_effects": "NOT_REQUESTED"}
         review = self._manual_us_review(child, request_id)
         require(review is not None, "UNKNOWN_US_REQUEST")
+        if self._market_scope == "US":
+            return self._manual_us_output(child, review, read_broker=False)
         child.query()
         return self._manual_us_output(child, review)
 
@@ -470,7 +505,7 @@ class ExecutionRuntime(TradeLifecycle):
     @serialized
     def desk_submit(self, order, selection):
         """One human action over the existing review, selection and claim owner."""
-        target = self._manual_us_context() if order.get("market", "TW") == "US" else self
+        target = self._manual_us_context() if order.get("market", "TW") == "US" else self._market_target("TW")
         request_id = digest(["desk", selection])
         credit_close = target.market == "TW" and (order["condition"], order["action"]) in {
             ("MARGIN", "Sell"), ("SHORT_SELLING", "Buy")}
@@ -509,7 +544,7 @@ class ExecutionRuntime(TradeLifecycle):
         require(market in {"TW", "US"} and type(intents) is list and 0 < len(intents) <= 100
                 and all(type(v) is str and len(v) == 64 and all(c in "0123456789abcdef" for c in v)
                         for v in intents), "INVALID_STAGE_INTENTS")
-        target = self.us_runtime if market == "US" else self
+        target = self._market_target(market)
         require(target is not None, "US_ACCOUNT_UNAVAILABLE")
         result = {}
         with target._journal.connection(readonly=True) as con:
@@ -523,7 +558,7 @@ class ExecutionRuntime(TradeLifecycle):
         return result
 
     def desk_order(self, market, execution_id):
-        target = self.us_runtime if market == "US" else self
+        target = self._market_target(market)
         require(target is not None, "US_ACCOUNT_UNAVAILABLE")
         value = target.status(execution_id)
         with target._journal.connection(readonly=True) as con:
@@ -533,7 +568,7 @@ class ExecutionRuntime(TradeLifecycle):
 
     @serialized
     def desk_cancel(self, market, execution_id):
-        target = self._manual_us_context() if market == "US" else self
+        target = self._manual_us_context() if market == "US" else self._market_target("TW")
         value = self.desk_order(market, execution_id)
         order = value["execution"]
         require(order["broker_order_id"] is not None, "BROKER_ORDER_ID_UNAVAILABLE")
@@ -542,7 +577,7 @@ class ExecutionRuntime(TradeLifecycle):
 
     @serialized
     def desk_protection(self, market, execution_id, rules, request_id, expected_revision):
-        target = self._manual_us_context() if market == "US" else self
+        target = self._manual_us_context() if market == "US" else self._market_target("TW")
         value = self.desk_order(market, execution_id)
         sid = value["execution"]["strategy_id"]
         require(sid is not None, "ORDER_HAS_NO_PROTECTION")
@@ -551,7 +586,40 @@ class ExecutionRuntime(TradeLifecycle):
             request_id=request_id, expected_revision=expected_revision)
         return self.desk_order(market, execution_id)
 
-    def start_managed(self, *, retry_base=5.0, retry_cap=300.0, heartbeat=60.0):
+    @serialized
+    def desk_protection_draft(self, market, execution_id, rules, request_id, expected_revision):
+        from execution.validation import integer
+
+        integer(expected_revision, positive=True)
+        target = self._market_target(market)
+        require(target is not None and target.market == market, "COMMAND_SESSION_MISMATCH")
+        require(rules.get("enabled") is False, "DISABLED_PROTECTION_REQUIRED")
+        proposed = StrategyRules(**rules)
+        proposed.validate()
+        # Exit requests can change without a strategy revision. Inspect them in
+        # the same transaction as replay. No login, price evaluation or pump wake.
+        with target._transaction() as con:
+            sid = target._command(con, execution_id).strategy_id
+            require(sid is not None, "ORDER_HAS_NO_PROTECTION")
+            strategy = target._strategy(target._strategies(con), sid)
+            require(not target.strategy_effects and not strategy.rules.enabled
+                    and strategy.target_position is None and strategy.exit_reason is None,
+                    "INACTIVE_PROTECTION_REQUIRED")
+            for child in strategy.exits:
+                order = target._exit_order_status(con, child.execution_id)
+                require(not pending(child, order) and not order["reconcile_required"],
+                        "INACTIVE_PROTECTION_REQUIRED")
+            prior = strategy.requests.get(request_id)
+            # Reuse only the recorded timestamp. _strategy_request still compares
+            # the complete original identity, revision, rules and source on replay.
+            at = (prior[1]["source_snapshot"]["observed_at"]
+                  if prior and prior[0] == "STRATEGY_REVISED" else target._now().isoformat())
+            source = SourceSnapshot(request_id, at, {"execution_id": execution_id, "action": "protection-draft"})
+            target._strategy_request(con, sid, "STRATEGY_REVISED", expected_revision + 1,
+                {"request_id": request_id, "rules": asdict(proposed), "source_snapshot": source_payload(source)})
+        return self.desk_order(market, execution_id)
+
+    def start_managed(self, *, retry_base=5.0, retry_cap=300.0, heartbeat=60.0, shutdown=None):
         """One shared lifecycle worker. Native composition holds its process lease.
 
         Account discovery may precede Journal opening, as in native prepare();
@@ -562,18 +630,33 @@ class ExecutionRuntime(TradeLifecycle):
         require(not self._started and self._lifecycle_worker is None, "RUNTIME_ALREADY_STARTED")
         require(0 < retry_base <= retry_cap and heartbeat > 0, "INVALID_RECOVERY_POLICY")
         self._lease.acquire()
+        try:
+            if self._market_scope and self.path.exists():
+                # Journal replay is independent of login windows and broker availability.
+                import sqlite3
+                with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)) as con:
+                    account = con.execute("SELECT value FROM metadata WHERE key='account_id'").fetchone()
+                require(account is not None, "JOURNAL_IDENTITY_MISMATCH")
+                settings = getattr(self.session._factory, "settings", None)
+                configured = getattr(settings, "us_account" if self.market == "US" else "account", None)
+                require(configured in {None, "", account[0]}, "JOURNAL_IDENTITY_MISMATCH")
+                self.account_id = self.session.account_id = account[0]
+                self._open_journal()
+        except BaseException:
+            self._lease.release()
+            raise
         self._managed = True
         self._desired, self._actual = "ONLINE", "STARTING"
         self._lifecycle_stop.clear()
         self._lifecycle_worker = Thread(target=self._connection_loop,
-            args=(retry_base, retry_cap, heartbeat), name="execution-connection", daemon=True)
+            args=(retry_base, retry_cap, heartbeat, shutdown), name="execution-connection", daemon=True)
         self._lifecycle_worker.start()
 
-    def _connection_loop(self, retry_base, retry_cap, heartbeat):
+    def _connection_loop(self, retry_base, retry_cap, heartbeat, shutdown=None):
         due, healthy_since = 0.0, None
-        while not self._lifecycle_stop.is_set():
+        while not self._lifecycle_stop.is_set() and not (shutdown is not None and shutdown.is_set()):
             now = self._monotonic()
-            demand = self._connection_windows.evaluate(self._now())
+            demand = self._connection_demand()
             windows = set(demand["active_windows"])
             if not demand["required_online"] and not self._manual_connection_required():
                 # No scheduled/manual demand: keep healthy sessions, no login/probe.
@@ -622,7 +705,7 @@ class ExecutionRuntime(TradeLifecycle):
                 with self.operation("recover" if recovering else "heartbeat", blocking=False, background=True):
                     if self._lifecycle_stop.is_set():
                         break
-                    if (not self._connection_windows.evaluate(self._now())["required_online"]
+                    if (not self._connection_demand()["required_online"]
                             and not self._manual_connection_required()):
                         continue
                     previous_day = self.trade_date
@@ -639,6 +722,9 @@ class ExecutionRuntime(TradeLifecycle):
                         self.session.trade_date = self.session.current_day()
                         if self._login_recovery is not None and self._login_recovery["state"] == "RETRY_PENDING":
                             self._login_recovery = {**self._login_recovery, "state": "RETRYING", "retry_attempts": 1}
+                        # Replay or previous logout can finish after a gateway Stop.
+                        if self._lifecycle_stop.is_set() or (shutdown is not None and shutdown.is_set()):
+                            break
                         self.session.start()
                         self.account_id, self.trade_date = self.session.account_id, self.session.trade_date
                         if not self._started:
@@ -650,7 +736,9 @@ class ExecutionRuntime(TradeLifecycle):
                             with self._transaction() as con:
                                 self._append(con, "RECONNECT", None, {"resend": False})
                         self._watch_strategy_prices()
-                    if not recovering and self.us_runtime and not demand["markets"]["TW"]["required_online"] and demand["markets"]["US"]["required_online"]:
+                    if self._market_scope:
+                        health = self.reconcile(include_us=False)
+                    elif not recovering and self.us_runtime and not demand["markets"]["TW"]["required_online"] and demand["markets"]["US"]["required_online"]:
                         health = self.us_runtime.reconcile()
                     else:
                         health = self.reconcile(include_us=recovering or demand["markets"]["US"]["required_online"])
@@ -728,9 +816,11 @@ class ExecutionRuntime(TradeLifecycle):
         try:
             with self.operation("logout"):
                 self.session.close()
-            self._actual = "OFFLINE"
+            with self._connection_intent_lock:
+                self._actual = "OFFLINE"
         except Exception:
-            self._actual, self._last_connection_error = "BLOCKED", "KGI_SESSION_CLOSE_UNVERIFIED"
+            with self._connection_intent_lock:
+                self._actual, self._last_connection_error = "BLOCKED", "KGI_SESSION_CLOSE_UNVERIFIED"
 
     def _record_broker_read(self, status, sources=(), *, failure_kind=None):
         self._last_broker_read = {"status": status, "observed_at": datetime.now(timezone.utc).isoformat(),
@@ -766,6 +856,11 @@ class ExecutionRuntime(TradeLifecycle):
         # Acquiring the OS lease proves the previous owner has exited. An
         # abandoned claim is uncertainty, never permission to dispatch again.
         with self._transaction() as con:
+            if self.market == "TW":
+                # Additive access path for existing v1 journals, after identity
+                # and replay verification. No history or event format changes.
+                con.execute("CREATE INDEX IF NOT EXISTS journal_trade_plan_seq ON journal(seq) WHERE kind='TRADE_PLAN'")
+                self._stop_rule_changes.add(con)
             for row in con.execute("SELECT * FROM orders").fetchall():
                 state = state_from(json.loads(row["state"]))
                 if state.state in {OrderStatus.PENDING, OrderStatus.CANCEL_PENDING, OrderStatus.RECONCILING}:
@@ -815,7 +910,11 @@ class ExecutionRuntime(TradeLifecycle):
                 self._writable_workflows[con] = None
             try:
                 yield con
+                levels = self._stop_levels(con) if con in self._stop_rule_changes else None
                 con.commit()
+                # Publish only committed rules, under the same mutex as ticks.
+                if levels is not None:
+                    self._trade_stop_levels = levels
                 with self._workflow_lock:
                     self._publish_workflow(self._writable_workflows[con])
                 if con in self._stop_transactions:
@@ -833,6 +932,7 @@ class ExecutionRuntime(TradeLifecycle):
                 raise
             finally:
                 self._stop_transactions.discard(con)
+                self._stop_rule_changes.discard(con)
                 with self._workflow_lock:
                     del self._writable_workflows[con]
 
@@ -861,6 +961,8 @@ class ExecutionRuntime(TradeLifecycle):
 
     def _save(self, con, execution_id, state):
         previous = state_from(json.loads(self._row(con, execution_id)["state"]))
+        if self.market == "TW" and previous.cumulative_filled != state.cumulative_filled:
+            self._stop_rule_changes.add(con)
         require(state.events[:len(previous.events)] == previous.events, "NON_APPEND_REDUCTION")
         con.execute("UPDATE orders SET state=? WHERE execution_id=?", (state_payload(state), execution_id))
         self._append(con, "ORDER_REDUCED", execution_id,
@@ -876,9 +978,9 @@ class ExecutionRuntime(TradeLifecycle):
     def _command(con, execution_id):
         return command_from(json.loads(con.execute("SELECT payload FROM intents WHERE execution_id=?", (execution_id,)).fetchone()[0]))
 
-    def _status(self, con, execution_id):
+    def _status(self, con, execution_id, *, command=None):
         row = self._row(con, execution_id)
-        command = self._command(con, execution_id)
+        command = command or self._command(con, execution_id)
         state = state_from(json.loads(row["state"]))
         fills = [dict(f) for f in con.execute("SELECT fill_id,quantity,price,source_time FROM fills WHERE execution_id=? ORDER BY fill_id", (execution_id,))]
         result = {"execution_id": execution_id, "intent_id": command.intent_id,
@@ -895,7 +997,10 @@ class ExecutionRuntime(TradeLifecycle):
             if row[f"{operation}_stage"] == "NOT_SENT":
                 proof = con.execute("SELECT payload FROM journal WHERE execution_id=? AND kind=? ORDER BY seq DESC LIMIT 1",
                     (execution_id, f"{operation.upper()}_NOT_SENT")).fetchone()
-                result[f"{operation}_error"] = json.loads(proof[0])["reason"] if proof else None
+                detail = json.loads(proof[0]) if proof else {}
+                result[f"{operation}_error"] = detail.get("reason")
+                if operation == "submit" and detail.get("capacity_block"):
+                    result["submit_capacity_block"] = detail["capacity_block"]
         if self.market == "US":
             aggregate = con.execute("SELECT payload FROM journal WHERE kind='US_ORDER_TOTAL_OBSERVED' AND execution_id=? ORDER BY seq DESC LIMIT 1", (execution_id,)).fetchone()
             result.update(market="US", environment=self.environment, settlement_mode=command.settlement_mode,
@@ -989,10 +1094,11 @@ class ExecutionRuntime(TradeLifecycle):
         # The caller owns a newly committed claim. Never scan/replay claims here.
         execution_id = command.execution_id
         self._fault("after_claim")
+        capacity_block = {}
         if (before_send is None and self.market == "TW" and self.session.cash_inventory_required
                 and (command.action, command.condition) == exit_side(command.condition.lower())
                 and command.condition in ("CASH", "SHORT_SELLING")):
-            before_send = lambda: self._manual_capacity(command)
+            before_send = lambda: self._manual_capacity(command, capacity_block)
         if before_send is None and command.action == "Sell" and command.condition == "CASH":
             with self._journal.connection(readonly=True) as con:
                 cash_guard = cash_guard or any(p.state == "ARMED" for p in self._exit_plans(con).values())
@@ -1011,7 +1117,7 @@ class ExecutionRuntime(TradeLifecycle):
                 self._append(con, "SDK_OPERATION_TIMING", execution_id,
                     {"operation": "submit", "elapsed_seconds": time.monotonic() - sdk_started})
         if returned.not_sent is not None:
-            self._not_sent(command, returned.not_sent)
+            self._not_sent(command, returned.not_sent, capacity_block=capacity_block)
             return self.status(execution_id)
         self._fault("after_effect")
         broker_id = returned.order_id
@@ -1221,6 +1327,61 @@ class ExecutionRuntime(TradeLifecycle):
         with self._journal.connection(readonly=True) as con:
             return [self._review_output(con, key, value) for key, value in self._reviews(con).items()]
 
+    def _us_readback(self):
+        """Partial broker report, exact durable IDs, no ingestion or pump wake."""
+        from .read_projection import InventoryPart
+        started = self._now().isoformat()
+        try:
+            batch = self.session.query(partial=True)
+        except Exception as exc:
+            batch = QueryBatch((), frozenset(), 0, sources=(SourceRead("KGI.Session", "UNAVAILABLE",
+                reason=exc.code if isinstance(exc, ExecutionRejected) else "SDK_READ_FAILED"),))
+        source = "SubAccount.StockPositionReport"
+        try:
+            items, diagnostics, count = self.session.us_positions()
+            holdings = SourceRead(source, "PARTIAL", count)
+        except Exception as exc:
+            items, diagnostics = None, []
+            holdings = SourceRead(source, "UNAVAILABLE",
+                reason=exc.code if isinstance(exc, ExecutionRejected) else "SDK_READ_FAILED")
+        received = self._now().isoformat()
+        part = InventoryPart("PARTIAL" if items is not None else "UNKNOWN", source, None, started, received,
+            items, False, tuple(filter(None, (holdings.reason, "SOURCE_AS_OF_UNKNOWN", "SELLABLE_SHARES_UNKNOWN",
+                "REPORT_COMPLETENESS_UNKNOWN"))), quantity_unit="BROKER_REPORTED_QTY",
+            account_basis="SELECTED_SUBACCOUNT", row_count=holdings.row_count)
+        unavailable = InventoryPart("UNKNOWN", None, None, None, None, None, False, ("US_CASH_REPORT_ONLY",),
+                                    quantity_unit="UNKNOWN")
+        orders = []
+        with self._journal.connection(readonly=True) as con:
+            con.execute("BEGIN")
+            for ev in batch.us_order_totals:
+                ids = con.execute("SELECT execution_id FROM orders WHERE account_id=? AND broker_id=?",
+                    (ev["account_id"], ev["broker_order_id"])).fetchall()
+                ids = [r[0] for r in ids if self._us_origin(con, r[0]) == ev["original_order_id"]]
+                cmd = self._command(con, ids[0]) if len(ids) == 1 else None
+                if cmd and (cmd.symbol, cmd.action, cmd.quantity, decimal(cmd.price), cmd.settlement_mode) != (
+                        ev["symbol"], ev["action"], ev["quantity"], decimal(ev["price"]), ev["settlement_mode"]):
+                    cmd = None
+                orders.append({"broker_key": {"market": "US", "environment": self.environment,
+                    "account_id": "SELECTED", "trade_date": cmd.trade_date if cmd else None,
+                    "order_id": ev["broker_order_id"]}, "execution_id": cmd.execution_id if cmd else None,
+                    "ownership": "MANAGED" if cmd else "UNATTRIBUTED", "space_id": cmd.space_id if cmd else None,
+                    "symbol": ev["symbol"], "action": ev["action"], "condition": "CASH", "lot": "Shares",
+                    "price": ev["price"], "quantity_shares": ev["quantity"], "known_filled_shares": ev["cumulative_filled"],
+                    "broker_status": "CANCELLED" if ev["cancelled"] else "FILLED" if ev["quantity"] == ev["cumulative_filled"]
+                    else "PARTIALLY_FILLED" if ev["cumulative_filled"] else "ACCEPTED", "original_order_id": ev["original_order_id"],
+                    "execution_state": self._status(con, cmd.execution_id)["state"] if cmd else None,
+                    "price_type": "LIMIT", "fill_history_complete": False, "quality": "PARTIAL", "facts": []})
+        sources = [asdict(x) for x in (*batch.sources, holdings)]
+        return {"contract": "omi.execution-desk.v1", "market": "US", "trade_date": self.trade_date,
+            "session_generation": self.session.generation, "queried_at": started, "received_at": received,
+            "quality": "PARTIAL" if any(s["status"] != "UNAVAILABLE" for s in sources) else "UNKNOWN",
+            "sources": sources, "reviews": self.list_reviews(), "broker_orders": orders, "fills": [],
+            "fill_history_complete": False, "inventory": {"cash": asdict(part), "margin": asdict(unavailable),
+            "short_selling": asdict(unavailable)}, "unparsed_reports": [asdict(d) for d in batch.diagnostics
+            if d.account_matches is not False] + diagnostics, "invalid_trade_count": batch.invalid_trade_count,
+            "unallocated_order_events": []}
+
     @serialized
     def readback(self):
         """Read the same session and Journal without ingest, reconcile or effects.
@@ -1228,6 +1389,9 @@ class ExecutionRuntime(TradeLifecycle):
         GET consumers must never wake the strategy pump or mutate the journal.
         Missing SDK sources remain partial alongside the evidence that exists.
         """
+        if self._market_scope == "US":
+            require(self._started, "RUNTIME_NOT_STARTED")
+            return self._us_readback()
         require(self.market == "TW", "US_READBACK_PRESENTATION_NOT_IMPLEMENTED")
         from .read_projection import project
         require(self._started, "RUNTIME_NOT_STARTED")
@@ -1464,16 +1628,24 @@ class ExecutionRuntime(TradeLifecycle):
         prices = self._prices.copy()
         ticks = []
         for key, (trade, metadata) in self._tick_provenance.copy().items():
-            if (prices.get(key) is trade and metadata["same_session_progress"] and metadata["session_generation"] == generation
+            if (prices.get(key) is trade and self._same_price_session(trade) and metadata["session_generation"] == generation
                     and metadata["trade_date"] == value["trade_date"] and key in session._price_symbols):
                 ticks.append({**trade, **metadata})
         connected = session.connected
         current = bool(value["snapshot_id"] and connected and self._desired == "ONLINE"
                        and not self._lifecycle_stop.is_set() and session.date_matches()
                        and session.trade_date == value["trade_date"] and generation == session.generation)
+        active = []
+        if current and subscribed_generation == generation and subscribed_day == value["trade_date"]:
+            for row in subscriptions:
+                key = row["symbol"], row["odd_lot"]
+                sub = self._tw_subscription_evidence(key, row=row)
+                active.append({**row, "subscribed": sub["local_labels_present"], "failure": sub["failure"],
+                               "verification": sub["state"],
+                               "current_stream_trade_seen": bool(self._same_price_session(prices.get(key)))})
         return deepcopy({**value, "session_connected": connected, "session_current": current,
-                         "subscriptions": list(subscriptions) if current and subscribed_generation == generation
-                         and subscribed_day == value["trade_date"] else [],
+                         "quote_transport": session.tw_quote_event,
+                         "subscriptions": active,
                          "ticks": ticks if current else []})
 
     @serialized
@@ -1538,12 +1710,11 @@ class ExecutionRuntime(TradeLifecycle):
             command = self._command(con, row[0])
             if (command.symbol, command.action, command.condition) != (symbol, "Sell", "CASH"):
                 continue
-            order = self._status(con, row[0])
+            order = self._exit_order_status(con, row[0])
             if order["submit_stage"] == "NOT_SENT":
                 continue
             key = BrokerKey(self.account_id, command.trade_date, order["broker_order_id"]).identity if order["broker_order_id"] else command.execution_id
             known[key] = command
-            order["terminal_proven"] = self._exit_terminal_proven(con, order)
             reservations[key] = max(0, occupied(command, order) - order["filled_shares"])
         plan_reserved = self._exit_plan_reservations(con, symbol, exclude_exit_plan_id)
         staged = sum(r.draft.command.quantity for r in self._reviews(con).values()
@@ -1629,7 +1800,7 @@ class ExecutionRuntime(TradeLifecycle):
                 "open_sell_upper_bound": open_sells, "remaining_cash_upper_bound": upper,
                 "executable_quantity": upper if upper is not None else 0}
 
-    def _manual_capacity(self, command):
+    def _manual_capacity(self, command, block):
         self._refresh_cash_inventory(credit_subtotal=True)
         with self._journal.connection(readonly=True) as con:
             if self._exit_plan_for_order(con, command.execution_id):
@@ -1637,10 +1808,29 @@ class ExecutionRuntime(TradeLifecycle):
             trades = self._trades(con)
             pos = self._allocations(con, trades).get(scope(command))
             if not pos or pos["unmanaged_quantity"] is None:
+                block.update(reason="POSITION_UNVERIFIED", requested_shares=command.quantity, lot=command.lot)
                 return False
-            free = self._physical_free(con, pos, exclude=command.execution_id)[1] or 0
+            reserved, free = self._physical_free(con, pos, exclude=command.execution_id)
             lot = "Odd" if command.lot.startswith("Odd") else command.lot
-            return min(free, pos["unmanaged_quantity"], pos["limits"].get(lot) or 0) >= command.quantity
+            limit = pos["limits"].get(lot)
+            if min(free or 0, pos["unmanaged_quantity"], limit or 0) >= command.quantity:
+                return True
+            # Freeze the actual pre-send constraint. A later read must not
+            # explain an old refusal using a different inventory or allocation.
+            if command.quantity > pos["broker_reported_quantity"]:
+                reason = "REQUEST_EXCEEDS_POSITION"
+            elif command.quantity > pos["unmanaged_quantity"]:
+                reason = "POSITION_ALLOCATION_RESTRICTS_MANUAL_EXIT"
+            elif free is None or command.quantity > free:
+                reason = "PHYSICAL_CAPACITY_UNAVAILABLE"
+            else:
+                reason = "BROKER_LOT_CAPACITY_UNAVAILABLE"
+            block.update(reason=reason, lot=command.lot, requested_shares=command.quantity,
+                         broker_shares=pos["broker_reported_quantity"], unmanaged_shares=pos["unmanaged_quantity"],
+                         managed_shares=pos["managed_quantity"], disputed_shares=pos["disputed_quantity"],
+                         allocations={k: v for k, v in pos["allocations"].items() if v},
+                         reserved_shares=reserved, physical_free_shares=free, lot_limit_shares=limit)
+            return False
 
     def _check_cash_exit(self, command):
         # Called immediately before create_order, serialized by the SDK owner.
@@ -1663,7 +1853,7 @@ class ExecutionRuntime(TradeLifecycle):
                           "allowed": allowed, "capacity": view})
         return allowed
 
-    def _not_sent(self, command, reason):
+    def _not_sent(self, command, reason, *, capacity_block=None):
         """Only the adapter's pre-create_order outcome can release this claim."""
         with self._transaction() as con:
             row = self._row(con, command.execution_id)
@@ -1675,6 +1865,7 @@ class ExecutionRuntime(TradeLifecycle):
             strategy = self._strategies(con).get(command.strategy_id)
             self._append(con, "SUBMIT_NOT_SENT", command.execution_id,
                 {"reason": reason, "sdk_attempted": False,
+                 **({"capacity_block": capacity_block} if capacity_block else {}),
                  "resume_token": [strategy.revision, len(strategy.requests)] if strategy else None})
             con.execute("UPDATE orders SET submit_stage='NOT_SENT',reconcile_required=0 WHERE execution_id=?",
                         (command.execution_id,))
@@ -1785,6 +1976,22 @@ class ExecutionRuntime(TradeLifecycle):
             active.sort(key=lambda item: (not item[1]["effective_position"], item[0].entry.symbol))
             self._price_strategies = tuple(s for s, q in active)
             reasons = {}
+            entry_quotes = []
+            for pid, t in trades.items():
+                pos = positions.get(t.key, {})
+                exposed = any(pos.get(f, {}).get("plan/" + pid)
+                              for f in ("allocations", "pending_inventory", "allocation_upper"))
+                if self._stop_rule(t):
+                    key = self._stop_quote_key(t.key[0])
+                    if exposed:
+                        reasons.setdefault(key, []).extend(("strategy_position", "protection"))
+                    elif t.entry_active(self.trade_date) or any(
+                        purpose == "ENTRY" and self._entry_can_still_fill(con, c)
+                        for purpose, c in t.claims
+                    ):
+                        entry_quotes.append(key)
+                elif exposed:
+                    reasons.setdefault((t.key[0], t.spec["lot"] == "Odd"), []).append("strategy_position")
             inventory = self.session.inventory_receipt if self.market == "TW" else None
             demands = ()
             if (inventory and inventory["session_generation"] == self.session.generation
@@ -1793,16 +2000,13 @@ class ExecutionRuntime(TradeLifecycle):
             for item in demands:
                 if item["reason"] == "actual_held":
                     reasons.setdefault((item["symbol"], item["odd_lot"]), []).append("actual_held")
-            if self.market == "TW":
-                self._trade_watch = any(t.authorized for t in trades.values())
-                for pid, t in trades.items():
-                    if any(positions.get(t.key, {}).get(f, {}).get("plan/" + pid) for f in ("allocations", "pending_inventory")):
-                        reasons.setdefault((t.key[0], t.spec["lot"] == "Odd"), []).append("strategy_position")
             for strategy, quantities_now in active:
                 key = strategy.entry.symbol, strategy.entry.lot == "Odd"
                 reasons.setdefault(key, []).append("strategy_position" if quantities_now["effective_position"] else "strategy")
                 if strategy.rules.enabled:
                     reasons[key].append("protection")
+            for key in entry_quotes:
+                reasons.setdefault(key, []).append("protection")
             for row in con.execute("SELECT execution_id FROM orders"):
                 order = self._status(con, row[0])
                 if order["state"] not in {s.value for s in TERMINAL}:
@@ -1815,6 +2019,7 @@ class ExecutionRuntime(TradeLifecycle):
         try:
             if self.market == "TW":
                 self._subscription_view = (None, None, ())
+                previous_failures = self._subscription_failures
                 self._subscription_failures = self.session.sync_prices(symbols) if symbols or self.session._price_symbols else []
                 failures = {(item["symbol"], item["odd_lot"]): item["reason"] for item in self._subscription_failures}
                 self._subscription_view = self.session.generation, self.trade_date, tuple(
@@ -1824,6 +2029,8 @@ class ExecutionRuntime(TradeLifecycle):
                     for index, key in enumerate(symbols, 1))
                 if self._subscription_failures:
                     self._price_error = self._subscription_failures[0]["reason"]
+                elif any(item["reason"] == self._price_error for item in previous_failures):
+                    self._price_error = None
             else:
                 for symbol, odd in symbols:
                     self.session.watch_price(symbol, odd)
@@ -1835,19 +2042,61 @@ class ExecutionRuntime(TradeLifecycle):
     def _same_price_session(self, tick):
         if self.market != "TW":
             return True
+        if not tick:
+            return False
         prior, meta = self._tick_provenance.get((tick["symbol"], tick["odd_lot"]), (None, {}))
-        return (prior is tick and meta.get("same_session_progress") and self.session.connected
+        quote_epoch, _, eligible = self.session.tw_quote_window
+        return (self._prices.get((tick["symbol"], tick["odd_lot"])) is tick
+                and prior is tick and meta.get("same_session_progress") and self.session.connected
+                and eligible and meta.get("quote_epoch", 0) == quote_epoch
                 and meta.get("session_generation") == self.session.generation and meta.get("trade_date") == self.trade_date)
+
+    def _fresh_native_trade(self, tick, now):
+        return bool(tick and tick.get("trade_progress") and self._same_price_session(tick)
+                    and 0 <= (now - stamp(tick["observed_at"])).total_seconds() <= 5)
+
+    def _tw_subscription_evidence(self, key, *, row=None):
+        generation, day, rows = self._subscription_view
+        if row is None and (generation, day) == (self.session.generation, self.trade_date):
+            row = next((x for x in rows if (x["symbol"], x["odd_lot"]) == key), None)
+        failure = self.session.tw_subscription_replay(key) or (row or {}).get("failure")
+        present = bool(row and row["subscribed"] and not failure)
+        state = ("PENDING" if failure == "NATIVE_SUBSCRIPTION_REPLAY_PENDING" else
+                 "FAILED" if failure else "LOCAL_LABELS_PRESENT" if present else "UNVERIFIED")
+        return {"state": state, "local_labels_present": present, "failure": failure}
+
+    def _tw_stop_price_evidence(self, symbol, lot, now):
+        key = self._stop_quote_key(symbol)
+        with self.session.tw_quote_lock:
+            live = self._prices.get(key)
+            historical, metadata = self._last_tw_progress.get(key, (None, {}))
+            epoch, _, eligible = self.session.tw_quote_window
+            trade = None
+            if historical:
+                trade = {k: historical[k] for k in ("price", "observed_at", "received_at", "total_volume")}
+                trade.update(age_seconds=(now - stamp(historical["observed_at"])).total_seconds(),
+                             quote_epoch=metadata["quote_epoch"], session_generation=metadata["session_generation"])
+            return {"symbol": symbol, "lot": lot, "quote_lot": "Common", "execution_lot": lot,
+                    "as_of": now.isoformat(),
+                    "quote_epoch": epoch, "quote_state": self.session.tw_quote_event["state"],
+                    "quote_epoch_eligible": eligible,
+                    "subscription": self._tw_subscription_evidence(key),
+                    "current_stream_trade_seen": bool(self.native_prices and live and live.get("trade_progress")
+                                                      and self._same_price_session(live)),
+                    "last_qualified_trade": trade,
+                    "qualified_within_5s": bool(self.native_prices and self._fresh_native_trade(live, now))}
 
     def price_source_status(self, symbol=None, odd_lot=None):
         if not self.native_prices:
             return {"status": "EXPLICIT_SOURCE_OBSERVATIONS", "native_qualified": False}
-        values = ([self._prices[(symbol, odd_lot)]] if (symbol, odd_lot) in self._prices else []) if symbol else list(self._prices.values())
-        fresh = [p for p in values if p.get("trade_progress") and self._same_price_session(p)
-                 and 0 <= (self._now() - datetime.fromisoformat(p["observed_at"])).total_seconds() <= 5]
+        selected = self._prices.get((symbol, odd_lot)) if symbol else None
+        values = ([selected] if selected else []) if symbol else list(self._prices.values())
+        now = self._now()
+        fresh = [p for p in values if self._fresh_native_trade(p, now)]
         latest = max(fresh, key=lambda p: p["received_at"], default=None)
         waiting = "WAITING_TRADE_PROGRESS" if values and not any(p.get("trade_progress") for p in values) else "STALE" if values else "WAITING_NATIVE_TRADE"
         return {"status": "FRESH" if fresh else self._price_error or waiting,
+                **({"quote_transport": self.session.tw_quote_event} if self.market == "TW" else {}),
                 "native_qualified": bool(fresh), "protection_effects_enabled": self.strategy_effects or any(s.rules.enabled for s in self._price_strategies if symbol is None or s.entry.symbol == symbol),
                 "source": "KGI.USQuote.set_cb_all" if self.market == "US" else "KGI.Quote.set_cb_all", "max_age_seconds": 5,
                 "rejections": dict(self._price_rejections), "last_rejected_time": self._last_rejected_time,
@@ -1860,16 +2109,20 @@ class ExecutionRuntime(TradeLifecycle):
             return
         with self._mutex, self._transaction() as con:
             if self.market == "TW":
-                for key, (tick, meta) in self._tick_provenance.items():
-                    if (meta["same_session_progress"] and meta["session_generation"] == self.session.generation
-                            and meta["trade_date"] == self.trade_date
-                            and 0 <= (self._now() - stamp(tick["observed_at"])).total_seconds() <= 5):
-                        self._trade_tick(con, key, tick)
+                for key in self._trade_stop_levels:
+                    tick = self._tick_provenance.get(key, (None,))[0]
+                    if not tick or not self._possible_trade_stop(key, tick):
+                        continue
+                    with self.session.tw_quote_lock:
+                        accepted = self._fresh_native_trade(tick, self._now())
+                        generation = self.session.generation
+                    if accepted:
+                        self._trade_tick(con, key, tick, generation=generation)
             for sid, strategy in self._strategies(con).items():
                 if not (self.strategy_effects or strategy.rules.enabled):
                     continue
                 evidence = self._prices.get((strategy.entry.symbol, strategy.entry.lot == "Odd"))
-                if not evidence or not self._same_price_session(evidence) or not evidence.get("trade_progress") or not 0 <= (self._now() - datetime.fromisoformat(evidence["observed_at"])).total_seconds() <= 5:
+                if not self._fresh_native_trade(evidence, self._now()):
                     continue
                 filled = self._status(con, strategy.entry.execution_id)["filled_shares"]
                 if not filled:
@@ -1891,6 +2144,9 @@ class ExecutionRuntime(TradeLifecycle):
 
     def _native_price(self, raw, generation, *, original_receipt=None):
         received_at = self._now()
+        quote_window = self.session.tw_quote_window if self.market == "TW" else None
+        if quote_window is not None and not quote_window[2]:
+            return
         if original_receipt is None and self._deferred_ticks:
             self._release_due_ticks()
         if generation != self.session.generation:
@@ -1899,51 +2155,72 @@ class ExecutionRuntime(TradeLifecycle):
             require(self.session.connected and self.session.date_matches(), "SESSION_DATE_EXPIRED")
             if self.market == "TW":
                 flags = price_session_flags(raw, received_at)
-                previous_flags = self._price_session_flags.get(flags["symbol"])
-                if previous_flags is None or flags["observed_at"] >= previous_flags["observed_at"]:
-                    self._price_session_flags[flags["symbol"]] = {**flags, "generation": generation}
+                observed = stamp(flags["observed_at"])
+                barrier = quote_window[1]
+                if barrier is not None and ((original_receipt or received_at) <= barrier or observed <= barrier):
+                    return
+                with self._mutex, self.session.tw_quote_lock:
+                    if generation != self.session.generation or quote_window != self.session.tw_quote_window:
+                        return
+                    require(observed.astimezone(timezone(timedelta(hours=8))).date().isoformat() == self.trade_date,
+                            "PRICE_SESSION_DATE_MISMATCH")
+                    previous_flags = self._price_session_flags.get(flags["symbol"])
+                    if (previous_flags is None or previous_flags.get("quote_epoch") != quote_window[0]
+                            or flags["observed_at"] >= previous_flags["observed_at"]):
+                        self._price_session_flags[flags["symbol"]] = {
+                            **flags, "generation": generation, "quote_epoch": quote_window[0]}
             evidence = price_observation(raw, received_at, market=self.market)
             if original_receipt is not None:
                 evidence.update(received_at=original_receipt.isoformat(), qualified_at=received_at.isoformat(),
                                 age_seconds=(original_receipt - stamp(evidence["observed_at"])).total_seconds(),
                                 time_qualification="RECHECKED_AT_SOURCE_SECOND")
             with self._mutex:
-                if generation != self.session.generation:
-                    return
-                key = (evidence["symbol"], evidence["odd_lot"])
-                previous = self._prices.get(key)
-                if self.market == "TW":
-                    observed_day = stamp(evidence["observed_at"]).astimezone(timezone(timedelta(hours=8))).date().isoformat()
-                    require(observed_day == self.trade_date, "PRICE_SESSION_DATE_MISMATCH")
-                    lineage = self._tick_provenance.get(key, (None, {}))[1]
-                    if (lineage.get("session_generation"), lineage.get("trade_date")) != (generation, self.trade_date):
-                        previous = None
-                # subscribe_all includes depth updates. Cumulative trade volume
-                # must advance before a retained close can be called a new trade.
-                if previous and evidence["total_volume"] <= previous["total_volume"]:
-                    return
-                if previous and previous["observed_at"] > evidence["observed_at"]:
-                    return
-                evidence["trade_progress"] = previous is not None
-                self._prices[key] = evidence
-                self._price_error = None
-                if self.market == "TW":
-                    observed = datetime.fromisoformat(evidence["observed_at"])
-                    trade_date = observed.astimezone(timezone(timedelta(hours=8))).date().isoformat()
-                    prior, lineage = self._tick_provenance.get(key, (None, {}))
-                    self._tick_provenance[key] = (evidence, {
-                        "market": "tw", "trade_date": trade_date, "startup_id": self.session.startup_id,
-                        "same_session_progress": previous is not None and prior is previous
-                            and generation == lineage.get("session_generation") and trade_date == lineage.get("trade_date"),
-                        "session_generation": generation, "simtrade": False, "suspended": False,
-                        "volume": str(get(raw, "volume")), "delay_time": str(get(raw, "delay_time")),
-                        "tick_id": digest([self.session.startup_id, generation, key, evidence["observed_at"],
-                                           evidence["total_volume"]])})
+                with (self.session.tw_quote_lock if self.market == "TW" else nullcontext()):
+                    if generation != self.session.generation:
+                        return
+                    key = (evidence["symbol"], evidence["odd_lot"])
+                    previous = self._prices.get(key)
+                    if self.market == "TW":
+                        if quote_window != self.session.tw_quote_window:
+                            return
+                        observed_day = stamp(evidence["observed_at"]).astimezone(timezone(timedelta(hours=8))).date().isoformat()
+                        require(observed_day == self.trade_date, "PRICE_SESSION_DATE_MISMATCH")
+                        lineage = self._tick_provenance.get(key, (None, {}))[1]
+                        if (lineage.get("session_generation"), lineage.get("trade_date")) != (generation, self.trade_date):
+                            previous = None
+                    # subscribe_all includes depth updates. Cumulative trade volume
+                    # must advance before a retained close can be called a new trade.
+                    if previous and evidence["total_volume"] <= previous["total_volume"]:
+                        return
+                    if previous and previous["observed_at"] > evidence["observed_at"]:
+                        return
+                    evidence["trade_progress"] = previous is not None
+                    self._prices[key] = evidence
+                    self._price_error = None
+                    if self.market == "TW":
+                        observed = datetime.fromisoformat(evidence["observed_at"])
+                        trade_date = observed.astimezone(timezone(timedelta(hours=8))).date().isoformat()
+                        prior, lineage = self._tick_provenance.get(key, (None, {}))
+                        self._tick_provenance[key] = (evidence, {
+                            "market": "tw", "trade_date": trade_date, "startup_id": self.session.startup_id,
+                            "same_session_progress": previous is not None and prior is previous
+                                and generation == lineage.get("session_generation") and trade_date == lineage.get("trade_date"),
+                            "session_generation": generation, "simtrade": False, "suspended": False,
+                            "quote_epoch": quote_window[0],
+                            "volume": str(get(raw, "volume")), "delay_time": str(get(raw, "delay_time")),
+                            "tick_id": digest([self.session.startup_id, generation, key, evidence["observed_at"],
+                                               evidence["total_volume"]])})
+                        if self._tick_provenance[key][1]["same_session_progress"]:
+                            self._last_tw_progress[key] = self._tick_provenance[key]
+                        plan_breach = (self.native_prices and self._possible_trade_stop(key, evidence)
+                                       and self._same_price_session(evidence))
                 if previous is None:
                     return
-                if self.market == "TW" and getattr(self, "_trade_watch", False):
+                if self.market == "TW" and plan_breach:
                     with self._transaction() as con:
-                        self._trade_tick(con, key, evidence)
+                        # This is an accepted callback, not a cache replay. DB
+                        # latency cannot erase the already observed breach.
+                        self._trade_tick(con, key, evidence, generation=generation)
                 candidates = [s for s in self._price_strategies
                     if (s.entry.symbol, s.entry.lot == "Odd") == key and s.entry.trade_date <= self.trade_date
                     and (self.strategy_effects or s.rules.enabled)
@@ -2028,6 +2305,10 @@ class ExecutionRuntime(TradeLifecycle):
                     trade_active = any(t.authorized for t in self._trades(con).values())
                     active = (bool(self._coordinatable_strategies(con)) or trade_active
                               or self.exit_plan_effects and any(p.state == "CLOSED" for p in self._exit_plans(con).values()))
+                if "US" in query_markets and self._market_scope == "US":
+                    with self.operation("US.query", blocking=False, background=True):
+                        self.query(wake_coordinator=False)
+                    query_markets.discard("US")
                 if "US" in query_markets and self.us_runtime is not None:
                     with self.operation("US.query", blocking=False, background=True):
                         self.us_runtime.query(wake_coordinator=False)
@@ -2148,8 +2429,13 @@ class ExecutionRuntime(TradeLifecycle):
 
     def _market_with_flags(self, market, symbol):
         flags = self._price_session_flags.get(symbol)
-        current = bool(flags and flags.get("generation") == self.session.generation
-            and stamp(flags["observed_at"]).astimezone(timezone(timedelta(hours=8))).date().isoformat() == self.trade_date)
+        current = False
+        if self.market == "TW" and flags:
+            epoch, _, eligible = self.session.tw_quote_window
+            current = bool(eligible and flags.get("quote_epoch") == epoch
+                           and self.session.connected and flags.get("generation") == self.session.generation
+                           and stamp(flags["observed_at"]).astimezone(timezone(timedelta(hours=8))).date().isoformat()
+                           == self.trade_date)
         if market and current:
             market = {**market, "source": {**market["source"], "native_session_flags": flags},
                 "market_order_allowed": market["market_order_allowed"] and not flags["simtrade"],
@@ -2404,8 +2690,7 @@ class ExecutionRuntime(TradeLifecycle):
             position = self._strategy_quantities(con, current)
             if position["state"] == "CLOSED":
                 return False
-            # Today's SDK reports cannot resolve a fully occupied prior-day
-            # exit. Keep the claim and re-evaluate on evidence or heartbeat.
+            # Re-evaluate available protection and current-day work on wake.
             return bool(position["available_exit_quantity"] or current.entry.trade_date == self.trade_date
                         or any(c.trade_date == self.trade_date for c in current.exits))
 
@@ -2498,7 +2783,18 @@ class ExecutionRuntime(TradeLifecycle):
                     if proof and reduction and proof["seq"] >= reduction["seq"]:
                         events = json.loads(reduction["payload"])["events"]
                         terminal = bool(events and events[-1]["kind"] in {"CANCELLED", "FILLED"})
-                    committed += json.loads(proof["payload"])["filled_shares"] if terminal else child.quantity
+                    if terminal:
+                        committed += json.loads(proof["payload"])["filled_shares"]
+                    elif self.market == "TW" and rod_expired(child, command.trade_date):
+                        filled = max((e["cumulative_filled"] for r in con.execute(
+                            "SELECT payload FROM journal WHERE execution_id=? AND kind='ORDER_REDUCED' AND seq<?",
+                            (child.execution_id, claim["seq"])
+                        ) for e in json.loads(r[0])["events"]), default=0)
+                        committed += (filled if self._rod_released_at_claim(
+                            con, child, command, claim["seq"], filled
+                        ) else child.quantity)
+                    else:
+                        committed += child.quantity
                 target = 0 if payload.get("policy") == PROTECTION_POLICY and payload.get("purpose", "").startswith("TAKE_PROFIT") else (payload["target_position"] or 0)
                 require(committed <= entered - target, "STRATEGY_UNBACKED_EXIT_CLAIM")
                 exit_claims[command.execution_id] = sid
@@ -3095,13 +3391,122 @@ class ExecutionRuntime(TradeLifecycle):
             and json.loads(proof["payload"])["filled_shares"] == order["filled_shares"]
             and json.loads(proof["payload"])["broker_order_id"] == order["broker_order_id"])
 
+    @staticmethod
+    def _rollover_fill_gap(con, command, broker_id, filled, *, before=None):
+        """Only affirmative, order-scoped evidence can contradict the durable fill sum.
+
+        Session caches can be empty after login. Never infer a missing fill from
+        that absence, or a broker cancellation from the end of a ROD day.
+        """
+        if not broker_id:
+            return "ROD_SUBMIT_IDENTITY_UNRESOLVED"
+        key = BrokerKey(command.account_id, command.trade_date, broker_id)
+        historical = before is not None
+        if before is None:
+            before = con.execute("SELECT coalesce(max(seq),0)+1 FROM journal").fetchone()[0]
+        applied = {json.loads(row[0])["event_id"] for row in con.execute(
+            "SELECT payload FROM journal WHERE execution_id=? AND kind='OBSERVATION_APPLIED' AND seq<?",
+            (command.execution_id, before)
+        )} if historical else None
+        unit = command.shares_per_unit
+        echoes, matched = {}, set()
+        for row in con.execute(
+            "SELECT o.event_id,o.payload,a.execution_id,j.seq FROM observations o LEFT JOIN applied a USING(event_id) "
+            "JOIN journal j ON j.event_key='broker-' || o.event_id WHERE o.broker_key=? AND j.seq<?",
+            (key.identity, before)
+        ):
+            item = observation_from(json.loads(row["payload"]))
+            # Native sequence-only echoes have no OBSERVATION_APPLIED event.
+            resolved = (item.order_sequence_only or row["event_id"] in applied
+                        if historical else row["execution_id"] == command.execution_id)
+            if not resolved or (item.symbol, item.action, item.condition, item.lot) != (
+                    command.symbol, command.action, command.condition, command.lot):
+                return "ROD_OBSERVATION_UNRESOLVED"
+            if item.kind == "DEAL" and item.quantity:
+                if item.order_sequence_only:
+                    signature = deal_echo_key(item)
+                    echoes[signature] = max(echoes.get(signature, 0), row["seq"] or 0)
+                elif item.market_fill_id:
+                    matched.add(deal_echo_key(item))
+
+        # A positive cumulative above known fills survives empty later reads.
+        # Only the dated Deal path may increase the ledger's filled quantity.
+        high = con.execute(
+            "SELECT max(json_extract(payload,'$.cumulative')) FROM journal "
+            "WHERE execution_id=? AND kind='RECONCILIATION_SNAPSHOT' AND seq<?", (command.execution_id, before)
+        ).fetchone()[0]
+        if high is not None and high * unit > filled:
+            return "ROD_CUMULATIVE_EXCEEDS_FILLS"
+
+        missing = echoes.keys() - matched
+        if missing:
+            # A proof recorded before a late echo cannot cover it. An aggregate
+            # never creates shares or an execution ID.
+            proof = con.execute(
+                "SELECT seq,payload FROM journal WHERE execution_id=? AND kind='CORROBORATED_SNAPSHOT' "
+                "AND seq<? ORDER BY seq DESC LIMIT 1", (command.execution_id, before)
+            ).fetchone()
+            verified = json.loads(proof["payload"]) if proof else {}
+            if (verified.get("filled_shares") != filled
+                    or sum(e[1] for e in echoes) * unit > filled
+                    or any(not echoes[e] or echoes[e] >= proof["seq"]
+                           or e[2] > verified["source_time"] for e in missing)):
+                return "ROD_FILL_ECHO_UNRESOLVED"
+        for row in con.execute(
+            "SELECT DISTINCT payload FROM journal WHERE kind='REPORT_ROW_QUARANTINED' "
+            "AND json_extract(payload,'$.fields.OrderNo')=? AND seq<?", (key.order_id, before)
+        ):
+            diagnostic = ReportDiagnostic(**json.loads(row[0]))
+            if not diagnostic.may_affect(key):
+                continue
+            if diagnostic.reason == "UNSUPPORTED_TIF":
+                return "ROD_TIF_CONFLICT"
+            if diagnostic.source.endswith(".ExecReport"):
+                # A repaired, dated MarketNo row may cover the same echo.
+                # Never credit quantity directly from quarantined cells.
+                f = diagnostic.fields
+                try:
+                    signature = (f["CNT"], int(f["DealQty"]), f["ReportTime"], decimal(f["Price"]))
+                except (KeyError, ValueError, TypeError):
+                    return "ROD_DEAL_REPORT_QUARANTINED"
+                if (diagnostic.trade_date != key.trade_date or diagnostic.account_matches is not True
+                        or f.get("StockID") != command.symbol or signature not in matched):
+                    return "ROD_DEAL_REPORT_QUARANTINED"
+        return None
+
+    def _rod_released_at_claim(self, con, prior, claim, before, filled):
+        # Reconstruct only what the original writer could know. A later bind,
+        # fill, conflict or proof cannot change an earlier claim's validity.
+        if self.market != "TW" or not rod_expired(prior, claim.trade_date):
+            return False
+        bound = con.execute(
+            "SELECT payload FROM journal WHERE execution_id=? AND kind='BROKER_BOUND' AND seq<?",
+            (prior.execution_id, before)
+        ).fetchone()
+        return bool(bound and not self._rollover_fill_gap(
+            con, prior, json.loads(bound[0])["order_id"], filled, before=before
+        ))
+
     def _exit_order_status(self, con, execution_id):
-        order = self._status(con, execution_id)
+        command = self._command(con, execution_id)
+        order = self._status(con, execution_id, command=command)
         rejected = order["state"] == "REJECTED" and not order["filled_shares"] and bool(con.execute(
             "SELECT 1 FROM journal WHERE execution_id=? AND kind='SUBMIT_REJECTED'", (execution_id,)).fetchone())
         terminal = self._exit_terminal_proven(con, order)
-        return {**order, "rejection_proven": rejected, "prior_day_terminal_proven": terminal and order["trade_date"] < self.trade_date,
-                "terminal_proven": terminal}
+        result = {**order, "rejection_proven": rejected, "prior_day_terminal_proven": terminal and order["trade_date"] < self.trade_date,
+                  "terminal_proven": terminal}
+        if self.market == "TW":
+            # Native supplies the Taipei civil date. Market evidence separately
+            # admits a new order only in its legal trading window.
+            today = self.session.current_day()
+            tif = getattr(command, "time_in_force", None)
+            expired = rod_expired(command, today)
+            gap = None
+            if expired and order["submit_stage"] != "NOT_SENT" and not rejected:
+                gap = self._rollover_fill_gap(con, command, order["broker_order_id"], order["filled_shares"])
+            result.update(time_in_force=tif, rod_as_of=today,
+                          rod_expired=expired and gap != "ROD_TIF_CONFLICT", rollover_fill_gap=gap)
+        return result
 
     def _exit_plan_orders(self, con, projection):
         return {command_from(c["command"]).execution_id:
@@ -3252,7 +3657,7 @@ class ExecutionRuntime(TradeLifecycle):
             if self.query()["status"] != "AVAILABLE":
                 return {"status": "RECONCILING", "submitted": 0}
         self._refresh_cash_inventory()
-        commands = []
+        commands, excess = [], []
         with self._transaction() as con:
             for pid, projection in self._exit_plans(con).items():
                 if projection.state != "ARMED" or exit_admission(projection.plan, projection.market,
@@ -3260,6 +3665,12 @@ class ExecutionRuntime(TradeLifecycle):
                     continue
                 for leg in projection.plan.legs:
                     state = exit_leg_status(projection, leg, self._exit_plan_orders(con, projection), self.trade_date)
+                    # A late dated fill can shrink a leg after renewal. Keep
+                    # the current reservation through the ordinary cancel proof.
+                    working = [o for o in state["orders"] if o["trade_date"] == self.trade_date and not exit_terminal(o)]
+                    if (any(o.get("rod_expired") for o in state["orders"]) and
+                            sum(o["quantity"] - o["filled_shares"] for o in working) > state["remaining_shares"]):
+                        excess.extend(self._command(con, o["execution_id"]) for o in working)
                     proof = next(p for p in projection.market["legs"] if p["leg_id"] == leg.leg_id)
                     if not state["claimable"] or not proof["legal"]:
                         continue
@@ -3275,6 +3686,8 @@ class ExecutionRuntime(TradeLifecycle):
                         "market_digest": digest(projection.market)})
                     commands.append(command)
             self._fault("before_exit_plan_claim_commit")
+        for command in excess:
+            self._cancel_owned_residual(command)
         for command in commands:
             self._dispatch_claimed(command, cash_guard=True)
         return {"status": "EVALUATED", "submitted": len(commands)}
@@ -3304,9 +3717,11 @@ class ExecutionRuntime(TradeLifecycle):
                         state = reduce_order(state, event, event.occurred_at)[0]
                 not_sent = con.execute("SELECT 1 FROM journal WHERE execution_id=? AND kind='SUBMIT_NOT_SENT' AND seq<?", (old_id, engine["seq"])).fetchone()
                 proof = con.execute("SELECT payload FROM journal WHERE execution_id=? AND kind='CORROBORATED_SNAPSHOT' AND seq<? ORDER BY seq DESC LIMIT 1", (old_id, engine["seq"])).fetchone()
-                require(not_sent or state.state in {OrderStatus.CANCELLED, OrderStatus.FILLED} and proof is not None
-                    and json.loads(proof[0])["filled_shares"] == state.cumulative_filled,
-                    "EXIT_PLAN_PRIOR_TERMINAL_UNPROVEN")
+                terminal = (state.state in {OrderStatus.CANCELLED, OrderStatus.FILLED} and proof is not None
+                            and json.loads(proof[0])["filled_shares"] == state.cumulative_filled)
+                require(not_sent or terminal or self._rod_released_at_claim(
+                    con, command_from(old["command"]), command, engine["seq"], state.cumulative_filled
+                ), "EXIT_PLAN_PRIOR_TERMINAL_UNPROVEN")
                 prior_filled += state.cumulative_filled
             leg = next(leg for leg in projections[payload["plan_id"]].plan.legs if leg.leg_id == payload["leg_id"])
             require(command.quantity == leg.quantity - prior_filled, "EXIT_PLAN_RESIDUAL_MISMATCH")

@@ -89,6 +89,37 @@ class PriorityStopTests(unittest.TestCase):
                          ("Buy", "SHORT_SELLING", "Common", 1, 80))
         self.assertTrue(self.runtime.verify())
 
+    def test_prior_rod_protection_claim_replays_at_its_own_date(self):
+        from .test_exit_plan import DatedBroker
+
+        self.enter()
+        self.assertEqual(len(self.sdk.broker.attempts), 3)
+        self.sdk.event(self.sdk.broker.fill("O0002", 40, "tp-partial", price="95.8"))
+        self.runtime.query()
+        idle(self.runtime)
+        self.runtime.close()
+        self.now += timedelta(days=1)
+        today = self.now.date().isoformat()
+        broker = DatedBroker()
+        broker.day = today
+
+        def reopen():
+            self.sdk = FakeSession(broker)
+            self.runtime = ExecutionRuntime(self.path, account_id=ACCOUNT, trade_date=today,
+                session_factory=lambda: replace(self.sdk.binding(), trade_date=today),
+                clock=lambda: self.now, strategy_effects=False)
+            self.runtime.start()
+            self.runtime.protection_market(self.sid, market(self.now))
+            idle(self.runtime)
+
+        reopen()
+        self.assertEqual([a["qty"] for a in broker.attempts], [460, 500])
+        self.assertTrue(self.runtime.verify())
+        self.runtime.close()
+        reopen()
+        self.assertEqual(len(broker.attempts), 2)
+        self.assertTrue(self.runtime.verify())
+
     def test_no_tp_even_continuous_uses_lower_limit(self):
         self.enter(targets=False)
         value = self.stop()

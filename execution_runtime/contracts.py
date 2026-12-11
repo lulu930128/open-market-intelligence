@@ -87,6 +87,10 @@ class Command:
     revision: int | None = None
     price_type: str = "LIMIT"
 
+    # The existing TW command codec has always mapped to KGI ROD. Keep this
+    # invariant outside serialized fields so historical intent IDs replay.
+    time_in_force = "ROD"
+
     @property
     def execution_id(self) -> str:
         return "exec-" + digest([self.account_id, self.intent_id])

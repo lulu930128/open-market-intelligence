@@ -33,6 +33,20 @@ def _setting(environment, name):
     return str(environment.get(name) or "").strip().strip('"').strip("'")
 
 
+def deployment_modes(environment=None):
+    """Parse deployment flags without loading credentials or selecting an account."""
+    env = os.environ if environment is None else environment
+    on = {"true", "1", "yes", "on"}
+    valid = on | {"false", "0", "no", "off"}
+    mode = _setting(env, "KGI_SUPERPY_SIMULATION").lower()
+    require(mode in valid, "KGI_SIMULATION_MUST_BE_EXPLICIT")
+    simulation = mode in on
+    us = _setting(env, "KGI_SUPERPY_US_ENABLED").lower() or ("false" if simulation else "true")
+    require(us in valid, "INVALID_US_ENABLE_SETTING")
+    require(not simulation or us not in on, "US_SIMULATION_UNAVAILABLE")
+    return simulation, us in on
+
+
 @dataclass(frozen=True)
 class NativeSettings:
     simulation: bool
@@ -47,24 +61,18 @@ class NativeSettings:
         require(not self.us_enabled or not self.simulation, "US_SIMULATION_UNAVAILABLE")
 
     @classmethod
-    def from_environment(cls, environment=None):
+    def from_environment(cls, environment=None, *, market=None):
         # No dotenv/file/other-project fallback. Called only after explicit connect.
         env = os.environ if environment is None else environment
-        mode = _setting(env, "KGI_SUPERPY_SIMULATION").lower()
-        require(mode in {"true", "false", "1", "0", "yes", "no", "on", "off"},
-                "KGI_SIMULATION_MUST_BE_EXPLICIT")
+        require(market in {None, "TW", "US"}, "UNSUPPORTED_ACCOUNT_MARKET")
+        simulation, us_enabled = deployment_modes(env)
         person = _setting(env, "KGI_SUPERPY_PERSON_ID")
         password = _setting(env, "KGI_SUPERPY_PASSWORD")
         require(bool(person and password), "KGI_CREDENTIALS_MISSING")
-        # Production reconnects both research markets on the same login so
-        # persisted per-order US protection resumes after a process restart.
-        # Keep an explicit legacy override and never bind US in simulation.
-        simulation = mode in {"true", "1", "yes", "on"}
-        us_mode = _setting(env, "KGI_SUPERPY_US_ENABLED").lower() or ("false" if simulation else "true")
-        require(us_mode in {"true", "false", "1", "0", "yes", "no", "on", "off"}, "INVALID_US_ENABLE_SETTING")
+        require(market != "US" or us_enabled, "US_DISABLED")
         return cls(simulation, person, password,
-                   _setting(env, "KGI_SUPERPY_TW_ACCOUNT"), us_mode in {"true", "1", "yes", "on"},
-                   _setting(env, "KGI_SUPERPY_US_ACCOUNT"))
+                   _setting(env, "KGI_SUPERPY_TW_ACCOUNT") if market != "US" else "", us_enabled,
+                   _setting(env, "KGI_SUPERPY_US_ACCOUNT") if market != "TW" else "")
 
 
 def select_account(accounts, configured, *, market="TW"):
@@ -108,8 +116,11 @@ def close_api(api):
 
 
 class NativeSessionFactory:
-    def __init__(self, settings, *, owner_lease, sdk_loader=load_sdk, current_day=taipei_day):
+    def __init__(self, settings, *, owner_lease, sdk_loader=load_sdk, current_day=taipei_day, market=None):
         require(type(owner_lease) is OwnerLease and owner_lease.held, "KGI_OWNER_LEASE_REQUIRED")
+        require(market in {None, "TW", "US"}, "UNSUPPORTED_ACCOUNT_MARKET")
+        require(market != "US" or (not settings.simulation and settings.us_enabled), "US_DISABLED")
+        self.market = market
         self._owner_lease = owner_lease
         self.settings = settings
         self._sdk_loader = sdk_loader
@@ -184,6 +195,7 @@ class NativeSessionFactory:
         """
         require(self._owner_lease.held, "KGI_OWNER_LEASE_REQUIRED")
         require(not self.settings.simulation and binding.native_session, "US_PROBE_REQUIRES_NATIVE_PRODUCTION")
+        require(self.market != "TW", "COMMAND_MARKET_MISMATCH")
         require(binding.account_id == self._selected_account, "SESSION_BINDING_MISMATCH")
         return self._bind_us(binding.api, binding.sdk, binding.api.show_account())
 
@@ -191,6 +203,7 @@ class NativeSessionFactory:
         """Bind the requested manual market on the existing production login."""
         require(self._owner_lease.held, "KGI_OWNER_LEASE_REQUIRED")
         require(not self.settings.simulation and binding.native_session, "US_SIMULATION_UNAVAILABLE")
+        require(self.market != "TW", "COMMAND_MARKET_MISMATCH")
         require(binding.account_id == self._selected_account, "SESSION_BINDING_MISMATCH")
         context = probe_context or self._bind_us(binding.api, binding.sdk, binding.api.show_account())
         require(context.account_id == self._selected_us_account, "SESSION_BINDING_MISMATCH")
@@ -213,7 +226,8 @@ class NativeSessionFactory:
             login_entered = True
             api = sdk.login(self.settings.person_id, self.settings.password, self.settings.simulation)
             if not all(callable(getattr(api, name, None)) for name in
-                       ("show_account", "set_Account", "logout", "set_disconnect_cb")):
+                       ("show_account", "set_SubAccount" if self.market == "US" else "set_Account",
+                        "logout", "set_disconnect_cb")):
                 # SDK 2.1.0 CA._login returns a partial facade when Connect fails
                 # before Login. Exact tri-state flags distinguish this from an
                 # auth rejection or an unknown login response. Missing/malformed
@@ -242,6 +256,16 @@ class NativeSessionFactory:
             if disconnect_latch.is_set():
                 raise SessionTransportError("KGI_CONNECT_FAILED")
             accounts = api.show_account()
+            if self.market == "US":
+                # SDK login initializes its shared facade; set_SubAccount only
+                # needs a discovered sub-account. Do not bind or query TW.
+                us = self._bind_us(api, sdk, accounts)
+                us = replace(us, trade_date=self.trade_date, current_day=self.current_day)
+                self._selected_account = us.account_id
+                if disconnect_latch.is_set():
+                    raise SessionTransportError("KGI_CONNECT_FAILED")
+                return SessionBinding(api, sdk, us.account_id, self.trade_date, self.current_day,
+                                      us=us, us_reason=None, native_session=True, disconnect_latch=disconnect_latch)
             selected = select_account(accounts, self.settings.account)
             require(self._selected_account in {None, selected}, "KGI_RECONNECT_ACCOUNT_CHANGED")
             api.set_Account(selected)
@@ -257,7 +281,7 @@ class NativeSessionFactory:
                         "KGI_CONSTANTS_UNAVAILABLE")
             self._selected_account = selected
             us, us_reason = None, "US_DISABLED"
-            if self.settings.us_enabled or self._us_requested:
+            if self.market is None and (self.settings.us_enabled or self._us_requested):
                 try:
                     us = self._bind_us(api, sdk, accounts)
                     us = replace(us, trade_date=us_submission_day(), current_day=us_submission_day)
@@ -305,3 +329,19 @@ class NativeSessionFactory:
                 raise ExecutionRejected(exc.code if isinstance(exc, SessionTransportError)
                                         else "KGI_UNKNOWN_RECOVERY_FAILED") from None
             raise
+
+
+def market_runtime(settings, market, state_path, lease, *, strategy_effects, exit_plan_effects, startup_id,
+                   sdk_loader=None, current_day=None, clock=None, connection_windows=None):
+    """Single-market production composition. Construction never logs in."""
+    from pathlib import Path
+    from .runtime import ExecutionRuntime
+    require(market in {"TW", "US"}, "UNSUPPORTED_ACCOUNT_MARKET")
+    factory = NativeSessionFactory(settings, owner_lease=lease, market=market,
+        sdk_loader=sdk_loader or load_sdk, current_day=current_day or (taipei_day if market == "TW" else us_submission_day))
+    filename = "production.us.sqlite" if market == "US" else "simulation.sqlite" if settings.simulation else "production.sqlite"
+    runtime = ExecutionRuntime(Path(state_path) / filename, account_id=None, trade_date=factory.current_day(),
+        session_factory=factory, market=market, startup_id=startup_id, native_prices=True,
+        clock=clock, connection_windows=connection_windows, strategy_effects=strategy_effects if market == "TW" else False,
+        exit_plan_effects=exit_plan_effects if market == "TW" else False)
+    return runtime, factory

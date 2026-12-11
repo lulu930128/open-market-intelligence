@@ -1,6 +1,8 @@
 """Test-only Launcher supervisor/Native composition, always synthetic state + SDK."""
 import argparse
 from dataclasses import replace
+from execution_runtime import market_processes, native
+from execution_runtime.runtime import ExecutionRuntime
 from functools import partial
 import io
 import os
@@ -9,8 +11,28 @@ import sys
 
 from execution_runtime import __main__ as entry, control, launch, service
 from execution_runtime.launch import LauncherOwner, record_supervisor_failure, supervise
-from execution_runtime.native import NativeSettings
 from .fake_sdk import DAY, NOW, FakeBroker, FakeSession
+
+
+def compose(market, state, lease, **options):
+    assert (state / 'SYNTHETIC_ONLY').is_file() and market == 'TW' and lease.held
+    class Factory:
+        def current_day(self):
+            return DAY
+        def __call__(self):
+            if (state / 'fatal-login').exists():
+                from execution.contracts import ExecutionRejected
+                raise ExecutionRejected('KGI_LOGIN_INCOMPLETE')
+            with (state / 'fake-logins.txt').open('a', encoding='ascii') as output:
+                output.write('synthetic\n')
+            sdk = FakeSession(FakeBroker(state / 'fake-broker.json'), submit_mode='error_after')
+            return replace(sdk.binding(), current_day=self.current_day)
+        def close_unclaimed(self):
+            pass
+    factory = Factory()
+    runtime = ExecutionRuntime(state / 'simulation.sqlite', account_id=None, trade_date=DAY,
+        session_factory=factory, native_prices=True, market=market, clock=lambda: NOW, **options)
+    return runtime, factory
 
 
 def main():
@@ -41,7 +63,7 @@ def main():
                 return read(path)
             launch.optional_receipt = read_until_fault
         try:
-            return supervise(command, {}, root, args.startup_id, owner=owner, retry_base=10, retry_cap=10)
+            return supervise(command, launch.supervisor_identity(), root, args.startup_id, owner=owner, retry_base=10, retry_cap=10)
         except OSError as error:
             if args.scenario != 'orphan':
                 raise
@@ -50,29 +72,15 @@ def main():
         finally:
             owner.close()
     entry.STATE = root
-    entry.NativeSettings.from_environment = lambda: NativeSettings(True, 'synthetic', 'synthetic')
-    entry.ExecutionRuntime = partial(entry.ExecutionRuntime, clock=lambda: NOW)
-
-    class Factory:
-        def __init__(self, settings, owner_lease):
-            assert owner_lease.held
-        def current_day(self):
-            return DAY
-        def __call__(self):
-            with (root / 'fake-logins.txt').open('a', encoding='ascii') as output:
-                output.write('synthetic\n')
-            sdk = FakeSession(FakeBroker(root / 'fake-broker.json'))
-            return replace(sdk.binding(), current_day=self.current_day)
-        def close_unclaimed(self):
-            pass
-    entry.NativeSessionFactory = Factory
+    native.deployment_modes = lambda: (True, False)
+    market_processes.serve_markets = partial(market_processes.serve_markets, address=args.address, compose=compose)
     if args.scenario == 'backoff':
-        original = service.record_startup
+        original = market_processes.record_startup
         def crash_after_ready(path, identity, value):
             original(path, identity, value)
             if value['status'] == 'READY':
                 os._exit(73)
-        service.record_startup = crash_after_ready
+        market_processes.record_startup = crash_after_ready
     entry.native_run(io.StringIO(), persistent=True, startup_id=args.startup_id)
     assert not any(k == 'kgisuperpy' or k.startswith('kgisuperpy.') for k in sys.modules)
     return 0

@@ -17,7 +17,8 @@ from app.portfolio import service
 from app.portfolio.receipts import encode, iso, utc, write_once
 
 _SIDES = {"cash": "long", "margin": "long", "short_selling": "short"}
-_TRANSIENT = {"subscriptions", "ticks", "session_connected", "session_current", "environment", "loaded_source"}
+_TRANSIENT = {"subscriptions", "ticks", "quote_transport", "session_connected", "session_current",
+              "environment", "loaded_source"}
 
 
 def _input(db, snapshot):

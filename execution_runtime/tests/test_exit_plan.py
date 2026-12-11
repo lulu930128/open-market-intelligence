@@ -198,13 +198,38 @@ class ExitPlanTests(unittest.TestCase):
         self.assertTrue(self.h.runtime.verify())
         self.assertEqual(self.h.app.exit_plan_status("held-8227")["legs"][0]["orders"][0]["trade_date"], "2026-11-10")
 
-    def test_date_change_does_not_expire_an_order(self):
+    def test_new_session_releases_rod_without_broker_terminal(self):
         self.h.create(); self.h.arm(); self.h.publish(); self.h.runtime.coordinate_exit_plans()
         self.h.fill("O0001", 40, "fill40")
+        yesterday = self.h.broker
         self.h.now += timedelta(days=1)
-        self.h.open(); self.h.publish(); self.h.runtime.coordinate_exit_plans()
+        self.h.broker = DatedBroker()
+        self.h.open()
+        self.assertEqual([(s.status, s.row_count) for s in self.h.runtime.session.query().sources],
+                         [("AVAILABLE", 0)] * 3)
+        self.h.publish(); self.h.runtime.coordinate_exit_plans()
+        self.assertEqual([a["qty"] for a in self.h.broker.attempts], [60, 100, 100])
+        prior = self.h.app.exit_plan_status("held-8227")["legs"][0]["orders"][0]
+        self.assertTrue(prior["rod_expired"])
+        self.assertFalse(prior["terminal_proven"])
+        self.assertEqual(prior["filled_shares"], 40)
+        self.assertTrue(self.h.runtime.verify())
+        self.h.open()
+        self.h.publish(); self.h.runtime.coordinate_exit_plans()
         self.assertEqual(len(self.h.broker.attempts), 3)
-        self.assertEqual(self.h.app.exit_plan_status("held-8227")["state"], "RECONCILING")
+        self.assertTrue(self.h.runtime.verify())
+
+        # A later dated report cannot retroactively invalidate the 60-share
+        # claim. It does reduce the remaining leg to 50 going forward.
+        yesterday.fill("O0001", 10, "late", price="229")
+        deal = yesterday.deal_rows[-1]
+        self.h.sdk.Order.ExecReport = lambda: Frame([deal], deal)
+        self.h.total -= 10
+        self.h.runtime.coordinate_exit_plans()
+        self.assertEqual(self.h.broker.cancels, ["O0001"])
+        self.h.runtime.coordinate_exit_plans()
+        self.assertEqual([a["qty"] for a in self.h.broker.attempts], [60, 100, 100, 50])
+        self.assertTrue(self.h.runtime.verify())
 
     def test_plans_manual_and_staged_reviews_share_capacity(self):
         self.h.create(); self.h.arm()

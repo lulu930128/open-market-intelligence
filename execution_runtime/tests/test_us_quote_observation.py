@@ -139,7 +139,7 @@ def test_control_and_unknown_receipt(tmp_path):
     with pytest.raises(ValueError):
         service.handle(rt, None, dict(req, action="Sell"), simulation=True, loaded="fixture")
     path = tmp_path / "sample.json"
-    s = dict(pid=1, environment="PRODUCTION", source_matches=True, desired="ONLINE",
+    s = dict(pid=2, gateway_pid=1, environment="PRODUCTION", source_matches=True, desired="ONLINE",
              actual="ONLINE", connected=True, scheduled_online=True, strategy_effects=False)
     now = datetime.now(timezone.utc)
     with patch.object(collector, "status", return_value=s), patch.object(
@@ -153,7 +153,7 @@ def test_control_and_unknown_receipt(tmp_path):
         late = tmp_path / "late.json"
         collector.collect(now, now + timedelta(seconds=10), 120, late, only_symbol="AAPL")
         assert json.loads(late.read_text())["reason"] == "WINDOW_MISSED"
-        rpc.assert_called_once_with("us-quote-observe", 1, symbol="AAPL", seconds=1)
+        rpc.assert_called_once_with("us-quote-observe", 1, expected_market_pid=2, symbol="AAPL", seconds=1)
     assert json.loads(path.read_text())["state"] == "RESULT_UNKNOWN"
 
 

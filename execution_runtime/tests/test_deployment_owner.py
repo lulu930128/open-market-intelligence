@@ -229,16 +229,8 @@ class DeploymentOwnerTests(unittest.TestCase):
                 self.assertFalse(self.request(owner, 'PrepareUpdate')['update_prepared'])
                 retained = LauncherOwner(owner['pid'], heartbeat['owner_created'])
                 try:
-                    with self.assertRaises(RuntimeError):
-                        reconcile_stopped_supervisor(state, startup, retained)
-                    address = rf"\\.\pipe\{owner['pipe']}-native"
-                    original = control.ADDRESS
-                    try:
-                        control.ADDRESS = address
-                        reply = control.request_control({'operation': 'stop'}, expected_pid=first['native_pid'], timeout=5)
-                    finally:
-                        control.ADDRESS = original
-                    self.assertTrue(reply['ok'])
+                    # The split gateway observes loss of its retained supervisor
+                    # and retires its own worker tree without a second control.
                     for pid in (first['native_pid'], heartbeat['child_launcher_pid']):
                         eventually(lambda: process_exited(pid))
                     repair = reconcile_stopped_supervisor(state, startup, retained)

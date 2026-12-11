@@ -37,6 +37,10 @@ type Plan = {
   created_spec: Spec;
   managed_quantity_upper: number | null;
   stop_monitoring_ready: boolean;
+  stop_monitoring_evidence?: {
+    quote_lot?: "Common" | "Odd";
+    execution_lot?: "Common" | "Odd";
+  };
   tp_working_quantity: number;
   revision: number;
   digest: string;
@@ -65,6 +69,10 @@ type Plan = {
     submit_stage: string;
     cancel_stage: string | null;
     reconcile_required: boolean;
+    trade_date?: string;
+    rod_expired?: boolean;
+    terminal_proven?: boolean;
+    rollover_fill_gap?: string | null;
     fills: unknown[];
   }[];
 };
@@ -423,6 +431,21 @@ export default function TradePlans() {
                   {p.protection_ready ? "已就緒" : "未證實就緒"}{" "}
                   {p.stop_triggered && "停損已觸發"} {p.reasons.join("、")}
                 </p>
+                {p.plan.stop_loss && (
+                  <p>
+                    停損行情{" "}
+                    {p.stop_monitoring_evidence?.quote_lot === "Common"
+                      ? "整股成交"
+                      : p.stop_monitoring_evidence?.quote_lot === "Odd"
+                        ? "零股成交"
+                        : "未提供"}
+                    {" · "}計畫委託{" "}
+                    {(p.stop_monitoring_evidence?.execution_lot ?? p.plan.lot) ===
+                    "Odd"
+                      ? "零股"
+                      : "整股"}
+                  </p>
+                )}
                 <div className={styles.actions}>
                   <button
                     disabled={blocked(p.plan)}
@@ -473,7 +496,19 @@ export default function TradePlans() {
                     </b>{" "}
                     {o.condition} {o.purpose} {o.quantity} 股 × {o.price} ·{" "}
                     {o.state} · 成交 {o.filled_shares} · {o.submit_stage}{" "}
-                    {o.cancel_stage} {o.reconcile_required && "待對帳"}
+                    {o.cancel_stage}{" "}
+                    {o.rod_expired ? (
+                      <>
+                        {o.trade_date} ROD 已到期
+                        {o.rollover_fill_gap
+                          ? "，待對帳"
+                          : o.reconcile_required && !o.terminal_proven
+                            ? "，歷史終態未確認"
+                            : null}
+                      </>
+                    ) : (
+                      o.reconcile_required && "待對帳"
+                    )}
                   </p>
                 ))}
                 <details>

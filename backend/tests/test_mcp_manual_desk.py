@@ -8,6 +8,7 @@ import json
 import os
 from threading import Event, Thread
 from types import SimpleNamespace as NS
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from fastapi import FastAPI
@@ -38,6 +39,7 @@ class OfflineClient:
 
     def request(self, method, path, body=None):
         messages = []
+        url = urlsplit(path)
 
         async def run():
             async def receive():
@@ -48,8 +50,8 @@ class OfflineClient:
                 messages.append(message)
 
             await self.app({"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1",
-                "method": method, "scheme": "http", "path": PREFIX + path,
-                "raw_path": (PREFIX + path).encode(), "query_string": b"",
+                "method": method, "scheme": "http", "path": PREFIX + url.path,
+                "raw_path": (PREFIX + url.path).encode(), "query_string": url.query.encode(),
                 "headers": [(b"content-type", b"application/json")], "client": ("offline", 1),
                 "server": ("offline", 80)}, receive, send)
 
@@ -153,6 +155,143 @@ def confirm(client, review, **changes):
 def invoke(desk, method, *args, **kwargs):
     with desk.factory() as db:
         return getattr(desk.candidate_service(db), method)(*args, **kwargs)
+
+
+@pytest.mark.parametrize("us_ready,reported_market,sends,lost", [
+    (True, "US", 1, False), (False, "US", 0, False), (True, "TW", 0, False), (True, "US", 1, True)])
+def test_us_stage_uses_only_scoped_admission(desk, monkeypatch, us_ready, reported_market, sends, lost):
+    from datetime import datetime
+    from app.market.exchange_calendar_cache import CachedHolidayLookup
+    from app.research import manual_stage_validity
+    monkeypatch.setattr(manual_stage_validity, "cached_market_holiday", lambda *a: CachedHolidayLookup(True, None))
+    desk.state["now"] = datetime.fromisoformat("2026-11-23T17:00:00+00:00")  # Next Taipei date.
+    stage = desk.client.post("/desk/draft", draft_body(market="US", lot="Shares", symbol="NVDA")).body
+    tw = desk.client.post("/desk/draft", draft_body(client_intent_id="tw-only")).body
+    assert [s["id"] for s in desk.client.get("/desk/staged?market=US&limit=1").body] == [stage["id"]]
+    assert [s["id"] for s in desk.client.get("/desk/staged?market=TW&limit=1").body] == [tw["id"]]
+    assert not desk.calls
+
+    def exchange(request):
+        if request["operation"] == "status":
+            assert request == {"operation": "status", "market": "US"}
+            return {"broker_session": "CONNECTED", "session_date_matches": True, "trade_date": "2026-11-23",
+                    "connection": {"market": reported_market, "foreground_admission": {
+                        "contract": "omi.execution.admission.v1", "state": "WAITABLE" if us_ready else "BLOCKED"}}}
+        argv = request["request"]["argv"]
+        assert request["market"] == "US"
+        if argv[0] == "desk-stage-executions":
+            assert argv[argv.index("--market") + 1] == "US"
+            intent, = json.loads(argv[argv.index("--intents") + 1])
+            return {"ok": True, "result": {intent: {"intent_id": intent, "execution_id": "us-only", "state": "ACCEPTED"}}}
+        assert argv[0] == "desk-submit" and json.loads(argv[argv.index("--order-json") + 1])["market"] == "US"
+        if lost:
+            raise ControlUnavailable("MARKET_RESPONSE_UNKNOWN_DO_NOT_RESEND")
+        return {"ok": True, "result": {"state": "EXECUTION", "review_id": "us-review",
+            "execution": {"execution_id": "us-only", "state": "ACCEPTED"}}}
+
+    desk.state["exchange"] = exchange
+    result = confirm(desk.client, stage)
+    assert result.status_code == (200 if sends and not lost else 503), result.body
+    assert len(desk.calls) == 1 + sends
+    if lost:
+        assert confirm(desk.client, stage).body["lifecycle"] == "SUBMISSION_UNKNOWN" and len(desk.calls) == 2
+        row, = desk.client.get("/desk/staged?market=US").body
+        assert row["native_readback"]["status"] == "OBSERVED" and len(desk.calls) == 3
+    elif sends:
+        assert result.body["manual_stage"]["state"] == "SUBMITTED"
+        assert confirm(desk.client, stage).body == result.body and len(desk.calls) == 2
+    else:
+        assert result.body["detail"]["submission_attempt"]["outcome"] == "NOT_ATTEMPTED"
+
+
+def test_scoped_status_readbacks_and_legacy_identity_lookup(desk):
+    def exchange(request):
+        if request["operation"] == "command":
+            return {"ok": True, "result": {"argv": request["request"]["argv"]}}
+        if request["operation"] == "status":
+            if request.get("market") == "TW":
+                raise ControlUnavailable("EXECUTOR_UNAVAILABLE")
+            return {"pid": 33 if request.get("market") else 11}
+        assert request == {"operation": "readback", "market": "US"}
+        return {"contract": "omi.test.desk.v1", "market": "US", "trade_date": "2026-11-23", "session_generation": 8,
+                "queried_at": None, "received_at": None, "quality": "PARTIAL", "sources": [], "fills": [],
+                "fill_history_complete": False, "unparsed_reports": [], "inventory": {"status": "UNAVAILABLE"}}
+    desk.state["exchange"] = exchange
+    assert desk.client.get("/desk/status?market=TW").status_code == 503
+    assert desk.client.get("/desk/status?market=US").body["pid"] == 33
+    assert desk.client.get("/desk/status").body["pid"] == 11
+    for endpoint in ("order-reports", "fills", "inventory"):
+        result = desk.client.get("/desk/" + endpoint + "?market=US").body
+        assert (result["market"], result["quality"]) == ("US", "PARTIAL")
+    assert desk.client.get("/desk/executions/old").body["argv"] == ["desk-order", "--execution-id", "old"]
+    assert desk.client.get("/desk/executions/old?market=US").body["argv"] == [
+        "desk-order", "--market", "US", "--execution-id", "old"]
+    assert {c["operation"] for c in desk.calls} == {"status", "readback", "command"}
+
+
+def test_scoped_tw_staging_dropped_gateway_ack_is_not_a_rejection(desk, monkeypatch, tmp_path):
+    """Actual confirm reaches Fake SDK, then simulate a lost gateway response."""
+    from app.research import candidate_control
+    from execution_runtime import market_routing
+    import subprocess
+    old = desk.state["exchange"]
+    def no_other_journal(*args):
+        pytest.fail("known TW owner must not consult the unrelated Journal")
+    monkeypatch.setattr(market_routing, "_find_market", no_other_journal)
+    def exchange(request):
+        assert request["market"] == "TW"
+        if request["operation"] == "status":
+            return old(request)
+        def forward(market, payload):
+            assert market == "TW"
+            value = old(payload)
+            if payload["request"]["argv"][0] == "confirm":
+                return {"ok": False, "code": "MARKET_RESPONSE_UNKNOWN_DO_NOT_RESEND",
+                        "error_type": "ExecutionRejected"}
+            return {"ok": True, "result": value}
+        response = market_routing.route(request, forward, ("TW", "US"), state_path=tmp_path, simulation=True)
+        def run(argv, **kwargs):
+            assert argv[argv.index("--market") + 1] == "TW"
+            return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(response))
+        with monkeypatch.context() as m:
+            m.setattr(candidate_control.subprocess, "run", run)
+            return candidate_control.request_control(request)
+    desk.state["exchange"] = exchange
+    stage = desk.client.post("/desk/draft", draft_body()).body
+    assert confirm(desk.client, stage).status_code == 503
+    assert len(desk.sdk.broker.attempts) == 1
+    with desk.factory() as db:
+        retained = desk.candidate_service(db).staged(stage["id"])
+        assert retained["manual_stage"]["state"] == "SUBMISSION_UNKNOWN"
+    calls = len(desk.calls)
+    assert confirm(desk.client, stage).body == retained and len(desk.calls) == calls
+    observed = desk.client.get("/desk/staged?market=TW").body[0]
+    assert observed["native_readback"]["status"] == "OBSERVED" and len(desk.sdk.broker.attempts) == 1
+
+
+@pytest.mark.parametrize("selected,other_file", [("US", "simulation.sqlite"), ("TW", "simulation.us.sqlite")])
+def test_known_market_order_uses_its_worker_even_with_unreadable_peer_journal(desk, tmp_path, selected, other_file):
+    from execution_runtime.market_routing import route
+    (tmp_path / other_file).write_bytes(b"unreadable synthetic peer Journal")
+    forwards = []
+    def exchange(request):
+        def forward(market, wire):
+            forwards.append(market)
+            assert market == selected and wire["request"]["argv"] == [
+                "desk-order", "--market", selected, "--execution-id", "fixture-eid"]
+            return {"ok": True, "result": {"ok": True, "result": {"market": market,
+                "execution": {"execution_id": "fixture-eid", "state": "UNKNOWN"}}}}
+        outcome = route(request, forward, ("TW", "US"), state_path=tmp_path, simulation=True)
+        if not outcome["ok"]:
+            raise ControlUnavailable(outcome["code"])
+        return outcome["result"]
+    desk.state["exchange"] = exchange
+    read = desk.client.get("/desk/executions/fixture-eid?market=" + selected)
+    assert read.status_code == 200 and read.body["market"] == selected and read.body["execution"]["state"] == "UNKNOWN"
+    # Without a market hint the corrupt peer prevents an authoritative identity lookup.
+    legacy = desk.client.get("/desk/executions/fixture-eid")
+    assert legacy.status_code == 503 and legacy.body["detail"]["code"] == "MARKET_JOURNAL_LOOKUP_UNAVAILABLE"
+    assert forwards == [selected]
 
 
 def journal_rows(runtime):
@@ -295,6 +434,31 @@ def external(desk, *, lot="Odd", condition="CASH", qty=10, oid="PHONE-1"):
         order_id=oid, channel="MOBILE")
 
 
+def test_inactive_protection_http_lost_reply_and_full_app_route(desk, monkeypatch):
+    monkeypatch.setattr("app.research.exit_plan_service.deliver_protection_market", lambda *a, **kw: [])
+    rules = dict(enabled=False, stop_loss="45", take_profit="55", exit_limit_price="45")
+    selection = dict(candidate_id="draft", candidate_revision=1, pending_id="draft",
+                     pending_revision=1, pending_digest="b" * 64)
+    order = desk.runtime.desk_submit(draft_body(protection=rules), selection)
+    eid = order["execution"]["execution_id"]
+    path = f"/desk/executions/{eid}/protection"
+    body = dict(market="TW", rules=dict(rules, stop_loss="44"), request_id="edit", expected_revision=1)
+    attempts = len(desk.sdk.broker.attempts)
+    desk.state["lost"] = "desk-protection-draft"
+    lost = desk.client.post(path + "-draft", body)
+    assert lost.status_code == 503 and lost.body["detail"]["code"] == "EXECUTOR_RESPONSE_UNKNOWN"
+    read = desk.runtime.desk_order("TW", eid)["protection"]
+    assert read["strategy_revision"] == 2 and read["source_snapshot"]["source_id"] == "edit"
+    assert read["rules"]["enabled"] is False and read["rules"]["stop_loss"] == "44"
+    assert len(desk.sdk.broker.attempts) == attempts
+    stale = desk.client.post(path + "-draft", dict(body, request_id="stale"))
+    assert stale.status_code == 409 and stale.body["detail"]["code"] == "STALE_STRATEGY_REVISION"
+    full = desk.client.post(path, dict(body, request_id="app", expected_revision=2, rules=dict(rules, enabled=True)))
+    assert full.status_code == 200 and full.body["protection"]["rules"]["enabled"] is True
+    denied = desk.client.post(path + "-draft", dict(body, request_id="race", expected_revision=3))
+    assert denied.status_code == 409 and denied.body["detail"]["code"] == "INACTIVE_PROTECTION_REQUIRED"
+
+
 def test_same_readback_external_orders_real_fills_inventory_and_no_writes(desk, monkeypatch):
     review = native_review(desk)
     oid = external(desk, lot="Common", qty=2)
@@ -320,7 +484,16 @@ def test_same_readback_external_orders_real_fills_inventory_and_no_writes(desk, 
     for key in ("margin", "short_selling"):
         assert value["inventory"][key]["quality"] == "UNKNOWN" and value["inventory"][key]["items"] is None
     assert desk.client.get("/desk/fills").body["fills"] == value["fills"]
-    assert desk.client.get("/desk/inventory").body["inventory"] == value["inventory"]
+    # Each inventory read has its own credit receipt. Both credit categories
+    # must agree within that read. All other fixture evidence stays identical.
+    inventory = desk.client.get("/desk/inventory").body["inventory"]
+    snapshots = []
+    for observation in (value["inventory"], inventory):
+        snapshot = observation["margin"].pop("snapshot_id")
+        assert snapshot and observation["short_selling"].pop("snapshot_id") == snapshot
+        snapshots.append(snapshot)
+    assert snapshots[0] != snapshots[1]
+    assert inventory == value["inventory"]
     assert journal_rows(desk.runtime) == before
     assert ACCOUNT not in json.dumps(value)
     assert desk.sdk.broker.attempts == [] and desk.sdk.broker.cancels == [] and len(desk.factories) == 1

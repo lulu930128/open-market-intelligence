@@ -3,6 +3,7 @@
 import ctypes
 from ctypes import wintypes as W
 import hashlib
+from multiprocessing.connection import Client
 from pathlib import Path
 import os
 
@@ -11,6 +12,24 @@ from execution.validation import require
 
 ROOT = Path(__file__).resolve().parents[1]
 ADDRESS = r"\\.\pipe\omi-execution-" + hashlib.sha256(str(ROOT).lower().encode()).hexdigest()[:20]
+
+
+def exchange(address, value, *, expected_pid=None, timeout=60):
+    """One authenticated wire exchange. Never retry across a lost response."""
+    import json
+    from .headless import MAX_LINE
+    from .cli import json_value
+    encoded = json.dumps(value, ensure_ascii=True).encode("utf-8")
+    require(len(encoded) <= MAX_LINE, "CONTROL_REQUEST_TOO_LARGE")
+    with Client(address, family="AF_PIPE", authkey=None) as connection:
+        peer = authenticate(connection, server=False)
+        require(expected_pid is None or peer == expected_pid, "CONTROL_OWNER_MISMATCH")
+        connection.send_bytes(encoded)
+        if not connection.poll(timeout):
+            raise TimeoutError("CONTROL_RESPONSE_UNKNOWN_DO_NOT_RESEND")
+        full = value.get("operation") in {"inventory-snapshot", "inventory-refresh", "us-quote-observe"}
+        response = connection.recv_bytes() if full else connection.recv_bytes(1024 * 1024)
+        return json_value(response.decode("utf-8"))
 
 
 def authenticate(connection, *, server):

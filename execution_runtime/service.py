@@ -24,15 +24,16 @@ def source_identity():
     return hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
 
 
-def receipt(runtime, simulation, loaded):
+def receipt(runtime, simulation, loaded, *, disk=None):
     return {"status": "RUNNING", "pid": os.getpid(), "interpreter": sys.executable,
             "project_root": str(ROOT), "loaded_source": loaded,
-            "source_matches": source_identity() == loaded,
+            "source_matches": (source_identity() if disk is None else disk) == loaded,
             "environment": "SIMULATION" if simulation else "PRODUCTION",
             "trade_date": runtime.trade_date, "session_date_matches": runtime.session.date_matches(),
             "strategy_effects": runtime.strategy_effects, "callback_registered": runtime.session.order_callback_registered,
             "callback_error": runtime.callback_error, "strategy_error": runtime.strategy_error,
             "broker_session": "CONNECTED" if runtime.session.connected else "DISCONNECTED",
+            "draft_revision_contract": "omi.draft-revisions.v1",
             "research_management_contracts": list(RESEARCH_MANAGEMENT_CONTRACTS),
             "protection_contracts": ["omi.protection-market.v1", "PRIORITY_STOP_V1"],
             "callback_counts": dict(runtime.session.callback_counts),
@@ -94,12 +95,15 @@ def journal_command(request):
 
 
 def requires_effect_slot(request):
-    return (isinstance(request, dict) and request.get("operation") not in {"status", "stop", "inventory-snapshot", "us-quote-observe"}
+    return (isinstance(request, dict) and request.get("operation") not in {"status", "stop", "inventory-snapshot", "us-quote-observe", "us-status"}
             and not journal_command(request))
 
 
 def handle(runtime, application, request, *, simulation, loaded):
     require(type(request) is dict, "INVALID_CONTROL_REQUEST")
+    if "market" in request:
+        require(request["market"] == runtime.market, "CONTROL_MARKET_MISMATCH")
+        request = {k: v for k, v in request.items() if k != "market"}
     operation = request.get("operation")
     if operation == "us-quote-observe":
         from .us_quote_observation import observe
@@ -127,6 +131,10 @@ def handle(runtime, application, request, *, simulation, loaded):
         # Cold start has no Journal/session yet. Register demand without waiting
         # on the SDK lane; only the managed worker may actually recover it.
         return runtime.request_reconnect(), False
+    if operation == "us-status" and getattr(runtime, "_market_scope", None) == "US":
+        if "request_id" in request:
+            require(runtime._started, "EXECUTOR_NOT_READY")
+        return _command(runtime, application, request, operation)
     if journal_command(request):
         require(runtime._started, "EXECUTOR_NOT_READY")
         return _command(runtime, application, request, operation)
@@ -161,8 +169,9 @@ def _command(runtime, application, request, operation):
     return dispatch(application, request["request"], selected_account=runtime.account_id), False
 
 
-def serve_runtime(runtime, application, simulation, state_path, *, startup=None):
-    loaded = source_identity()
+def serve_runtime(runtime, application, simulation, state_path, *, startup=None, address=None,
+                  parent_pid=None, shutdown=None, heartbeat=None, loaded=None):
+    loaded = loaded or source_identity()
     stopping = Event()
     slots = BoundedSemaphore(8)
     effects = BoundedSemaphore(4)  # Leave room for status/stop while SDK calls wait.
@@ -182,7 +191,8 @@ def serve_runtime(runtime, application, simulation, state_path, *, startup=None)
         effect_slot = False
         with connection:
             try:
-                authenticate(connection, server=True)
+                peer = authenticate(connection, server=True)
+                require(parent_pid is None or peer == parent_pid, "CONTROL_OWNER_MISMATCH")
                 require(connection.poll(5), "CONTROL_READ_TIMEOUT")
                 request = json_value(connection.recv_bytes(MAX_LINE).decode("utf-8"))
                 if requires_effect_slot(request):
@@ -206,7 +216,7 @@ def serve_runtime(runtime, application, simulation, state_path, *, startup=None)
                     effects.release()
                 slots.release()
 
-    with Listener(ADDRESS, family="AF_PIPE", authkey=None) as listener:
+    with Listener(address or ADDRESS, family="AF_PIPE", authkey=None) as listener:
         record_state(state_path, receipt(runtime, simulation, loaded))
         publish({"status": "STARTING", "pid": os.getpid(), "loaded_source": loaded})
         def accept():
@@ -221,8 +231,17 @@ def serve_runtime(runtime, application, simulation, state_path, *, startup=None)
                 Thread(target=respond, args=(connection,), name="execution-control", daemon=True).start()
         Thread(target=accept, name="execution-pipe", daemon=True).start()
         last_connection = None
+        last_beat = 0.
         while True:
+            if shutdown is not None and shutdown.is_set() and not stopping.is_set():
+                runtime.request_offline(reason="OPERATOR_STOP")
+                stopping.set()
             state = runtime.connection_status()
+            if heartbeat is not None and time.monotonic() - last_beat >= 1:
+                # Gateway performs disk comparison on read. A heartbeat never
+                # fetches quotes, calls an SDK, or takes an operation slot.
+                heartbeat(receipt(runtime, simulation, loaded, disk=loaded))
+                last_beat = time.monotonic()
             status = state["actual"]
             if status == "ONLINE":
                 status = "READY"
@@ -245,5 +264,13 @@ def serve_runtime(runtime, application, simulation, state_path, *, startup=None)
             # Leave the pipe observable while an uncancellable SDK call finishes.
             if stopping.is_set() and state["busy"] is None and (not runtime._managed or state["actual"] == "OFFLINE"):
                 break
+            if (stopping.is_set() and runtime._managed
+                    and runtime._lifecycle_worker is not None and not runtime._lifecycle_worker.is_alive()):
+                # The previous snapshot may predate logout by one instruction.
+                # Read the terminal outcome only after observing worker exit.
+                final = runtime.connection_status()
+                require(final["actual"] == "OFFLINE", "KGI_SESSION_CLOSE_UNVERIFIED")
+                if final["busy"] is None:
+                    break
             time.sleep(0.1)
         record_state(state_path, {"status": "STOPPING", "pid": os.getpid(), "loaded_source": loaded})

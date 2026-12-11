@@ -249,7 +249,7 @@ class InventorySnapshotTests(unittest.TestCase):
         payload = {"ok": True, "result": self.refresh()}
         body = json.dumps(payload).encode()
         self.assertGreater(len(body), 1024 * 1024)
-        with patch("execution_runtime.control.Client") as client, patch("execution_runtime.control.authenticate"):
+        with patch("execution_runtime.ipc.Client") as client, patch("execution_runtime.ipc.authenticate"):
             connection = client.return_value.__enter__.return_value
             connection.recv_bytes.side_effect = lambda limit=None: body if limit is None or len(body) <= limit else None
             self.assertEqual(request_control({"operation": "inventory-snapshot"}), payload)

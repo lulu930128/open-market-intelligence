@@ -67,23 +67,35 @@ def native_run(output, *, exit_plan_effects=False, strategy_effects=False, probe
     lease = OwnerLease(STATE / "native-session")
     lease.acquire()
     factory, runtime = None, None
+    clean_exit = False
     try:
-        settings = NativeSettings.from_environment()
-        factory = NativeSessionFactory(settings, owner_lease=lease)
-        journal = STATE / ("simulation.sqlite" if settings.simulation else "production.sqlite")
         if persistent:
-            from .service import record_startup, serve_runtime
-            runtime = ExecutionRuntime(journal, account_id=None, trade_date=factory.current_day(),
-                session_factory=factory, strategy_effects=strategy_effects, native_prices=True,
-                exit_plan_effects=exit_plan_effects, startup_id=startup_id)
-            runtime.start_managed()
-            serve_runtime(runtime, ExecutionApplication(runtime), settings.simulation, STATE,
-                startup=(lambda value: record_startup(STATE, startup_id, value)) if startup_id else None)
+            from .launch import LauncherOwner
+            from .market_processes import serve_markets
+            from .native import deployment_modes
+            supervisor = None
+            if "OMI_NATIVE_SUPERVISOR_PID" in os.environ:
+                supervisor = LauncherOwner(int(os.environ["OMI_NATIVE_SUPERVISOR_PID"]),
+                                           os.environ["OMI_NATIVE_SUPERVISOR_CREATED"])
+            try:
+                simulation, us_enabled = deployment_modes()
+                terminal = serve_markets(STATE, startup_id, simulation, us_enabled,
+                              strategy_effects=strategy_effects, exit_plan_effects=exit_plan_effects,
+                              supervisor=supervisor)
+                clean_exit = True
+            finally:
+                if supervisor is not None:
+                    supervisor.close()
             return
+        # The original foreground/probe interface is the Taiwan desk. US uses
+        # its market-scoped control commands on the persistent deployment.
+        settings = NativeSettings.from_environment(market="TW")
+        factory = NativeSessionFactory(settings, owner_lease=lease, market="TW")
+        journal = STATE / ("simulation.sqlite" if settings.simulation else "production.sqlite")
         binding = factory.prepare()
         runtime = ExecutionRuntime(journal, account_id=binding.account_id, trade_date=binding.trade_date,
                                    session_factory=factory, strategy_effects=strategy_effects, native_prices=True,
-                exit_plan_effects=exit_plan_effects)
+                exit_plan_effects=exit_plan_effects, market="TW")
         startup = runtime.start()
         app = ExecutionApplication(runtime)
         emit(output, {"event": "STARTED", "environment": "SIMULATION" if settings.simulation else "PRODUCTION",
@@ -105,12 +117,12 @@ def native_run(output, *, exit_plan_effects=False, strategy_effects=False, probe
         if factory is not None:
             factory.close_unclaimed()
         lease.release()
-        if persistent:
+        if persistent and clean_exit:
             from .service import record_startup, record_state
-            record_state(STATE, {"status": "STOPPED", "pid": os.getpid(), "owner_released": True})
+            value = {**terminal, "pid": os.getpid(), "owner_released": True}
+            record_state(STATE, value)
             if startup_id:
-                record_startup(STATE, startup_id, {"status": "STOPPED", "pid": os.getpid(),
-                    "owner_released": True, "reason": runtime.stop_reason if runtime else None})
+                record_startup(STATE, startup_id, value)
 
 
 def main(argv=None):

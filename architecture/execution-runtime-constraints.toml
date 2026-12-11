@@ -8,7 +8,16 @@ description = "Dedicated execution never imports other applications, transports 
 roots = ["execution_runtime"]
 exclude_path_prefixes = ["execution_runtime/tests"]
 extensions = [".py"]
-forbidden_prefixes = ["app", "backend", "agents", "execution_simulation", "execution_simulation_gateway", "execution_broker_preflight", "execution_kgi_simulator", "execution_manual_mock", "personal_asset_os", "kgi_broker_bridge", "KGI", "fastapi", "uvicorn", "requests", "httpx", "socket", "urllib", "importlib"]
+forbidden_prefixes = ["app", "backend", "agents", "execution_simulation", "execution_simulation_gateway", "execution_broker_preflight", "execution_kgi_simulator", "execution_manual_mock", "personal_asset_os", "kgi_broker_bridge", "KGI", "fastapi", "uvicorn", "requests", "httpx", "socket", "urllib"]
+
+[[rules]]
+id = "execution_no_dynamic_imports"
+kind = "python_forbidden_import"
+description = "Only the pinned TW adapter may read installed package metadata. The exact import is checked by test_boundaries."
+roots = ["execution_runtime"]
+exclude_path_prefixes = ["execution_runtime/tests", "execution_runtime/kgi_tw_quote.py"]
+extensions = [".py"]
+forbidden_prefixes = ["importlib"]
 
 [[rules]]
 id = "execution_config_launch_owner"
@@ -40,9 +49,9 @@ forbidden_call_names = ["login", "getenv"]
 [[rules]]
 id = "execution_runtime_no_ordinary_callers"
 kind = "python_forbidden_import"
-description = "No Backend, MCP, M1, simulation or script imports of the execution engine; the desktop Launcher may invoke only the fixed launch supervisor through its authenticated local component."
+description = "Only the dedicated US observation script may use fixed control and read-only replay imports checked by test_boundaries; the desktop Launcher may invoke only the fixed launch supervisor through its authenticated local component."
 roots = ["backend/app", "agents", "scripts", "execution", "execution_simulation", "execution_simulation_gateway", "execution_broker_preflight", "execution_kgi_simulator", "execution_manual_mock"]
-exclude_path_prefixes = ["execution/tests", "execution_simulation/tests", "execution_simulation_gateway/tests", "execution_broker_preflight/tests", "execution_kgi_simulator/tests", "execution_manual_mock/tests"]
+exclude_path_prefixes = ["scripts/observe_us_quote.py", "execution/tests", "execution_simulation/tests", "execution_simulation_gateway/tests", "execution_broker_preflight/tests", "execution_kgi_simulator/tests", "execution_manual_mock/tests"]
 extensions = [".py"]
 forbidden_prefixes = ["execution_runtime"]
 
@@ -125,7 +134,7 @@ id = "execution_pipe_owner"
 kind = "python_forbidden_import"
 description = "Only bounded local transport modules use Windows pipes."
 roots = ["execution_runtime"]
-exclude_path_prefixes = ["execution_runtime/tests", "execution_runtime/service.py", "execution_runtime/control.py"]
+exclude_path_prefixes = ["execution_runtime/tests", "execution_runtime/service.py", "execution_runtime/ipc.py", "execution_runtime/market_processes.py"]
 extensions = [".py"]
 forbidden_prefixes = ["multiprocessing.connection"]
 
@@ -133,7 +142,7 @@ forbidden_prefixes = ["multiprocessing.connection"]
 id = "execution_pipe_no_pickle_or_broker"
 kind = "python_forbidden_call"
 description = "Local transport uses bounded bytes JSON and cannot issue broker calls or deserialize pickle."
-roots = ["execution_runtime/service.py", "execution_runtime/control.py", "execution_runtime/ipc.py"]
+roots = ["execution_runtime/service.py", "execution_runtime/control.py", "execution_runtime/ipc.py", "execution_runtime/market_processes.py", "execution_runtime/market_routing.py"]
 extensions = [".py"]
 forbidden_call_names = ["recv", "send", "load", "loads", "create_order", "cancel_order", "get_trades", "set_event", "OrderReport", "ExecReport"]
 

@@ -14,7 +14,7 @@ from execution.validation import identifier, require
 from .contracts import BrokerKey, Command, Observation, QueryBatch, ReportDiagnostic, SourceRead, day, decimal, parse_stamp
 from .contracts import CancelNotSent, CANCEL_NOT_SENT_REASONS, SUBMIT_NOT_SENT_REASONS, TW_UNALLOCATED_ORDER_IDS, SessionTransportError
 from .us_contracts import UsAccountBinding, UsCommand, us_symbol
-from . import kgi_us
+from . import kgi_tw_quote, kgi_us
 from .inventory import (apply_cash_subtotals, resolve_cash_overlap, compare_inventory_lots, credit_inventory_evidence, fill_issue, inventory_evidence,
                         inventory_fill_evidence, inventory_price_demands, inventory_request_evidence,
                         selected_account_ref, sdk_identity)
@@ -362,7 +362,9 @@ class KgiSessionOwner:
     the old session before creating the next; it never resubmits an order.
     """
 
-    def __init__(self, factory, account_id, trade_date, on_event, on_price=None, on_binding=None, *, startup_id=None):
+    def __init__(self, factory, account_id, trade_date, on_event, on_price=None, on_binding=None, *, startup_id=None,
+                 quote_clock=lambda: datetime.now(timezone.utc), market=None):
+        self.market = market
         self._factory = factory
         self.account_id, self.trade_date = account_id, day(trade_date)
         self._on_event = on_event
@@ -371,6 +373,14 @@ class KgiSessionOwner:
         self._price_symbols = set()
         self._price_priorities = []
         self._price_subscriptions = {}
+        self._quote_clock = quote_clock
+        self._tw_quote_generation = None
+        self._tw_replay_status = None
+        self._tw_replay_audit = (0, {})
+        self.tw_quote_window = (0, None, True)
+        self.tw_quote_lock = RLock()
+        self.tw_quote_event = {"state": "UNOBSERVED", "last_event_at": None, "event_count": 0,
+                               "sdk_auto_reconnect": False}
         self._us_price_symbols = set()
         self._us_observers = {}
         self._us_quote_generation = None
@@ -409,9 +419,13 @@ class KgiSessionOwner:
             try:
                 require(type(binding) is SessionBinding and self.account_id in {None, binding.account_id}
                         and binding.trade_date == self.trade_date, "SESSION_BINDING_MISMATCH")
+                require(self.market != "TW" or binding.us is None, "COMMAND_SESSION_MISMATCH")
+                require(self.market != "US" or binding.us is not None and binding.account_id == binding.us.account_id
+                        and binding.us.trade_date == binding.trade_date, "US_CONTEXT_BINDING_CHANGED")
                 self.account_id = binding.account_id
-                self.generation += 1
-                generation = self.generation
+                with self.tw_quote_lock:
+                    self.generation += 1
+                    generation = self.generation
                 self.tw_session_ref = uuid4().hex if binding.native_session else None
                 self.disconnected = binding.disconnect_latch if binding.disconnect_latch is not None else Event()
                 # The installed SDK calls this synchronously with no arguments.
@@ -430,6 +444,11 @@ class KgiSessionOwner:
                     self._on_binding(binding)
                 if self.disconnected.is_set():
                     raise SessionTransportError("KGI_CONNECT_FAILED")
+                if self.market == "US":
+                    self._attach_us_callback()
+                    require(self.us_callback_registered, "US_CALLBACK_REGISTRATION_FAILED")
+                    self.order_callback_registered = True
+                    return
                 # Freeze vendor values before the SDK can mutate a Trade/Event.
                 def callback(event):
                     if generation != self.generation:
@@ -462,6 +481,9 @@ class KgiSessionOwner:
                     value = kgi_us.callback_observation(event, self._binding.us)
                 except Exception as exc:
                     value = exc.code if isinstance(exc, ExecutionRejected) else "US_CALLBACK_UNQUALIFIED"
+                if self.market == "US":
+                    kind = label(get(event, "task"))
+                    self.callback_counts["deal" if kind == "Deal" else "order" if kind in {"NewOrder", "CancelOrder"} else "other"] += 1
                 self._us_on_event(value, generation)
         try:
             binding.api.SubOrder.set_event(us_callback)
@@ -471,6 +493,7 @@ class KgiSessionOwner:
             self.us_callback_registered = False
 
     def ensure_us_execution(self):
+        require(self.market != "TW", "COMMAND_SESSION_MISMATCH")
         with self._lock:
             b = self._active(require_date=False)
             if b.us is None:
@@ -488,7 +511,7 @@ class KgiSessionOwner:
         """Advance local journal dates without logging out the shared session."""
         with self._lock:
             b = self._binding
-            if b is None or not b.native_session or b.us is None:
+            if self.market is not None or b is None or not b.native_session or b.us is None:
                 return
             tw_day = self.current_day()
             us_day = b.us.current_day() if b.us.current_day else b.us.trade_date
@@ -506,7 +529,10 @@ class KgiSessionOwner:
     def close(self):
         with self._lock:
             if self._binding is not None:
-                self.generation += 1
+                with self.tw_quote_lock:
+                    self.generation += 1
+                    if self._tw_quote_generation is not None:
+                        self._tw_quote_status_event({"event_code": "MANUAL_DISCONNECT"}, self.generation)
                 self.disconnect_callback_registered = False
                 self.order_callback_registered = False
                 self.us_callback_registered = False
@@ -538,7 +564,7 @@ class KgiSessionOwner:
         # A TW date rollover cannot log out the US binding. TW admission remains
         # blocked until its market-local rollover has been qualified.
         return not self.connected or (not self.date_matches() and
-            (self._binding is None or self._binding.us is None))
+            (self.market is not None or self._binding is None or self._binding.us is None))
 
     def reassess_blocked(self, code):
         """No login here. Retain the SDK lane and every cleanup/factory latch."""
@@ -691,6 +717,29 @@ class KgiSessionOwner:
                                           else "AVAILABLE", len(rows)))
             return QueryBatch(tuple(observations), frozenset(), 0, diagnostics=tuple(diagnostics),
                               sources=tuple(sources), us_order_totals=tuple(totals))
+
+    def us_positions(self):
+        """Selected SubAccount position report. No sellable or completeness inference."""
+        with self._lock:
+            b = self._us_active()
+            read = getattr(b.api.SubAccount, "StockPositionReport", None)
+            require(callable(read), "US_POSITION_REPORT_UNAVAILABLE")
+            rows = records(read(), {"symbol", "Qty", "currency"})
+            items, diagnostics = [], []
+            for index, row in enumerate(rows):
+                try:
+                    require(row.get("market", "US") == "US", "US_POSITION_MARKET_MISMATCH")
+                    require(row.get("customer_id", b.us.account_id) == b.us.account_id, "BROKER_ACCOUNT_MISMATCH")
+                    symbol = row.get("symbol")
+                    us_symbol(symbol)
+                    quantity = decimal(row["Qty"])
+                    require(row["currency"] == "USD", "US_POSITION_CURRENCY_UNVERIFIED")
+                    items.append({"symbol": symbol, "currency": "USD", "reported_quantity": str(quantity),
+                                  "quantity_basis": "StockPositionReport.Qty", "sellable_shares": None})
+                except (TypeError, ValueError) as exc:
+                    diagnostics.append({"source": "SubAccount.StockPositionReport", "row_index": index,
+                        "reason": exc.code if isinstance(exc, ExecutionRejected) else "INVALID_US_POSITION"})
+            return items, diagnostics, len(rows)
 
     def us_cancel(self, key, command, *, original_id):
         with self._lock:
@@ -981,9 +1030,7 @@ class KgiSessionOwner:
                     and callable(getattr(quote, "set_cb_all", None)), "NATIVE_PRICE_SOURCE_UNAVAILABLE")
             key = (symbol, odd_lot)
             if key not in self._price_symbols:
-                if not self._price_symbols:
-                    generation = self.generation
-                    quote.set_cb_all(lambda event: self._on_price(event, generation))
+                self._bind_tw_quote(quote, self.generation)
                 subscriptions = getattr(quote, "get_subscriptions", None)
                 before = set(subscriptions()) if callable(subscriptions) else set()
                 quote.subscribe_all(symbol, odd_lot=odd_lot)
@@ -999,24 +1046,56 @@ class KgiSessionOwner:
         with self._lock:
             self._price_priorities = desired
             quote = getattr(self._active().api, "Quote", None)
+            serial, replay = self._tw_replay_status() if self._tw_replay_status else (0, "IDLE")
+            reason = self._tw_subscription_transport(serial, replay, audited=False)
+            if reason and (self._price_symbols or replay in {"PENDING", "FAILED", "REJECTED"}):
+                return [{"symbol": symbol, "odd_lot": odd, "reason": reason} for symbol, odd in desired]
+            if self._tw_replay_status and self._price_symbols:
+                window = self.tw_quote_window
+                try:
+                    labels = set(quote.get_subscriptions())
+                    missing = {key: "NATIVE_SUBSCRIPTION_REPLAY_MISSING" for key in self._price_symbols
+                               if not self._price_subscriptions.get(key)
+                               or not self._price_subscriptions[key] <= labels}
+                except Exception:
+                    reason = "NATIVE_SUBSCRIPTION_REPLAY_UNVERIFIED"
+                    self._tw_replay_audit = (serial, dict.fromkeys(self._price_symbols, reason))
+                    return [{"symbol": symbol, "odd_lot": odd, "reason": reason} for symbol, odd in desired]
+                if self._tw_replay_status() != (serial, replay) or self.tw_quote_window != window:
+                    return [{"symbol": symbol, "odd_lot": odd, "reason": "NATIVE_SUBSCRIPTION_REPLAY_PENDING"}
+                            for symbol, odd in desired]
+                # A delayed SDK rejection can remove a label after replay finishes.
+                # Keep original ownership, and report missing labels without retries.
+                self._tw_replay_audit = (serial, missing)
             def release(key):
-                labels = self._price_subscriptions.get(key, set())
-                require(callable(getattr(quote, "unsubscribe", None)) or not labels,
+                owned = self._price_subscriptions.get(key, set())
+                require(callable(getattr(quote, "unsubscribe", None)) or not owned,
                     "NATIVE_UNSUBSCRIBE_UNAVAILABLE")
-                for subscription in labels:
+                for subscription in owned:
+                    # The SDK also clears its retained replay destination, even
+                    # when the ID is already absent from the transport cache.
                     quote.unsubscribe(subscription)
                 self._price_symbols.remove(key)
                 self._price_subscriptions.pop(key, None)
+                self._tw_replay_audit[1].pop(key, None)
             for key in self._price_symbols - set(desired):
                 release(key)
             failures = []
             for index, (symbol, odd) in enumerate(desired):
+                replay_failure = self._tw_replay_audit[1].get((symbol, odd))
+                if replay_failure and (symbol, odd) in self._price_symbols:
+                    failures.append({"symbol": symbol, "odd_lot": odd, "reason": replay_failure})
+                    continue
                 try:
                     self.watch_price(symbol, odd)
                 except Exception as exc:
                     # Broker capacity is discovered from its actual response.
                     # Evict only this owner's lower-priority subscriptions.
-                    lower = [key for key in reversed(desired[index + 1:]) if key in self._price_symbols]
+                    lower = [key for key in reversed(desired[index + 1:]) if key in self._price_symbols
+                             and key not in self._tw_replay_audit[1]]
+                    if self._tw_replay_status and self._tw_replay_status()[1] in {"PENDING", "FAILED", "STOPPED",
+                                                                             "DISCONNECTED", "REJECTED"}:
+                        lower = []
                     for key in lower:
                         try:
                             release(key)
@@ -1029,6 +1108,24 @@ class KgiSessionOwner:
                     failures.append({"symbol": symbol, "odd_lot": odd,
                         "reason": exc.code if isinstance(exc, ExecutionRejected) else "NATIVE_SUBSCRIPTION_FAILED"})
             return failures
+
+    def tw_subscription_replay(self, key):
+        if self._tw_replay_status is None:
+            return None
+        serial, state = self._tw_replay_status()
+        return self._tw_subscription_transport(serial, state) or self._tw_replay_audit[1].get(key)
+
+    def _tw_subscription_transport(self, serial, state, *, audited=True):
+        if state == "PENDING" or (audited and state == "COMPLETE" and serial != self._tw_replay_audit[0]):
+            return "NATIVE_SUBSCRIPTION_REPLAY_PENDING"
+        if state in {"FAILED", "STOPPED"}:
+            return ("NATIVE_SUBSCRIPTION_REPLAY_FAILED" if state == "FAILED"
+                    else "NATIVE_SUBSCRIPTION_TRANSPORT_STOPPED")
+        if state == "REJECTED":
+            return "NATIVE_SUBSCRIPTION_TRANSPORT_REJECTED"
+        if state == "DISCONNECTED" or not self.tw_quote_window[2]:
+            return "NATIVE_SUBSCRIPTION_TRANSPORT_DISCONNECTED"
+        return None
 
     def watch_us_price(self, symbol):
         us_symbol(symbol)
@@ -1080,10 +1177,43 @@ class KgiSessionOwner:
             quote.set_cb_event(status)
         self._us_quote_generation = generation
 
+    def _bind_tw_quote(self, quote, generation):
+        if self._tw_quote_generation == generation:
+            return
+        self._tw_replay_status = kgi_tw_quote.enable_reconnect(quote) or None
+        self._tw_replay_audit = (0, {})
+        self.tw_quote_window = (self.tw_quote_window[0] + 1, None, True)
+        self.tw_quote_event = {"state": "UNOBSERVED", "last_event_at": None, "event_count": 0,
+                               "sdk_auto_reconnect": self._tw_replay_status is not None}
+        if callable(getattr(quote, "set_cb_event", None)):
+            quote.set_cb_event(lambda event: self._tw_quote_status_event(event, generation))
+        quote.set_cb_all(lambda event: self._on_price(event, generation))
+        self._tw_quote_generation = generation
+
+    def _tw_quote_status_event(self, event, generation):
+        kind = label(get(event, "event_code")).removeprefix("EVENT_")
+        if kind not in {"CONNECTING", "CONNECTED", "DISCONNECTED", "MANUAL_DISCONNECT",
+                        "RECONNECTING", "RECONNECTED", "RECONNECT_FAILED", "RECONNECT_MAX_REACHED"}:
+            return
+        with self.tw_quote_lock:
+            if generation != self.generation:
+                return
+            now = self._quote_clock()
+            epoch = self.tw_quote_window[0]
+            if kind in {"DISCONNECTED", "MANUAL_DISCONNECT", "RECONNECTING",
+                        "RECONNECT_FAILED", "RECONNECT_MAX_REACHED"}:
+                self.tw_quote_window = (epoch + 1, now, False)
+            elif kind == "RECONNECTED" or kind == "CONNECTED" and not self.tw_quote_window[2]:
+                # KGI emits this before replaying subscriptions.
+                self.tw_quote_window = (epoch + 1, now, True)
+            self.tw_quote_event = {**self.tw_quote_event, "state": kind,
+                                   "last_event_at": now.isoformat(),
+                                   "event_count": self.tw_quote_event["event_count"] + 1}
+
     def _attach_prices(self, quote, generation):
         require(callable(getattr(quote, "set_cb_all", None)) and callable(getattr(quote, "subscribe_all", None)),
                 "NATIVE_PRICE_SOURCE_UNAVAILABLE")
-        quote.set_cb_all(lambda event: self._on_price(event, generation))
+        self._bind_tw_quote(quote, generation)
         previous = self._price_priorities or sorted(self._price_symbols)
         self._price_symbols.clear()
         self._price_subscriptions.clear()
@@ -1107,7 +1237,7 @@ class KgiSessionOwner:
                     require(decimal(native_price) == price, "PRICE_PRECISION_LOSS")
                 args = dict(action=getattr(b.sdk.Action, command.action), symbol=command.symbol,
                     qty=command.quantity // command.shares_per_unit, price=native_price,
-                    time_in_force=b.sdk.TimeInForce.ROD, order_cond=getattr(b.sdk.OrderCond, command.condition),
+                    time_in_force=getattr(b.sdk.TimeInForce, command.time_in_force), order_cond=getattr(b.sdk.OrderCond, command.condition),
                     odd_lot=getattr(b.sdk.OddLot, command.lot), name="omiexecution")
             except Exception as exc:
                 code = exc.code if isinstance(exc, ExecutionRejected) else None
@@ -1327,3 +1457,18 @@ class UsSessionView:
 
     def cancel(self, key, command, *, original_id):
         return self.owner.us_cancel(key, command, original_id=original_id)
+
+class UsSessionOwner(KgiSessionOwner):
+    """The US market owner exposes the same execution interface on its own login."""
+    admit = KgiSessionOwner.us_admit
+    submit = KgiSessionOwner.us_submit
+    pending_returns = KgiSessionOwner.us_pending_returns
+    query = KgiSessionOwner.us_query
+    cancel = KgiSessionOwner.us_cancel
+
+    @property
+    def cash_inventory_required(self):
+        return False
+
+    def watch_price(self, symbol, odd_lot=False):
+        return self.watch_us_price(symbol)

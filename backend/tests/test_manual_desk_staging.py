@@ -69,7 +69,7 @@ def test_local_edit_cancel_and_stale_modal_never_native(desk):
 def test_unavailable_confirm_keeps_exact_stage_pending(desk, monkeypatch, mode):
     stage = desk.client.post("/desk/draft", draft_body()).body
     def exchange(value):
-        assert value == {"operation": "status"}
+        assert value == {"operation": "status", "market": "TW"}
         if mode == "unavailable":
             raise ControlUnavailable("EXECUTOR_RESPONSE_UNKNOWN")
         return {"broker_session": "DISCONNECTED" if mode == "disconnected" else "CONNECTED",
@@ -241,7 +241,7 @@ def test_edit_during_executor_status_check_invalidates_old_modal(desk):
     stage = desk.client.post("/desk/draft", draft_body()).body
     original = desk.state["exchange"]
     def exchange(value):
-        assert value == {"operation": "status"}
+        assert value == {"operation": "status", "market": "TW"}
         invoke(desk, "change", stage["id"], expected_revision=stage["revision"],
             operation="revise", raw=draft_body(price="51"))
         return original(value)
@@ -299,14 +299,14 @@ def test_status_crossing_close_cannot_claim(desk, protected):
     order = draft_body(protection={"stop_loss": "45", "exit_limit_price": "44"}) if protected else draft_body()
     stage = desk.client.post("/desk/draft", order).body
     def slow_status(value):
-        assert value == {"operation": "status"}
+        assert value == {"operation": "status", "market": "TW"}
         desk.state["now"] = datetime.fromisoformat("2026-10-29T13:30:00+08:00")
         return {"broker_session": "CONNECTED", "session_date_matches": True, "trade_date": "2026-10-29"}
     desk.state["exchange"] = slow_status
     assert confirm(desk.client, stage).body["detail"]["code"] == "STAGE_DECISION_EXPIRED"
     read = desk.client.get("/desk/staged/" + stage["id"]).body
     assert read["revision"] == 1 and read["manual_stage"]["submission"] is None
-    assert desk.calls == [{"operation": "status"}] and not desk.sdk.broker.attempts
+    assert desk.calls == [{"operation": "status", "market": "TW"}] and not desk.sdk.broker.attempts
 
 
 def test_close_during_native_preview_stops_before_final_confirm(desk):

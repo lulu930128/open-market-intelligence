@@ -6,7 +6,7 @@ from contextlib import redirect_stdout
 from unittest.mock import MagicMock, patch
 
 from execution.contracts import ExecutionRejected
-from execution_runtime import control
+from execution_runtime import control, ipc
 
 
 class ControlTests(unittest.TestCase):
@@ -14,8 +14,8 @@ class ControlTests(unittest.TestCase):
         connection = MagicMock()
         connection.__enter__.return_value = connection
         connection.poll.return_value = False
-        with patch.object(control, "Client", return_value=connection), \
-             patch.object(control, "authenticate", return_value=123):
+        with patch.object(ipc, "Client", return_value=connection), \
+             patch.object(ipc, "authenticate", return_value=123):
             with self.assertRaises(TimeoutError):
                 control.request_control({"operation": "command", "request": {"id": "fixture", "argv": ["list"]}},
                                         timeout=0.01)

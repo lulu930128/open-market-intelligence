@@ -20,6 +20,57 @@ from .test_connection_lifecycle import eventually
 from execution_runtime.storage import OwnerLease
 
 
+def stop_ipc_fixture():
+    """Authenticated temporary gateway. No SDK, deployment state or broker configuration."""
+    from multiprocessing.connection import Listener
+    state, address, scenario = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+    assert (state / "synthetic-only").exists() and "omi-test-stop-" in address
+    identity = sys.argv[-1]
+    lease = OwnerLease(state / "native-session")
+    lease.acquire()
+    try:
+        with Listener(address, family="AF_PIPE", authkey=None) as listener:
+            record_startup(state, identity, {"status": "READY", "pid": os.getpid()})
+            with listener.accept() as conn:
+                assert json.loads(conn.recv_bytes()) == {"operation": "stop"}
+                # Capture what the supervisor persisted before crossing the pipe.
+                heartbeat = read_receipt(state / "supervisor-status.json")
+                (state / "at-stop.json").write_text(json.dumps(heartbeat), encoding="utf-8")
+                if scenario == "logout-failed":
+                    conn.send_bytes(json.dumps({"ok": True, "result": {"pid": os.getpid(),
+                                                                        "status": "STOPPING"}}).encode())
+                # In the other scenario close without a response, as when the
+                # supervisor cannot tell if the stop reached its gateway.
+    finally:
+        lease.release()
+    terminal = dict(pid=os.getpid(), owner_released=True, desired="OFFLINE", logout_verified=False)
+    if scenario == "logout-failed":
+        terminal.update(status="BLOCKED", reason="OPERATOR_STOP", code="MARKET_SHUTDOWN_UNVERIFIED",
+                        markets={"US": {"pid": os.getpid(), "process_generation": uuid4().hex,
+                                        "exit_code": 2, "error": "KGI_SESSION_CLOSE_UNVERIFIED"}})
+    else:
+        terminal.update(status="STOPPED", reason="SUPERVISOR_EXITED")
+    record_startup(state, identity, terminal)
+
+
+def supervise_stop_fixture():
+    state = Path(sys.argv[1])
+    address, scenario, startup = sys.argv[2:5]
+    control.ADDRESS = address
+    command = [sys.executable, "-B", "-c",
+               "from execution_runtime.tests.test_launch_supervision import stop_ipc_fixture; stop_ipc_fixture()",
+               str(state), address, scenario]
+    owner = launch.LauncherOwner(int(sys.argv[5]), sys.argv[6])
+    try:
+        result = supervise(command, os.environ.copy(), state, startup, owner=owner)
+    except Exception as error:
+        launch.record_supervisor_failure(state, startup, owner, error)
+        result = 2
+    finally:
+        owner.close()
+    raise SystemExit(result)
+
+
 class StartupReceiptTests(unittest.TestCase):
     def test_waiting_window_is_terminal_without_poll_sleep_or_relaunch(self):
         with TemporaryDirectory(dir=Path(__file__).parent) as directory:
@@ -65,6 +116,67 @@ class StartupReceiptTests(unittest.TestCase):
 
 
 class SupervisorReconciliationTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "Windows process identities, leases and named pipes")
+    def test_real_stop_keeps_generation_for_lost_reply_and_unverified_market_logout(self):
+        for scenario in ("lost-reply", "logout-failed"):
+            with self.subTest(scenario=scenario), TemporaryDirectory() as directory:
+                root, startup = Path(directory), uuid4().hex
+                (root / "synthetic-only").touch()
+                address = r"\\.\pipe\omi-test-stop-" + uuid4().hex
+                created = launch.supervisor_identity()["OMI_NATIVE_SUPERVISOR_CREATED"]
+                owner = launch.LauncherOwner(os.getpid(), created)
+                args = [sys.executable, "-B", "-c", "from execution_runtime.tests.test_launch_supervision "
+                        "import supervise_stop_fixture; supervise_stop_fixture()", str(root), address, scenario,
+                        startup, str(owner.pid), created]
+                env = {k: v for k, v in os.environ.items() if not k.startswith("KGI_SUPERPY_")}
+                path = root / f"startup-{startup}.json"
+                try:
+                    with subprocess.Popen(args, cwd=launch.ROOT, env=env) as supervisor:
+                        eventually(lambda: (optional_receipt(path) or {}).get("status") == "READY")
+                        ready = read_receipt(path)
+                        ack = request_supervisor_stop(root)
+                        self.assertTrue(ack["acknowledged"])
+                        self.assertEqual(supervisor.wait(timeout=10), 2)
+                    child_id = ready["child_startup_id"]
+                    child_path = root / f"startup-{child_id}.json"
+                    eventually(lambda: launch.process_exited(ready["pid"]) and
+                               launch.process_exited(ready["child_launcher_pid"]))
+                    failed, native = read_receipt(path), read_receipt(child_path)
+                    stopping = read_receipt(root / "at-stop.json")
+                    self.assertEqual(stopping["status"], "STOPPING")
+                    for receipt in (stopping, failed, read_receipt(root / "supervisor-status.json")):
+                        for key in ("pid", "supervisor_pid", "child_launcher_pid", "child_startup_id",
+                                    "startup_id", "owner_pid", "owner_created"):
+                            self.assertEqual(receipt[key], ready[key])
+                        self.assertEqual(receipt["stop_request_id"], ack["stop_request_id"])
+                    self.assertEqual(failed["status"], "BLOCKED")
+                    self.assertEqual(failed["code"], "MARKET_SHUTDOWN_UNVERIFIED" if scenario == "logout-failed"
+                                     else "SUPERVISOR_FAILED_CHECK_OWNER")
+                    if scenario == "logout-failed":
+                        for change in ({"logout_verified": True}, {"owner_released": False},
+                                       {"desired": "ONLINE"}, {"reason": "UNKNOWN"},
+                                       {"markets": {"US": {"error": None}}}, {"code": "UNRELATED_FAILURE"}):
+                            record_startup(root, child_id, {**native, **change})
+                            with self.assertRaisesRegex(RuntimeError, "NATIVE_EXIT_UNVERIFIED"):
+                                launch.reconcile_stopped_supervisor(root, startup, owner)
+                        record_startup(root, child_id, native)
+                    for name in ("native-us-session", "production.sqlite", "production.us.sqlite"):
+                        held = OwnerLease(root / name)
+                        held.acquire()
+                        try:
+                            with self.assertRaisesRegex(RuntimeError, "EXECUTION_OWNER_ALREADY_ACTIVE"):
+                                launch.reconcile_stopped_supervisor(root, startup, owner)
+                        finally:
+                            held.release()
+                    self.assertEqual(read_receipt(path), failed)
+                    repaired = launch.reconcile_stopped_supervisor(root, startup, owner)
+                    self.assertEqual(repaired["status"], "STOPPED")
+                    self.assertFalse(repaired["logout_verified"])
+                    self.assertEqual(repaired["native_shutdown"], native)
+                    self.assertEqual(repaired["prior_failure"], failed)
+                finally:
+                    owner.close()
+
     def test_only_bound_clean_native_exit_reconciles_failed_supervisor(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
@@ -89,6 +201,7 @@ class SupervisorReconciliationTests(unittest.TestCase):
             finally:
                 lease.release()
             for change in ({"status": "STOPPING"}, {"owner_released": False}, {"pid": 99},
+                           {"reason": "SUPERVISOR_EXITED", "logout_verified": True},
                            {"reason": None}):
                 with self.subTest(change=change):
                     record_startup(root, child, {**native, **change})
@@ -107,6 +220,33 @@ class SupervisorReconciliationTests(unittest.TestCase):
                              ("STOPPED", "SUPERVISOR_EXIT_RECONCILED", 10))
             self.assertEqual(launch.reconcile_stopped_supervisor(root, startup, owner, exited=exited), result)
             self.assertEqual(read_receipt(root / "supervisor-status.json"), heartbeat)
+
+    def test_legacy_stopping_requires_exact_ack_and_original_pipe_identity(self):
+        with TemporaryDirectory() as directory:
+            state = Path(directory)
+            startup, child, stop = (uuid4().hex for _ in range(3))
+            owner = Mock(pid=10, created="1234", alive=Mock(return_value=True))
+            heartbeat = dict(startup_id=startup, child_startup_id=child, status="STOPPING", desired="OFFLINE",
+                             stop_request_id=stop, supervisor_pid=11, child_launcher_pid=12,
+                             owner_pid=10, owner_created="1234")
+            path = state / "supervisor-status.json"
+            path.write_text(json.dumps(heartbeat))
+            intent = state / f"supervisor-stop-{startup}.json"
+            intent.write_text(json.dumps(dict(startup_id=startup, request_id=stop, desired="OFFLINE")))
+            record_startup(state, startup, dict(status="BLOCKED", code="SUPERVISOR_FAILED_CHECK_OWNER"))
+            record_startup(state, child, dict(status="STOPPED", reason="OPERATOR_STOP", owner_released=True, pid=13))
+            for evidence in (None, ("wrong", child, 13), (stop, startup, 13), (stop, child, 14)):
+                with self.subTest(evidence=evidence), self.assertRaises(RuntimeError):
+                    launch.reconcile_stopped_supervisor(state, startup, owner, exited=lambda pid: True, legacy_stop=evidence)
+            valid = (stop, child, 13)
+            path.write_text(json.dumps({**heartbeat, "pid": 14}))
+            with self.assertRaises(RuntimeError):
+                launch.reconcile_stopped_supervisor(state, startup, owner, exited=lambda pid: True, legacy_stop=valid)
+            path.write_text(json.dumps(heartbeat))
+            with self.assertRaises(RuntimeError):
+                launch.reconcile_stopped_supervisor(state, startup, owner, exited=lambda pid: pid != 13, legacy_stop=valid)
+            result = launch.reconcile_stopped_supervisor(state, startup, owner, exited=lambda pid: True, legacy_stop=valid)
+            self.assertEqual((result["pid"], result["status"], result["stop_request_id"]), (13, "STOPPED", stop))
 
     def test_failure_receipt_keeps_owner_and_omits_exception_message(self):
         with TemporaryDirectory() as directory:
@@ -188,7 +328,8 @@ class SupervisionTests(unittest.TestCase):
                         child.wait(timeout=5)  # No kill/terminate; prove exit before temp cleanup.
             receipt = json.loads((root / ("startup-" + startup + ".json")).read_text(encoding="utf-8"))
             if mode == "crash_then_stop":
-                self.assertEqual(code, 0)
+                error = root / "fixture-error.txt"
+                self.assertEqual(code, 0, error.read_text(encoding="utf-8") if error.exists() else receipt)
                 self.assertEqual(spawn.call_count, 2)
                 self.assertTrue((root / "no-replay-verified").exists())
                 self.assertEqual(receipt["reason"], "OPERATOR_STOP")

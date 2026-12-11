@@ -43,13 +43,15 @@ def get(db, table, identity, revision=None):
     return decode(row)
 
 
-def latest(db, table, *, candidate_id=None, after="", limit=100, kind=None):
+def latest(db, table, *, candidate_id=None, after="", limit=100, kind=None, market=None):
     heads = select(table.c.id, func.max(table.c.revision).label("revision")).group_by(table.c.id).subquery()
     query = select(table).join(heads, (table.c.id == heads.c.id) & (table.c.revision == heads.c.revision))
     if candidate_id is not None:
         query = query.where(table.c.candidate_id == candidate_id)
     if kind is not None:
         query = query.where(func.coalesce(func.json_extract(table.c.payload, "$.kind"), "conditional") == kind)
+    if market is not None:
+        query = query.where(func.coalesce(func.json_extract(table.c.payload, "$.raw.market"), "TW") == market)
     return [decode(row) for row in db.execute(query.where(table.c.id > after).order_by(table.c.id).limit(limit))]
 
 

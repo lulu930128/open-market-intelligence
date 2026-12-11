@@ -25,7 +25,8 @@ async function main() {
       ? reject(error || new Error(stats.toString({ all: false, errors: true }))) : resolve()));
   });
   const css = fs.readFileSync(path.join(root, "src/app/globals.css"), "utf8");
-  const tokens = css.slice(css.indexOf(":root {"), css.indexOf("}", css.indexOf(":root {")) + 1);
+  const tokens = fs.readFileSync(require.resolve("tailwindcss/preflight.css"), "utf8")
+    + css.slice(css.indexOf(":root {"), css.indexOf("}", css.indexOf(":root {")) + 1);
   const fixture = { contract: "omi.exit-plan.v1", plan: { plan_id: "fixture-8227", symbol: "8227", venue: "TPEX",
     lot: "Odd", quantity: 300, cost_basis: "199", valid_from: "2026-11-10", valid_until: "2026-12-31" },
     digest: "a".repeat(64), revision: 1, lifecycle: "DRAFT", state: "DRAFT", effects_enabled: false,
@@ -36,12 +37,24 @@ async function main() {
   try {
     const page = await browser.newPage({ viewport: { width: 1440, height: 1100 } });
     const errors = [], calls = [];
+    const statusReads = [];
+    let releaseUS;
+    const waitingUS = new Promise(resolve => { releaseUS = resolve; });
     let failPause = false, rejectCreate = true, uncertainCreate = false;
     page.on("pageerror", error => errors.push(String(error)));
     await page.route("**/*", async route => {
       const request = route.request(); const url = new URL(request.url());
       if (url.hostname !== "exit-plan.invalid") throw new Error("Unexpected network destination");
       if (url.pathname === "/") return route.fulfill({ contentType: "text/html", body: `<html lang="zh-Hant"><head><meta charset="utf-8"><style>${tokens}body{margin:0}</style></head><body><div id="root"></div></body></html>` });
+      if (url.pathname === "/omi-data/research/conditional-candidates/desk/status") {
+        assert.equal(request.method(), "GET");
+        const market = url.searchParams.get("market");
+        statusReads.push(market);
+        if (market === "US") { await waitingUS; return route.fulfill({ status: 503, json: { detail: { code: "EXECUTOR_UNAVAILABLE" } } }); }
+        assert.equal(market, "TW");
+        return route.fulfill({ json: { pid: 23, broker_session: "CONNECTED",
+          connection: { market, actual: "ONLINE", foreground_admission: { state: "READY" } } } });
+      }
       if (!url.pathname.startsWith("/omi-data/research/conditional-candidates/exit-plans")) return route.abort();
       calls.push({ path: url.pathname, method: request.method(), body: request.postDataJSON() });
       if (request.method() === "GET") return route.fulfill({ json: { plans: [fixture] } });
@@ -65,15 +78,24 @@ async function main() {
     await page.goto("https://exit-plan.invalid/");
     await page.addScriptTag({ content: fs.readFileSync(path.join(out, "bundle.js"), "utf8") });
     await page.getByRole("heading", { name: "持股退出計畫" }).waitFor();
+    assert.deepEqual(statusReads, []);
+    await page.getByRole("button", { name: "讀取美股連線" }).click();
+    await page.getByRole("button", { name: "讀取台股連線" }).click();
+    await page.getByText("ONLINE · SDK CONNECTED · PID 23", { exact: false }).waitFor();
+    assert.equal(await page.getByRole("button", { name: "讀取美股連線" }).isDisabled(), true);
+    releaseUS();
+    await page.waitForFunction(() =>
+      [...document.querySelectorAll("button")].some(b => b.textContent === "讀取美股連線" && !b.disabled));
+    assert.deepEqual(statusReads, ["US", "TW"]);
     await page.getByRole("button", { name: "讀取計畫", exact: true }).click();
     await page.getByText("正式派送開關未啟用", { exact: false }).waitFor();
-    assert.equal(await page.getByRole("button", { name: "啟用此計畫", exact: true }).isDisabled(), true);
+    assert.equal(await page.getByRole("button", { name: "啟用賣出計畫", exact: true }).isDisabled(), true);
     await page.screenshot({ path: path.join(out, "desktop.png"), fullPage: true });
     await page.setViewportSize({ width: 390, height: 844 });
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
     await page.screenshot({ path: path.join(out, "mobile.png"), fullPage: true });
     await page.getByRole("button", { name: "移除此筆", exact: true }).first().click();
-    assert.equal(await page.getByRole("button", { name: "儲存關閉中的草稿" }).isDisabled(), true);
+    assert.equal(await page.getByRole("button", { name: "儲存賣出草稿（未啟用）" }).isDisabled(), true);
     await page.getByRole("button", { name: "新增固定股數目標" }).click();
     assert.equal(await page.getByLabel(/第 .* 筆限價/).count(), 3);
     await page.getByRole("combobox", { name: /委託單位/ }).selectOption("Common");
@@ -81,12 +103,12 @@ async function main() {
     assert.equal(await page.getByLabel(/第 .* 筆限價/).count(), 1);
     await page.getByLabel("起始交易日期", { exact: true }).fill("2026-11-10");
     await page.getByLabel("最後有效日期", { exact: true }).fill("2026-12-31");
-    await page.getByRole("button", { name: "儲存關閉中的草稿" }).click();
+    await page.getByRole("button", { name: "儲存賣出草稿（未啟用）" }).click();
     await page.getByText("本次要求已被拒絕", { exact: false }).waitFor();
-    assert.equal(await page.getByRole("button", { name: "儲存關閉中的草稿" }).isEnabled(), true);
-    await page.getByRole("button", { name: "儲存關閉中的草稿" }).click();
+    assert.equal(await page.getByRole("button", { name: "儲存賣出草稿（未啟用）" }).isEnabled(), true);
+    await page.getByRole("button", { name: "儲存賣出草稿（未啟用）" }).click();
     await page.waitForFunction(() => !document.querySelector("fieldset").disabled);
-    await page.getByRole("button", { name: "儲存關閉中的草稿" }).click();
+    await page.getByRole("button", { name: "儲存賣出草稿（未啟用）" }).click();
     await page.waitForFunction(() => !document.querySelector("fieldset").disabled);
     const creates = calls.filter(call => call.method === "POST" && call.path.endsWith("/exit-plans"));
     assert.equal(creates.length, 3);
@@ -94,7 +116,7 @@ async function main() {
     assert.notEqual(creates[1].body.plan_id, creates[2].body.plan_id);
     fixture.effects_enabled = true;
     await page.getByRole("button", { name: "讀取計畫", exact: true }).click();
-    await page.getByRole("button", { name: "啟用此計畫", exact: true }).click();
+    await page.getByRole("button", { name: "啟用賣出計畫", exact: true }).click();
     assert.equal(calls.filter(call => call.path.endsWith("/arm")).length, 0);
     await page.getByRole("button", { name: "確認版本 1 並啟用" }).click();
     await page.getByRole("button", { name: "暫停新增委託", exact: true }).waitFor();
@@ -105,7 +127,7 @@ async function main() {
     assert.equal(calls.filter(call => call.path.endsWith("/pause")).length, 1);
     assert.equal(calls.filter(call => call.path.endsWith("/arm")).length, 1);
     await page.getByRole("button", { name: "讀取計畫", exact: true }).click();
-    assert.equal(await page.getByRole("button", { name: "儲存關閉中的草稿" }).isDisabled(), true);
+    assert.equal(await page.getByRole("button", { name: "儲存賣出草稿（未啟用）" }).isDisabled(), true);
     await page.getByRole("button", { name: "核對原操作" }).click();
     await page.getByText("尚未讀回符合原識別碼", { exact: false }).waitFor();
     const pause = calls.find(call => call.path.endsWith("/pause"));
@@ -116,17 +138,17 @@ async function main() {
     await page.waitForFunction(() => !document.querySelector("fieldset").disabled);
     assert.equal(calls.filter(call => call.path.endsWith("/pause")).length, 1);
     uncertainCreate = true;
-    await page.getByRole("button", { name: "儲存關閉中的草稿" }).click();
+    await page.getByRole("button", { name: "儲存賣出草稿（未啟用）" }).click();
     await page.getByText("本頁已鎖住後續變更", { exact: false }).waitFor();
     const createCount = calls.filter(call => call.method === "POST" && call.path.endsWith("/exit-plans")).length;
     await page.getByRole("button", { name: "讀取計畫", exact: true }).click();
-    assert.equal(await page.getByRole("button", { name: "儲存關閉中的草稿" }).isDisabled(), true);
+    assert.equal(await page.getByRole("button", { name: "儲存賣出草稿（未啟用）" }).isDisabled(), true);
     await page.getByRole("button", { name: "核對原操作" }).click();
     await page.waitForFunction(() => !document.querySelector("fieldset").disabled);
     assert.equal(calls.filter(call => call.method === "POST" && call.path.endsWith("/exit-plans")).length, createCount);
     assert.deepEqual(errors, []);
     fs.writeFileSync(path.join(out, "receipt.json"), JSON.stringify({ status: "PASS", surface: "ISOLATED_REACT_FAKE_HTTP",
-      server_started: false, real_backend_calls: 0, checks: ["default disabled", "390px no overflow", "Common one leg",
+      server_started: false, real_backend_calls: 0, independent_status_reads: statusReads, checks: ["default disabled", "390px no overflow", "Common one leg",
         "two-step arm with exact revision/digest/request", "known 422 remains editable", "new create identity after success",
         "leg add/remove/sum", "UNKNOWN latch clears on exact receipt/draft content only; no resend", "zero browser errors"], calls }, null, 2));
     console.log("PASS: isolated React UI, fake HTTP only; no server or real broker.");

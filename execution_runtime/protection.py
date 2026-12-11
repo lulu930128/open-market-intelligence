@@ -5,7 +5,7 @@ No provider, clock, position store or sender. Journal claims pin this evidence.
 from dataclasses import replace
 
 from execution.validation import require
-from .contracts import decimal, day
+from .contracts import Command, decimal, day
 from .review import stamp
 
 
@@ -74,15 +74,31 @@ def command_for(strategy, base_command, quantity, purpose, market, now, *, histo
     return replace(base_command, **terms) if terms else None
 
 
-def occupied(command, order):
-    """Confirmed cancellations release only the unfilled remainder.
+def rod_expired(command, today):
+    return type(command) is Command and command.time_in_force == "ROD" and command.trade_date < today
 
-    UNKNOWN (including missing fill totals) occupies its own entire possible
-    remainder; it cannot poison independent, proven capacity.
-    """
+
+def rod_released(order):
+    """Day validity and unresolved fill exposure are separate from broker terminal proof."""
+    return order.get("rod_expired", False) and not order.get("rollover_fill_gap")
+
+
+def needs_reconciliation(order):
+    return bool(order.get("rollover_fill_gap") or (
+        order["reconcile_required"] and not rod_released(order)
+        and not order.get("terminal_proven") and not order.get("rejection_proven")
+    ))
+
+
+def occupied(command, order):
+    """Count confirmed fills plus any live remainder or specific unresolved fill exposure."""
     filled = order["filled_shares"]
     if filled is None:
         filled = order.get("confirmed_filled_shares", 0)
+    if rod_released(order):
+        return filled
+    if order.get("rollover_fill_gap"):
+        return command.quantity
     if order["submit_stage"] == "NOT_SENT" or order.get("rejection_proven"):
         return 0
     if order["state"] in {"CANCELLED", "FILLED"} and (

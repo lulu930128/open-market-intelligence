@@ -11,15 +11,18 @@ from execution.validation import instant
 
 
 class ConnectionWindows:
-    def __init__(self):
+    def __init__(self, market=None):
         # Fail at composition if tzdata is unavailable; never guess the US offset.
-        self._zones = {"TW": ZoneInfo("Asia/Taipei"), "US": ZoneInfo("America/New_York")}
+        self._zones = {key: ZoneInfo(zone) for key, zone in
+                       (("TW", "Asia/Taipei"), ("US", "America/New_York")) if market in {None, key}}
 
     def evaluate(self, now):
         instant(now)
         markets = {}
         for market, start, end in (("TW", time(8, 25), time(14, 35)),
                                    ("US", time(9, 20), time(16, 5))):
+            if market not in self._zones:
+                continue
             local = now.astimezone(self._zones[market])
             weekday = local.weekday() < 5
             required = weekday and start <= local.time() < end

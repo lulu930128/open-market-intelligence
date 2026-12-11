@@ -142,6 +142,11 @@ def create(value: TradeSpec) -> TradePlan:
     return invoke(None, "trade_change", value.plan_id, "create", value.model_dump(mode="json"))
 
 
+@router.post("/{plan_id}/revise-draft")
+def revise_draft(plan_id: Identity, value: Revision) -> TradePlan:
+    return invoke(None, "trade_change", plan_id, "revise-draft", value.model_dump(mode="json"))
+
+
 @router.post("/{plan_id}/revise")
 def revise(plan_id: Identity, value: Revision) -> TradePlan:
     return invoke(None, "trade_change", plan_id, "revise", value.model_dump(mode="json"))

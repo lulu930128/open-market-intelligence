@@ -66,12 +66,12 @@ class CandidateService:
         dates = self._research_entry_dates(record["raw"], now) if record["manual_stage"]["submission"] is None else None
         return decision_window(record, first, now, entry_dates=dates)
 
-    def _dispatch_stage(self, identity, pin, window, argv):
+    def _dispatch_stage(self, identity, pin, window, argv, *, market):
         if self.clock() >= datetime.fromisoformat(window["expires_at"]):
             self._stage_progress(identity, pin, state="SUBMISSION_REJECTED", phase="CONFIRM",
                                  error="STAGE_DECISION_EXPIRED")
             raise StageDecisionExpired("STAGE_DECISION_EXPIRED")
-        return command(self.control, argv)
+        return command(self.control, argv, market=market)
 
     def _view(self, record, *, first=None, now=None):
         if record.get("kind") == "manual_stage":
@@ -131,9 +131,9 @@ class CandidateService:
     def list(self, *, after="", limit=100):
         return [self._view(r) for r in store.latest(self.db, store.candidates, after=after, limit=limit, kind="conditional")]
 
-    def staged(self, identity=None, *, after="", limit=100):
+    def staged(self, identity=None, *, after="", limit=100, market=None):
         if identity is None:
-            records = store.latest(self.db, store.candidates, after=after, limit=limit, kind="manual_stage")
+            records = store.latest(self.db, store.candidates, after=after, limit=limit, kind="manual_stage", market=market)
             revised = [r["id"] for r in records if r["revision"] > 1]
             originals = store.first_stage_revisions(self.db, revised) if revised else {}
             now = self.clock()
@@ -198,7 +198,8 @@ class CandidateService:
             require(window["state"] == "CURRENT", window["reason"])
             self._research_order_current(record["raw"])
         try:
-            status = self.control({"operation": "status"})
+            market = record["raw"].get("market", "TW")
+            status = self.control({"operation": "status", "market": market})
         except ControlUnavailable as exc:
             self._stage_not_attempted(identity, pin, exc)
         connection = status.get("connection") if isinstance(status, dict) else None
@@ -206,12 +207,13 @@ class CandidateService:
         admitted = (admission.get("state") in {"READY", "WAITABLE"}
             if isinstance(admission, dict) and admission.get("contract") == "omi.execution.admission.v1"
             else isinstance(connection, dict) and connection.get("ready") is True)
+        # Missing market metadata on older TW-only workers cannot authorize US.
+        owner_market = connection.get("market", "TW") if isinstance(connection, dict) else "TW"
         ready = (isinstance(status, dict) and status.get("broker_session") == "CONNECTED" and
             status.get("session_date_matches") is True and
             ("connection" not in status or admitted) and
-            status.get("trade_date") == self.clock().astimezone(TAIPEI).date().isoformat())
-        if record["raw"].get("market") == "US":
-            ready = isinstance(status, dict) and status.get("broker_session") == "CONNECTED"
+            owner_market == market and
+            (market == "US" or status.get("trade_date") == self.clock().astimezone(TAIPEI).date().isoformat()))
         if not ready:
             self._stage_not_attempted(identity, pin, ControlUnavailable("EXECUTOR_NOT_READY"))
         order = record["raw"]
@@ -241,7 +243,7 @@ class CandidateService:
                  "manual_stage": claimed_stage}, self.clock())
         phase = "DRAFT"
         try:
-            review = command(self.control, ["draft", "--draft-json", json.dumps(draft, allow_nan=False)])
+            review = command(self.control, ["draft", "--draft-json", json.dumps(draft, allow_nan=False)], market=market)
             # Native adds command defaults; compare every pinned field before confirm.
             def matches(value):
                 native_draft = value.get("draft", {}) if isinstance(value, dict) else {}
@@ -254,7 +256,7 @@ class CandidateService:
             link = {"review_id": review["review_id"], "review_revision": review["review_revision"]}
             phase = "PREVIEW"
             self._stage_progress(identity, pin, state="SUBMITTING", phase=phase, native=link)
-            preview = command(self.control, ["preview", link["review_id"], "--expected-revision", str(link["review_revision"])])
+            preview = command(self.control, ["preview", link["review_id"], "--expected-revision", str(link["review_revision"])], market=market)
             snapshot = preview.get("snapshot", {})
             native_digest = snapshot.get("digest") if isinstance(snapshot, dict) else None
             require(matches(preview) and preview.get("state") == "PREVIEW" and
@@ -265,7 +267,7 @@ class CandidateService:
             phase = "CONFIRM"
             self._stage_progress(identity, pin, state="SUBMITTING", phase=phase, native=link)
             receipt = self._dispatch_stage(identity, pin, window, ["confirm", link["review_id"], "--expected-revision",
-                str(link["review_revision"]), "--expected-digest", native_digest])
+                str(link["review_revision"]), "--expected-digest", native_digest], market=market)
             require(matches(receipt) and receipt.get("review_id") == link["review_id"] and
                     receipt.get("state") == "EXECUTION" and isinstance(receipt.get("execution"), dict),
                     "NATIVE_STAGE_RESPONSE_MISMATCH")
@@ -310,7 +312,7 @@ class CandidateService:
                 {**store.body(current), "event": "MANUAL_SUBMIT_CLAIMED", "manual_stage": claimed_stage}, self.clock())
         try:
             receipt = self._dispatch_stage(identity, pin, window, ["desk-submit", "--order-json", json.dumps(record["raw"], allow_nan=False),
-                "--selection-json", json.dumps(selection)])
+                "--selection-json", json.dumps(selection)], market=record["raw"].get("market", "TW"))
             execution = receipt.get("execution") or {}
             require(receipt.get("state") == "EXECUTION" and bool(execution.get("execution_id")), "NATIVE_STAGE_RESPONSE_MISMATCH")
         except StageDecisionExpired:
@@ -365,10 +367,10 @@ class CandidateService:
         for pending in pending_records:
             for link in pending.get("invalidated_native", []):
                 try:
-                    status = command(self.control, ["status", link["review_id"]])
+                    status = command(self.control, ["status", link["review_id"]], market="TW")
                     if status["state"] != "REJECTED":
                         command(self.control, ["reject", link["review_id"], "--expected-revision",
-                            str(link["review_revision"]), "--reason", "CANDIDATE_REVISED"])
+                            str(link["review_revision"]), "--reason", "CANDIDATE_REVISED"], market="TW")
                 except ControlUnavailable:
                     continue
                 with write(self.db):
@@ -567,11 +569,11 @@ class CandidateService:
                     preparation={"draft": draft, "binding": binding})
         # Preparation identity is durable before calling the existing pipe.
         try:
-            status = self.control({"operation": "status"})
+            status = self.control({"operation": "status", "market": "TW"})
             if status.get("broker_session") != "CONNECTED" or status.get("trade_date") != pending["trade_date"]:
                 return self._record_executor_status(pending, "NOT_READY")
             result = command(self.control, ["candidate-prepare", "--draft-json", json.dumps(draft),
-                "--binding-json", json.dumps(binding)])
+                "--binding-json", json.dumps(binding)], market="TW")
         except ControlUnavailable:
             return self._record_executor_status(pending, "OFFLINE_OR_UNKNOWN")
         native = {"review_id": result["review_id"], "review_revision": result["review_revision"],
@@ -631,7 +633,7 @@ class CandidateService:
         link = pending["native"]
         try:
             receipt = command(self.control, ["confirm", link["review_id"], "--expected-revision", str(link["review_revision"]),
-                "--expected-digest", link["digest"], "--candidate-selection-json", json.dumps(link["selection"])])
+                "--expected-digest", link["digest"], "--candidate-selection-json", json.dumps(link["selection"])], market="TW")
             state = "SELECTED"
         except ControlUnavailable:
             receipt, state = {"retry_policy": "CHECK_NATIVE_STATUS_DO_NOT_RESEND"}, "SELECTION_UNKNOWN"

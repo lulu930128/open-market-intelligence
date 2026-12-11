@@ -1,5 +1,9 @@
 # Current Implementation State
 
+## 2026-12-11 台美股 Native 分程序
+
+常駐入口、分市生命週期、既有身分路由與停機復原已更新。此項限 Source 與隔離測試，正式載入及券商行為待驗。見 [執行架構](LiveExecutionRuntime.md)、[驗證與版本](../exec-plans/active/native-market-processes-20261211/Evidence.md)。
+
 ## 2026-12-04 台股交易生命週期
 
 Native、行情寫排程、Portfolio 與工作台的實作及正式讀回見 [分層驗收](../exec-plans/active/broker-owned-trade-lifecycle-20261204/Evidence.md)。真實下單 L01 未驗。

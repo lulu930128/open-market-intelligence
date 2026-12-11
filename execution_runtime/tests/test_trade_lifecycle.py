@@ -1,10 +1,13 @@
 """Isolated production Journal/reducer/sender. No broker login."""
 
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace as NS
 import unittest
+from unittest.mock import patch
 
 from execution_runtime.runtime import ExecutionRuntime
 from .fake_sdk import ACCOUNT, NOW, Frame, FakeSession
@@ -13,6 +16,9 @@ from .test_priority_stop import market
 
 
 class Lifecycle(unittest.TestCase):
+    symbol = "2330"
+    pid = "p"
+
     def setUp(self):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -27,10 +33,16 @@ class Lifecycle(unittest.TestCase):
         self.day = self.now.date().isoformat()
         self.broker.day = self.day
         self.sdk = FakeSession(self.broker)
+        if getattr(self, "native", False):
+            self.subscriptions = []
+            self.sdk.Quote = NS(
+                set_cb_all=lambda cb: setattr(self, "quote_callback", cb),
+                subscribe_all=lambda symbol, odd_lot: self.subscriptions.append((symbol, odd_lot)),
+            )
 
         def inventory(mode):
             row = dict(
-                Symbol="2330",
+                Symbol=self.symbol,
                 NETQTY0=self.qty,
                 NETQTY9=0,
                 QUNIT=1000,
@@ -57,6 +69,7 @@ class Lifecycle(unittest.TestCase):
             ),
             clock=lambda: self.now,
             strategy_effects=False,
+            native_prices=getattr(self, "native", False),
         )
         self.r.start()
         # Drive the same pump synchronously for deterministic interleavings.
@@ -66,9 +79,9 @@ class Lifecycle(unittest.TestCase):
 
     def create(self, **changes):
         spec = dict(
-            plan_id="p",
+            plan_id=self.pid,
             account_ref=self.r.trade_status()["account_ref"],
-            symbol="2330",
+            symbol=self.symbol,
             venue="TWSE",
             position_type="cash",
             lot="Odd",
@@ -78,12 +91,12 @@ class Lifecycle(unittest.TestCase):
             stop_loss="80",
             targets=[dict(limit_price="110", quantity=600)],
         )
-        return self.r.trade_change("p", "create", dict(spec, **changes))
+        return self.r.trade_change(self.pid, "create", dict(spec, **changes))
 
     def change(self, action, **extra):
-        p = self.r.trade_status("p")
+        p = self.r.trade_status(self.pid)
         return self.r.trade_change(
-            "p",
+            self.pid,
             action,
             dict(
                 request_id=action + str(p["revision"]),
@@ -103,7 +116,7 @@ class Lifecycle(unittest.TestCase):
             self.r._coordinate_strategies(priority_stop=True)
             self.r._protection_pending.clear()
         self.r._coordinate_strategies()
-        return self.r.trade_status("p")
+        return self.r.trade_status(self.pid)
 
     def fill(self, oid, size, balance):
         self.qty = balance
@@ -113,6 +126,32 @@ class Lifecycle(unittest.TestCase):
             )
         )
         self.r.query()
+
+    def test_draft_only_replay_and_arm_race(self):
+        from unittest.mock import patch
+
+        p = self.create()
+        request = dict(request_id="edit", expected_revision=1, expected_digest=p["digest"],
+                       plan=dict(p["plan"], entry_limit="89"), reason="draft")
+        with patch.object(self.r, "_wake_strategies") as wake:
+            with self.assertRaisesRegex(ValueError, "STALE_TRADE_REVISION"):
+                self.r.trade_change("p", "revise-draft", dict(request, expected_digest="0" * 64))
+            updated = self.r.trade_change("p", "revise-draft", request)
+            self.assertEqual((updated["state"], updated["revision"], updated["orders"]), ("DRAFT", 2, []))
+            self.assertEqual(updated["requests"][0]["action"], "revise")
+            self.assertEqual(self.r.trade_change("p", "revise-draft", request)["revision"], 2)
+            with self.assertRaisesRegex(ValueError, "STALE_TRADE_REVISION"):
+                self.r.trade_change("p", "revise-draft", dict(request, request_id="stale"))
+            with self.assertRaisesRegex(ValueError, "STALE_TRADE_REVISION"):
+                self.r.trade_change("p", "arm", {k: v for k, v in dict(request, request_id="old-arm").items()
+                                                if k not in ("reason", "plan")})
+            wake.assert_not_called()
+        for action in ("arm", "pause", "cancel", "delete"):
+            current = self.change(action)
+            # Even guessing the winning revision and digest cannot bypass the state gate.
+            with self.assertRaisesRegex(ValueError, "UNAUTHORIZED_DRAFT_REQUIRED"):
+                self.r.trade_change("p", "revise-draft", dict(request, request_id="race",
+                    expected_revision=current["revision"], expected_digest=current["digest"]))
 
     def test_consent_term_pause_resume_and_claim_identity(self):
         p = self.create()
@@ -177,18 +216,195 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(self.broker.cancels, ["O0001"])
         self.assertEqual(self.r.trade_status("p")["entry_filled"], 0)
 
-    def tick(self, price, odd=True):
+    def tick(self, price, odd=False):
         from .test_native_prices import tick
 
         self.r.native_prices = True
-        self.r._trade_watch = True
         base = getattr(self, "volume", 100)
         self.volume = base + 2
         for total in (base, base + 1):
             self.r._native_price(
-                tick(symbol="2330", datetime=self.now, close=price, total_volume=total, odd_lot=odd),
+                tick(symbol=self.symbol, datetime=self.now, close=price, total_volume=total, odd_lot=odd),
                 self.r.session.generation,
             )
+
+    def test_2345_common_breach_sells_only_odd_shares(self):
+        from .test_native_prices import tick
+
+        self.r.close()
+        self.symbol, self.pid = "2345", "2345-left-20261210-1216"
+        self.now = NOW.replace(month=12, day=10)
+        self.open()
+        self.create(quantity=23, entry_limit="1720", stop_loss="1655",
+                    targets=[dict(limit_price="1870", quantity=11), dict(limit_price="1980", quantity=12)])
+        armed = self.change("arm")
+
+        def publish():
+            self.r.trade_market(self.pid, market(self.now, symbol=self.symbol, market_order_allowed=False,
+                limits={"lower": "1520", "upper": "1850"},
+                targets={"1720": True, "1870": False, "1980": False}))
+
+        publish()
+        self.pump()
+        self.fill("O0001", 23, 23)
+        self.native = True
+        self.fresh_day(hour=1, minute=3)
+        publish()
+        self.r._watch_strategy_prices()
+        self.assertEqual(self.subscriptions[0], ("2345", False))
+        self.now = self.now.replace(hour=1, minute=3, second=57, microsecond=0)
+        observed = self.now
+        self.now += timedelta(microseconds=4808708)
+
+        def feed(total, price="1595", **kw):
+            data = dict(symbol=self.symbol, datetime=(observed + timedelta(hours=8)).strftime("%Y%m%d%H%M%S"),
+                        close=price, total_volume=total,
+                        odd_lot=False, delay_time=4.984)
+            self.quote_callback(tick(**(data | kw)))
+
+        # Synthetic baseline only. The mixed stream cannot distinguish an
+        # initial depth snapshot from a new print using close/volume alone.
+        with patch.object(self.r, "_transaction", wraps=self.r._transaction) as writes:
+            feed(9440)
+            feed(9440)
+            feed(9441, simtrade=1)
+            feed(9441, suspend=1)
+            feed(9441, volume=0)
+            feed(9441, delay_time=5.001)
+            feed(9441, datetime=observed - timedelta(seconds=1))
+            feed(9441, datetime=observed - timedelta(days=1))
+            for volume in (1, 2):
+                feed(volume, symbol="2330")
+            writes.assert_not_called()
+        waiting = self.r.trade_status(self.pid)
+        self.assertFalse(waiting["stop_triggered"])
+        self.assertFalse(waiting["stop_monitoring_ready"])
+        feed(9441)
+        self.assertNotIn((self.symbol, True), self.r._prices)
+        breach = self.r.trade_status(self.pid)["trigger"]
+        self.assertEqual((breach["quote_lot"], breach["execution_lot"]), ("Common", "Odd"))
+        self.assertEqual((breach["total_volume"], breach["age_seconds"]), (9441, 4.808708))
+        feed(9442, "1700")
+        for sec, price, volume in ((17, "1585", 9443), (59, "1590", 9444)):
+            observed = observed.replace(minute=4, second=sec)
+            self.now = observed + timedelta(seconds=1)
+            feed(volume, price, delay_time=1)
+        result = self.pump()
+        self.assertTrue(result["stop_triggered"])
+        self.assertEqual(result["trigger"]["price"], "1595")
+        self.assertEqual((result["revision"], result["digest"]), (armed["revision"], armed["digest"]))
+        expected = dict(action="Sell", symbol="2345", qty=23, price=1520, time_in_force="ROD",
+                        order_cond="CASH", odd_lot="Odd", name="omiexecution")
+        self.assertEqual(self.broker.attempts, [expected])
+        self.assertEqual(result["trigger"], breach)
+        self.r.close()
+        self.open()
+        self.r.query()
+        self.pump()
+        self.assertEqual(self.broker.attempts, [expected])
+        self.assertTrue(self.r.verify())
+
+    def test_odd_only_never_triggers_and_existing_external_sale_keeps_capacity(self):
+        self.create(quantity=23, targets=[])
+        self.change("arm")
+        self.publish()
+        self.pump()
+        self.fill("O0001", 23, 23)
+        self.tick("79", odd=True)
+        self.r._evaluate_latest_prices()
+        view = self.pump()
+        self.assertFalse(view["stop_monitoring_ready"])
+        self.assertFalse(view["stop_triggered"])
+        self.assertEqual(len(self.broker.attempts), 1)
+        self.broker.add(dict(symbol=self.symbol, action="Sell", qty=23, price=95, odd_lot="Odd",
+                             order_cond="CASH", time_in_force="ROD"), channel="WEB")
+        self.r.query()
+        self.tick("79")
+        self.assertTrue(self.pump()["stop_triggered"])
+        self.assertEqual(len(self.broker.attempts), 1)
+        self.assertEqual(self.broker.cancels, [])
+
+    def test_manual_exit_explains_managed_shares_without_releasing_them(self):
+        from .fake_sdk import command
+
+        self.create(quantity=23, targets=[])
+        self.change("arm")
+        self.publish()
+        self.pump()
+        self.fill("O0001", 23, 23)
+        for lot, qty, unit, reason in (
+            ("Common", 23000, 1000, "REQUEST_EXCEEDS_POSITION"),
+            ("Odd", 23, 1, "POSITION_ALLOCATION_RESTRICTS_MANUAL_EXIT"),
+        ):
+            c = command(symbol=self.symbol, action="Sell", quantity=qty, lot=lot, shares_per_unit=unit,
+                        intent_id="sell-" + lot, request_id="request-" + lot)
+            self.assertEqual(self.r._submit_engine(c)["submit_stage"], "NOT_SENT")
+            order = self.r.desk_order("TW", c.execution_id)["execution"]
+            self.assertEqual(order["submit_error"], "CASH_EXIT_CAPACITY_CHANGED_NOT_SENT")
+            block = order["submit_capacity_block"]
+            self.assertEqual((block["reason"], block["requested_shares"]), (reason, qty))
+            self.assertEqual((block["unmanaged_shares"], block["allocations"]), (0, {"plan/p": 23}))
+        self.assertEqual(self.r.trade_status("p")["managed_quantity"], 23)
+        self.assertEqual(len(self.broker.attempts), 1)
+        self.assertTrue(self.r.verify())
+
+    def test_common_cached_stop_and_inventory_loss_before_create_order(self):
+        self.create(quantity=23, targets=[])
+        self.change("arm")
+        self.publish()
+        self.pump()
+        self.fill("O0001", 23, 23)
+        self.change("disable-protection")
+        self.tick("79")
+        self.change("enable-protection")
+        self.r._evaluate_latest_prices()
+        self.assertTrue(self.r.trade_status("p")["stop_triggered"])
+        # Last snapshot still permits the claim. The actual pre-send refresh
+        # sees zero and must not call create_order or erase the durable trigger.
+        self.qty = 0
+        result = self.pump()
+        self.assertEqual(result["orders"][-1]["submit_stage"], "NOT_SENT")
+        self.assertEqual(len(self.broker.attempts), 1)
+        self.assertTrue(self.r.verify())
+
+    def test_common_filter_tracks_committed_revision_and_partial_fill(self):
+        self.create(targets=[])
+        self.change("arm")
+        self.publish()
+        self.pump()
+        with patch.object(self.r, "_transaction", wraps=self.r._transaction) as writes:
+            self.tick("79")
+            writes.assert_not_called()
+        self.now += timedelta(seconds=6)  # the pre-fill sample is stale at reconciliation
+        self.fill("O0001", 23, 23)
+        plan = self.r.trade_status("p")["plan"]
+        self.change("revise", plan=dict(plan, stop_loss="85"), reason="new stop")
+        self.publish()
+        with patch.object(self.r, "_transaction", wraps=self.r._transaction) as writes:
+            self.tick("86")
+            writes.assert_not_called()
+        self.tick("85")
+        self.assertEqual(self.r.trade_status("p")["trigger"]["stop_loss"], "85")
+
+    def test_subscription_prioritizes_exposure_and_drops_empty_cancelled_plan(self):
+        self.r.close()
+        self.native = True
+        self.open()
+        self.create(targets=[])
+        self.change("arm")
+        self.publish()
+        self.pump()
+        self.fill("O0001", 23, 23)
+        self.pid, self.symbol = "empty", "2345"
+        self.create(targets=[])
+        self.change("arm")
+        self.r._watch_strategy_prices()
+        self.assertEqual(self.subscriptions[0], ("2330", False))
+        self.assertIn(("2345", False), self.subscriptions)
+        self.change("cancel")
+        self.r._watch_strategy_prices()
+        self.assertNotIn(("2345", False), self.r.session._price_priorities)
+        self.assertIn(("2330", False), self.r.session._price_priorities)
 
     def test_exact_entry_precedes_inventory_and_stop_only(self):
         self.create(targets=[])
@@ -205,6 +421,96 @@ class Lifecycle(unittest.TestCase):
         self.assertTrue(value["stop_monitoring_ready"])
         self.assertTrue(value["protection_ready"])
         self.assertFalse(self.broker.cancels)
+
+    def test_reconnect_stop_evidence_and_accepted_breach_survives_db_wait(self):
+        from .test_native_prices import tick
+
+        self.symbol = "2345"
+        self.create(quantity=23, targets=[])
+        self.change("arm")
+        self.r.trade_market("p", market(self.now, ("90",), symbol=self.symbol))
+        self.pump()
+        self.fill("O0001", 23, 23)
+        inventory = self.sdk.Account.InventorySum
+
+        def unsellable(mode):
+            original = inventory(mode)
+            row = {**original.rows[0], "SALEQTY9": 0, "AORDQTY9": 0}
+            return Frame([row], row)
+
+        self.sdk.Account.InventorySum = unsellable
+        self.r.query()
+        self.r.native_prices = True
+        generation = self.r.session.generation
+
+        def feed(sequence, *, price="89", odd=False, observed=None, **flags):
+            self.r._native_price(tick(symbol=self.symbol, odd_lot=odd, total_volume=sequence,
+                                      datetime=observed or self.now, close=price, **flags), generation)
+
+        def event(kind):
+            self.r.session._tw_quote_status_event(NS(event_code=kind), generation)
+
+        feed(100)
+        feed(101)
+        ready = self.r.trade_status("p")
+        self.assertTrue(ready["stop_monitoring_ready"])
+        self.assertEqual(ready["stop_monitoring_evidence"]["quote_lot"], "Common")
+        self.assertEqual(ready["stop_monitoring_evidence"]["execution_lot"], "Odd")
+        self.assertEqual(ready["stop_monitoring_evidence"]["exit_capacity"]["lot_limit_shares"], 0)
+        self.assertIn("EXIT_CAPACITY_UNAVAILABLE", ready["reasons"])
+        feed(102, simtrade=1, suspend=1)
+        self.assertTrue(self.r._market_with_flags(ready["market_evidence"], self.symbol)["source"]
+                        ["native_session_flags"]["suspend"])
+        event("DISCONNECTED")
+        event("RECONNECTED")
+        self.now += timedelta(seconds=1)
+        feed(103, observed=self.now - timedelta(seconds=1), simtrade=1, suspend=1)
+        self.assertEqual(self.r._market_with_flags(ready["market_evidence"], self.symbol)["source"]
+                         ["native_session_flags"], "UNAVAILABLE_USE_LIMIT")
+        for volume in (200, 201):
+            feed(volume, odd=True)
+        self.assertFalse(self.r.trade_status("p")["stop_monitoring_ready"])
+        self.now += timedelta(seconds=1)
+        feed(104, simtrade=1, suspend=1)
+        self.assertIn("INSTRUMENT_SUSPENDED", self.r._market_with_flags(ready["market_evidence"], self.symbol)["reasons"])
+        feed(105)
+        self.assertTrue(self.r.trade_status("p")["stop_monitoring_ready"])
+        retained = self.r._prices.pop((self.symbol, False))
+        evidence = self.r.trade_status("p")["stop_monitoring_evidence"]
+        self.assertIsNotNone(evidence["last_qualified_trade"])
+        self.assertFalse(evidence["qualified_within_5s"])
+        self.r._prices[(self.symbol, False)] = retained
+
+        self.now += timedelta(seconds=1)
+        with patch.object(self.r, "_trade_stop_levels", {}):
+            feed(106, price="79")
+        self.now += timedelta(seconds=6)
+        self.r._evaluate_latest_prices()
+        self.assertFalse(self.r.trade_status("p")["stop_triggered"])
+        transaction = self.r._transaction
+
+        @contextmanager
+        def wait_for_db():
+            self.now += timedelta(seconds=6)
+            event("DISCONNECTED")
+            with transaction() as con:
+                yield con
+
+        with patch.object(self.r, "_transaction", side_effect=wait_for_db):
+            feed(107, price="79")
+        view = self.r.trade_status("p")
+        self.assertTrue(view["stop_triggered"])
+        trigger = view["trigger"]
+        self.assertFalse(view["stop_monitoring_evidence"]["qualified_within_5s"])
+        event("RECONNECTED")
+        self.now += timedelta(seconds=1)
+        feed(108, price="79")
+        self.r._evaluate_latest_prices()
+        self.assertEqual(self.r.trade_status("p")["trigger"], trigger)
+        with self.r._journal.connection(readonly=True) as con:
+            stops = [event for _, event in self.r._trade_records(con) if event["action"] == "stop"]
+        self.assertEqual(len(stops), 1)
+        self.assertEqual(len(self.broker.attempts), 1)
 
     def test_flat_cancel_racing_nonzero_deal_is_protected_once(self):
         self.create()
@@ -452,7 +758,277 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual((pos["managed_quantity"], pos["reconciliation_status"]), (100, "OBSERVED"))
         self.assertEqual(self.r.strategy_status("strategy-1")["entry_filled"], 100)
 
-    def test_partial_rollover_requires_positive_terminal_proof(self):
+    def start_rod(self, **changes):
+        self.r.close()
+        self.symbol, self.pid = "6239", "6239-left-20261209-1218"
+        self.now = NOW.replace(year=2026, month=12, day=9, hour=3, minute=30)
+        self.broker = DatedBroker()
+        add = self.broker.add
+        self.broker.add = lambda args: add(args, order_id="V03J8" if not self.broker.orders else None)
+        self.open()
+        spec = dict(quantity=350, targets=[], entry_limit="196", valid_until="2026-12-17")
+        draft = self.create(**(spec | changes))
+        self.change("revise", plan=dict(draft["plan"], valid_until=changes.get("valid_until", "2026-12-18")),
+                    reason="term")
+        self.change("arm")
+        self.rod_market()
+        self.pump()
+        if self.broker.order_rows:
+            self.broker.order_rows[0]["ReportTime"] = "113000"
+        self.r.query()
+
+    def rod_market(self, legal=True):
+        self.r.trade_market(self.pid, dict(market(self.now, symbol=self.symbol),
+                                             limits={"lower": "180", "upper": "220"},
+                                             targets={"196": legal, "210": True}))
+
+    def fresh_day(self, hour=1, minute=19):
+        self.r.close()
+        self.now = self.now.replace(hour=hour, minute=minute) + timedelta(days=1)
+        self.broker = DatedBroker()
+        self.open()
+        batch = self.r.session.query()
+        self.assertEqual([(s.status, s.row_count) for s in batch.sources], [("AVAILABLE", 0)] * 3)
+        self.assertFalse(batch.fill_history_complete)
+        self.r.query()
+
+    def test_rod_v03j8_new_session_no_terminal_and_restart(self):
+        self.start_rod()
+        plan = self.r.trade_status(self.pid)
+        self.assertEqual((plan["revision"], plan["state"]), (3, "ARMED"))
+        self.assertEqual(plan["orders"][0]["state"], "ACCEPTED")
+        self.fresh_day()
+        from unittest.mock import patch
+        from execution_runtime.contracts import Command
+        from execution_runtime.protection import rod_expired
+        from .fake_us_sdk import us_command
+
+        self.assertFalse(rod_expired(us_command(), self.day))
+        with patch.object(Command, "time_in_force", "UNKNOWN"):
+            self.assertEqual(self.r.trade_status(self.pid)["entry_reserved"], 350)
+        self.rod_market(False)
+        waiting = self.pump()
+        self.assertEqual((waiting["entry_reserved"], waiting["entry_remaining"]), (0, 350))
+        self.assertEqual(waiting["entry_state"], "WAITING_VALID_PRICE")
+        self.assertFalse(waiting["has_outstanding_orders"])
+        with self.r._journal.connection(readonly=True) as con:
+            before = con.execute("SELECT max(seq) FROM journal").fetchone()[0]
+            self.r.session.disconnected.set()
+            offline = self.r.trade_status(self.pid)
+            self.assertTrue(offline["orders"][0]["rod_expired"])
+            self.assertEqual((offline["entry_reserved"], offline["entry_remaining"]), (0, 350))
+            self.assertEqual(con.execute("SELECT max(seq) FROM journal").fetchone()[0], before)
+            self.r.session.disconnected.clear()
+        self.rod_market()
+        self.assertEqual(self.r.trade_status(self.pid)["entry_state"], "WAITING_ENTRY")
+        self.pump()
+        self.r.close()
+        self.open()
+        self.r.query()
+        self.rod_market()
+        result = self.pump()
+        old, today = result["orders"]
+        self.assertEqual((old["broker_order_id"], old["state"]), ("V03J8", "ACCEPTED"))
+        self.assertTrue(old["reconcile_required"] and old["rod_expired"])
+        self.assertFalse(old["prior_day_terminal_proven"] or old["terminal_proven"])
+        self.assertEqual(old["rod_as_of"], "2026-12-10")
+        self.assertNotIn("ORDER_RECONCILIATION_REQUIRED", result["reasons"])
+        self.assertEqual((today["quantity"], today["price"], today["lot"]), (350, "196", "Odd"))
+        self.assertEqual([a["time_in_force"] for a in self.broker.attempts], ["ROD"])
+        for k in ("plan", "revision", "digest", "requests", "state"):
+            self.assertEqual(result[k], plan[k])
+        self.assertTrue(self.r.verify())
+
+    def test_rod_partial_and_tp_keep_fills_across_empty_cache(self):
+        self.start_rod(targets=[dict(limit_price="210", quantity=350)])
+        self.fill("V03J8", 100, 100)
+        tp = self.pump()["tp_orders"][0]
+        self.fill(tp["broker_order_id"], 30, 70)
+        self.fresh_day()
+        self.rod_market()
+        p = self.pump()
+        self.assertEqual(p["entry_filled"], 100)
+        self.assertEqual([o["quantity"] for o in p["tp_orders"]], [100, 70])
+        self.assertEqual([o["purpose"] for o in p["orders"]], ["ENTRY", "TP:0", "TP:0"])
+
+    def test_rod_partial_renews_only_250(self):
+        self.start_rod()
+        self.fill("V03J8", 100, 100)
+        self.fresh_day()
+        self.rod_market()
+        self.assertEqual([o["quantity"] for o in self.pump()["orders"]], [350, 250])
+        self.assertEqual(self.pump()["entry_filled"], 100)
+
+    def test_rod_late_dated_market_fill_cancels_excess_before_replacement(self):
+        self.start_rod()
+        yesterday = self.broker
+        self.fresh_day()
+        add = self.broker.add
+        self.broker.add = lambda args: add(args, order_id="V03J8" if not self.broker.orders else None)
+        self.rod_market()
+        self.assertEqual(self.pump()["entry_reserved"], 350)
+        self.sdk.cancel_ack_only = True
+        yesterday.fill("V03J8", 100, price="196")
+        deal = dict(yesterday.deal_rows[0], MarketNo="late-100")
+        # The dated report includes yesterday. The SDK trade cache contains
+        # only today's order, with the very same broker number.
+        self.sdk.Order.ExecReport = lambda: Frame([deal, deal], deal)
+        self.qty = 100
+        self.r.query()
+        p = self.pump()
+        self.assertEqual(self.broker.cancels, ["V03J8"])
+        self.assertEqual(len(self.broker.attempts), 1)
+        self.assertEqual([(o["trade_date"], o["broker_order_id"], o["cancel_stage"]) for o in p["orders"]],
+                         [("2026-12-09", "V03J8", None), ("2026-12-10", "V03J8", "ACK_ONLY")])
+        self.assertEqual(p["orders"][0]["fills"][0]["fill_id"], "market:late-100")
+        self.assertEqual(p["orders"][1]["filled_shares"], 0)
+        self.broker.order_rows.append(self.broker.row("V03J8", "D", "100005"))
+        self.r.query()
+        self.pump()
+        self.r.query()
+        self.assertEqual(self.pump()["entry_filled"], 100)
+        self.assertEqual([a["qty"] for a in self.broker.attempts], [350, 250])
+        self.assertTrue(self.r.verify())
+
+    def test_rod_applied_echo_waits_for_matching_market_fill(self):
+        self.start_rod()
+        yesterday = self.broker
+        self.r.session._binding = replace(self.r.session._binding, native_session=True)
+        self.sdk.event(yesterday.fill("V03J8", 100, price="196"))
+        self.fresh_day()
+        self.rod_market()
+        p = self.pump()
+        self.assertFalse(self.broker.attempts)
+        self.assertIn("ROD_FILL_ECHO_UNRESOLVED", p["reasons"])
+        self.assertEqual(p["entry_state"], "RECONCILING")
+        self.broker.deal_rows.append(dict(yesterday.deal_rows[0], MarketNo="covered"))
+        self.qty = 100
+        self.r.query()
+        self.assertEqual(self.pump()["orders"][-1]["quantity"], 250)
+
+    def test_rod_late_deal_before_sender_invalidates_only_unsent_claim(self):
+        from .fake_sdk import ACCOUNT
+        from execution_runtime.kgi import report_observation
+
+        self.start_rod()
+        self.broker.fill("V03J8", 100, price="196")
+        deal = report_observation(dict(self.broker.deal_rows[0], MarketNo="late"), ACCOUNT, deal=True)
+        self.fresh_day()
+        self.rod_market()
+        original = self.r.session.submit
+
+        def race(command, **kwargs):
+            self.r.session.submit = original
+            self.r._ingest(deal)
+            return original(command, **kwargs)
+
+        self.r.session.submit = race
+        self.assertEqual(self.pump()["orders"][-1]["submit_stage"], "NOT_SENT")
+        self.assertFalse(self.broker.attempts)
+        self.qty = 100
+        self.r.query()
+        self.assertEqual(self.pump()["entry_filled"], 100)
+        self.assertEqual([a["qty"] for a in self.broker.attempts], [250])
+
+    def test_rod_external_flat_does_not_reopen(self):
+        self.start_rod()
+        self.fill("V03J8", 100, 100)
+        self.qty = 0
+        self.r.query()
+        self.fresh_day()
+        self.rod_market()
+        self.assertEqual(self.pump()["entry_state"], "BROKER_POSITION_CLOSED")
+        self.assertFalse(self.broker.attempts)
+
+    def test_rod_quarantined_deal_is_scoped_and_can_be_repaired(self):
+        self.start_rod()
+        self.broker.fill("V03J8", 100, price="196")
+        row = dict(self.broker.deal_rows.pop(), MarketNo="bad id")
+        self.sdk.Order.ExecReport = lambda: Frame([row], row)
+        self.r.query()
+        self.fresh_day()
+        self.rod_market()
+        self.assertIn("ROD_DEAL_REPORT_QUARANTINED", self.pump()["reasons"])
+        self.assertFalse(self.broker.attempts)
+        self.broker.deal_rows.extend([dict(row, MarketNo="fixed"), dict(row, OrderNo="OTHER")])
+        self.qty = 100
+        self.r.query()
+        self.assertEqual(self.pump()["orders"][-1]["quantity"], 250)
+
+    def test_rod_same_day_empty_cache_then_civil_date_advances_before_rebind(self):
+        self.start_rod()
+        self.r.close()
+        self.broker = DatedBroker()
+        self.open()
+        self.r.query()
+        self.rod_market()
+        self.assertEqual(self.pump()["entry_reserved"], 350)
+        self.assertFalse(self.broker.attempts)
+        self.r.session._binding = replace(self.r.session._binding, current_day=lambda: "2026-12-10")
+        order = self.pump()["orders"][0]
+        self.assertTrue(order["rod_expired"])
+        self.assertEqual(order["rod_as_of"], "2026-12-10")
+        self.assertFalse(self.broker.attempts)
+
+    def test_rod_pause_cancel_delete_and_expiry_do_not_reopen(self):
+        for action in ("pause", "cancel", "delete", "expiry"):
+            with self.subTest(action=action):
+                self.path = self.path.with_name(action + ".sqlite")
+                self.start_rod(**({"valid_until": "2026-12-09"} if action == "expiry" else {}))
+                if action != "expiry":
+                    self.change(action)
+                self.fresh_day()
+                self.rod_market()
+                self.assertEqual(self.pump()["entry_reserved"], 0)
+                self.assertFalse(self.broker.attempts)
+
+    def test_rod_not_started_or_filled_does_not_open(self):
+        self.start_rod(valid_from="2026-12-10")
+        self.assertFalse(self.broker.attempts)
+        self.fresh_day()
+        self.rod_market()
+        self.pump()
+        self.fill("O0001", 350, 350)
+        self.fresh_day()
+        self.rod_market()
+        self.assertEqual(self.pump()["entry_state"], "FILLED")
+        self.assertFalse(self.broker.attempts)
+
+    def test_rod_stop_carries_only_protection(self):
+        self.start_rod(stop_loss="190")
+        self.fill("V03J8", 100, 100)
+        self.tick("189")
+        self.assertTrue(self.r.trade_status(self.pid)["stop_triggered"])
+        self.fresh_day()
+        self.rod_market()
+        self.assertTrue(self.pump()["stop_triggered"])
+        self.assertEqual([(a["action"], a["qty"], a["price"]) for a in self.broker.attempts],
+                         [("Sell", 100, 180)])
+
+    def test_rod_cumulative_gap_survives_empty_cache_until_dated_deal(self):
+        self.start_rod()
+        yesterday = self.broker
+        yesterday.fill("V03J8", 100, price="196")
+        self.sdk.Order.ExecReport = lambda: Frame([], ["OrderNo", "TradeDate", "DealQty", "CNT"])
+        self.r.query()  # positive get_trades cumulative, missing exact fill
+        self.fresh_day()
+        self.rod_market()
+        self.assertIn("ROD_CUMULATIVE_EXCEEDS_FILLS", self.pump()["reasons"])
+        self.assertFalse(self.broker.attempts)
+        self.broker.deal_rows.append(dict(yesterday.deal_rows[0], MarketNo="resolved"))
+        self.qty = 100
+        self.r.query()
+        self.assertEqual(self.pump()["orders"][-1]["quantity"], 250)
+
+    def test_rod_credit_common_renews_in_lots(self):
+        self.start_rod(position_type="short_selling", lot="Common", quantity=2000, stop_loss=None)
+        self.fresh_day()
+        self.rod_market()
+        self.pump()
+        self.assertEqual([(a["action"], a["order_cond"], a["odd_lot"], a["qty"], a["time_in_force"])
+                          for a in self.broker.attempts], [("Sell", "SHORT_SELLING", "Common", 2, "ROD")])
+
+    def test_partial_rollover_with_terminal_proof(self):
         self.create(targets=[])
         self.change("arm")
         self.publish()
@@ -552,7 +1128,7 @@ class Lifecycle(unittest.TestCase):
         original = self.now
         for volume, price in ((102, "79"), (103, "95")):
             self.r._native_price(
-                tick(symbol="2330", datetime="20261029100001", total_volume=volume, close=price),
+                tick(symbol="2330", odd_lot=False, datetime="20261029100001", total_volume=volume, close=price),
                 self.r.session.generation,
             )
         self.assertFalse(self.r.trade_status("p")["stop_triggered"])

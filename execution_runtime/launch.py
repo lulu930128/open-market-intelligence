@@ -5,6 +5,7 @@ environment, never arguments, files, stdout, stderr, or captured diagnostics.
 """
 
 import argparse
+from contextlib import ExitStack
 from datetime import datetime, timezone
 import json
 import os
@@ -14,6 +15,7 @@ import sys
 import time
 from uuid import uuid4
 
+from . import control
 from .storage import OwnerLease
 from .service import record_startup, replace_receipt
 
@@ -53,6 +55,19 @@ class LauncherOwner:
         if self.handle:
             self.kernel.CloseHandle(self.handle)
             self.handle = None
+
+
+def supervisor_identity():
+    """Creation time of this actual Python supervisor, not the venv redirector."""
+    import ctypes
+    from ctypes import wintypes as W
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.GetCurrentProcess.restype = W.HANDLE
+    k.GetProcessTimes.argtypes = [W.HANDLE, W.LPVOID, W.LPVOID, W.LPVOID, W.LPVOID]
+    times = [ctypes.c_ulonglong() for _ in range(4)]
+    if not k.GetProcessTimes(k.GetCurrentProcess(), *[ctypes.byref(t) for t in times]):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return {"OMI_NATIVE_SUPERVISOR_PID": str(os.getpid()), "OMI_NATIVE_SUPERVISOR_CREATED": str(times[0].value)}
 
 
 def read_receipt(path):
@@ -164,15 +179,43 @@ def process_exited(pid):
     return ctypes.get_last_error() == 87  # ERROR_INVALID_PARAMETER: PID absent.
 
 
-def reconcile_stopped_supervisor(state, startup_id, owner, *, exited=process_exited):
+_GENERATION = ("supervisor_pid", "child_startup_id", "child_launcher_pid", "pid", "stop_request_id")
+
+
+def _hold_native_leases(state, stack):
+    # The gateway lease excludes a new spawn. Check every existing regional
+    # process and Journal lease under it, including workers exiting after a crash.
+    for name in ("native-session", "native-tw-session", "native-us-session",
+                 "production.sqlite", "production.us.sqlite", "simulation.sqlite"):
+        lease = OwnerLease(state / name)
+        if name != "native-session":
+            try:
+                lease.path.stat()
+            except FileNotFoundError:
+                continue
+        lease.acquire()
+        stack.callback(lease.release)
+
+
+def _unverified_shutdown(value):
+    markets = value.get("markets")
+    return (value.get("status") == "BLOCKED" and value.get("code") == "MARKET_SHUTDOWN_UNVERIFIED"
+            and value.get("reason") == "OPERATOR_STOP" and value.get("desired") == "OFFLINE"
+            and value.get("owner_released") is True and value.get("logout_verified") is False
+            and isinstance(markets, dict) and set(markets) <= {"TW", "US"}
+            and all(isinstance(row, dict) for row in markets.values())
+            and any(isinstance(row.get("error"), str) and row["error"].strip() for row in markets.values()))
+
+
+def reconcile_stopped_supervisor(state, startup_id, owner, *, exited=process_exited, legacy_stop=None):
     """Reconcile an exact failed generation after its Native has stopped itself."""
     if len(startup_id) != 32 or any(c not in "0123456789abcdef" for c in startup_id):
         raise ValueError("INVALID_STARTUP_ID")
     supervisor_lease = OwnerLease(state / "launch-supervisor")
-    native_lease = OwnerLease(state / "native-session")
-    supervisor_lease.acquire()
-    try:
-        native_lease.acquire()
+    with ExitStack() as leases:
+        supervisor_lease.acquire()
+        leases.callback(supervisor_lease.release)
+        _hold_native_leases(state, leases)
         heartbeat = read_receipt(state / "supervisor-status.json")
         failed = read_receipt(state / f"startup-{startup_id}.json")
         identity = {"startup_id": startup_id, "owner_pid": owner.pid, "owner_created": owner.created}
@@ -183,28 +226,51 @@ def reconcile_stopped_supervisor(state, startup_id, owner, *, exited=process_exi
             raise RuntimeError("SUPERVISOR_IDENTITY_UNVERIFIED")
         if failed.get("status") == "STOPPED" and failed.get("reason") == "SUPERVISOR_EXIT_RECONCILED":
             return failed
-        if failed.get("status") != "BLOCKED" or failed.get("code") != "SUPERVISOR_FAILED_CHECK_OWNER":
+        shutdown_failure = _unverified_shutdown(failed)
+        if not shutdown_failure and (failed.get("status") != "BLOCKED" or failed.get("code") != "SUPERVISOR_FAILED_CHECK_OWNER"):
             raise RuntimeError("SUPERVISOR_FAILURE_UNVERIFIED")
+        generation = {key: heartbeat[key] for key in _GENERATION if key in heartbeat}
+        if any(key in failed and failed[key] != generation.get(key) for key in _GENERATION):
+            raise RuntimeError("SUPERVISOR_IDENTITY_UNVERIFIED")
         child_id = heartbeat.get("child_startup_id")
         if (not isinstance(child_id, str) or child_id == startup_id or
                 len(child_id) != 32 or any(c not in "0123456789abcdef" for c in child_id)):
             raise RuntimeError("NATIVE_GENERATION_UNVERIFIED")
         native = read_receipt(state / f"startup-{child_id}.json")
-        pids = [heartbeat.get(key) for key in ("supervisor_pid", "child_launcher_pid", "pid")]
+        if legacy_stop is not None:
+            # Legacy STOPPING could omit the PID. The operator supplies the
+            # child generation and PID confirmed on the original Native pipe.
+            stop_id, expected_child, expected_pid = legacy_stop
+            intent = read_receipt(state / f"supervisor-stop-{startup_id}.json")
+            if (heartbeat.get("status") != "STOPPING" or heartbeat.get("desired") != "OFFLINE"
+                    or not stop_id or heartbeat.get("stop_request_id") != stop_id
+                    or intent != {"startup_id": startup_id, "request_id": stop_id, "desired": "OFFLINE"}
+                    or expected_child != child_id or native.get("pid") != expected_pid
+                    or native.get("status") != "STOPPED" or native.get("reason") != "OPERATOR_STOP"
+                    or any("pid" in row and row["pid"] != expected_pid for row in (heartbeat, failed))):
+                raise RuntimeError("LEGACY_STOP_IDENTITY_UNVERIFIED")
+            generation["pid"] = expected_pid
+        pids = [generation.get(key) for key in ("supervisor_pid", "child_launcher_pid", "pid")]
+        stopped = (native.get("status") == "STOPPED" and
+                   (native.get("reason") == "OPERATOR_STOP" or
+                    (native.get("reason") == "SUPERVISOR_EXITED" and native.get("logout_verified") is False)))
+        if shutdown_failure and (not _unverified_shutdown(native) or native["markets"] != failed["markets"]):
+            raise RuntimeError("NATIVE_EXIT_UNVERIFIED")
+        if not (stopped or _unverified_shutdown(native)):
+            raise RuntimeError("NATIVE_EXIT_UNVERIFIED")
+        if native.get("pid") != pids[-1] or native.get("startup_id") != child_id or native.get("owner_released") is not True:
+            raise RuntimeError("NATIVE_EXIT_UNVERIFIED")
+        pids.extend(row["pid"] for row in native.get("markets", {}).values() if row.get("pid") is not None)
         if (any(type(pid) is not int or not 0 < pid <= 0xffffffff or pid == owner.pid for pid in pids) or
-                pids[0] in pids[1:] or native.get("pid") != pids[-1] or
-                native.get("startup_id") != child_id or native.get("status") != "STOPPED" or
-                native.get("reason") != "OPERATOR_STOP" or native.get("owner_released") is not True or
+                pids[0] in pids[1:] or
                 not all(exited(pid) for pid in set(pids)) or not owner.alive()):
             raise RuntimeError("NATIVE_EXIT_UNVERIFIED")
-        result = {**identity, "status": "STOPPED", "reason": "SUPERVISOR_EXIT_RECONCILED",
-                  "owner_released": True, "child_startup_id": child_id,
+        result = {**identity, **generation, "status": "STOPPED", "reason": "SUPERVISOR_EXIT_RECONCILED",
+                  "desired": "OFFLINE", "owner_released": True, "native_shutdown": native,
+                  "logout_verified": native.get("logout_verified") is True,
                   "observed_at": datetime.now(timezone.utc).isoformat(), "prior_failure": failed}
         record_startup(state, startup_id, result)
         return result
-    finally:
-        native_lease.release()
-        supervisor_lease.release()
 
 
 def record_supervisor_failure(state, startup_id, owner, error):
@@ -212,6 +278,12 @@ def record_supervisor_failure(state, startup_id, owner, error):
                "error_type": type(error).__name__, "observed_at": datetime.now(timezone.utc).isoformat()}
     if owner is not None:
         failure.update(owner_pid=owner.pid, owner_created=owner.created)
+    try:
+        previous = optional_receipt(state / "supervisor-status.json") or {}
+    except (OSError, ValueError):
+        previous = {}
+    if previous.get("startup_id") == startup_id and previous.get("supervisor_pid") == os.getpid():
+        failure.update({key: previous[key] for key in (*_GENERATION, "desired") if key in previous})
     if isinstance(error, OSError):
         failure.update(errno=error.errno, winerror=getattr(error, "winerror", None))
     frame = error.__traceback__
@@ -235,24 +307,36 @@ def supervise(command, environment, state, startup_id, *, spawn=subprocess.Popen
     failures = 0
     stop_request = None
     last_value, last_publish = {}, 0.0
-    child = None
+    generation = {}
 
     def publish(value):
         nonlocal last_value, last_publish
         last_value, last_publish = value, time.monotonic()
-        value = {**value, "supervisor_pid": os.getpid(), "startup_id": startup_id,
+        value = {**value, **generation, "supervisor_pid": os.getpid(), "startup_id": startup_id,
                  "observed_at": datetime.now(timezone.utc).isoformat(),
                  "desired": "OFFLINE" if stop_request or value.get("reason") == "OPERATOR_STOP" else value.get("desired", "ONLINE")}
         if owner is not None:
             value.update(owner_pid=owner.pid, owner_created=owner.created)
-        if child is not None and isinstance(getattr(child, "pid", None), int):
-            value["child_launcher_pid"] = child.pid
         if stop_request:
             value["stop_request_id"] = stop_request
         record_startup(state, startup_id, value)
         temporary = state / "supervisor-status.tmp"
         temporary.write_text(json.dumps(value, ensure_ascii=True), encoding="utf-8")
         replace_receipt(temporary, state / "supervisor-status.json")
+
+    def observe(value):
+        if value.get("startup_id") != generation["child_startup_id"]:
+            raise RuntimeError("STARTUP_RECEIPT_IDENTITY_MISMATCH")
+        if "pid" in value:
+            pid = value["pid"]
+            if type(pid) is not int or not 0 < pid <= 0xffffffff or generation.get("pid", pid) != pid:
+                raise RuntimeError("STARTUP_RECEIPT_IDENTITY_MISMATCH")
+            generation["pid"] = pid
+        # The Native can publish before the redirector exits. Only the
+        # supervisor's own exit and lease checks may publish its final STOPPED.
+        if value.get("status") == "STOPPED":
+            value = {**value, "status": "STOPPING", "owner_released": False}
+        publish({**value, "restart_count": failures})
 
     def stop_requested():
         nonlocal stop_request
@@ -271,20 +355,23 @@ def supervise(command, environment, state, startup_id, *, spawn=subprocess.Popen
         publish({"status": "STARTING"})
         while True:
             # A previous redirector exit alone does not prove native ownership ended.
-            native = OwnerLease(state / "native-session")
             try:
-                native.acquire()
+                with ExitStack() as leases:
+                    _hold_native_leases(state, leases)
+                    if stop_requested():
+                        publish({"status": "STOPPED", "owner_released": True, "logout_verified": False})
+                        return 0
             except Exception:
                 publish({"status": "BLOCKED", "code": "NATIVE_OWNER_UNVERIFIED"})
                 return 2
-            native.release()
-            if stop_requested():
-                publish({"status": "STOPPED", "owner_released": True})
-                return 0
             child_id = uuid4().hex
             child = spawn([*command, "--persistent", "--startup-id", child_id], cwd=ROOT, env=environment,
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            generation = {"child_startup_id": child_id}
+            if type(getattr(child, "pid", None)) is int:
+                generation["child_launcher_pid"] = child.pid
+            publish({"status": "STARTING", "restart_count": failures})
             child_receipt, observed = None, None
             started = time.monotonic()
             stop_sent = False
@@ -292,25 +379,22 @@ def supervise(command, environment, state, startup_id, *, spawn=subprocess.Popen
             while True:
                 value = optional_receipt(path)
                 if value is not None:
-                    if value.get("startup_id") != child_id:
-                        raise RuntimeError("STARTUP_RECEIPT_IDENTITY_MISMATCH")
                     child_receipt = value
                     if value != observed:
-                        publish({**value, "child_startup_id": child_id,
-                            "supervisor_pid": os.getpid(), "restart_count": failures})
+                        observe(value)
                         observed = value
                 code = child.poll()
                 if code is not None:
                     break
-                if stop_requested():
-                    publish({"status": "STOPPING", "child_startup_id": child_id, "owner_released": False})
-                    if not stop_sent and child_receipt and child_receipt.get("pid"):
-                        from .control import request_control
+                if stop_requested() and (child_receipt or {}).get("reason") not in {"OPERATOR_STOP", "SUPERVISOR_EXITED"}:
+                    publish({"status": "STOPPING", "owner_released": False})
+                    if not stop_sent and generation.get("pid"):
                         # OS-authenticated peer must be the child that acknowledged
                         # this startup. Never stop a guessed/reused process.
-                        response = request_control({"operation": "stop"}, expected_pid=child_receipt["pid"], timeout=5)
-                        if not response.get("ok"):
-                            publish({"status": "BLOCKED", "code": "NATIVE_STOP_UNCONFIRMED"})
+                        response = control.request_control({"operation": "stop"}, expected_pid=generation["pid"], timeout=5)
+                        if not response.get("ok") or response.get("result", {}).get("pid") != generation["pid"]:
+                            publish({"status": "BLOCKED", "code": "SUPERVISOR_FAILED_CHECK_OWNER",
+                                     "stop_failure": "NATIVE_STOP_UNCONFIRMED", "owner_released": False})
                             return 2
                         stop_sent = True
                 time.sleep(0.1)
@@ -319,24 +403,31 @@ def supervise(command, environment, state, startup_id, *, spawn=subprocess.Popen
             final_receipt = optional_receipt(path)
             if final_receipt is not None:
                 child_receipt = final_receipt
-                if child_receipt.get("startup_id") != child_id:
-                    raise RuntimeError("STARTUP_RECEIPT_IDENTITY_MISMATCH")
-                publish({**child_receipt, "child_startup_id": child_id,
-                    "supervisor_pid": os.getpid(), "restart_count": failures})
-            if stop_requested():
-                # Iterate through the same lease proof before publishing STOPPED.
-                continue
-            # Child terminal receipt is written before its normal process exit.
-            if child_receipt and child_receipt.get("reason") == "OPERATOR_STOP":
-                native = OwnerLease(state / "native-session")
+                observe(child_receipt)
+            requested = stop_requested()
+            terminal = child_receipt or {}
+            if terminal.get("status") == "BLOCKED" and terminal.get("code") == "MARKET_SHUTDOWN_UNVERIFIED":
+                publish(terminal)
+                return 2
+            if terminal.get("reason") == "OPERATOR_STOP" and (
+                    terminal.get("status") == "STOPPING" or
+                    (terminal.get("status") == "STOPPED" and terminal.get("owner_released") is True)):
                 try:
-                    native.acquire()
+                    with ExitStack() as leases:
+                        _hold_native_leases(state, leases)
+                        if "pid" not in generation or not process_exited(generation["pid"]):
+                            raise RuntimeError("NATIVE_EXIT_UNVERIFIED")
+                        publish({**terminal, "status": "STOPPED", "owner_released": True,
+                                 "logout_verified": terminal.get("status") == "STOPPED"
+                                     and terminal.get("logout_verified") is True})
                 except Exception:
                     publish({"status": "BLOCKED", "reason": "OPERATOR_STOP", "code": "NATIVE_OWNER_UNVERIFIED"})
                     return 2
-                native.release()
-                publish({"status": "STOPPED", "reason": "OPERATOR_STOP", "owner_released": True})
                 return 0  # An acknowledged OFFLINE remains offline even after a crash.
+            if requested:
+                publish({"status": "BLOCKED", "code": "SUPERVISOR_FAILED_CHECK_OWNER",
+                         "stop_failure": "NATIVE_EXIT_UNVERIFIED", "owner_released": False})
+                return 2
             if code in {0, 1, 2} or not child_receipt or child_receipt.get("status") != "READY":
                 publish({"status": "BLOCKED", "code": "CHILD_EXIT_REQUIRES_OPERATOR",
                     "exit_code": code, "supervisor_pid": os.getpid()})
@@ -384,10 +475,14 @@ def main(argv=None):
     parser.add_argument("--startup-id", help=argparse.SUPPRESS)
     parser.add_argument("--owner-pid", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--owner-created", help=argparse.SUPPRESS)
+    parser.add_argument("--legacy-stop", nargs=3, metavar=("STOP_REQUEST_ID", "CHILD_STARTUP_ID", "VERIFIED_PIPE_PID"),
+                        help="Reconcile a legacy STOPPING heartbeat using the acknowledged stop and original Native pipe identity")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--probe", action="store_true")
     mode.add_argument("--background", action="store_true")
     args = parser.parse_args(argv)
+    if args.legacy_stop and not args.reconcile_stopped:
+        parser.error("--legacy-stop requires --reconcile-stopped")
     if args.reconcile_stopped:
         if (args.stop or args.connect or args.background or args.probe or args.supervise or
                 args.enable_strategy_effects or args.enable_exit_plan_effects or not args.owner_pid or
@@ -397,7 +492,9 @@ def main(argv=None):
         try:
             owner = LauncherOwner(args.owner_pid, args.owner_created)
             try:
-                value = reconcile_stopped_supervisor(ROOT / "data" / "execution-runtime", args.startup_id, owner)
+                legacy = args.legacy_stop
+                value = reconcile_stopped_supervisor(ROOT / "data" / "execution-runtime", args.startup_id, owner,
+                    legacy_stop=(legacy[0], legacy[1], int(legacy[2])) if legacy else None)
             finally:
                 owner.close()
             print(json.dumps(value, ensure_ascii=True))
@@ -441,6 +538,7 @@ def main(argv=None):
             command.append("--probe")
         if args.supervise:
             owner = LauncherOwner(args.owner_pid, args.owner_created) if args.owner_pid else None
+            environment.update(supervisor_identity())
             return supervise(command, environment, ROOT / "data" / "execution-runtime", args.startup_id, owner=owner)
         if args.background:
             startup_id = uuid4().hex

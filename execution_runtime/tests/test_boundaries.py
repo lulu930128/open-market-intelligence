@@ -24,6 +24,23 @@ DEBT = ROOT / "architecture/execution-runtime-debt.toml"
 
 
 class BoundaryTests(unittest.TestCase):
+    def test_only_metadata_and_observer_read_imports_cross_their_narrow_boundaries(self):
+        def imports(path, prefix):
+            tree = ast.parse((ROOT / path).read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.Import, ast.ImportFrom)):
+                    for item in node.names:
+                        module = getattr(node, "module", None)
+                        name = f"{module}.{item.name}" if module else item.name
+                        if name.split(".")[0] == prefix:
+                            yield name
+        self.assertLessEqual(set(imports("execution_runtime/kgi_tw_quote.py", "importlib")),
+                             {"importlib.metadata.version"})
+        self.assertLessEqual(set(imports("scripts/observe_us_quote.py", "execution_runtime")), {
+            "execution_runtime.control.request_control", "execution_runtime.ipc.ROOT",
+            "execution_runtime.runtime.ExecutionRuntime", "execution_runtime.runtime.replay",
+            "execution_runtime.runtime.replay_strategies", "execution_runtime.service.replace_receipt"})
+
     def test_runtime_and_original_manifests_have_no_new_debt(self):
         for constraints, debt in ((CONSTRAINTS, DEBT),
                 (ROOT / "architecture/execution-constraints.toml", ROOT / "architecture/execution-debt.toml"),
@@ -46,6 +63,10 @@ class BoundaryTests(unittest.TestCase):
                                ("execution_runtime/review.py", "db.connect()"),
                                ("execution_runtime/application.py", "import execution_runtime.storage"),
                                ("execution_runtime/bad.py", "import kgisuperpy"),
+                               ("execution_runtime/bad.py", "import importlib.metadata"),
+                               ("execution_runtime/bad.py", "import multiprocessing.connection"),
+                               ("execution_runtime/market_processes.py", "connection.recv()"),
+                               ("scripts/bad.py", "import execution_runtime.control"),
                                ("execution_runtime/bad.py", "import execution_simulation.application"),
                                ("execution_runtime/bad.py", "api.login('x')"),
                                ("execution_runtime/native.py", "import backend.app"),

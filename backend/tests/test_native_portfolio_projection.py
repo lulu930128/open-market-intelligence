@@ -67,6 +67,19 @@ def test_control_only_reads_snapshot_unless_explicit_inventory_refresh(monkeypat
     lost.assert_called_once_with({"operation": "inventory-refresh"})
 
 
+def test_quote_transport_change_does_not_reproject_inventory(db, monkeypatch):
+    value = snapshot()
+    value["quote_transport"] = {"state": "DISCONNECTED", "event_count": 1}
+    first = inventory.apply_native_snapshot(db, value)
+    value["quote_transport"] = {"state": "RECONNECTED", "event_count": 2}
+    assert inventory.snapshot_projected(db, value)
+    project = Mock(side_effect=AssertionError("unchanged inventory was reprojected"))
+    monkeypatch.setattr(inventory, "_project", project)
+    assert inventory.apply_native_snapshot(db, value) == first
+    project.assert_not_called()
+    assert db.query(PortfolioReceipt).count() == 1
+
+
 def test_native_actual_trade_public_reader_and_persistent_dedupe(db):
     value = snapshot()
     tick = value["ticks"][0]

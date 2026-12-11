@@ -1,5 +1,15 @@
 # 每單人工執行接線（2026-11-06 current source）
 
+## 2026-12-10 台股 ROD 日效力（Source，尚未正式採用）
+
+TW Command 的固定 ROD 映射沿原 KGI sender。原 session 的台北民用日期晚於委託日即結束工作效力，斷線或假日不使它復活。新單仍查當日市場窗口、價格與原授權。舊回報與成交留在原 Journal。共用占用量保留已成交及具體未解風險，同日未知仍保留。只有原本已授權的計畫或保護可依自身規則續掛。晚到成交回原日期身分，超額透過當日委託撤銷及對帳收斂。歷史 claim 驗證只採該次日期與寫入前證據。此節取代舊文一律等待昨日終態的描述。詳見[交易計畫證據](../exec-plans/active/broker-owned-trade-lifecycle-20261204/Evidence.md)。
+
+## 2026-12-09 受限修訂
+
+外部 OMI_search 保留原 App 確認、啟用與完整修訂。模型可管理研究、未送草稿、停止或撤銷既有授權範圍內的動作。取消單一委託後，仍有效的計畫可能續掛。停止進場也可能保留已成交部位的保護。Host 負責隔離 App-only 工具，Native 不信任 caller 或 approval 欄位。
+
+Backend 只在 Native status 宣告 `omi.draft-revisions.v1` 時轉送兩個固定受限命令。相容性檢查不授予權限。原 Journal 寫入交易核對狀態與版本，計畫限未授權 DRAFT，單筆保護限新舊規則皆停用、無全域策略效果、未決出場或待對帳子單。沿原事件、request_id 與讀回，不喚醒策略或傳行情。舊版回覆 `NATIVE_DRAFT_REVISIONS_UNAVAILABLE`，禁止退回完整操作。正式採用另核對 Native 載入身分。
+
 ## 2026-12-04 美股行情觀察與 STOP 價格契約
 
 Native 的 `us-quote-observe` 沿同一 KGI session 的 USQuote v1 觀察公開欄位。每個 generation 共用回呼，觀察需求不加入策略訂閱集合。只清理由觀察建立且仍屬本次的訂閱。收據分列原始報價、量增、時間資格與未知盤別。觀察沒有交易權限。美股現股 STOP 的絕對底價、通道限制及剩餘量契約見[活躍規格](../exec-plans/active/us-stop-quote-evidence-20261204/Plan.md)。尚無新 US 計畫派單 consumer。原有手動路徑不變。
@@ -14,7 +24,7 @@ InventorySum(B) 同列兩種股數有重疊疑義時查核同帳戶 Inventory(M)
 
 ## KGI 同一連線的讀回與判讀
 
-TW 與 US 共用原 Native SDK lane。連線恢復會核對已綁定市場。例行 heartbeat 依市場視窗取報，策略 callback 與停損查詢只喚醒有需求的市場。已占滿數量的跨日出場保留 claim，由新證據或 heartbeat 再評估。前景命令保有 FIFO、期限與停損優先權。
+2026-12-11 常駐 Source 使用同一個 Native 控制入口，TW、US 各由一個 OS 程序持有自己的 SDK 登入、帳戶、callback、operation lock、worker 與 Journal。外層程序不登入券商。每市只在自己的連線視窗或明確操作需求下登入及恢復。例行 heartbeat 依市場視窗取報，策略 callback 與停損查詢只喚醒有需求的市場。已占滿數量的跨日出場保留 claim，由新證據或 heartbeat 再評估。前景命令保有 FIFO、期限與停損優先權。
 
 台股當日 OrderReport、ExecReport、get_trades 來自目前 SDK session。單日歷史明細由原帳戶的 `Account.BalanceStatement("D", day, day)` 取得，只用於日期、方向、股數與價格核對。明細缺少可直接關聯 OMI intent 的委託鍵。成交報表使用 MarketNo 識別成交；CNT 識別下單序號。Stage 查詢沿既有 intent 找出 Native execution，與初次提交收據一併呈現。
 
@@ -37,9 +47,9 @@ Native 驗證策略 revision、position digest、研究參數、日線時序與�
 
 台股 Desk readback 對歷史 `BROKER_OBSERVATION` 採逐列解析；無法建立合法 broker identity 的資料保留原 Journal bytes，透過既有 `unparsed_reports` 回傳 `INVALID_JOURNAL_OBSERVATION` 與 Journal sequence，該來源標示 PARTIAL。它不產生委託／成交 identity，不改寫 ledger，也不隱藏其他有效紀錄；SDK 斷線仍在各來源顯示 UNAVAILABLE，歷史證據不冒充即時券商讀回。
 
-`desk-submit` 在原 Runtime 一次操作內完成持久化選定版本、preview、confirm 與 submit；MCP 使用者點按是此筆明確交易意圖，不另加 gate。Broker IO、SDK session、單據與 fills 仍由原 owner 管理。TW／US 共用操作面，US 使用既有子 context 與相同 SDK lane。
+`desk-submit` 在原 Runtime 一次操作內完成持久化選定版本、preview、confirm 與 submit；MCP 使用者點按是此筆明確交易意圖，不另加 gate。Broker IO、SDK session、單據與 fills 仍由原 owner 管理。TW／US 共用操作面，每市的命令只派給該市的 Runtime。收到請求後失去回應保留 UNKNOWN，不能重新派送。
 
-正式 Native 啟動預設於同一登入綁定 TW／US，以恢復已保存的美股每單規則；保留明確 `KGI_SUPERPY_US_ENABLED=false` override，simulation 不綁定美股。US 帳戶或介面不可用時沿既有 binding reason 回報，不妨礙 TW 原連線。
+正式 Native 常駐入口預設啟動 TW 與 US 兩個市場程序，各自恢復已保存的規則。保留明確 `KGI_SUPERPY_US_ENABLED=false` override，simulation 不綁定美股。US 帳戶或介面不可用時沿既有 binding reason 回報，不妨礙 TW 原連線。
 
 `StrategyRules.enabled` 是使用者選定的每單出場規則；預設 false 保持既有策略不自動啟用。Research stage 明確攜帶 enabled=true 與各 TP price/fraction/limit、stop trigger/limit。使用者可在原 execution 修改規則，不重送進場；已派送子單不回溯改寫。每筆委託依自身成交與預留退出數量協調，整股／小股數不提前把 TP2 比例交給 TP1。
 
@@ -55,11 +65,11 @@ MCP 使用者可精確撤單與修改每單出場規則。未提供把 SDK US ca
 
 ## 美股手動正式送單
 
-`control us-order` 依使用者指定的商品、方向、股數、USD 限價、TWD/MUT 交割及 request ID，在現有 Native owner 上送出正式委託。它自動綁定同一登入的複委託帳戶，不要求先跑 probe 或設定 US enable flag。Native factory 維持帳戶選擇與重連 pin；所有 SDK IO 仍在 KgiSessionOwner 的共用 lane。`us-status` 查詢連線或指定 request；`us-cancel` 以該 request 保存的原始序號及委託書號精確撤單。
+`control us-order` 依使用者指定的商品、方向、股數、USD 限價、TWD/MUT 交割及 request ID，在現有 Native owner 上送出正式委託。US 程序使用自己的登入綁定複委託帳戶。Native factory 維持帳戶選擇與重連 pin；各市 SDK IO 仍由該市的 KgiSessionOwner 串行執行。`us-status` 查詢連線或指定 request；`us-cancel` 以該 request 保存的原始序號及委託書號精確撤單。
 
 先前固定拒絕 Native US 的 `US_LIVE_EXECUTION_UNQUALIFIED` 已移除。明確的手動命令在 Runtime 內沿既有 Draft／Preview／Confirm／durable claim 完成單次派送，不增加外部審批步驟；同 request 重複呼叫只回傳原結果。相同 request 改參數回報衝突；逾時、None、claim 後中斷及重啟都不自動重送。資金、可賣量、受理時間及價格限制由券商裁決，不把缺少本機資料當作券商已核准。
 
-正式 US command 的 `trade_date` 是 UTC 本機送單日，僅作 Journal／intent scope；公開輸出標明 `date_basis=CLIENT_SUBMISSION_UTC`、`broker_business_date=null`，不將本機日期偽裝成券商營業日。既有 OFFLINE fixtures 與 TW v1 payload 不變。原 schema-v1 Journal 實作仍以獨立 US 檔案及 market/environment metadata 保存紀錄。台北／UTC 換日更新各市場的本機日期，不 logout 共用 session、不改寫歷史委託。
+正式 US command 的 `trade_date` 是 UTC 本機送單日，僅作 Journal／intent scope；公開輸出標明 `date_basis=CLIENT_SUBMISSION_UTC`、`broker_business_date=null`，不將本機日期偽裝成券商營業日。既有 OFFLINE fixtures 與 TW v1 payload 不變。原 schema-v1 Journal 實作仍以獨立 US 檔案及 market/environment metadata 保存紀錄。各市僅依自身日期與連線狀態復原，保留歷史委託日期。
 
 SDK 原始序號及委託書號延遲回報時，查單會從同一回傳 Trade 物件補齊；重啟後僅以已保存的原始序號復原，不能靠同商品、價格或數量猜配。`submission_status=RETURNED` 表示 SDK 已返回；`broker` 個別顯示券商狀態、操作與錯誤碼。缺少可信成交 ID／回報時區的資料仍保留未對帳，`filled_shares=null`；這些資料限制不再阻擋手動送單。自動策略未啟用，美股 UI/MCP 的完整操作介面另屬後續工作。
 
@@ -83,17 +93,27 @@ Launcher 正常重開的真 Windows 子程序測試重現 Native 在發布 READY
 
 ## Launcher 部署增量（2026-11-05，Source／隔離）
 
-常駐部署的正式 owner 改為既有 mutex-owning OMI desktop Launcher：其 `Omi.RuntimeControl.Controller` 內 execution component 只建立／持有固定 `execution_runtime.launch --connect --supervise`，不重啟 supervisor、不管理 SDK。原 launch supervisor 繼續獨占 Native crash 恢復，`ExecutionRuntime/KgiSessionOwner/Journal` 不變。
+常駐部署的正式 owner 改為既有 mutex-owning OMI desktop Launcher：其 `Omi.RuntimeControl.Controller` 內 execution component 只建立／持有固定 `execution_runtime.launch --connect --supervise`，不重啟 supervisor、不管理 SDK。原 launch supervisor 監督對外 Native PID。Gateway 以 Windows Job Object 持有市場子程序，在父程序異常退出時收回。各市獨立恢復且沿用原單據。`ExecutionRuntime/KgiSessionOwner/Journal` 不變。
 
 Supervisor 異常退出後，原 Launcher 的交接可以讀取同一世代的復原收據。此收據由原 Supervisor bootstrap 在持有兩道 OS lease 時發佈，依據是已綁定的最後心跳、Native 原世代的正常停止收據，以及相關程序均已退出。此流程需要操作者明確執行，保留原失敗證據，操作見 [Native 復原](../../execution_runtime/NativeOperations.md#2026-11-05-source-交接入口)。
 
-既有同使用者 authenticated local pipe 提供固定 ExecutionStart／ExecutionStop／ExecutionStatus；短 client `scripts/omi-execution-control.ps1` 不啟動 Launcher 或程序樹，不取得遠端 HTTP/MCP authority。Start 冪等，保留原 SDK config bootstrap，策略 effects 關閉。Launcher 保留 spawn handle，另核對 `.venv` supervisor 及 `.venv-kgi` Native redirector 的 parent／birth／固定 interpreter image；READY 檔案、舊 PID 或過期 heartbeat 均不能宣稱服務在線。Launcher 的 RUNNING 只表示本代程序鏈，券商 connection 必須另讀原 Native status。
+既有同使用者 authenticated local pipe 提供固定 ExecutionStart／ExecutionStop／ExecutionStatus；短 client `scripts/omi-execution-control.ps1` 不啟動 Launcher 或程序樹，不取得遠端 HTTP/MCP authority。Start 冪等，保留原 SDK config bootstrap，策略 effects 關閉。Launcher 保留 spawn handle，另核對 `.venv` supervisor 及 `.venv-kgi` Native redirector 的 parent／birth／固定 interpreter image；READY 檔案、舊 PID 或過期 heartbeat 均不能宣稱服務在線。Launcher 的 RUNNING 只表示本代程序鏈，券商 connection 必須另讀原 Native status。原 PID 指向 gateway，`markets.TW` 與 `markets.US` 各有 PID、process_generation、loaded_source、連線與健康狀態。未指定市場的 readback 維持 TW，US 必須指定。舊 `connection.us` 來自 US 市場狀態。僅有舊 ID 且無市場時才於原 Journals 唯讀核對唯一身分。[切換與回復](../../execution_runtime/NativeOperations.md#分市程序切換)。
 
 一次明確啟用保存 `runtime-control/<repo-hash>/settings/execution-preference.json` 的非秘密 keep_online 設定；它不是 UUID operation receipt／交易 store。下次正常 Launcher 啟動只採用一次。人工 Stop 先保存 false，再對原 startup id 提出 OFFLINE；正常 Launcher Exit 則暫停本代、保留下一次啟動意圖，且須原 supervisor 退出、所觀察 Native/shim handle 退出及兩個 OS lease 釋放。無法確認就不宣稱停止，不 force-kill。Launcher 意外消失由 supervisor 保留的 PID/creation handle 偵測並沿原流程停止，沒有第二 watchdog。
 
 一般 Backend／Frontend Stop/Restart 和 MCP 生命週期不擁有 execution。Launcher 整體換版必須先人工 Stop，確認 STOPPED／keep_online=false；同 owner 的 PrepareUpdate fence 拒絕其後 Start，updater 不把 execution 納入 hard-cutoff tree。舊 owner 首次換版只能在原 Native/supervisor leases 都空閒且沒有新 preference 時交接。
 
 正式舊 Launcher 不會熱載入新 component。首次採用須由 Reviewer 核對後經本機原桌面 Exit／重開載入，不能從 NORMAL 短命令建立 successor。本輪未操作正式 Launcher/Backend/Native、未登入或送撤單；隔離真程序與剩餘限制見 [部署驗收](../exec-plans/active/execution-always-online-20261105/DeploymentAcceptance.md)。OS 開機／正式長時連線仍待 Reviewer 驗收。Supervisor 自身 crash／SDK hang 不自動建立替代 owner，維持 UNKNOWN／人工核對。
+
+## 台股 Native 行情重連
+
+Native 在第一次台股訂閱前，透過 `kgi_tw_quote.py` 核對 SuperPy 2.1.0 與 TW `MarketDataClient` 形狀，啟用該 instance 的 SDK 既有重連及訂閱重播。SDK 升版須重新驗證這個相容層。人工關閉沿原 logout，並阻止已排程的行情重試把連線復活。
+
+Native `status.price_source.quote_transport` 與 `inventory-snapshot.quote_transport` 回報 SDK 事件類別、觀測時間、計數及重連設定。庫存 receipt 的 immutable payload 排除這些瞬時資訊。SDK `RECONNECTED` 先於訂閱重播。原 owner 的 sync 在重播結束後逐輪核對本地 labels，讓晚到的拒絕也能反映在訂閱狀態。缺少 labels 回報 failure，保留原 owner 的 replay 識別。存在本地 label 僅代表 SDK 本地記錄。
+
+台股 Trade Plan 一律按同標的 Common 正式成交判斷停損。訂閱、即時判斷、快取重評和 `stop_monitoring_evidence` 共用此行情別及原 5 秒資格。混合成交與五檔的回呼須見同一串流累計量前進，首筆無基準時只建立基準。委託 lot、股數與可用庫存仍由原計畫及送單前檢查決定。歷史顯示不參與資格。即時 callback 在原時限內通過來源、epoch 與進展檢查後，後續 DB 等待不撤銷已接受的觸價。快取重評仍須通過原時限，停牌與試撮旗標只在同一可用行情 epoch 有效。行情重連沿用交易 session；可賣量由交易庫存另行判定。
+
+Runtime 在原交易提交後發布停損門檻，依控制變更、成交與持久觸發更新，啟動時重建。此篩選只略過不可能觸發的回呼，命中仍由 Journal 重播與持倉分配核對。台股 owner 驗證既有 Journal 後於啟動交易建立 `journal_trade_plan_seq` 部分索引，只索引 TRADE_PLAN 的 seq。v1 事件、歷史資料與授權格式沿用。
 
 ## 登入前連線失敗與恢復分類
 

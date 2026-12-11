@@ -1,6 +1,19 @@
 # 原生 KGI headless 操作
 
-2026-11-06 MCP 接線：使用者可在 AI 提名建立待送單，再從 MCP 前端送出；盤後自動須先轉 AI 提名。`desk-submit` 沿原 Native session 一次派送，`desk-cancel` 精確撤單，`desk-protection` 修改該單出場規則。每單停損、多段停利與比例可調；出場依實際成交量、本機行情與限價 ROD 執行，並非券商原生託管。正式啟動預設綁定 TW／US 同一登入以恢復規則，明確 US=false override 與 simulation 保留。完整採用證據見 [MCP 接線進度](../docs/exec-plans/active/mcp-research-execution-20261106/Progress.md)。
+2026-11-06 MCP 接線：使用者可在 AI 提名建立待送單，再從 MCP 前端送出；盤後自動須先轉 AI 提名。`desk-submit` 沿原 Native session 一次派送，`desk-cancel` 精確撤單，`desk-protection` 修改該單出場規則。每單停損、多段停利與比例可調；出場依實際成交量、本機行情與限價 ROD 執行，並非券商原生託管。此舊版使用同一登入。2026-12-11 常駐 Source 預設由 TW、US 獨立登入及恢復規則，明確 US=false override 與 simulation 保留。完整採用證據見 [MCP 接線進度](../docs/exec-plans/active/mcp-research-execution-20261106/Progress.md)。
+
+## 分市程序切換
+
+2026-12-11 常駐 Source。正式採用要另驗 Launcher、gateway 及各市場實際載入版本。[本次隔離證據與來源](../docs/exec-plans/active/native-market-processes-20261211/Evidence.md)。
+
+- Launcher 和 launch supervisor 繼續持有原控制鏈與全域防雙開。原 public pipe 的 PID 指 gateway。gateway 不登入、不持有交易帳本寫者，分派執行緒不共用 SDK 操作鎖。市場子程序先加入 Windows Job Object 並核對父 PID、來源指紋，才取得該市 lease、重播及依需求登入。每個市場保留自己的 SDK session、回調、行情訂閱、優先停損、對帳與 foreground admission。SDK 本身的 login、帳戶清單與事件介面仍各自初始化。TW 只選證券帳戶，US 只綁複委託。維護用前景 stdin 與 probe 限 TW。US 操作走常駐 control。
+- 正式台股沿用 production.sqlite，美股沿用 production.us.sqlite，台股模擬沿用 simulation.sqlite。沒有遷移或合併。US disabled 不啟動美股子程序。台北日與 US UTC 送單日分開，紐約時窗依當地時區。視窗沒有交易日曆保證。US 庫存經 US readback 讀 StockPositionReport，保留未驗完整性與數量語意。原 inventory-snapshot/refresh 是台股 Portfolio 契約。
+- 使用 `python -B -m execution_runtime.control status` 讀 gateway，附 `--market TW` 或 `--market US` 讀該市場。頂層保留 TW 欄位，connection.us 來自 US。分市查 markets 下的 pid、process_generation、loaded_source、source_matches、connection.actual/ready、admission、日期、最後錯誤。狀態查詢只讀快照，心跳超過五秒明示未驗。launcher READY 表示至少一市已具對應連線日期，另一市可等待或受阻。等待視窗可以沒有 SDK。reconnect 只向指定市場提出恢復需求，未指定預設 TW。stop 停整組。
+- 已知市場要帶 scope。只有未帶市場的舊 ID 才唯讀查找唯一 Journal 身分，查不到、衝突或無法核對都不得換市嘗試。readback 預設 TW，美股用 `readback --market US`。失去回應要查原身分，保留 UNKNOWN、ACK_ONLY 與原 claim。查狀態不登入。
+- 換版前保存原 PID、版本、兩份 Journal 身分及前綴、未結單、各計畫／策略實際效果與授權。若當天不能交易且既有授權可能自然執行，先保持停止，等能符合條件再啟動。不可用 global false 推論全部停用。
+- 用 `scripts/omi-execution-control.ps1 -Action Stop -RequestId <UUID>`，以 Status 核對 STOPPED、原程序退出和 lease 釋放。結果未知查原收據。Backend 與 Web 依原更新 owner 一起採用分市 consumer，避免舊 Backend 在換版期間發出不含市場的命令。以同一腳本的 Start 和新操作 UUID 啟用。查原 control、逐市來源、登入狀態、帳戶綁定、舊未決及授權。沒有訂單驗收需求，不以測試單驗證。
+- 正常 Stop 允許已在途操作完成。卡住的 SDK 仍可停留 STOPPING，不能推定退出。若 logout 已回錯且 lifecycle 已結束，記錄失敗的市場、代次和退出結果，保留 MARKET_SHUTDOWN_UNVERIFIED。原 reconcile-stopped 僅在同代身分、實際退出與 lease 核對通過後釐清程序狀態，保留 logout_verified=false。先查原券商會話與未決，再決定何時明確啟動。監督者消失會收回所屬程序，不能據此認定正常登出。不得手刪鎖或強制重登。
+- 回退也先正常 Stop 並核對所有 PID 和 lease。校對本輪 Manifest 的 postimage，再於隔離副本反套 Task.patch 比對前像。保留其他 WIP，按原流程同步回復 Native、Backend、Web。新事實只能交給能讀取同一 Journal 的版本，須保留 ROD 跨日及 Common 訊號相容驗證器。不能以回復舊 DB、刪除歷史或補假終態解除未決。若回退後無法核對，保持停止。
 
 ## 自動恢復與錯誤判讀
 
@@ -20,7 +33,7 @@
 
 ## 交易視窗連線維持（Source／Fake，尚未部署）
 
-常駐 `start_managed()` 使用以下半開視窗，含起點、不含終點；TW 或 US 任一視窗需要連線時，共用原 Native Session。前景明確 `--connect` 與人工操作仍保留原語意，排程不作送單 admission 或交易日判斷。
+常駐 `start_managed()` 使用以下半開視窗，含起點、不含終點；每市在自己視窗內維持自己的 Native session。前景明確 `--connect` 與人工操作仍保留原語意，排程不作送單 admission 或交易日判斷。
 
 | 市場 | 連線維持視窗 | 台北時間 |
 |---|---|---|
@@ -54,7 +67,7 @@ $requestId = 'tsm-manual-20261106-001'
 
 ## 歷史唯讀 checkpoint（2026-11-05，送單限制已由上節取代）
 
-新 `us-probe` 是明確操作，透過既有 Native owner 在同一登入綁定複委託帳戶，讀取單一商品與委託／成交報表的成功狀態及列數。只輸出帳戶 alias 與白名單商品欄位，不輸出帳號、姓名或交易明細。
+新 `us-probe` 是明確操作，透過 US 程序在自己的登入綁定複委託帳戶，讀取單一商品與委託／成交報表的成功狀態及列數。只輸出帳戶 alias 與白名單商品欄位，不輸出帳號、姓名或交易明細。
 
 ```powershell
 .\.venv-kgi\Scripts\python.exe -B -m execution_runtime.control us-probe --symbol TSM
@@ -167,7 +180,7 @@ $env:KGI_SUPERPY_SIMULATION = 'false'
 
 `loaded_source` 是程序啟動時 execution source＋共用 kernel 的 SHA-256 pin；`source_matches` 只顯示目前磁碟是否一致。後續 source 修改不封鎖已載入程序的 query／cancel／手動退出；更新採用以正常 stop、確認退出、再 start 處理。`data/execution-runtime/process-status.json` 只保存去識別程序 receipt，不能代替新的 pipe response 或 OS process 驗證。
 
-程序在登入前取得固定 `data/execution-runtime/native-session.owner` OS lease；同一 checkout 不能用不同 mode、帳戶或 journal 參數繞過。factory 本身要求仍被持有的 `OwnerLease`。取得此 lease 後才 discovery account，再將同一個 `SessionBinding` 交給原 `KgiSessionOwner`；不會第二次登入。
+程序在登入前取得固定 `data/execution-runtime/native-session.owner` OS lease；同一 checkout 不能用不同 mode、帳戶或 journal 參數繞過。factory 本身要求仍被持有的 `OwnerLease`。常駐模式先取得此 lease 再啟動子程序。各子程序在取得其市場 lease 後 discovery account，以同一個 SessionBinding 交給該市的 KgiSessionOwner。
 
 帳戶選擇沿用 quote bridge 語意：篩選「證券」、去重；設定 `KGI_SUPERPY_TW_ACCOUNT` 時必須精確匹配，未設定且僅一個候選時自動選取，多個候選則拒絕。reconnect 必須先成功 logout，且不能換帳戶。本入口不修改、重用或終止 quote／holdings bridge session。
 

@@ -2,7 +2,7 @@
 
 No SDK import, local order store, account discovery, login, or submit primitive.
 """
-from .candidate_control import ControlRejected, ControlUnavailable, command, request_control
+from .candidate_control import ControlRejected, ControlUnavailable, command, request_control, require_draft_revisions
 from .candidate_service import CandidateService
 import json
 
@@ -11,15 +11,18 @@ class ManualDeskService:
     def __init__(self, db=None, *, control=request_control):
         self.db, self.control = db, control
 
-    def status(self):
+    def status(self, market=None):
         from app.jobs.position_management import management_status
-        return {**self.control({"operation": "status"}), "research_position_management": management_status()}
+        request = {"operation": "status"}
+        if market is not None:
+            request["market"] = market
+        return {**self.control(request), "research_position_management": management_status()}
 
     def draft(self, value):
         return CandidateService(self.db, control=self.control).create(value, owner_id="MCP", manual_stage=True)
 
-    def staged(self, identity=None, *, after="", limit=100):
-        value = CandidateService(self.db, control=self.control).staged(identity, after=after, limit=limit)
+    def staged(self, identity=None, *, after="", limit=100, market=None):
+        value = CandidateService(self.db, control=self.control).staged(identity, after=after, limit=limit, market=market)
         records = [value] if identity is not None else value
         by_market = {}
         for record in records:
@@ -32,7 +35,7 @@ class ManualDeskService:
                 batch = entries[start:start + 100]
                 try:
                     resolved = command(self.control, ["desk-stage-executions", "--market", market,
-                        "--intents", json.dumps([key for key, _ in batch])])
+                        "--intents", json.dumps([key for key, _ in batch])], market=market)
                 except ControlUnavailable:
                     resolved = None
                 for intent, record in batch:
@@ -63,34 +66,42 @@ class ManualDeskService:
         return CandidateService(self.db, control=self.control).send_staged(identity,
             expected_revision=expected_revision, expected_digest=expected_digest)
 
-    def readback(self):
+    def readback(self, market=None):
         # A dedicated read operation reuses SDK normalization without query()'s
         # reconciliation writes / strategy wake. No retry or lifecycle effects.
-        return self.control({"operation": "readback"})
+        return self.control({"operation": "readback", **({"market": market} if market else {})})
 
-    def fills(self):
-        value = self.readback()
-        return {key: value[key] for key in ("contract", "trade_date", "session_generation", "queried_at",
-            "received_at", "quality", "sources", "fills", "fill_history_complete", "unparsed_reports")}
+    def fills(self, market=None):
+        value = self.readback(market)
+        return {**({"market": value["market"]} if "market" in value else {}),
+            **{key: value[key] for key in ("contract", "trade_date", "session_generation", "queried_at",
+            "received_at", "quality", "sources", "fills", "fill_history_complete", "unparsed_reports")}}
 
-    def inventory(self):
-        value = self.readback()
-        return {key: value[key] for key in ("contract", "trade_date", "session_generation", "queried_at",
-            "received_at", "quality", "inventory")}
+    def inventory(self, market=None):
+        value = self.readback(market)
+        return {**({"market": value["market"]} if "market" in value else {}),
+            **{key: value[key] for key in ("contract", "trade_date", "session_generation", "queried_at",
+            "received_at", "quality", "inventory")}}
 
-    def confirm(self, identity, *, expected_revision, expected_digest):
+    def confirm(self, identity, *, expected_revision, expected_digest, market=None):
         return command(self.control, ["confirm", identity, "--expected-revision", str(expected_revision),
-                                      "--expected-digest", expected_digest])
+                                      "--expected-digest", expected_digest], market=market)
 
-    def cancel(self, identity, *, trade_date, broker_order_id):
+    def cancel(self, identity, *, trade_date, broker_order_id, market=None):
         return command(self.control, ["cancel", "--execution-id", identity, "--account-id", "SELECTED",
-            "--trade-date", trade_date, "--broker-order-id", broker_order_id])
+            "--trade-date", trade_date, "--broker-order-id", broker_order_id], market=market)
 
-    def order(self, identity, *, market):
-        return command(self.control, ["desk-order", "--market", market, "--execution-id", identity])
+    def order(self, identity, *, market=None):
+        return command(self.control, ["desk-order", *(["--market", market] if market else []), "--execution-id", identity])
 
     def cancel_order(self, identity, *, market):
         return command(self.control, ["desk-cancel", "--market", market, "--execution-id", identity])
+
+    def protection_draft(self, identity, *, market, rules, request_id, expected_revision):
+        require_draft_revisions(self.control, market)
+        return command(self.control, ["desk-protection-draft", "--market", market, "--execution-id", identity,
+            "--rules-json", json.dumps(rules, allow_nan=False), "--request-id", request_id,
+            "--expected-revision", str(expected_revision)])
 
     def protection(self, identity, *, market, rules, request_id, expected_revision):
         receipt = command(self.control, ["desk-protection", "--market", market, "--execution-id", identity,

@@ -21,8 +21,9 @@ def ledger():
     occupied = set()
     for market, filename in (("TW", "production.sqlite"), ("US", "production.us.sqlite")):
         path = ROOT / "data" / "execution-runtime" / filename
-        db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
+        db = None
         try:
+            db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)
             db.row_factory = sqlite3.Row
             db.execute("BEGIN")
             strategies = replay_strategies(ExecutionRuntime._strategy_records(db),
@@ -35,13 +36,18 @@ def ledger():
                                   fills=db.execute("SELECT count(*) FROM fills").fetchone()[0],
                                   claims=dict(db.execute("SELECT kind,count(*) FROM journal WHERE kind IN "
                                                          "('SUBMIT_CLAIMED','CANCEL_CLAIMED') GROUP BY kind")))
+        except (sqlite3.Error, ValueError) as exc:
+            if market == "US":
+                raise  # The sampled market's own strategy conflict check is required.
+            result[market] = {"available": False, "error_type": type(exc).__name__}
         finally:
-            db.close()
+            if db is not None:
+                db.close()
     return result, occupied
 
 
 def rpc(operation, pid=None, **params):
-    response = request_control(dict(operation=operation, **params), expected_pid=pid,
+    response = request_control(dict(operation=operation, market="US", **params), expected_pid=pid,
                                timeout=60 + params.get("seconds", 0))
     if not response["ok"]:
         raise RuntimeError(response["code"])
@@ -51,7 +57,10 @@ def rpc(operation, pid=None, **params):
 def status():
     s = rpc("status")
     c = s["connection"]
-    return dict(pid=s["pid"], loaded_source=s["loaded_source"], source_matches=s["source_matches"],
+    if not s.get("pid") or s.get("broker_session") == "UNVERIFIED":
+        raise RuntimeError(c.get("last_error") or "US_OWNER_UNVERIFIED")
+    return dict(pid=s["pid"], gateway_pid=s["gateway_pid"],
+                loaded_source=s["loaded_source"], source_matches=s["source_matches"],
                 environment=s["environment"], strategy_effects=s["strategy_effects"],
                 observed_at=s["observed_at"], actual=c["actual"], desired=c["desired"],
                 connected=s["broker_session"] == "CONNECTED", generation=c["session_generation"],
@@ -86,7 +95,7 @@ def collect(target, end, seconds, path, only_symbol=None):
             if s["strategy_effects"]:
                 raise RuntimeError("STRATEGY_CONFLICT")
             if not requested and not s["scheduled_online"]:
-                rpc("reconnect", s["pid"])
+                rpc("reconnect", s["gateway_pid"], expected_market_pid=s["pid"])
                 requested = True
                 record["managed_demand_requested"] = True
             if now() >= target and s["connected"] and s["actual"] == "ONLINE":
@@ -108,11 +117,13 @@ def collect(target, end, seconds, path, only_symbol=None):
             raise RuntimeError("WINDOW_MISSED")
         record.update(state="DISPATCHED", symbol=symbol, dispatched_at=now().isoformat())
         publish()
-        record["sample"] = rpc("us-quote-observe", s["pid"], symbol=symbol, seconds=seconds)
+        record["sample"] = rpc("us-quote-observe", s["gateway_pid"], expected_market_pid=s["pid"],
+                               symbol=symbol, seconds=seconds)
         record["state"] = "SAMPLED"
         publish()
         record["after"], _ = ledger()
-        record["ledger_counts_unchanged"] = record["after"] == record["before"]
+        covered = all(value.get("available", True) for key in ("before", "after") for value in record[key].values())
+        record["ledger_counts_unchanged"] = (record["after"] == record["before"]) if covered else None
         record["owner_after"] = status()
         record["state"] = "FINISHED"
     except Exception as exc:
