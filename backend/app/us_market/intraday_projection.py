@@ -114,6 +114,22 @@ def _read_us_daily_previous_close_reference(
 ) -> tuple[dict, object | None]:
     expected_state = expected_us_completed_daily_state(now=now)
     expected_date = expected_state.expected_trade_date
+    try:
+        daily = USDailyOhlcvPlatform(db).read(
+            symbol=symbol,
+            bars=30,
+            now=now,
+            to_date=expected_date,
+        )
+    except (LookupError, ValueError):
+        daily = None
+    return _us_daily_close_reference(daily, now=now, quote_trade_date=quote_trade_date), daily
+
+
+def _us_daily_close_reference(daily, *, now: datetime, quote_trade_date: date | None) -> dict:
+    """Use the exact prior regular session of the selected trade, including late quotes."""
+    expected_state = expected_us_completed_daily_state(now=now)
+    expected_date = expected_state.expected_trade_date
     local_date = quote_trade_date or now.astimezone(US_MARKET_TIMEZONE).date()
     prior_regular_date = previous_us_trading_day(
         local_date,
@@ -132,15 +148,8 @@ def _read_us_daily_previous_close_reference(
         "prior_regular_close_provider": None,
         "prior_regular_close_status": "missing",
     }
-    try:
-        daily = USDailyOhlcvPlatform(db).read(
-            symbol=symbol,
-            bars=30,
-            now=now,
-            to_date=expected_date,
-        )
-    except (LookupError, ValueError):
-        return reference, None
+    if daily is None:
+        return reference
     exact = next(
         (
             bar
@@ -177,7 +186,7 @@ def _read_us_daily_previous_close_reference(
                 "prior_regular_close_status": "current",
             }
         )
-    return reference, daily
+    return reference
 
 
 def _build_us_change_reference(

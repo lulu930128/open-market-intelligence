@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
@@ -291,7 +292,8 @@ class USDailyOhlcvPlatform:
                 raise ValueError(requested.reason_code)
 
     @exchange_calendar_read_scope()
-    def read_many(self, *, symbols: tuple[str, ...], bars: int, now: datetime, to_date: date | None) -> dict:
+    def read_many(self, *, symbols: tuple[str, ...], bars: int, now: datetime, to_date: date | None,
+                  project: Callable[[USDailyPlatformResult], dict] | None = None) -> dict:
         """Read the same gateway requirement as a single chart for each normalized symbol."""
         if not symbols:
             return {}
@@ -320,8 +322,9 @@ class USDailyOhlcvPlatform:
                                                 rollout_state=self._rollout_state)
                 platform._reader = USCompletedDailyCandidateReader(repository)
                 for symbol in batch:
-                    result[symbol] = platform._run(symbol=symbol, identity=identities[symbol],
-                        bars=bars, now=now, to_date=to_date, allow_acquisition=False).projection
+                    daily = platform._run(symbol=symbol, identity=identities[symbol],
+                        bars=bars, now=now, to_date=to_date, allow_acquisition=False)
+                    result[symbol] = daily.projection if project is None else project(daily)
         return result
 
     def read_market_pair(self, *, expected_date: date, now: datetime, members=None) -> dict:

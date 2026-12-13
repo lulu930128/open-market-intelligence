@@ -839,6 +839,51 @@ def test_twelve_quote_limitations_survive_persisted_reread() -> None:
     assert "PERSONAL_INTERNAL_USE_ONLY" in reread.result.resolved.health.limitations
 
 
+def check_quote_batch_receipt_cutoff(db):
+    from sqlalchemy import event
+    now = datetime(2026, 8, 28, 14, 32, tzinfo=UTC)
+    for at in (now, now + timedelta(minutes=10)):
+        def twelve(_route, _requirement):
+            return _twelve_quote_payload(at), "https://api.twelvedata.com/quote?symbol=AAPL"
+
+        USIntradayMarketPlatform(
+            db, acquisition=USIntradayAcquisitionExecutor(
+                fetchers={TWELVE_QUOTE_RESOURCE_ID: twelve}, clock=lambda: at,
+            ), quote_descriptors=(TWELVE_QUOTE_DESCRIPTOR,),
+        ).refresh_quote(symbol="AAPL", now=at, max_provider_calls=1)
+    earlier, later = (db.query(USQuoteSnapshot).filter_by(symbol="AAPL")
+                      .order_by(USQuoteSnapshot.event_at).all())
+    cutoff = now + timedelta(minutes=10, seconds=10)
+    late_receipt = cutoff + timedelta(microseconds=1)
+    db.get(RawFetchResult, later.raw_result_id).fetched_at = late_receipt
+    db.flush()
+    platform = USIntradayMarketPlatform(db)
+    reads = []
+    connection = db.connection()
+
+    def record(conn, cursor, statement, *args):
+        if "us_quote_snapshot" in statement:
+            reads.append(statement)
+
+    for requested_at, expected in [(cutoff, earlier.id), (late_receipt, later.id)]:
+        reads.clear()
+        event.listen(connection, "before_cursor_execute", record)
+        try:
+            batch = platform.read_quotes(symbols=("AAPL", "^GSPC"), now=requested_at)
+        finally:
+            event.remove(connection, "before_cursor_execute", record)
+        assert len(reads) == 1
+        for symbol, result in batch.items():
+            assert result.projection == platform.read_quote(symbol=symbol, now=requested_at).projection
+        assert batch["AAPL"].result.resolved.quote.lineage.observation_id == f"us_quote_snapshot:{expected}"
+        assert batch["^GSPC"].result.resolved.quote is None
+
+
+def test_quote_batch_receipt_cutoff():
+    with _db() as db:
+        check_quote_batch_receipt_cutoff(db)
+
+
 def test_persisted_quote_is_bound_to_intraday_and_ranking_read_surfaces() -> None:
     db = _db()
     now = datetime(2026, 8, 28, 14, 32, tzinfo=UTC)
@@ -860,9 +905,9 @@ def test_persisted_quote_is_bound_to_intraday_and_ranking_read_surfaces() -> Non
             symbol="AAPL",
             db=db,
         )
-    overlay = us_watchlist_operations._get_us_current_quote_overlay(
-        "AAPL", db=db, now=now + timedelta(seconds=30)
-    )
+    overlay = us_watchlist_operations._get_us_current_quote_overlays(
+        symbols=("AAPL",), db=db, now=now + timedelta(seconds=30)
+    )["AAPL"]
 
     assert trend["points"] == []
     assert trend["quote_snapshot"]["selected_provider"] == "twelve_data"
@@ -922,9 +967,9 @@ def test_quote_current_observation_uses_exact_canonical_daily_previous_close() -
 
     with _service_clock(now + timedelta(seconds=30)):
         trend = us_intraday_projection.get_us_intraday_trend(symbol="AAPL", db=db)
-        overlay = us_watchlist_operations._get_us_current_quote_overlay(
-            "AAPL", db=db, now=now + timedelta(seconds=30)
-        )
+        overlay = us_watchlist_operations._get_us_current_quote_overlays(
+            symbols=("AAPL",), db=db, now=now + timedelta(seconds=30)
+        )["AAPL"]
 
     assert trend["quote_snapshot"]["quote"]["previous_close"] == "199.0"
     assert trend["quote_snapshot"]["quote"]["provider_previous_close_hint"] == "200.0"

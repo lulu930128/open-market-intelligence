@@ -56,6 +56,7 @@ from app.us_market.market_data.descriptors import (
 from app.us_market.session_policy import us_session_for_timestamp
 from app.us_market.trading_calendar import is_us_trading_day, us_session_close_time
 from app.market_data.quality_policy import completed_bar_is_current
+from app.market_data.policies import RealtimePolicy
 
 
 US_EASTERN = ZoneInfo("America/New_York")
@@ -184,46 +185,75 @@ class USQuoteRepository:
             descriptor.provider_key: descriptor for descriptor in descriptors
         }
 
-    def read_quote_candidates(self, requirement: DataRequirementV2) -> QuoteCandidateBatch:
+        self._preloaded = None
+
+    def _budgets(self, requirement: DataRequirementV2) -> dict[str, int]:
         if not isinstance(requirement.target, InstrumentTarget) or not isinstance(requirement.request, SnapshotCapabilityRequest) or requirement.request.capability_id != "quote.snapshot" or requirement.target.instrument.market is not Market.US:
             raise ValueError("US quote repository capability mismatch")
         instrument = requirement.target.instrument
-        eligible_descriptors = tuple(
-            descriptor
-            for descriptor in self._descriptors.values()
-            if _descriptor_applies(
-                descriptor,
-                instrument_type=instrument.instrument_type,
-                venue=instrument.venue,
-            )
+        providers = [descriptor.provider_key for descriptor in self._descriptors.values()
+                     if _descriptor_applies(descriptor, instrument_type=instrument.instrument_type,
+                                            venue=instrument.venue)]
+        limits = _fair_budgets(min(requirement.bounds.max_rows, 32), len(providers))
+        return {key: limit for key, limit in zip(providers, limits) if limit}
+
+    def _quote_rows(self, cutoff):
+        rows = (
+            self._db.query(USQuoteSnapshot, RawFetchResult, SourceRegistry)
+            .options(Load(RawFetchResult).load_only(
+                RawFetchResult.id, RawFetchResult.source_id, RawFetchResult.fetched_at,
+                RawFetchResult.parser_version, RawFetchResult.content_hash, raiseload=True))
+            .join(RawFetchResult, RawFetchResult.id == USQuoteSnapshot.raw_result_id)
+            .join(SourceRegistry, SourceRegistry.id == USQuoteSnapshot.source_id)
         )
-        row_budget = min(requirement.bounds.max_rows, 32)
-        rows = []
-        for descriptor, budget in zip(
-            eligible_descriptors,
-            _fair_budgets(row_budget, len(eligible_descriptors)),
-        ):
-            if budget <= 0:
-                continue
-            rows.extend(
-                self._db.query(USQuoteSnapshot, RawFetchResult, SourceRegistry)
-                .options(
-                    Load(RawFetchResult).load_only(
-                        RawFetchResult.id,
-                        RawFetchResult.source_id,
-                        RawFetchResult.fetched_at,
-                        RawFetchResult.parser_version,
-                        RawFetchResult.content_hash,
-                    )
-                )
-                .join(RawFetchResult, RawFetchResult.id == USQuoteSnapshot.raw_result_id)
-                .join(SourceRegistry, SourceRegistry.id == USQuoteSnapshot.source_id)
-                .filter(USQuoteSnapshot.symbol == instrument.symbol)
-                .filter(USQuoteSnapshot.provider == descriptor.provider_key)
-                .order_by(USQuoteSnapshot.event_at.desc(), USQuoteSnapshot.id.desc())
-                .limit(budget)
-                .all()
-            )
+        if cutoff is not None:
+            at = _utc(cutoff)
+            rows = rows.filter(USQuoteSnapshot.event_at <= at, USQuoteSnapshot.received_at <= at,
+                               USQuoteSnapshot.fetched_at <= at, RawFetchResult.fetched_at <= at)
+        return rows
+
+    def preload_quotes(self, requirements: dict[str, DataRequirementV2]) -> None:
+        """Use a request-local reader. Keep each per-provider limit after the receipt cutoff."""
+        if not requirements:
+            return
+        cutoff = next(iter(requirements.values())).requested_at
+        lanes = defaultdict(list)
+        for symbol, requirement in requirements.items():
+            if (requirement.realtime_policy is not RealtimePolicy.CACHE_ONLY
+                    or requirement.requested_at != cutoff or requirement.target.instrument.symbol != symbol):
+                raise ValueError("Quote batch requires a single cache-only observation time")
+            for provider, limit in self._budgets(requirement).items():
+                lanes[provider, limit].append(symbol)
+        self._preloaded = {key: (req, []) for key, req in requirements.items()}
+        if not lanes:
+            return
+        rows = self._quote_rows(cutoff)
+        model = USQuoteSnapshot
+        lane = case(*[(and_(model.provider == provider, model.symbol.in_(symbols)), limit)
+                      for (provider, limit), symbols in lanes.items()], else_=0)
+        ranked = (rows.with_entities(model.id.label("quote_id"), lane.label("budget"),
+            func.row_number().over(partition_by=(model.symbol, model.provider),
+                order_by=(model.event_at.desc(), model.id.desc())).label("position"))
+            .filter(model.symbol.in_(tuple(requirements)), model.provider.in_({p for p, _ in lanes}))
+            .subquery())
+        for row in rows.join(ranked, ranked.c.quote_id == model.id).filter(ranked.c.position <= ranked.c.budget):
+            self._preloaded[row[0].symbol][1].append(row)
+
+    def read_quote_candidates(self, requirement: DataRequirementV2) -> QuoteCandidateBatch:
+        budgets = self._budgets(requirement)
+        instrument = requirement.target.instrument
+        if self._preloaded is not None:
+            stored, rows = self._preloaded[instrument.symbol]
+            if stored != requirement:
+                raise ValueError("Quote batch requirement changed")
+        else:
+            cutoff = requirement.requested_at if requirement.realtime_policy is RealtimePolicy.CACHE_ONLY else None
+            query = self._quote_rows(cutoff).filter(USQuoteSnapshot.symbol == instrument.symbol)
+            rows = []
+            for provider, budget in budgets.items():
+                rows.extend(query.filter(USQuoteSnapshot.provider == provider)
+                            .order_by(USQuoteSnapshot.event_at.desc(), USQuoteSnapshot.id.desc())
+                            .limit(budget).all())
         rows.sort(key=lambda item: (item[0].event_at, item[0].id), reverse=True)
         candidates: list[ResolutionCandidate[QuoteObservation]] = []
         rejections: list[CandidateRowRejection] = []
@@ -325,7 +355,7 @@ class USQuoteRepository:
             rejections=tuple(rejections),
             limitations=(
                 ("US_QUOTE_DESCRIPTOR_APPLICABILITY_MISMATCH",)
-                if not eligible_descriptors
+                if not budgets
                 else ()
             )
             + (() if candidates else ("US_QUOTE_CANONICAL_CACHE_MISSING",)),

@@ -22,13 +22,13 @@ def test_quote_change_uses_exact_prior_session_and_keeps_daily_volume_clock(db,m
     quote_time=datetime(2026,10,28,15,tzinfo=timezone.utc)
     projection={'facts_usable':True,'quote':{'last_trade_price':115,'event_at':quote_time.isoformat()},
         'selected_session':'continuous','selected_provider':'twelve_data','selected_source':'twelve.quote'}
-    monkeypatch.setattr(us_watchlist_operations,'USIntradayMarketPlatform',lambda db:SimpleNamespace(read_quote=lambda **kw:None))
+    monkeypatch.setattr(us_watchlist_operations,'USIntradayMarketPlatform',lambda db:SimpleNamespace(read_quotes=lambda **kw:{"AAPL":None}))
     monkeypatch.setattr(us_watchlist_operations,'_project_us_quote_temporal_contract',lambda *a,**k:(projection,{'is_live_window':True,'decision_usable':True}))
-    overlay=us_watchlist_operations._get_us_current_quote_overlay('AAPL',db=db,now=now)
+    overlay=us_watchlist_operations._get_us_current_quote_overlays(symbols=('AAPL',),db=db,now=now)['AAPL']
     expected=None if missing_prior else 110
     assert overlay['previous_close']==expected
     deps=us_watchlist_operations._us_watchlist_workflow_dependencies()
-    deps=replace(deps,current_quote_overlay_loader=lambda **kw:overlay,
+    deps=replace(deps,current_quote_overlay_loader=lambda **kw:{'AAPL':overlay},
         resolved_daily_batch_loader=lambda **kw:{'AAPL':{'bars':[
             {'start_at':'2026-10-26T09:30:00-04:00','close_price':100,'volume':100},
             {'start_at':'2026-10-27T09:30:00-04:00','close_price':110,'volume':200}],
@@ -79,10 +79,10 @@ def test_report_labels_formal_current_quote_contract():
     assert '非即時' in _us_source_label(row)
 
 
-def test_explicit_missing_daily_never_borrows_quote_date():
-    deps=replace(us_watchlist_operations._us_watchlist_workflow_dependencies(),expected_daily_price_date=lambda:date(2026,10,28))
-    result=watchlist_workflows._us_ranking_freshness([dict(daily_trade_date=None,trade_date=date(2026,10,28),
-        time='2026-10-28T20:00:00Z')],1,dependencies=deps)
+@pytest.mark.parametrize('daily_date', [None, date(2026, 10, 29)])
+def test_missing_or_future_daily_never_borrows_quote_date(daily_date):
+    result=watchlist_workflows._us_ranking_freshness([dict(daily_trade_date=daily_date,trade_date=date(2026,10,28),
+        time='2026-10-28T20:00:00Z')],1,target_trade_date=date(2026,10,28))
     assert result['is_current'] is False and result['current_symbol_count']==0
 
 

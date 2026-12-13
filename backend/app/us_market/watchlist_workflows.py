@@ -22,9 +22,9 @@ ProgressCallback = Callable[[int | None, int | None, str | None], None]
 
 @dataclass(frozen=True)
 class USWatchlistWorkflowDependencies:
-    expected_daily_price_date: Callable[[], date]
+    expected_daily_price_date: Callable[..., date]
     resolved_daily_batch_loader: Callable[..., dict[str, dict]]
-    current_quote_overlay_loader: Callable[..., dict | None]
+    current_quote_overlay_loader: Callable[..., dict[str, dict]]
     refresh_daily_prices: Callable[..., dict]
     ensure_stock: Callable[..., USStockMaster]
     refresh_sec_facts: Callable[..., dict]
@@ -59,9 +59,8 @@ def _us_ranking_freshness(
     rows: list[dict],
     requested_symbol_count: int,
     *,
-    dependencies: USWatchlistWorkflowDependencies,
+    target_trade_date: date,
 ) -> dict:
-    target_trade_date = dependencies.expected_daily_price_date()
     row_dates = [_parse_us_row_trade_date(row.get("daily_trade_date"))
                  if "daily_trade_date" in row else _us_row_trade_date(row) for row in rows]
     latest_trade_date = max(
@@ -71,7 +70,7 @@ def _us_ranking_freshness(
     current_symbol_count = sum(
         1
         for row_date in row_dates
-        if row_date is not None and row_date >= target_trade_date
+        if row_date is not None and row_date == target_trade_date
     )
     stale_symbol_count = max(requested_symbol_count - current_symbol_count, 0)
 
@@ -147,14 +146,18 @@ def get_us_watchlist_ranking(
         .all()
     } if symbols else {}
     rows: list[dict] = []
-    current_quote_overlay_attempts = 0
     overlay_requested = use_current_quote or use_intraday
     evaluated_at = datetime.now(timezone.utc)
     resolved_daily_by_symbol = dependencies.resolved_daily_batch_loader(
         db=db,
         symbols=symbols,
         bars=2,
+        now=evaluated_at,
     )
+    overlay_symbols = tuple(symbols[:intraday_limit]) if overlay_requested and intraday_limit > 0 else ()
+    overlays = dependencies.current_quote_overlay_loader(
+        db=db, symbols=overlay_symbols, now=evaluated_at,
+    ) if overlay_symbols else {}
 
     for item in unique_items:
         symbol = normalize_us_symbol(item.symbol)
@@ -227,58 +230,51 @@ def get_us_watchlist_ranking(
             "error_message": None,
         }
 
-        if overlay_requested and current_quote_overlay_attempts < intraday_limit:
-            current_quote_overlay_attempts += 1
-            overlay = dependencies.current_quote_overlay_loader(
-                symbol=symbol,
-                db=db,
-                now=evaluated_at,
+        overlay = overlays.get(symbol)
+        if overlay is not None:
+            overlay_previous_close = _finite_float(overlay.get("previous_close"))
+            resolved_previous_close = overlay_previous_close
+            overlay_close = _finite_float(overlay.get("close"))
+            overlay_change = (
+                overlay_close - resolved_previous_close
+                if overlay_close is not None
+                and resolved_previous_close is not None
+                else None
             )
+            overlay_change_pct = (
+                (overlay_change / resolved_previous_close) * 100
+                if overlay_change is not None
+                and resolved_previous_close not in {None, 0}
+                else None
+            )
+            row["current_quote_overlay_applied"] = True
+            row["time"] = overlay["time"]
+            row["price_trade_date"] = overlay.get("trade_date")
+            row["trade_date"] = overlay.get("trade_date")
+            row["previous_close_trade_date"] = overlay.get("previous_close_trade_date")
+            row["previous_close_status"] = overlay.get("previous_close_status")
+            row["session"] = overlay["session"]
+            row["close"] = overlay_close
+            row["previous_close"] = resolved_previous_close
+            row["change"] = overlay_change
+            row["change_pct"] = overlay_change_pct
+            row["source"] = overlay["source"]
+            row["selected_provider"] = overlay.get("provider")
+            row["selected_source"] = overlay.get("source")
+            row["selected_session"] = overlay.get("session")
+            row["selection_reason"] = overlay.get("selection_reason")
+            row["fallback_used"] = bool(overlay.get("fallback_used"))
+            row["has_extended_hours"] = overlay["has_extended_hours"]
+            row["intraday_previous_close"] = None
+            row["intraday_points"] = []
+            row["quote_is_live"] = bool(overlay.get("is_live"))
+            row["quote_limitations"] = list(overlay.get("limitations") or ())
 
-            if overlay is not None:
-                overlay_previous_close = _finite_float(overlay.get("previous_close"))
-                resolved_previous_close = overlay_previous_close
-                overlay_close = _finite_float(overlay.get("close"))
-                overlay_change = (
-                    overlay_close - resolved_previous_close
-                    if overlay_close is not None
-                    and resolved_previous_close is not None
-                    else None
-                )
-                overlay_change_pct = (
-                    (overlay_change / resolved_previous_close) * 100
-                    if overlay_change is not None
-                    and resolved_previous_close not in {None, 0}
-                    else None
-                )
-                row["current_quote_overlay_applied"] = True
-                row["time"] = overlay["time"]
-                row["price_trade_date"] = overlay.get("trade_date")
-                row["trade_date"] = overlay.get("trade_date")
-                row["previous_close_trade_date"] = overlay.get("previous_close_trade_date")
-                row["previous_close_status"] = overlay.get("previous_close_status")
-                row["session"] = overlay["session"]
-                row["close"] = overlay_close
-                row["previous_close"] = resolved_previous_close
-                row["change"] = overlay_change
-                row["change_pct"] = overlay_change_pct
-                row["source"] = overlay["source"]
-                row["selected_provider"] = overlay.get("provider")
-                row["selected_source"] = overlay.get("source")
-                row["selected_session"] = overlay.get("session")
-                row["selection_reason"] = overlay.get("selection_reason")
-                row["fallback_used"] = bool(overlay.get("fallback_used"))
-                row["has_extended_hours"] = overlay["has_extended_hours"]
-                row["intraday_previous_close"] = None
-                row["intraday_points"] = []
-                row["quote_is_live"] = bool(overlay.get("is_live"))
-                row["quote_limitations"] = list(overlay.get("limitations") or ())
-
-                row["status"] = (
-                    "current_quote"
-                    if overlay.get("is_live")
-                    else "quote_not_live"
-                )
+            row["status"] = (
+                "current_quote"
+                if overlay.get("is_live")
+                else "quote_not_live"
+            )
 
         rows.append(row)
 
@@ -305,7 +301,7 @@ def get_us_watchlist_ranking(
     no_data_count = sum(1 for row in rows if row["status"] == "no_data")
     freshness = _us_ranking_freshness(
         rows=rows,
-        dependencies=dependencies,
+        target_trade_date=dependencies.expected_daily_price_date(now=evaluated_at),
         requested_symbol_count=len(unique_items),
     )
     requested_symbol_count = len(rows)

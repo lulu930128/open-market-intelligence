@@ -2307,9 +2307,9 @@ class USMarketStorageIsolationTests(unittest.TestCase):
             "app.us_market.intraday_projection.get_us_intraday_trend",
             side_effect=AssertionError("ranking called full intraday trend"),
         ) as full_intraday, patch(
-            "app.us_market.watchlist_operations._get_us_current_quote_overlay"
+            "app.us_market.watchlist_operations._get_us_current_quote_overlays"
         ) as mock_overlay:
-            mock_overlay.return_value = {
+            mock_overlay.side_effect = lambda **kw: {symbol: {
                 "time": "2026-06-05T13:45:00-04:00",
                 "session": "regular",
                 "close": 111.0,
@@ -2324,7 +2324,7 @@ class USMarketStorageIsolationTests(unittest.TestCase):
                 "is_live": True,
                 "limitations": [],
                 "has_extended_hours": False,
-            }
+            } for symbol in kw["symbols"]}
 
             ranking = get_us_watchlist_ranking(
                 self.db,
@@ -2333,10 +2333,11 @@ class USMarketStorageIsolationTests(unittest.TestCase):
                 intraday_limit=30,
             )
 
-        self.assertEqual(mock_overlay.call_count, 30)
+        mock_overlay.assert_called_once()
         full_intraday.assert_not_called()
         first_quote_call = mock_overlay.call_args_list[0]
-        self.assertEqual(first_quote_call.kwargs["symbol"], "AAPL")
+        self.assertEqual(len(first_quote_call.kwargs["symbols"]), 30)
+        self.assertEqual(first_quote_call.kwargs["symbols"][:2], ("AAPL", "IBM"))
         self.assertIs(first_quote_call.kwargs["db"], self.db)
         self.assertIn("now", first_quote_call.kwargs)
         self.assertEqual(len(ranking["results"]), 30)

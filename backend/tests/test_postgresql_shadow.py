@@ -1260,6 +1260,17 @@ def test_pg_trading_cessation_receipt_cutoff_and_replay(postgres, monkeypatch):
         test_preopen_cessation_requires_exact_dated_issuer_and_replays_raw(db, monkeypatch)
 
 
+def test_pg_us_quote_batch_respects_original_receipt_time(migrated_pg):
+    from app.db.models import USStockMaster
+    from test_us_intraday_shared_core import check_quote_batch_receipt_cutoff
+    with migrated_pg.connect() as connection:
+        connection.begin()
+        with Session(connection, join_transaction_mode="create_savepoint") as db:
+            db.add(USStockMaster(symbol="AAPL", exchange="NASDAQ", asset_type="stock", is_etf=False))
+            db.commit()
+            check_quote_batch_receipt_cutoff(db)
+
+
 def test_pg_eligibility_matches_stock_directory_and_dated_action_proofs(migrated_pg):
     from app.us_market import catalog_store as store
     from test_us_market_data import NASDAQ_LISTED_SAMPLE, OTHER_LISTED_SAMPLE

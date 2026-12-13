@@ -10,10 +10,11 @@ from app.market.technical_radar import (
 )
 from app.us_market import watchlist_workflows
 from app.us_market.catalog_sync import ensure_us_stock_master
-from app.us_market.daily_ohlcv_platform import refresh_us_daily_ohlcv
+from app.market.exchange_calendar_cache import exchange_calendar_read_scope
+from app.us_market.daily_ohlcv_platform import USDailyOhlcvPlatform, refresh_us_daily_ohlcv
 from app.us_market.errors import USWatchlistDuplicateItemError
 from app.us_market.intraday_platform import USIntradayMarketPlatform
-from app.us_market.intraday_projection import _read_us_daily_previous_close_reference
+from app.us_market.intraday_projection import _us_daily_close_reference
 from app.us_market.quote_projection import _project_us_quote_temporal_contract
 from app.us_market.resolved_reads import read_resolved_us_daily_bars_for_symbols
 from app.us_market.resource_refresh import (
@@ -72,13 +73,15 @@ def _read_us_watchlist_resolved_daily_batch(
     *,
     symbols: list[str],
     bars: int,
+    now: datetime | None = None,
 ) -> dict[str, dict]:
+    now = now or datetime.now(timezone.utc)
     return read_resolved_us_daily_bars_for_symbols(
         db=db,
         symbols=symbols,
         bars=bars,
-        expected_trade_date=expected_us_daily_price_date(),
-        now=datetime.now(timezone.utc),
+        expected_trade_date=expected_us_daily_price_date(now=now),
+        now=now,
     )
 
 
@@ -103,7 +106,7 @@ def _us_watchlist_workflow_dependencies() -> watchlist_workflows.USWatchlistWork
     return watchlist_workflows.USWatchlistWorkflowDependencies(
         expected_daily_price_date=expected_us_daily_price_date,
         resolved_daily_batch_loader=_read_us_watchlist_resolved_daily_batch,
-        current_quote_overlay_loader=_get_us_current_quote_overlay,
+        current_quote_overlay_loader=_get_us_current_quote_overlays,
         refresh_daily_prices=_refresh_us_watchlist_daily_through_platform,
         ensure_stock=_ensure_us_stock_exists,
         refresh_sec_facts=refresh_us_sec_companyfacts,
@@ -112,19 +115,32 @@ def _us_watchlist_workflow_dependencies() -> watchlist_workflows.USWatchlistWork
     )
 
 
-def _get_us_current_quote_overlay(
-    symbol: str,
-    *,
-    db: Session | None = None,
-    now: datetime | None = None,
-) -> dict | None:
-    if db is None:
-        return None
-    requested_at = now or datetime.now(timezone.utc)
-    platform_result = USIntradayMarketPlatform(db).read_quote(
-        symbol=normalize_us_symbol(symbol),
-        now=requested_at,
+@exchange_calendar_read_scope()
+def _get_us_current_quote_overlays(*, symbols: tuple[str, ...], db: Session, now: datetime) -> dict[str, dict]:
+    quotes = USIntradayMarketPlatform(db).read_quotes(symbols=symbols, now=now)
+    overlays = {key: item for key, quote in quotes.items()
+                if (item := _project_quote_overlay(quote, now)) is not None}
+    if not overlays:
+        return {}
+
+    def close_reference(daily):
+        symbol = daily.identity.instrument.symbol
+        return _us_daily_close_reference(daily, now=now, quote_trade_date=overlays[symbol]["trade_date"])
+
+    references = USDailyOhlcvPlatform(db).read_many(
+        symbols=tuple(overlays), bars=30, now=now, to_date=expected_us_daily_price_date(now=now),
+        project=close_reference,
     )
+    for symbol, reference in references.items():
+        overlays[symbol].update(
+            previous_close=reference["prior_regular_close"],
+            previous_close_trade_date=reference["prior_regular_close_trade_date"],
+            previous_close_status=reference["prior_regular_close_status"],
+        )
+    return overlays
+
+
+def _project_quote_overlay(platform_result, requested_at: datetime) -> dict | None:
     projection, source_status = _project_us_quote_temporal_contract(
         platform_result,
         now=requested_at,
@@ -148,16 +164,11 @@ def _get_us_current_quote_overlay(
         return None
     if selected_session != us_session_for_timestamp(quote_at).value:
         return None
-    reference, _daily = _read_us_daily_previous_close_reference(
-        db, symbol=symbol, now=requested_at, quote_trade_date=quote_date)
     return {
         "time": quote.get("event_at") or projection.get("selected_event_at"),
         "session": selected_session,
         "close": float(latest_price),
         "trade_date": quote_date,
-        "previous_close": reference.get("prior_regular_close"),
-        "previous_close_trade_date": reference.get("prior_regular_close_trade_date"),
-        "previous_close_status": reference.get("prior_regular_close_status"),
         "source": projection.get("selected_source"),
         "provider": projection.get("selected_provider"),
         "has_extended_hours": selected_session in {"pre_open", "post_close"},

@@ -36,7 +36,9 @@ from app.market_data.integration_contracts import (
 )
 from app.market_data.policies import DataPurpose, RealtimePolicy
 from app.market_data.provider_catalog import ProviderCapabilityDescriptorV2, ProviderResourceRouteV2
-from app.us_market.daily_market_state import USInstrumentIdentity, resolve_us_instrument_identity
+from app.us_market.daily_market_state import (
+    USInstrumentIdentity, resolve_us_instrument_identities, resolve_us_instrument_identity,
+)
 from app.us_market.intraday_acquisition import USIntradayAcquisitionExecutor
 from app.us_market.intraday_profiles import (
     US_BOOTSTRAP_INTRADAY_PROFILE,
@@ -474,8 +476,33 @@ class USIntradayMarketPlatform:
         self._validate_now(requested_at)
         identity = resolve_us_instrument_identity(self._db, symbol)
         requirement = self._quote_requirement(identity, now=requested_at, allow_acquisition=False, require_live=False, max_provider_calls=0, profile=profile)
-        result = self._gateway.resolve_quote(requirement, reader=self._quote_reader)
+        return self._resolve_cached_quote(identity, requirement, self._quote_reader, profile)
+
+    def _resolve_cached_quote(self, identity, requirement, reader, profile):
+        result = self._gateway.resolve_quote(requirement, reader=reader)
         return self._platform_result(identity=identity, result=result, projection=project_resolved_us_quote(result.resolved), profile=profile)
+
+    @exchange_calendar_read_scope()
+    def read_quotes(self, *, symbols: tuple[str, ...], now: datetime,
+                    profile: USIntradayOperationProfile = US_RECURRING_INTRADAY_PROFILE
+                    ) -> dict[str, USIntradayPlatformResult]:
+        """Resolve normalized watchlist symbols with no provider calls or cross-request cache."""
+        self._validate_now(now)
+        results = {}
+        # Match the public watchlist request size while continuing longer internal requests.
+        page_size = 100
+        for offset in range(0, len(symbols), page_size):
+            identities = resolve_us_instrument_identities(self._db, symbols[offset:offset + page_size])
+            requirements = {
+                key: self._quote_requirement(identity, now=now, allow_acquisition=False,
+                                             require_live=False, max_provider_calls=0, profile=profile)
+                for key, identity in identities.items()
+            }
+            reader = USQuoteRepository(self._db)
+            reader.preload_quotes(requirements)
+            for symbol, requirement in requirements.items():
+                results[symbol] = self._resolve_cached_quote(identities[symbol], requirement, reader, profile)
+        return results
 
     def refresh_quote(self, *, symbol: str, now: datetime | None = None, require_live: bool = False, max_provider_calls: int | None = None, profile: USIntradayOperationProfile = US_RECURRING_INTRADAY_PROFILE) -> USIntradayPlatformResult:
         if max_provider_calls is not None and max_provider_calls < 1:
