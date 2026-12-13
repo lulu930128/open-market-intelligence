@@ -72,16 +72,20 @@ const quotePollingModes = new Set<MarketDataSubscriptionMode>([
   "on_select",
 ]);
 
-const autoRefreshModes = new Set<MarketDataSubscriptionMode>([
-  "always_on",
-  "on_select",
-]);
+// Only an explorer click can create a selection request. Restores, route
+// changes and settings updates must not replay it, even across remounts.
+export function marketSelectionRefresh(instrumentKey: string) {
+  let consumed = false;
+  return {
+    take(key: string | null, item: MarketDataSubscriptionItem | null) {
+      if (consumed || key !== instrumentKey) return false;
+      consumed = true;
+      return item?.mode === "on_select";
+    },
+  };
+}
 
-const missingDataRepairModes = new Set<MarketDataSubscriptionMode>([
-  "always_on",
-  "on_select",
-  "manual",
-]);
+export type MarketSelectionRefresh = ReturnType<typeof marketSelectionRefresh>;
 
 export function loadMarketDataSubscriptionSettings() {
   return fetchJson<MarketDataSubscriptionSettingsRead>(
@@ -151,30 +155,6 @@ export function resourceSubscriptionAllowsManualRefresh(
       item.market === "resource" &&
       item.resources[resource] === true &&
       manualRefreshModes.has(item.mode)
-  );
-}
-
-export function resourceSubscriptionAllowsAutoRefresh(
-  item: MarketDataSubscriptionItem | null | undefined,
-  resource = "ohlcv"
-) {
-  return Boolean(
-    item &&
-      item.market === "resource" &&
-      item.resources[resource] === true &&
-      autoRefreshModes.has(item.mode)
-  );
-}
-
-export function resourceSubscriptionAllowsMissingDataRepair(
-  item: MarketDataSubscriptionItem | null | undefined,
-  resource = "ohlcv"
-) {
-  return Boolean(
-    item &&
-      item.market === "resource" &&
-      item.resources[resource] === true &&
-      missingDataRepairModes.has(item.mode)
   );
 }
 

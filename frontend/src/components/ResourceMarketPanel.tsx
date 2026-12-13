@@ -43,8 +43,8 @@ import {
   MARKET_DATA_SUBSCRIPTIONS_UPDATED_EVENT,
   loadMarketDataSubscriptionSettings,
   marketDataSubscriptionItem,
-  resourceSubscriptionAllowsAutoRefresh,
-  resourceSubscriptionAllowsMissingDataRepair,
+  resourceSubscriptionAllowsManualRefresh,
+  type MarketSelectionRefresh,
   resourceSelectedQuoteIntervalSeconds,
   resourceSubscriptionAllowsQuotePolling,
   type MarketDataSubscriptionItem,
@@ -68,7 +68,6 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 type LoadState = "idle" | "loading" | "success" | "error";
-type ResourceOhlcvRefreshReason = "auto_empty" | "auto_stale" | "on_select";
 type ResourceDataView = "overview" | "move" | "compare" | "data" | "health";
 type ResourceMetricCard = {
   key: string;
@@ -80,6 +79,7 @@ type ResourceMetricCard = {
 
 type Props = {
   selectedInstrumentKey: string | null;
+  selectionRefresh?: MarketSelectionRefresh | null;
 };
 
 const DEFAULT_RESOURCE_INSTRUMENT_KEY = "commodity:metals:GC";
@@ -93,30 +93,6 @@ const RESOURCE_CHART_LIMIT_BY_INTERVAL: Record<ResourceInterval, number> = {
   "1d": 2190,
   "1w": 1560,
   "1M": 720,
-};
-const RESOURCE_REFRESH_LIMIT_BY_INTERVAL: Record<ResourceInterval, number> = {
-  "1m": 1440,
-  "5m": 1728,
-  "15m": 2016,
-  "30m": 2016,
-  "1h": 2160,
-  "1d": 2190,
-  "1w": 1560,
-  "1M": 720,
-};
-const RESOURCE_REFRESH_TIMEOUT_MS = 45_000;
-const RESOURCE_QUOTE_REFRESH_TIMEOUT_MS = 15_000;
-const RESOURCE_AUTO_REFRESH_RETRY_BACKOFF_MS = 5 * 60 * 1000;
-const RESOURCE_AUTO_REFRESH_ERROR_BACKOFF_MS = 10 * 60 * 1000;
-const RESOURCE_AUTO_REFRESH_STALE_MS_BY_INTERVAL: Record<ResourceInterval, number> = {
-  "1m": 2 * 60 * 1000,
-  "5m": 5 * 60 * 1000,
-  "15m": 15 * 60 * 1000,
-  "30m": 30 * 60 * 1000,
-  "1h": 60 * 60 * 1000,
-  "1d": 6 * 60 * 60 * 1000,
-  "1w": 24 * 60 * 60 * 1000,
-  "1M": 7 * 24 * 60 * 60 * 1000,
 };
 const resourceChartIndicators: IndicatorSettings = {
   ...defaultIndicators,
@@ -168,48 +144,12 @@ function resourceDataStatusContextKey(symbol: string | null) {
   return `resource:${symbol ?? "unknown"}`;
 }
 
-function refreshIntervalsForMode(interval: ResourceInterval, professionalMode: boolean) {
-  if (!professionalMode) {
-    return interval;
-  }
-  if (interval === "1m") {
-    return "1m,5m,15m";
-  }
-  return interval;
-}
-
-function refreshIntervalListForMode(
-  interval: ResourceInterval,
-  professionalMode: boolean
-) {
-  return refreshIntervalsForMode(interval, professionalMode).split(",") as ResourceInterval[];
-}
-
 function chartLimitForInterval(interval: ResourceInterval) {
   return RESOURCE_CHART_LIMIT_BY_INTERVAL[interval] ?? 500;
 }
 
-function refreshLimitForInterval(interval: ResourceInterval) {
-  return RESOURCE_REFRESH_LIMIT_BY_INTERVAL[interval] ?? chartLimitForInterval(interval);
-}
-
-function refreshLimitForMode(interval: ResourceInterval, professionalMode: boolean) {
-  return Math.max(
-    ...refreshIntervalListForMode(interval, professionalMode).map(refreshLimitForInterval)
-  );
-}
-
 function chartTimeMode(interval: ResourceInterval) {
   return ["1m", "5m", "15m", "30m", "1h"].includes(interval) ? "intraday" : "date";
-}
-
-function resourceRefreshReasonLabel(
-  reason: ResourceOhlcvRefreshReason,
-  t: TranslationFunction
-) {
-  if (reason === "auto_empty") return t("crypto.kline.refreshReasons.auto_empty");
-  if (reason === "auto_stale") return t("crypto.kline.refreshReasons.auto_stale");
-  return t("crypto.market.subscriptionModes.on_select");
 }
 
 function fallbackInstrumentToRead(
@@ -518,7 +458,7 @@ function weekDateKey(value: string) {
 function resourceChartTimeKey(row: ResourceOhlcvBar, interval: ResourceInterval) {
   if (interval === "1M") return monthDateKey(row.bar_time);
   if (interval === "1w") return weekDateKey(row.bar_time);
-  if (chartTimeMode(interval) === "date") return isoDateKey(row.bar_time);
+  if (chartTimeMode(interval) === "date") return row.data_date ?? isoDateKey(row.bar_time);
   return row.bar_time;
 }
 
@@ -529,15 +469,6 @@ function sortableTimeValue(value: string) {
 
 function resourceRowFreshness(row: ResourceOhlcvBar) {
   return sortableTimeValue(row.fetched_at) || sortableTimeValue(row.bar_time);
-}
-
-function resourceChartRefreshReason(
-  chartRows: readonly ChartPoint[],
-  healthEntry: ResourceSourceHealthEntry | null
-): ResourceOhlcvRefreshReason | null {
-  if (chartRows.length === 0) return "auto_empty";
-  if (healthEntry?.status === "stale") return "auto_stale";
-  return null;
 }
 
 function numericResultField(result: Record<string, unknown> | null | undefined, field: string) {
@@ -591,7 +522,7 @@ function dailyChartPointsFromBars(rows: readonly ResourceOhlcvBar[]) {
   rows
     .filter((row) => row.interval === "1d" && row.close_price !== null)
     .forEach((row) => {
-      const timeKey = isoDateKey(row.bar_time);
+      const timeKey = resourceChartTimeKey(row, "1d");
       const existing = rowsByTime.get(timeKey);
       if (!existing || resourceRowFreshness(row) >= resourceRowFreshness(existing)) {
         rowsByTime.set(timeKey, row);
@@ -691,7 +622,7 @@ function quoteRatio(
   return numeratorValue / denominatorValue;
 }
 
-export default function ResourceMarketPanel({ selectedInstrumentKey }: Props) {
+export default function ResourceMarketPanel({ selectedInstrumentKey, selectionRefresh }: Props) {
   const { locale, t } = useI18n();
   const resolvedKey = selectedInstrumentKey ?? DEFAULT_RESOURCE_INSTRUMENT_KEY;
   const requestedSymbol = resourceSymbolFromKey(resolvedKey);
@@ -731,10 +662,8 @@ export default function ResourceMarketPanel({ selectedInstrumentKey }: Props) {
     });
   const chartDrawingSyncTimerRef = useRef<number | null>(null);
   const chartDrawingLocalRevisionRef = useRef(0);
-  const dataRequestIdRef = useRef(0);
-  const autoRefreshKeyRef = useRef<string | null>(null);
-  const chartAutoRefreshAttemptsRef = useRef<Record<string, number>>({});
-  const chartAutoRefreshInFlightRef = useRef<string | null>(null);
+  const dataRequestIdRef = useRef<symbol | null>(null);
+  const policyRef = useRef(0);
   const quotePollingRef = useRef(false);
 
   const fallbackInstrument = resourceInstrumentByKey(resolvedKey);
@@ -787,7 +716,9 @@ export default function ResourceMarketPanel({ selectedInstrumentKey }: Props) {
   const dataStatusContextKey = resourceDataStatusContextKey(requestedSymbol);
 
   const loadData = useCallback(async () => {
-    const requestId = ++dataRequestIdRef.current;
+    const requestId = Symbol();
+    dataRequestIdRef.current = requestId;
+    const policy = policyRef.current;
     setLoadState("loading");
     setSourceHealth(null);
     if (requestedSymbol) {
@@ -835,20 +766,17 @@ export default function ResourceMarketPanel({ selectedInstrumentKey }: Props) {
         }),
         setAllQuotes
       );
-      const ohlcvBarsPromise = loadAndApply(
-        t("crypto.resource.kline"),
-        requestedSymbol
-          ? fetchJson<ResourceOhlcvBar[]>("/api/resource-market/ohlcv/latest", {
-              symbols: requestedSymbol,
-              interval: effectiveInterval,
-              limit: chartLimit,
-            })
-          : Promise.resolve([] as ResourceOhlcvBar[]),
-        setOhlcvBars
-      );
+      const chartRead = requestedSymbol
+        ? fetchJson<ResourceOhlcvBar[]>("/api/resource-market/ohlcv/latest", {
+            symbols: requestedSymbol,
+            interval: effectiveInterval,
+            limit: chartLimit,
+          })
+        : Promise.resolve([] as ResourceOhlcvBar[]);
+      const ohlcvBarsPromise = loadAndApply(t("crypto.resource.kline"), chartRead, setOhlcvBars);
       const dailyBarsPromise = loadAndApply(
         t("crypto.resource.kline"),
-        requestedSymbol
+        effectiveInterval === "1d" ? chartRead : requestedSymbol
           ? fetchJson<ResourceOhlcvBar[]>("/api/resource-market/ohlcv/latest", {
               symbols: requestedSymbol,
               interval: "1d",
@@ -864,6 +792,7 @@ export default function ResourceMarketPanel({ selectedInstrumentKey }: Props) {
               symbols: requestedSymbol,
               intervals: effectiveInterval,
               max_entries: 8,
+              ...(effectiveInterval === "1d" ? { daily_limit: chartLimit } : {}),
             })
           : Promise.resolve(null),
         setSourceHealth
@@ -871,7 +800,7 @@ export default function ResourceMarketPanel({ selectedInstrumentKey }: Props) {
       const subscriptionSettingsPromise = loadAndApply(
         t("crypto.resource.policy"),
         loadMarketDataSubscriptionSettings(),
-        setSubscriptionSettings
+        (settings) => { if (policy === policyRef.current) setSubscriptionSettings(settings); }
       );
 
       const [
@@ -918,6 +847,7 @@ export default function ResourceMarketPanel({ selectedInstrumentKey }: Props) {
 
       if (dataRequestIdRef.current !== requestId) return;
 
+      if (!subscriptionSettingsResult.ok && policy === policyRef.current) setSubscriptionSettings(null);
       if (loadFailures.length) {
         emitDataStatusEvent({
           market: "crypto",
@@ -952,7 +882,10 @@ export default function ResourceMarketPanel({ selectedInstrumentKey }: Props) {
       void loadData();
     }, 0);
 
-    return () => window.clearTimeout(timer);
+    return () => {
+      window.clearTimeout(timer);
+      dataRequestIdRef.current = null;
+    };
   }, [loadData]);
 
   useEffect(() => {
@@ -971,6 +904,7 @@ export default function ResourceMarketPanel({ selectedInstrumentKey }: Props) {
     function handleSubscriptionSettingsUpdated(event: Event) {
       const nextSettings = (event as CustomEvent<MarketDataSubscriptionSettingsRead>).detail;
       if (nextSettings) {
+        policyRef.current++;
         setSubscriptionSettings(nextSettings);
       }
     }
@@ -986,13 +920,12 @@ export default function ResourceMarketPanel({ selectedInstrumentKey }: Props) {
       );
   }, []);
 
-  const selectedQuote = latestQuote(quotes);
+  const selectedQuote = latestQuote(quotes.filter((row) => row.symbol === requestedSymbol));
   const subscriptionKey = selectedInstrument?.key ?? resolvedKey;
   const subscriptionItem = useMemo(
     () => marketDataSubscriptionItem(subscriptionSettings, subscriptionKey),
     [subscriptionKey, subscriptionSettings]
   );
-  const subscriptionMode = subscriptionItem?.mode ?? null;
   const healthEntries = useMemo(() => sourceHealth?.entries ?? [], [sourceHealth]);
   const healthSymbol = selectedInstrument?.symbol ?? requestedSymbol;
   const currentQuoteHealth = useMemo(() => {
@@ -1007,19 +940,15 @@ export default function ResourceMarketPanel({ selectedInstrumentKey }: Props) {
     ) ?? null;
   }, [effectiveInterval, healthEntries, healthSymbol]);
   const healthIssue = healthEntries.find(resourceHealthEntryHasIssue);
-  const ohlcvRefreshEnabled =
-    !subscriptionItem ||
-    resourceSubscriptionAllowsAutoRefresh(subscriptionItem) ||
-    resourceSubscriptionAllowsMissingDataRepair(subscriptionItem);
-  const ohlcvAutoRefreshEnabled = !subscriptionItem || resourceSubscriptionAllowsAutoRefresh(subscriptionItem);
-  const ohlcvMissingDataRepairEnabled =
-    !subscriptionItem || resourceSubscriptionAllowsMissingDataRepair(subscriptionItem);
+  const refreshBars = resourceSubscriptionAllowsManualRefresh(subscriptionItem);
+  const refreshQuote = resourceSubscriptionAllowsManualRefresh(subscriptionItem, "quote");
+  const refreshEnabled = Boolean(requestedSymbol && (refreshBars || refreshQuote));
 
   const chartData = useMemo<ChartPoint[]>(() => {
     const rowsByTime = new Map<string, ResourceOhlcvBar>();
 
     ohlcvBars
-      .filter((row) => row.interval === effectiveInterval && row.close_price !== null)
+      .filter((row) => row.symbol === requestedSymbol && row.interval === effectiveInterval && row.close_price !== null)
       .forEach((row) => {
         const timeKey = resourceChartTimeKey(row, effectiveInterval);
         const existing = rowsByTime.get(timeKey);
@@ -1031,7 +960,7 @@ export default function ResourceMarketPanel({ selectedInstrumentKey }: Props) {
     return Array.from(rowsByTime.entries())
       .sort(([leftTime], [rightTime]) => sortableTimeValue(leftTime) - sortableTimeValue(rightTime))
       .map(([time, row]) => barToChartPoint(row, time));
-  }, [effectiveInterval, ohlcvBars]);
+  }, [effectiveInterval, ohlcvBars, requestedSymbol]);
 
   const latestChartPoint = chartData[chartData.length - 1] ?? null;
   const latestClose = selectedQuote?.last_price ?? latestChartPoint?.close ?? null;
@@ -1072,6 +1001,18 @@ export default function ResourceMarketPanel({ selectedInstrumentKey }: Props) {
         interval: currentIntervalLabel,
       })
     : "-";
+  const dailyCoverage = currentOhlcvHealth?.daily_coverage;
+  const dailyExclusions = dailyCoverage ? [
+    dailyCoverage.invalid_ohlc_count
+      ? t("crypto.resource.invalidDailyBars", { count: dailyCoverage.invalid_ohlc_count })
+      : null,
+    dailyCoverage.provisional_count
+      ? t("crypto.resource.provisionalDailyBars", { count: dailyCoverage.provisional_count })
+      : null,
+    dailyCoverage.expected_data_date && dailyCoverage.expected_data_date !== dailyCoverage.latest_data_date
+      ? t("crypto.resource.expectedDailyDate", { date: dailyCoverage.expected_data_date })
+      : null,
+  ].filter(Boolean) : [];
   const latestKlineBar = currentOhlcvHealth?.latest_fetched_at
     ? formatDateTimeShort(currentOhlcvHealth.latest_data_key, locale)
     : "-";
@@ -1095,7 +1036,10 @@ export default function ResourceMarketPanel({ selectedInstrumentKey }: Props) {
     () => latestQuotesBySymbol([...allQuotes, ...quotes]),
     [allQuotes, quotes]
   );
-  const dailyChartData = useMemo(() => dailyChartPointsFromBars(dailyBars), [dailyBars]);
+  const dailyChartData = useMemo(
+    () => dailyChartPointsFromBars(dailyBars.filter((row) => row.symbol === requestedSymbol)),
+    [dailyBars, requestedSymbol]
+  );
   const latestDailyClose = dailyChartData[dailyChartData.length - 1]?.close ?? latestClose;
   const fiveDayBase = pointBeforeOffset(dailyChartData, 5)?.close ?? null;
   const oneMonthBase = pointBeforeOffset(dailyChartData, 21)?.close ?? null;
@@ -1275,6 +1219,7 @@ export default function ResourceMarketPanel({ selectedInstrumentKey }: Props) {
 
   const loadLatestQuote = useCallback(async () => {
     if (!requestedSymbol) return;
+    const requestId = dataRequestIdRef.current;
     const nextQuotes = await fetchJson<ResourceQuoteSnapshot[]>(
       "/api/resource-market/quotes/latest",
       {
@@ -1282,96 +1227,46 @@ export default function ResourceMarketPanel({ selectedInstrumentKey }: Props) {
         limit: 20,
       }
     );
-    setQuotes(nextQuotes);
+    if (requestId === dataRequestIdRef.current) setQuotes(nextQuotes);
   }, [requestedSymbol]);
 
-  const refreshQuoteData = useCallback(async () => {
-    if (!requestedSymbol) return;
-    await requestJson<ResourceRefreshResult>(
-      "/api/resource-market/quotes/refresh",
-      { method: "POST" },
-      { symbols: requestedSymbol },
-      { timeoutMs: RESOURCE_QUOTE_REFRESH_TIMEOUT_MS }
-    );
-    await loadLatestQuote();
-  }, [loadLatestQuote, requestedSymbol]);
-
-  const refreshData = useCallback(async (options: {
-    silent?: boolean;
-    reason?: ResourceOhlcvRefreshReason;
-  }) => {
-    if (!requestedSymbol || !ohlcvRefreshEnabled) return null;
-
+  const refreshData = useCallback(async () => {
+    if (!refreshEnabled || !requestedSymbol || refreshing) return;
+    const activeRequest = dataRequestIdRef.current;
     setRefreshing(true);
-    const silent = options?.silent ?? false;
-    const reason = options.reason ?? "on_select";
-    const refreshIntervalLabel = t(`crypto.intervals.${effectiveInterval}`);
-    if (silent && reason === "auto_empty") {
+    try {
+      const path = refreshBars
+        ? refreshQuote ? "/api/resource-market/refresh" : "/api/resource-market/ohlcv/refresh"
+        : "/api/resource-market/quotes/refresh";
+      const params: Record<string, string | number> = refreshBars
+        ? { symbols: requestedSymbol, [refreshQuote ? "intervals" : "interval"]: effectiveInterval, limit: chartLimit }
+        : { symbols: requestedSymbol };
+      const result = await requestJson<ResourceRefreshResult>(path, { method: "POST" }, params);
+      const intervalResult = resultForOhlcvInterval(result, effectiveInterval);
+      const status = intervalResult ? stringResultField(intervalResult, "status") : result.status;
+      const rows = intervalResult ? numericResultField(intervalResult, "refreshed_count") : result.refreshed_count;
+      const partial = result.status !== "success" || status !== "success" || result.error_count > 0 ||
+        result.skipped_count > 0 || rows === 0;
+      const summary = t("crypto.resource.refreshSummary", {
+        status: result.status,
+        refreshed: result.refreshed_count,
+        skipped: result.skipped_count,
+        errors: result.error_count,
+      });
+      const detail = refreshBars ? t("crypto.resource.chartHealthSummary", {
+        interval: t(`crypto.intervals.${effectiveInterval}`), rows, status: status || "-",
+      }) : "";
       emitDataStatusEvent({
         market: "crypto",
-        level: "info",
-        title: t("crypto.resource.refreshApprox"),
-        message: t("crypto.resource.backfillingKline", { interval: refreshIntervalLabel }),
+        level: partial ? "warning" : "success",
+        title: t(partial ? "crypto.resource.refreshPartial" : "crypto.resource.refreshComplete"),
+        message: [summary, detail, result.warnings?.[0]].filter(Boolean).join(" / "),
         source: chartStatusSource,
         contextKey: dataStatusContextKey,
         contextLabel: chartStatusSource,
         dedupeKey: resourceDataStatusDedupeKey(requestedSymbol, effectiveInterval),
       });
-    }
-
-    try {
-      const result = await requestJson<ResourceRefreshResult>(
-        "/api/resource-market/refresh",
-        { method: "POST" },
-        {
-          symbols: requestedSymbol,
-          intervals: refreshIntervalsForMode(effectiveInterval, professionalMode),
-          limit: refreshLimitForMode(effectiveInterval, professionalMode),
-        },
-        { timeoutMs: RESOURCE_REFRESH_TIMEOUT_MS }
-      );
-      const shouldShowSuccess = reason === "auto_empty";
-      const intervalResult = resultForOhlcvInterval(result, effectiveInterval);
-      const intervalRefreshedCount = intervalResult
-        ? numericResultField(intervalResult, "refreshed_count")
-        : result.refreshed_count;
-      const intervalErrorCount = intervalResult
-        ? numericResultField(intervalResult, "error_count")
-        : result.error_count;
-      const intervalStatus = intervalResult
-        ? stringResultField(intervalResult, "status")
-        : result.status;
-      const currentIntervalIssue =
-        intervalErrorCount > 0 ||
-        (reason === "auto_empty" && intervalRefreshedCount === 0);
-      const eventLevel = result.error_count > 0 || currentIntervalIssue ? "warning" : "success";
-      const intervalSummary = t("crypto.resource.chartHealthSummary", {
-        interval: refreshIntervalLabel,
-        rows: intervalRefreshedCount,
-        status: intervalStatus || "-",
-      });
-      if (!silent || result.error_count > 0 || shouldShowSuccess) {
-        const reasonLabel = resourceRefreshReasonLabel(reason, t);
-        emitDataStatusEvent({
-          market: "crypto",
-          level: eventLevel,
-          title: eventLevel === "warning"
-            ? t("crypto.resource.refreshPartial")
-            : t("crypto.resource.refreshComplete"),
-          message: `${reasonLabel} / ${t("crypto.resource.refreshSummary", {
-            status: result.status,
-            refreshed: result.refreshed_count,
-            skipped: result.skipped_count,
-            errors: result.error_count,
-          })} / ${intervalSummary}`,
-          source: chartStatusSource,
-          contextKey: dataStatusContextKey,
-          contextLabel: chartStatusSource,
-          dedupeKey: resourceDataStatusDedupeKey(requestedSymbol, effectiveInterval),
-        });
-      }
-      await loadData();
-      return result;
+      if (activeRequest === dataRequestIdRef.current) await loadData();
     } catch (error) {
       emitDataStatusEvent({
         market: "crypto",
@@ -1383,131 +1278,32 @@ export default function ResourceMarketPanel({ selectedInstrumentKey }: Props) {
         contextLabel: chartStatusSource,
         dedupeKey: resourceDataStatusDedupeKey(requestedSymbol, effectiveInterval),
       });
-      return null;
     } finally {
       setRefreshing(false);
     }
-  }, [
-    chartStatusSource,
-    dataStatusContextKey,
-    effectiveInterval,
-    loadData,
-    ohlcvRefreshEnabled,
-    professionalMode,
-    requestedSymbol,
-    t,
-  ]);
+  }, [chartLimit, chartStatusSource, dataStatusContextKey, effectiveInterval, loadData,
+    refreshBars, refreshEnabled, refreshQuote, refreshing, requestedSymbol, t]);
 
   useEffect(() => {
-    if (
-      subscriptionMode !== "on_select" ||
-      !requestedSymbol ||
-      !ohlcvAutoRefreshEnabled
-    ) {
-      return;
-    }
-
-    const refreshKey = [
-      selectedInstrument?.key ?? resolvedKey,
-      effectiveInterval,
-      subscriptionSettings?.source ?? "unknown",
-      subscriptionSettings?.version ?? "unknown",
-    ].join(":");
-    if (autoRefreshKeyRef.current === refreshKey) return;
-
-    autoRefreshKeyRef.current = refreshKey;
-    void refreshData({ silent: true, reason: "on_select" });
-  }, [
-    effectiveInterval,
-    ohlcvAutoRefreshEnabled,
-    refreshData,
-    requestedSymbol,
-    resolvedKey,
-    selectedInstrument?.key,
-    subscriptionMode,
-    subscriptionSettings?.source,
-    subscriptionSettings?.version,
-  ]);
-
-  useEffect(() => {
-    if (
-      loadState !== "success" ||
-      !requestedSymbol ||
-      refreshing
-    ) {
-      return;
-    }
-    if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
-
-    const reason = resourceChartRefreshReason(chartData, currentOhlcvHealth);
-    if (!reason) return;
-    const refreshAllowed =
-      reason === "auto_empty" ? ohlcvMissingDataRepairEnabled : ohlcvAutoRefreshEnabled;
-    if (!refreshAllowed) return;
-
-    const lockKey = [
-      selectedInstrument?.key ?? resolvedKey,
-      effectiveInterval,
-      reason,
-    ].join(":");
-    const now = Date.now();
-    const throttleMs = reason === "auto_empty"
-      ? RESOURCE_AUTO_REFRESH_RETRY_BACKOFF_MS
-      : Math.max(
-          RESOURCE_AUTO_REFRESH_RETRY_BACKOFF_MS,
-          RESOURCE_AUTO_REFRESH_STALE_MS_BY_INTERVAL[effectiveInterval]
-        );
-    const effectiveThrottleMs = currentOhlcvHealth?.recent_error_count
-      ? Math.max(throttleMs, RESOURCE_AUTO_REFRESH_ERROR_BACKOFF_MS)
-      : throttleMs;
-    const lastAttemptAt = chartAutoRefreshAttemptsRef.current[lockKey] ?? 0;
-    if (chartAutoRefreshInFlightRef.current || now - lastAttemptAt < effectiveThrottleMs) return;
-
-    chartAutoRefreshAttemptsRef.current[lockKey] = now;
-    chartAutoRefreshInFlightRef.current = lockKey;
-    void refreshData({ silent: true, reason }).finally(() => {
-      if (chartAutoRefreshInFlightRef.current === lockKey) {
-        chartAutoRefreshInFlightRef.current = null;
-      }
-    });
-  }, [
-    chartData,
-    currentOhlcvHealth,
-    effectiveInterval,
-    loadState,
-    ohlcvAutoRefreshEnabled,
-    ohlcvMissingDataRepairEnabled,
-    refreshData,
-    refreshing,
-    requestedSymbol,
-    resolvedKey,
-    selectedInstrument?.key,
-  ]);
+    if (!subscriptionSettings || refreshing || loadState !== "success") return;
+    if (!selectionRefresh) return;
+    const timer = window.setTimeout(() => {
+      if (selectionRefresh.take(resolvedKey, subscriptionItem)) void refreshData();
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [loadState, refreshData, refreshing, resolvedKey, selectionRefresh, subscriptionItem, subscriptionSettings]);
 
   useEffect(() => {
     if (!selectedQuotePollingEnabled || !requestedSymbol) return;
-
     const timer = window.setInterval(() => {
-      if (document.visibilityState !== "visible") return;
-      if (quotePollingRef.current) return;
-
+      if (document.visibilityState !== "visible" || quotePollingRef.current) return;
       quotePollingRef.current = true;
-      void refreshQuoteData()
-        .catch(() => {
-          // Keep quote polling quiet; manual refresh and full load surface errors.
-        })
-        .finally(() => {
-          quotePollingRef.current = false;
-        });
+      void loadLatestQuote().catch(() => {
+        // Keep the previous snapshot. The full read surfaces request failures.
+      }).finally(() => { quotePollingRef.current = false; });
     }, selectedQuotePollingSeconds * 1000);
-
     return () => window.clearInterval(timer);
-  }, [
-    refreshQuoteData,
-    requestedSymbol,
-    selectedQuotePollingEnabled,
-    selectedQuotePollingSeconds,
-  ]);
+  }, [loadLatestQuote, requestedSymbol, selectedQuotePollingEnabled, selectedQuotePollingSeconds]);
 
   function applyIndicatorTemplate(templateKey: IndicatorTemplateKey) {
     const template = indicatorTemplates.find((item) => item.key === templateKey);
@@ -1951,10 +1747,27 @@ export default function ResourceMarketPanel({ selectedInstrumentKey }: Props) {
                 <span>{formatDateTimeShort(displayTime, locale)}</span>
                 <span>/</span>
                 <span>{t("crypto.kline.bars", { count: chartData.length })}</span>
+                {dailyCoverage && (
+                  <span className={dailyCoverage.coverage_status !== "complete" ? "text-amber-300" : undefined}>
+                    {dailyCoverage.qualified_bars}/{dailyCoverage.requested_bars} · {dailyCoverage.coverage_status}
+                    {" · "}{dailyCoverage.latest_data_date ?? "—"}
+                    {dailyExclusions.length > 0 && ` · ${dailyExclusions.join(" · ")}`}
+                  </span>
+                )}
               </div>
             </div>
 
             <div className="flex flex-wrap items-start justify-end gap-5">
+              <button
+                type="button"
+                className="rounded border border-omi-border-subtle px-3 py-2 text-sm font-semibold hover:bg-omi-surface-subtle disabled:opacity-50"
+                disabled={!refreshEnabled || refreshing || loadState === "loading"}
+                onClick={() => void refreshData()}
+              >
+                {refreshing ? t("crypto.resource.refreshing") : refreshBars === refreshQuote
+                  ? t("crypto.resource.refreshApprox")
+                  : refreshBars ? t("crypto.kline.refreshOhlcv") : t("crypto.resource.refreshQuote")}
+              </button>
               <div className={`text-right ${valueTone(priceChangePct)}`}>
                 <PriceUpdatePulse
                   value={latestClose}

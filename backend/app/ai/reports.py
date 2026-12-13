@@ -687,11 +687,18 @@ def build_market_brief(
     market_data_params: dict[str, Any] | None = None,
     response_preferences: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    params = dict(market_data_params or {})
+    # The general brief consumes gainers, losers and value leaders. These
+    # sample rows are distinct from a screening result or exchange breadth.
+    domains = params.get("requested_domains") or []
+    if (not params.get("explicit_domain_selection") and "breadth" in domains
+            and "screening" in domains and "sample_ranking" not in (params.get("excluded_domains") or [])):
+        params["requested_domains"] = list(dict.fromkeys([*domains, "sample_ranking"]))
     overview = tools.read_market_overview(
         db=db,
         limit=limit,
         include_intraday=include_intraday,
-        market_data_params=market_data_params,
+        market_data_params=params,
     )
     summary = _compact_market_summary(overview)
     overview_data = overview.get("data") if isinstance(overview.get("data"), dict) else {}

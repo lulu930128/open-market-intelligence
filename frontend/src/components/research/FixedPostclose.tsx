@@ -8,23 +8,24 @@ import styles from "./ResearchCandidates.module.css";
 const SETTINGS = "/api/settings/observation-screening/fixed-stocks";
 const HISTORY = "/api/research/trade-proposals/fixed-postclose";
 type Stock = { stock_id: string; enabled: boolean };
-type Roster = { revision: string; stocks: Stock[]; stock_names?: Record<string, string | null> };
+type Roster = { market?: string; effective_date?: string; revision: string; stocks: Stock[]; stock_names?: Record<string, string | null> };
 type Row = { stock_id: string; stock_name?: string; basis: string; status: string; attempts: number;
   direction_summary?: Record<string, string[]>; last_probe?: string; latest_preparation?: object;
   cutoff?: string; next_check?: string; reason_codes?: string[]; report?: Report | null };
-type Result = { basis: string | null; session_recorded: boolean | null; items: Row[]; has_more: boolean;
+type Result = { market?: string; basis: string | null; session_recorded: boolean | null; items: Row[]; has_more: boolean;
   session?: { enabled_stock_ids: string[]; status_counts: Record<string, number> } | null };
 type Analysis = { creation_id?: string; research_warnings?: string[]; job_status: string; status?: string;
   reason_codes: string[]; proposal_refs?: { creation_id: string }[]; historical_refs?: { creation_id: string }[] };
 type Ref = { research_warnings?: string[]; creation_id: string; plan_ready: boolean; plan_status: string; reason_codes: string[]; analysis?: Analysis };
 type Report = { directions: Record<string, { status: string; reason_codes: string[];
-  signals: { label: string; counter_evidence: string[] }[] }>; observations: Ref[];
+  counter_evidence?: string[]; reassessment?: string; strategy?: { entry_price: number; stop_price: number; targets: { price: number }[] }; signals: { label: string; counter_evidence: string[] }[] }>; observations: Ref[];
   program_leaf_outcomes?: Analysis[]; research_warnings?: string[];
   timeframes?: Record<string, { decision_usable: boolean; completed?: { time?: string; [key: string]: unknown } }>;
   technical?: object; price_map?: object; qualification?: object; institutional?: object; fundamentals?: object;
   events?: object; preparation?: object; source_refs?: string[]; source_ref_count?: number;
   input_revision?: number; policy_revision?: string; read_scope?: object; context?: object; read_errors?: object };
 const labels: Record<string, string> = { NO_SETUP: "無合格方案", DATA_BLOCKED: "資料待補", OBSERVED: "有研究觀察",
+  DATA_UNAVAILABLE: "資料不可取得", long: "多方", short: "空方",
   PENDING: "待研究", WAIT_ANALYSIS: "待進出場分析", SETUP: "有條件研究方案", PAUSED: "已停用", DISABLED: "策略已停用", volume_anomaly: "異常爆量", accumulation_launch: "蓄勢放量",
   daily: "日線", weekly: "週線", monthly: "月線", QUALIFICATION_BLOCKED: "交易研究資格受限",
   AUTOMATIC_ANALYSIS_DISABLED: "已停用自動方案分析", AWAITING_ANALYSIS: "待方案分析", ...researchCategories };
@@ -36,7 +37,8 @@ const reasonLabels: Record<string, string> = {
 };
 const message = (err: unknown) => err instanceof Error ? err.message : String(err);
 
-function checkedRoster(data: Roster) {
+function checkedRoster(data: Roster, market: string) {
+  if (market === "US" && data?.market !== market) throw new Error("後端未確認美股固定名單，請核對服務版本。");
   if (!data || typeof data.revision !== "string" || !Array.isArray(data.stocks) ||
     data.stocks.some(s => !s || typeof s.stock_id !== "string" || typeof s.enabled !== "boolean")) {
     throw new Error("後端未提供有效的固定名單。");
@@ -44,7 +46,8 @@ function checkedRoster(data: Roster) {
   return data;
 }
 
-function checkedHistory(data: Result) {
+function checkedHistory(data: Result, market: string) {
+  if (market === "US" && data?.market !== market) throw new Error("後端未確認美股研究紀錄，請核對服務版本。");
   if (!data || !Array.isArray(data.items) || typeof data.has_more !== "boolean" ||
     (data.session && (!Array.isArray(data.session.enabled_stock_ids) || !data.session.status_counts)) ||
     data.items.some(row => !row || typeof row.stock_id !== "string" || typeof row.basis !== "string" || typeof row.status !== "string")) {
@@ -69,6 +72,9 @@ function Evidence({ report, open }: { report: Report; open: (id: string) => void
   return <>
     <ul>{Object.entries(report.directions).map(([key, row]) => <li key={key}>
       <strong>{labels[key] ?? key}</strong> · {labels[row.status] ?? row.status} · {row.reason_codes.join("、")}
+      {row.counter_evidence?.map(value => <div key={value}>反證 · {value}</div>)}
+      {row.reassessment && <div>{row.reassessment}</div>}
+      {row.strategy && <div>條件進場 USD {row.strategy.entry_price} · 失效 {row.strategy.stop_price} · 目標 {row.strategy.targets.map(t => t.price).join("、")}</div>}
       {row.signals.map((signal, i) => <div key={i}>{signal.label} {signal.counter_evidence?.join("、")}</div>)}
     </li>)}</ul>
     {Object.entries(report.timeframes ?? {}).map(([key, frame]) => <details key={key}>
@@ -96,7 +102,9 @@ function Evidence({ report, open }: { report: Report; open: (id: string) => void
   </>;
 }
 
-export default function FixedPostclose({ open, onRosterSaved }: { open: (id: string) => void; onRosterSaved: () => void }) {
+export default function FixedPostclose({ market, open, onRosterSaved }: { market: "TW" | "US"; open: (id: string) => void; onRosterSaved: () => void }) {
+  const settingsPath = market === "US" ? SETTINGS + "?market=US" : SETTINGS;
+  const symbolPattern = market === "US" ? "[A-Z][A-Z0-9.$\\-]{0,31}" : "[0-9]{4}";
   const [roster, setRoster] = useState<Roster | null>(null);
   const [draft, setDraft] = useState<Stock[]>([]);
   const [symbol, setSymbol] = useState("");
@@ -114,24 +122,26 @@ export default function FixedPostclose({ open, onRosterSaved }: { open: (id: str
   const [detailError, setDetailError] = useState("");
   useEffect(() => {
     const ctrl = new AbortController();
-    fetchJson<Roster>(SETTINGS, undefined, { signal: ctrl.signal }).then(checkedRoster).then(data => {
+    fetchJson<Roster>(settingsPath, undefined, { signal: ctrl.signal }).then(data => checkedRoster(data, market)).then(data => {
       if (!ctrl.signal.aborted) { setRoster(data); setDraft(data.stocks); setSettingsError(""); }
-    }).catch(err => { if (!ctrl.signal.aborted) setSettingsError(message(err)); });
+    }).catch(err => {
+      if (!ctrl.signal.aborted) { setRoster(null); setSettingsError(message(err)); }
+    });
     return () => ctrl.abort();
-  }, [rosterReload]);
+  }, [rosterReload, settingsPath, market]);
   useEffect(() => {
     const ctrl = new AbortController();
-    fetchJson<Result>(HISTORY, { ...(query.basis && { basis: query.basis }), ...(query.stock_id && { stock_id: query.stock_id }),
-      offset: query.offset, limit: 20 }, { signal: ctrl.signal }).then(checkedHistory).then(data => {
+    fetchJson<Result>(HISTORY, { ...(market === "US" && { market }), ...(query.basis && { basis: query.basis }), ...(query.stock_id && { stock_id: query.stock_id }),
+      offset: query.offset, limit: 20 }, { signal: ctrl.signal }).then(data => checkedHistory(data, market)).then(data => {
       if (!ctrl.signal.aborted) { setList(data); setError(""); }
     }).catch(err => { if (!ctrl.signal.aborted) setError(message(err)); });
     return () => ctrl.abort();
-  }, [query]);
+  }, [query, market]);
   useEffect(() => {
     if (!selected) return;
     const ctrl = new AbortController();
-    fetchJson<Result>(HISTORY, { basis: selected.basis, stock_id: selected.stock_id }, { signal: ctrl.signal })
-      .then(checkedHistory).then(data => {
+    fetchJson<Result>(HISTORY, { ...(market === "US" && { market }), basis: selected.basis, stock_id: selected.stock_id }, { signal: ctrl.signal })
+      .then(data => checkedHistory(data, market)).then(data => {
         if (!ctrl.signal.aborted) {
           const row = data.items[0];
           if (!row || row.basis !== selected.basis || row.stock_id !== selected.stock_id ||
@@ -141,32 +151,42 @@ export default function FixedPostclose({ open, onRosterSaved }: { open: (id: str
       })
       .catch(err => { if (!ctrl.signal.aborted) setDetailError(message(err)); });
     return () => ctrl.abort();
-  }, [selected]);
+  }, [selected, market]);
   function search(offset = 0) {
     setList(null); setError(""); setSelected(null); setDetail(null);
     setQuery(offset ? { ...query, offset } : { basis, stock_id: filter.trim(), offset: 0 });
+  }
+  function moveStock(index: number, offset: number) {
+    const moved = [...draft];
+    const target = index + offset;
+    [moved[index], moved[target]] = [moved[target], moved[index]];
+    setDraft(moved);
   }
   async function save() {
     if (!roster) return;
     setSaving(true); setSettingsError(""); setNotice("");
     try {
-      const saved = await requestJson<Roster>(SETTINGS, { method: "PUT", body: JSON.stringify({
-        expected_revision: roster.revision, stocks: draft }) });
+      const saved = checkedRoster(await requestJson<Roster>(settingsPath, { method: "PUT", body: JSON.stringify({
+        ...(market === "US" && { market }), expected_revision: roster.revision, stocks: draft }) }), market);
       onRosterSaved();
-      const actual = checkedRoster(await fetchJson<Roster>(SETTINGS));
+      const actual = checkedRoster(await fetchJson<Roster>(settingsPath), market);
       setRoster(actual); setDraft(actual.stocks);
       setNotice(actual.revision === saved.revision ? "固定名單已儲存並讀回。" : "讀回時名單已再次更新，請核對。");
       search();
     } catch (err) { setSettingsError(message(err)); } finally { setSaving(false); }
   }
-  return <details className={styles.panel}><summary>自選股名單管理與盤後研究診斷</summary>
+  return <details className={styles.panel}><summary>{market === "US" ? "美股固定名單與盤後研究" : "自選股名單管理與盤後研究診斷"}</summary>
     <details><summary>管理固定名單{roster && `（啟用 ${roster.stocks.filter(s => s.enabled).length} 檔）`}</summary>
+      {roster?.effective_date && <p>名單生效日 {roster.effective_date}（紐約交易日）</p>}
       <fieldset disabled={saving || !roster}><legend>研究標的</legend>
         {draft.map((s, i) => <div key={s.stock_id} className={styles.toolbar}><label>
           <input type="checkbox" checked={s.enabled} onChange={e => setDraft(draft.map((r, n) => n === i ? { ...r, enabled: e.target.checked } : r))} /> {s.stock_id} {roster?.stock_names?.[s.stock_id]}
-        </label><button type="button" onClick={() => setDraft(draft.filter(row => row.stock_id !== s.stock_id))}>移除 {s.stock_id}</button></div>)}
+        </label>{market === "US" && <>
+          <button type="button" aria-label={`上移 ${s.stock_id}`} disabled={i === 0} onClick={() => moveStock(i, -1)}>上移</button>
+          <button type="button" aria-label={`下移 ${s.stock_id}`} disabled={i === draft.length - 1} onClick={() => moveStock(i, 1)}>下移</button>
+        </>}<button type="button" onClick={() => setDraft(draft.filter(row => row.stock_id !== s.stock_id))}>移除 {s.stock_id}</button></div>)}
         <form onSubmit={e => { e.preventDefault(); if (!draft.some(s => s.stock_id === symbol)) setDraft([...draft, { stock_id: symbol, enabled: true }]); setSymbol(""); }}>
-          <label>新增股票代號 <input value={symbol} required pattern="[0-9]{4}" onChange={e => setSymbol(e.target.value)} /></label>
+          <label>新增股票代號 <input value={symbol} required pattern={symbolPattern} onChange={e => setSymbol(e.target.value.toUpperCase())} /></label>
           <button>加入名單</button></form>
         <button type="button" onClick={save}>儲存名單</button>
       </fieldset><button type="button" disabled={saving} onClick={() => { setNotice(""); setRosterReload(n => n + 1); }}>重新讀取設定</button>
@@ -174,7 +194,7 @@ export default function FixedPostclose({ open, onRosterSaved }: { open: (id: str
     </details>
     <form className={styles.toolbar} onSubmit={e => { e.preventDefault(); search(); }}>
       <label>交易日 <input type="date" value={basis} onChange={e => setBasis(e.target.value)} /></label>
-      <label>按股查詢 <input value={filter} pattern="[0-9]{4}" placeholder="股票代號" onChange={e => setFilter(e.target.value)} /></label>
+      <label>按股查詢 <input value={filter} pattern={symbolPattern} placeholder="股票代號" onChange={e => setFilter(e.target.value.toUpperCase())} /></label>
       <button>查詢研究紀錄</button>
     </form>
     {error ? <p role="alert">{error}</p> : !list ? <p>讀取研究紀錄中…</p> : <>

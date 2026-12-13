@@ -72,6 +72,17 @@ _local_base_url = atlas_endpoint.local_base_url
 _fetch = atlas_endpoint.fetch_json
 
 
+def stock_exchange(db: Session, scope: str, symbol: str) -> str | None:
+    """Return a unique exchange from the local listing only, without repair or flush."""
+    with db.no_autoflush:
+        if scope == "us_stock":
+            query = db.query(USStockMaster.exchange).filter(USStockMaster.symbol == symbol, USStockMaster.is_active.is_(True))
+        else:
+            query = db.query(StockMaster.market).filter(StockMaster.stock_id == symbol)
+        exchanges = query.distinct().limit(2).all()
+    return str(exchanges[0][0] or "").upper() if len(exchanges) == 1 else None
+
+
 def read_stock_news(db: Session, stock_id: str, *, limit: int = 20, cursor: str | None = None) -> dict[str, Any]:
     # get_stock() can repair/backfill and commit; this endpoint is strictly read-only.
     with db.no_autoflush:

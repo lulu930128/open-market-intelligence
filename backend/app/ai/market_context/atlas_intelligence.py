@@ -8,7 +8,9 @@ import requests
 from app.ai.market_context.atlas_context import shadow_enabled
 from app.integrations import atlas_endpoint
 
-from app.ai.atlas_read_contract import PARAM_KEYS, READS, SCOPES
+from app.ai.atlas_read_contract import COMPANY_SCOPES, COMPANY_VIEWS, PARAM_KEYS, READS, SCOPES
+from app.config import settings
+from app.stocks.atlas_news import stock_exchange
 
 
 def plan(selection, question, scope_type, market, now=None, *, target_id=None):
@@ -46,6 +48,15 @@ def plan(selection, question, scope_type, market, now=None, *, target_id=None):
         requested.setdefault("macro.official_releases", {}).update(window)
     if "變更流" in question or "change feed" in question_lower:
         requested["news.changes"] = {"domain": "finance"} if re.search(r"財經|金融|finance", question_lower) else {}
+    if scope_type in ("stock", "us_stock"):
+        if re.search(r"公告異動|公告修訂|更正公告|修訂申報|amended filings?", question_lower):
+            requested["company.disclosure_changes"] = {}
+        elif re.search(r"公司公告|官方公告|重大訊息|重大公告|disclosures?", question_lower):
+            requested["company.disclosures"] = {}
+        if scope_type == "us_stock" and re.search(r"\bsec\b|(?:10-[qk]|8-k|6-k|20-f)|filings?", question_lower, re.ASCII):
+            requested["company.filings"] = {}
+        if re.search(r"法說|財測|財報|公司情報|供應鏈|產業鏈|新聞去重|反證|guidance|earnings call", question_lower):
+            requested["company.intelligence"] = {}
     if scope_type == "us_macro" and "macro.official_releases" in selected:
         release = requested.setdefault("macro.official_releases", {"country": "US"})
         group = {"CPIAUCSL": "cpi", "UNRATE": "employment", "PCEPI": "pce"}.get(str(target_id or "").upper())
@@ -85,7 +96,56 @@ def plan(selection, question, scope_type, market, now=None, *, target_id=None):
             "parameters": {**requested, **(selection.get("parameters") or {})}, "auto_planning": True}
 
 
-def read(capability, params, limit):
+def _matches_issuer(row, stock):
+    companies = row.get("companies")
+    return isinstance(companies, list) and any(
+        isinstance(company, dict) and company.get("id") == stock["company_id"]
+        and isinstance(company.get("securities"), list)
+        and any(isinstance(security, dict) and security.get("id") == stock["security_id"]
+                for security in company["securities"]) for company in companies)
+
+
+def _company_sources(capability, data, coverage):
+    stock = coverage["stock"]
+    if not all(isinstance(stock.get(key), str) and stock[key] for key in ("security_id", "company_id")):
+        return None
+    sources = []
+    if capability in COMPANY_VIEWS:
+        if coverage.get("view") != COMPANY_VIEWS[capability]:
+            return None
+        for row in data:
+            if not _matches_issuer(row, stock):
+                return None
+            if capability == "company.filings" and (not isinstance(row.get("filing"), dict)
+                                                    or not row["filing"].get("accession")):
+                return None
+            sources.append(row)
+    else:
+        remaining = {"reports", "calendar", "guidance", "relationships", "news_groups", "review_notices"}
+        for section in data:
+            name = section.get("section")
+            if not isinstance(name, str) or name not in remaining or not isinstance(section.get("items"), list):
+                return None
+            remaining.remove(name)
+            for row in section["items"]:
+                if not isinstance(row, dict):
+                    return None
+                if name == "news_groups":
+                    if not isinstance(row.get("originals"), list) or not row["originals"]:
+                        return None
+                    sources.extend(row["originals"])
+                else:
+                    sources.append(row if name == "review_notices" else row.get("evidence"))
+        if remaining:
+            return None
+    if any(not isinstance(s, dict) or not s.get("id") or not s.get("source_id")
+           or not isinstance(s.get("canonical_url"), str) or not s["canonical_url"].startswith(("https://", "http://"))
+           for s in sources):
+        return None
+    return [s["canonical_url"] for s in sources]
+
+
+def read(capability, params, limit, *, timeout=None, scope_error=None):
     _, path, profile = READS[capability]
     query = {key: params[key] for key in PARAM_KEYS[capability] if key in params}
     result = {"provider": "Open Intel Atlas", "schema_version": "omi.atlas.intelligence.v1", "profile": profile,
@@ -93,6 +153,16 @@ def read(capability, params, limit):
               "decision_usable": False, "source_refs": [], "status": "unavailable"}
     if not shadow_enabled():
         return {**result, "status": "disabled", "missing": ["atlas_shadow_disabled"]}
+    if scope_error:
+        return {**result, "missing": [scope_error]}
+    if capability in COMPANY_SCOPES:
+        if not query.get("exchange") or not query.get("symbol"):
+            return {**result, "missing": ["atlas_listing_required"]}
+        if capability == "company.intelligence" and not settings.omi_atlas_news_enabled:
+            return {**result, "status": "disabled", "missing": ["atlas_news_disabled"]}
+        limit = min(50, max(1, limit))
+        if capability in COMPANY_VIEWS:
+            query["view"] = COMPANY_VIEWS[capability]
     release_view = query.pop("release_view", None)
     if capability == "macro.official_releases" and release_view == "latest_published":
         if not query.get("group") or any(key in query for key in ("groups", "cursor", "release_id")):
@@ -166,7 +236,7 @@ def read(capability, params, limit):
         if capability == "events.window":
             query["profile"] = profile
     try:
-        code, body = atlas_endpoint.request_json(path, query)
+        code, body = atlas_endpoint.request_json(path, query, **({"total_timeout": timeout} if timeout else {}))
     except atlas_endpoint.AtlasEndpointError as exc:
         return {**result, "missing": [exc.reason]}
     except requests.Timeout:
@@ -178,9 +248,18 @@ def read(capability, params, limit):
     if not isinstance(body, dict) or body.get("contract_version") != "1.2" or body.get("profile") != profile:
         return {**result, "status": "incompatible", "missing": ["atlas_contract_mismatch"]}
     data = body.get("data")
+    if any(body.get(key) is not None and not isinstance(body[key], dict)
+           for key in ("coverage", "freshness", "pagination", "query")):
+        return {**result, "status": "incompatible", "missing": ["atlas_payload_mismatch"]}
+    coverage = body.get("coverage") or {}
+    if capability in COMPANY_SCOPES or (capability == "events.window" and ("exchange" in query or "symbol" in query)):
+        stock = ((body.get("query") or {}) if capability == "events.window" else coverage).get("stock")
+        if not isinstance(stock, dict) or any(stock.get(k) != query.get(k) for k in ("exchange", "symbol")):
+            return {**result, "status": "incompatible", "missing": ["atlas_stock_scope_mismatch"]}
+        coverage = {**coverage, "stock": stock}
     if capability == "news.changes" and ("exchange" in query or "symbol" in query):
         stock = body.get("stock") or {}
-        if (stock.get("exchange") != query.get("exchange") or stock.get("symbol") != query.get("symbol")
+        if (not isinstance(stock, dict) or stock.get("exchange") != query.get("exchange") or stock.get("symbol") != query.get("symbol")
                 or body.get("order") not in {"forward", "recent"}
                 or ("order" in query and body["order"] != query["order"])):
             return {**result, "status": "incompatible", "missing": ["atlas_change_scope_mismatch"]}
@@ -188,39 +267,66 @@ def read(capability, params, limit):
         data = [data]
     if not isinstance(data, list) or any(not isinstance(item, dict) for item in data):
         return {**result, "status": "incompatible", "missing": ["atlas_payload_mismatch"]}
-    refs = [item.get("release_url") for item in data if item.get("release_url")]
+    refs = [item[key] for item in data for key in ("release_url", "representative_url") if isinstance(item.get(key), str)]
+    if capability in COMPANY_SCOPES:
+        refs = _company_sources(capability, data, coverage)
+        if refs is None:
+            return {**result, "status": "incompatible", "missing": ["atlas_company_evidence_mismatch"]}
     pagination = dict(body.get("pagination") or {})
     if capability == "news.changes":
         scope = {k: v for k, v in query.items() if k in PARAM_KEYS[capability] and k != "cursor"}
         for name, order in (("next", body.get("order", "forward")), ("head", "forward")):
             if pagination.get(f"{name}_cursor"):
                 pagination[f"{name}_query"] = {**scope, "order": order, "cursor": pagination[f"{name}_cursor"]}
-    coverage = body.get("coverage")
     if capability == "news.changes" and body.get("stock"):
         coverage = {**(coverage or {}), "stock": body["stock"], "entity_match": body.get("entity_match"),
                     "legacy_coverage": body.get("legacy_coverage")}
     return {**result, **{k: body.get(k) for k in ("freshness", "generated_at", "warnings")}, "coverage": coverage,
             "pagination": pagination,
-            "time_basis": {"macro.official_releases": "official_calendar_or_publication_precision",
+            "time_basis": {"company.disclosures": "publication_or_observation", "company.filings": "publication_or_observation",
+                           "company.disclosure_changes": "first_seen_at", "company.intelligence": "per_section_evidence",
+                           "macro.official_releases": "official_calendar_or_publication_precision",
                            "events.window": "event_last_updated_at_no_causal_attribution",
                            "news.changes": "durable_change_sequence"}[capability],
-            "status": "available" if data else "ready_empty", "source_refs": list(dict.fromkeys(refs)),
+            "status": "available" if (refs if capability == "company.intelligence" else data) else "ready_empty",
+            "source_refs": list(dict.fromkeys(refs)),
             "returned_count": len(data), "items": data}
 
 
-def attach(result, selection, *, target=None):
+def attach(result, selection, *, target=None, db=None, scope_type=None):
     wanted = set(selection.get("required") or selection.get("include") or []) | set(selection.get("optional") or [])
+    scope = scope_type or (target or {}).get("type")
+    if scope == "tw_stock":
+        scope = "stock"
+    scoped = set(COMPANY_SCOPES) | {"news.changes", "events.window"}
+    listing = {}
+    if scope in ("stock", "us_stock") and wanted & scoped and shadow_enabled():
+        symbol = str((target or {}).get("id") or "").strip().upper()
+        local = result.get("data", {}).get("stock") or {}
+        exchange = stock_exchange(db, scope, symbol) if db is not None else str(
+            local.get("exchange") or local.get("market") or "").upper()
+        if symbol and exchange in (("NASDAQ", "NYSE") if scope == "us_stock" else ("TWSE", "TPEX")):
+            listing = {"symbol": symbol, "exchange": exchange}
     for capability, (slot, _, _) in READS.items():
         if capability not in wanted:
             continue
         params = dict((selection.get("parameters") or {}).get(capability, {}))
-        if capability == "news.changes" and (target or {}).get("type") == "us_stock":
-            listing = result.get("data", {}).get("stock") or {}
-            params.setdefault("symbol", target["id"])
-            params.setdefault("exchange", str(listing.get("exchange") or "").upper())
-            if "cursor" not in params:
+        error = timeout = None
+        if capability in COMPANY_SCOPES and scope not in COMPANY_SCOPES[capability]:
+            error = "atlas_unsupported_scope"
+        elif capability in scoped and scope in ("stock", "us_stock"):
+            if not listing:
+                error = "atlas_listing_unresolved"
+            elif any(k in params and params[k] != v for k, v in listing.items()):
+                error = "atlas_listing_conflict"
+            else:
+                params.update(listing)
+                if db is not None:
+                    timeout = settings.omi_atlas_stock_timeout_seconds
+            if capability == "news.changes" and "cursor" not in params:
                 params.setdefault("order", "recent")
-        payload = read(capability, params, (selection.get("limits") or {}).get(capability, 10))
+        payload = read(capability, params, (selection.get("limits") or {}).get(capability, 10),
+                       timeout=timeout, scope_error=error)
         data = result.setdefault("data", {})
         compact = data.setdefault("compact", {})
         compact[slot] = data[slot] = payload

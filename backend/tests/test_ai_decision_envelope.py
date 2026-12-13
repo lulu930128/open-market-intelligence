@@ -2588,6 +2588,39 @@ class AiDecisionEnvelopeTests(unittest.TestCase):
                     freshness_quality["issues"],
                 )
 
+    def test_v4_diagnostic_freshness_summary_matches_final_quality(self):
+        for market, status in (("TW", "partial"), ("US", "missing"), ("KR", "stale"), ("JP", "unknown")):
+            with self.subTest(market=market, status=status):
+                response = _v2_response(freshness_by_domain={"daily": status})
+                target = {"type": "data_freshness", "market": market, "id": None}
+                response.update(target=target, resolution={"target": target})
+                response["result"]["data"]["compact"] = {
+                    "kind": "data_freshness_compact_evidence", "status": status, "target": target,
+                    "freshness_by_domain": {"daily": status},
+                }
+                response["query_plan"] = {"target_type": "data_freshness", "selection":
+                    capability_contract.normalize_selection(
+                        selection={"include": ["diagnostics.data_freshness"]},
+                        output="evidence_only", realtime_policy="cache_only", payload_level="compact",
+                        scope_type="data_freshness", question_intent="data_freshness")}
+                canonical = decision_envelope.for_requested_contract(
+                    response, requested_contract_version="omi.decision.v4")
+                evidence = canonical["evidence"]
+                data = evidence["data"]["data.freshness"]
+                self.assertFalse(data["is_current"])
+                self.assertFalse(data["temporal_is_current"])
+                self.assertIn("diagnostics.data_freshness", data["selected_capabilities"])
+                for key in ("status", "is_current", "refresh_recommended", "temporal_status"):
+                    self.assertEqual(data[key], evidence["freshness_by_capability"]["data.freshness"][key])
+
+    def test_identity_alone_does_not_certify_a_dataset(self):
+        from app.ai.decision_envelope_v4 import _project_selected_freshness
+        projected = {}
+        _project_selected_freshness({"evidence": {}}, selection={"required": ["target.identity"]},
+                                    projected_data=projected)
+        self.assertFalse(projected["data.freshness"]["is_current"])
+        self.assertEqual(projected["data.freshness"]["status"], "not_applicable")
+
     def test_v4_includes_freshness_and_source_health_payload_when_selected(
         self,
     ) -> None:

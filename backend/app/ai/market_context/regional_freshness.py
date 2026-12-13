@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.jp_market.daily_projection import read_daily_rows, read_overview_rows
-from app.ai.evidence_passport import build_evidence_passport
+from app.ai.evidence_passport import build_evidence_passport, database_source_name
 from app.ai.market_payload_contract import slot_envelope
 from app.db.models import (
     CryptoDerivativesMetric,
@@ -27,7 +27,6 @@ from app.db.models import (
     KRInvestorTradeDaily,
     KRStockMaster,
     USCompanyProfile,
-    USCorporateAction,
     USSecCompanyFact,
     USShortVolumeDaily,
     USStockMaster,
@@ -75,7 +74,7 @@ REGIONAL_TABLE_SPECS: dict[str, tuple[RegionalTableSpec, ...]] = {
         RegionalTableSpec("us_daily_price", None, None, None, _us_expected),
         RegionalTableSpec("us_company_profile", USCompanyProfile, USCompanyProfile.fetched_at, USCompanyProfile.symbol),
         RegionalTableSpec("us_sec_company_fact", USSecCompanyFact, USSecCompanyFact.filed_date, USSecCompanyFact.symbol),
-        RegionalTableSpec("us_corporate_action", USCorporateAction, USCorporateAction.event_date, USCorporateAction.symbol),
+        RegionalTableSpec("us_corporate_action", None, None, None, _us_expected),
         RegionalTableSpec("us_short_volume_daily", USShortVolumeDaily, USShortVolumeDaily.trade_date, USShortVolumeDaily.symbol, _us_expected),
     ),
     "JP": (
@@ -107,7 +106,29 @@ def _table_state(
     spec: RegionalTableSpec,
     symbol: str | None,
     checked_at: datetime,
+    us_coverage=None,
 ) -> dict[str, Any]:
+    if spec.name == "us_corporate_action":
+        from app.us_market.corporate_action_history import read_market_action_interval, read_research_action_interval
+        expected = _us_expected(checked_at)
+        if expected is None:
+            return {"expected": None, "latest": None, "row_count": 0,
+                    "availability": "missing", "freshness": "unknown"}
+        if symbol:
+            proof = read_research_action_interval(db, symbol=symbol, end=expected, cutoff=checked_at)
+        else:
+            proof = read_market_action_interval(db, coverage=us_coverage, cutoff=checked_at)
+        usable = proof["facts_usable"]
+        observed = proof["coverage_status"] == "partial"
+        return {
+            "expected": expected.isoformat(), "latest": proof["coverage_end"] if usable else None,
+            "row_count": proof["total_count"], "availability": "available" if usable else
+            "partial" if observed else "missing",
+            "freshness": "current" if usable else "unknown" if observed else "missing",
+            **{key: proof[key] for key in ("coverage_start", "coverage_end", "coverage_status", "source_scope",
+               "as_of", "checkpoint_id", "raw_result_ids", "empty_result_is_valid", "listing_status",
+               "expected_symbols", "covered_symbols", "observed_event_count", "warnings") if key in proof},
+        }
     if spec.name == "jp_daily_price" and settings.jp_canonical_daily_mode == "on":
         expected = _jp_expected(checked_at)
         if symbol:
@@ -152,10 +173,7 @@ def _table_state(
                 row_count = len(result.result.resolved.bars)
                 current = result.postcondition_satisfied
         else:
-            coverage = US_FULL_MARKET_EOD_LIFECYCLE.compute_coverage(
-                db,
-                expected_trade_date=expected,
-            )
+            coverage = us_coverage
             latest = coverage.latest_data_date
             row_count = len(coverage.current_symbols)
             current = bool(coverage.members) and not (
@@ -173,7 +191,9 @@ def _table_state(
             ),
             "expected": _json_value(expected),
         }
-    query = db.query(func.max(spec.latest_column), func.count(spec.model.id))
+    # All registered tables have non-null primary keys. COUNT(*) preserves
+    # exact cardinality and allows an index-only scan of the date column.
+    query = db.query(func.max(spec.latest_column), func.count()).select_from(spec.model)
     if symbol and spec.symbol_column is not None:
         query = query.filter(spec.symbol_column == symbol)
     latest, row_count = query.one()
@@ -209,12 +229,18 @@ def read_regional_data_freshness(
         raise ValueError(f"Unsupported data freshness market: {market}")
     normalized_symbol = str(symbol or "").strip().upper() or None
     checked_at = now()
+    us_coverage = None
+    if normalized_market == "US" and not normalized_symbol and (day := _us_expected(checked_at)):
+        us_coverage = US_FULL_MARKET_EOD_LIFECYCLE.compute_coverage(
+            db, expected_trade_date=day, available_at=checked_at,
+        )
     tables = {
         spec.name: _table_state(
             db,
             spec=spec,
             symbol=normalized_symbol,
             checked_at=checked_at,
+            us_coverage=us_coverage,
         )
         for spec in REGIONAL_TABLE_SPECS[normalized_market]
     }
@@ -235,7 +261,7 @@ def read_regional_data_freshness(
         warnings.append(f"Stale {normalized_market} local datasets: {', '.join(stale)}.")
     if unknown:
         warnings.append(
-            f"Release calendar or TTL is not defined for {normalized_market}: {', '.join(unknown)}."
+            f"Freshness or coverage is unverified for {normalized_market}: {', '.join(unknown)}."
         )
     slot_status = {
         "current": "ready",
@@ -293,7 +319,7 @@ def read_regional_data_freshness(
         "missing": missing,
         "warnings": warnings,
         "source_refs": [
-            {"type": "database", "name": "open_market_intelligence.db", "market": normalized_market}
+            {"type": "database", "name": database_source_name(db.get_bind().dialect.name), "market": normalized_market}
         ],
     }
     envelope["evidence_passport"] = build_evidence_passport(

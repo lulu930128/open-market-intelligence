@@ -69,3 +69,68 @@ test("fixed TW research persists membership and opens a blocked day independentl
   await expect(panel.getByRole("checkbox", { name: "2330" })).not.toBeChecked();
   expect(writes).toHaveLength(2);
 });
+
+test("US fixed roster writes only US and opens a dated NO_SETUP report", async ({ page }) => {
+  let stocks = [{ stock_id: "MCD", enabled: true }];
+  let revision = "a".repeat(64);
+  const history: URL[] = [];
+  await page.route(/\/(?:omi-data|api)\//, async route => {
+    const url = new URL(route.request().url());
+    if (url.pathname.endsWith("/fixed-stocks")) {
+      expect(url.searchParams.get("market")).toBe("US");
+      if (route.request().method() === "PUT") {
+        const body = route.request().postDataJSON();
+        expect(body.expected_revision).toBe(revision);
+        expect(body.market).toBe("US");
+        stocks = body.stocks;
+        revision = "b".repeat(64);
+      }
+      return route.fulfill({ json: { market: "US", stocks, revision } });
+    }
+    if (url.pathname.endsWith("/fixed-postclose")) {
+      expect(url.searchParams.get("market")).toBe("US");
+      history.push(url);
+      const row = { basis: "2026-12-10", stock_id: "MCD", status: "NO_SETUP", attempts: 1 };
+      return route.fulfill({ json: { market: "US", basis: row.basis, has_more: false, session_recorded: true,
+        items: [{ ...row, ...(url.searchParams.has("stock_id") && { report: {
+          observations: [], directions: { long: { status: "NO_SETUP", signals: [], reason_codes: ["US_DIRECTION_SCORE_BELOW_THRESHOLD"] } },
+          price_map: { atr: 2 }, technical: { windows: {} },
+        } }) }] } });
+    }
+    return route.fulfill({ status: 503, json: { detail: "isolated fixture" } });
+  });
+  await page.goto("/research?market=US");
+  await page.getByText("美股固定名單與盤後研究", { exact: true }).click();
+  await page.getByText(/管理固定名單/).click();
+  await page.getByRole("checkbox", { name: "MCD" }).uncheck();
+  await page.getByLabel("新增股票代號").fill("brk.b");
+  await page.getByRole("button", { name: "加入名單" }).click();
+  await page.getByRole("button", { name: "上移 BRK.B" }).click();
+  await page.getByRole("button", { name: "儲存名單" }).click();
+  await expect(page.getByText("固定名單已儲存並讀回。")).toBeVisible();
+  expect(stocks).toEqual([{ stock_id: "BRK.B", enabled: true }, { stock_id: "MCD", enabled: false }]);
+  await page.getByRole("button", { name: /MCD.*無合格方案/ }).click();
+  await expect(page.getByText(/US_DIRECTION_SCORE_BELOW_THRESHOLD/)).toBeVisible();
+  expect(history.at(-1)?.searchParams.get("basis")).toBe("2026-12-10");
+  expect(history.at(-1)?.searchParams.get("stock_id")).toBe("MCD");
+});
+
+test("US editor fails closed on a TW-only Backend", async ({ page }) => {
+  await page.route(/\/(?:omi-data|api)\//, async route => {
+    expect(route.request().method()).toBe("GET");
+    const url = new URL(route.request().url());
+    if (url.pathname.endsWith("/fixed-stocks")) {
+      return route.fulfill({ json: { revision: "a".repeat(64), stocks: [{ stock_id: "2330", enabled: true }] } });
+    }
+    if (url.pathname.endsWith("/fixed-postclose")) {
+      return route.fulfill({ json: { basis: null, items: [], has_more: false, session_recorded: false } });
+    }
+    return route.fulfill({ status: 503, json: { detail: "isolated fixture" } });
+  });
+  await page.goto("/research?market=US");
+  await page.getByText("美股固定名單與盤後研究", { exact: true }).click();
+  await page.getByText(/管理固定名單/).click();
+  await expect(page.getByText(/後端未確認美股固定名單/)).toBeVisible();
+  await expect(page.getByText(/後端未確認美股研究紀錄/)).toBeVisible();
+  await expect(page.getByRole("button", { name: "儲存名單" })).toBeDisabled();
+});

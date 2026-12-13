@@ -70,6 +70,7 @@ class AIToolBoundaryTests(unittest.TestCase):
                 "trade_date": "2026-08-27",
                 "realtime_policy": "prefer_live",
                 "external_fetch_allowed": False,
+                "read_budget_seconds": ANY,
                 "quote_acquisition_requested": False,
                 "fallback_to_cached": True,
                 "include_intraday": False,
@@ -125,7 +126,7 @@ class AIToolBoundaryTests(unittest.TestCase):
         )
         broad_reader.assert_not_called()
 
-    def test_explicit_us_market_uses_supplemental_index_without_tw_reader(
+    def test_explicit_us_market_indices_use_market_reader_only(
         self,
     ) -> None:
         payload = AiAskRequest(
@@ -182,15 +183,12 @@ class AIToolBoundaryTests(unittest.TestCase):
             )
 
         self.assertEqual(action, "omi.read_market_overview")
-        read_us.assert_called_once()
-        self.assertEqual(read_us.call_args.kwargs["symbol"], "^GSPC")
+        read_us.assert_not_called()
         read_indices.assert_called_once()
         read_tw.assert_not_called()
         self.assertEqual(result["target"]["type"], "market")
         self.assertEqual(result["target"]["id"], "US")
-        reference = result["data"]["compact"]["representative_index"]
-        self.assertEqual(reference["id"], "^GSPC")
-        self.assertFalse(reference["scope_replacement"])
+        self.assertNotIn("representative_index", result["data"]["compact"])
         self.assertEqual(
             result["data"]["compact"]["market"]["indices"],
             indices_result,
@@ -676,6 +674,7 @@ class AIToolBoundaryTests(unittest.TestCase):
 
     def test_futures_compact_separates_night_quote_daily_close_and_post_close_chips(self) -> None:
         compact = _build_tw_futures_compact(
+            expected_daily_date="2026-07-17",
             symbol="TXF",
             latest_quote={
                 "symbol": "TXF",
@@ -689,7 +688,7 @@ class AIToolBoundaryTests(unittest.TestCase):
             },
             latest_daily={
                 "trade_date": "2026-07-17",
-                "close_price": 42_725,
+                "close_price": 42_725, "open_price": 42_000, "high_price": 42_800, "low_price": 41_910,
                 "source": "taifex_daily_market",
             },
             daily_chart={"points": [{"date": "2026-07-17", "close": 42_725}]},
@@ -772,8 +771,29 @@ class AIToolBoundaryTests(unittest.TestCase):
             compact["freshness_by_domain"]["source_health"]["is_current"]
         )
 
+    def test_futures_daily_checks_released_day_independently_of_quote(self):
+        for day, high, expected in (("2026-07-17", 112, "stale"), ("2026-07-20", 112, "ready"),
+                                    ("2026-07-21", 112, "blocked"), (None, 112, "blocked"),
+                                    ("2026-07-20", None, "missing")):
+            compact = _build_tw_futures_compact(
+                symbol="TMF", expected_daily_date="2026-07-20",
+                latest_quote={"last_price": 123, "freshness": {"status": "live"}},
+                latest_daily={"trade_date": day, "close_price": 111, "open_price": 108,
+                              "high_price": high, "low_price": 107},
+                daily_chart={"points": [{"date": day, "close": 111}]}, intraday_chart=None,
+                analysis={}, institutional_position=None, options_sentiment=None, market_chip_trend={},
+                derivatives=None, payload_level_value="compact")
+            self.assertEqual(compact["slots"]["daily_chart"]["status"], expected)
+            self.assertEqual(compact["daily_chart"]["latest_data_date"], day)
+            self.assertEqual(compact["freshness_by_capability"]["daily.ohlcv"]["decision_usable"],
+                             expected == "ready")
+            self.assertEqual(compact["daily_chart"]["is_current"], expected == "ready")
+            self.assertTrue(compact["freshness_by_domain"]["quote"]["is_current"])
+            self.assertEqual(compact["freshness_by_capability"]["daily.ohlcv"]["expected"], "2026-07-20")
+
     def test_futures_compact_preserves_intraday_contract_volume(self) -> None:
         compact = _build_tw_futures_compact(
+            expected_daily_date="2026-07-27",
             symbol="TXF",
             latest_quote={
                 "symbol": "TXF",

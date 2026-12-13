@@ -297,6 +297,38 @@ class QueryPlanContractTests(unittest.TestCase):
         finally:
             db.close()
 
+    def test_job_summary_matches_detail_without_promoting_incomplete_work(self) -> None:
+        db = make_session()
+        try:
+            for result, public in (
+                ({"status": "source_exhausted", "postcondition_met": False}, "partial"),
+                ({"status": "completed", "postcondition_met": False}, "partial"),
+                ({"status": "completed", "continuation_required": True}, "partial"),
+                ({"status": "partial_success"}, "partial"),
+                ({"status": "data_blocked"}, "partial"),
+                ({"status": "unavailable"}, "failed"),
+                ({"status": "completed", "postcondition_met": True, "missing_count": 1}, "completed"),
+                ({"status": "rejected"}, "completed"),
+            ):
+                with self.subTest(result=result):
+                    job = job_service.create_job(db, job_type="market_data.eod_coverage_reconcile",
+                                                 target="TW:fixture", progress_total=6)
+                    completed = job_service.complete_job(db, job.id, result=result)
+                    self.assertEqual(completed.status, "success")
+                    self.assertEqual(completed.progress_current, 6 if public == "completed" else 0)
+                    for full in (True, False):
+                        view = job_service.serialize_job(completed, include_payload=full)
+                        self.assertEqual(view["public_status"], public)
+                        if public != "completed":
+                            self.assertNotEqual(view["message"], "Job completed.")
+            # Historical summary from before the postcondition was retained.
+            job.result_summary_json = '{"status":"source_exhausted"}'
+            job.message = "Job completed."
+            self.assertEqual(job_service.serialize_job(job, include_payload=False)["public_status"], "partial")
+            self.assertEqual(job.message, "Job completed.")
+        finally:
+            db.close()
+
     def test_job_public_status_uses_final_business_state(self) -> None:
         db = make_session()
         try:

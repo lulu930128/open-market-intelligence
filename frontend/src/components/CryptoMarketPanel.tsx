@@ -5,21 +5,19 @@ import { emitDataStatusEvent } from "@/lib/dataStatusEvents";
 import { omiChartColors } from "@/lib/themeColors";
 import {
   cryptoSubscriptionItem,
-  cryptoSubscriptionResourceEnabled,
+  subscriptionModeAllowsManualRefresh,
+  MARKET_DATA_SUBSCRIPTIONS_UPDATED_EVENT,
+  type MarketSelectionRefresh,
   loadMarketDataSubscriptionSettings,
   type MarketDataSubscriptionItem,
   type MarketDataSubscriptionSettingsRead,
 } from "@/lib/marketDataSubscriptions";
 import { useI18n, type TranslationFunction } from "@/i18n";
 import {
-  CRYPTO_BASE_OPTIONS,
   buildCryptoKlineInstruments,
   cryptoBaseOptionsFromAssets,
-  cryptoInstrumentsForBase,
   type CryptoBaseAsset,
   type CryptoAssetDefinition,
-  type CryptoKLineInstrument,
-  type CryptoProvider,
   type CryptoProviderContract,
 } from "@/types/cryptoMarket";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -315,56 +313,6 @@ type CryptoRefreshResult = {
   }>;
 };
 
-function fallbackSubscriptionItem(base: CryptoBaseAsset): MarketDataSubscriptionItem {
-  const normalizedBase = base.toUpperCase();
-  const alwaysOn = normalizedBase === "BTC";
-  const usdtReference = normalizedBase === "USDT";
-  const resources: Record<string, boolean> = {
-    quote: true,
-    order_book: true,
-    ohlcv: true,
-    market_cap: true,
-  };
-
-  if (usdtReference) {
-    resources.twd_reference = true;
-  } else {
-    resources.derivatives = true;
-    resources.liquidation_event = true;
-    resources.long_short_ratio = true;
-  }
-
-  if (normalizedBase === "BTC" || normalizedBase === "ETH") {
-    resources.taiwan_spread = true;
-  }
-
-  return {
-    key: `crypto:${normalizedBase}`,
-    market: "crypto",
-    group: "crypto",
-    label: normalizedBase,
-    mode: alwaysOn ? "always_on" : "on_select",
-    resources,
-    intervals: {
-      quote_seconds: alwaysOn ? 5 : 15,
-      order_book_seconds: alwaysOn ? 5 : 30,
-      ohlcv_seconds: usdtReference ? 120 : alwaysOn ? 30 : 60,
-      derivatives_seconds: alwaysOn ? 120 : 300,
-      liquidation_event_seconds: alwaysOn ? 5 : 15,
-      long_short_ratio_seconds: alwaysOn ? 300 : 900,
-      market_cap_seconds: 900,
-    },
-    note: "Frontend fallback used only when the settings API is unavailable.",
-  };
-}
-
-const FALLBACK_MARKET_DATA_SUBSCRIPTION_SETTINGS: MarketDataSubscriptionSettingsRead = {
-  kind: "market_data_subscription_settings",
-  version: "frontend_fallback.v1",
-  source: "frontend_fallback",
-  items: CRYPTO_BASE_OPTIONS.map(fallbackSubscriptionItem),
-};
-
 const EMPTY_CRYPTO_TREND_HISTORY: CryptoTrendHistory = {
   quote: [],
   liquidity: [],
@@ -524,9 +472,6 @@ function subscriptionSourceLabel(
   t: TranslationFunction
 ) {
   if (!settings) return t("crypto.market.subscriptionSource.loading");
-  if (settings.source === "frontend_fallback") {
-    return t("crypto.market.subscriptionSource.frontendFallback");
-  }
   return settings.source;
 }
 
@@ -571,127 +516,6 @@ function loadFailureMessage(
   const detail = failures[0]?.error.message;
   const message = t(messageKey, { resources });
   return detail ? `${message}: ${detail}` : message;
-}
-
-async function loadMarketDataSubscriptionSettingsForPanel() {
-  try {
-    return await loadMarketDataSubscriptionSettings();
-  } catch {
-    return FALLBACK_MARKET_DATA_SUBSCRIPTION_SETTINGS;
-  }
-}
-
-function refreshBasesForResource(
-  settings: MarketDataSubscriptionSettingsRead | null,
-  selectedBase: CryptoBaseAsset,
-  resource: string,
-  baseOptions: readonly CryptoBaseAsset[]
-) {
-  const bases: CryptoBaseAsset[] = [];
-  baseOptions.forEach((base) => {
-    if (!cryptoSubscriptionResourceEnabled(settings, base, resource)) return;
-    const item = cryptoSubscriptionItem(settings, base);
-    if (item?.mode === "always_on" || base === selectedBase) {
-      bases.push(base);
-    }
-  });
-  return bases;
-}
-
-function spotProviderSymbolBatches(
-  bases: CryptoBaseAsset[],
-  instruments: readonly CryptoKLineInstrument[]
-) {
-  const symbolsByProvider = new Map<CryptoProvider, Set<string>>();
-
-  bases.forEach((base) => {
-    cryptoInstrumentsForBase(base, instruments).forEach((instrument) => {
-      const providers = instrument.sourceProviders?.length
-        ? instrument.sourceProviders
-        : [instrument.provider];
-      providers.forEach((provider) => {
-        const symbols = symbolsByProvider.get(provider) ?? new Set<string>();
-        symbols.add(instrument.symbol);
-        symbolsByProvider.set(provider, symbols);
-      });
-    });
-  });
-
-  return Array.from(symbolsByProvider.entries()).map(([provider, symbols]) => ({
-    providers: provider,
-    symbols: Array.from(symbols),
-  }));
-}
-
-function assetDefinitionByBase(
-  assets: readonly CryptoAssetDefinition[] | null | undefined,
-  base: CryptoBaseAsset
-) {
-  return assets?.find((asset) => asset.asset.toUpperCase() === base.toUpperCase()) ?? null;
-}
-
-function supportsTaiwanSpread(
-  base: CryptoBaseAsset,
-  assets: readonly CryptoAssetDefinition[] | null | undefined
-) {
-  const definition = assetDefinitionByBase(assets, base);
-  if (!definition) return base === "BTC" || base === "ETH";
-  return definition.resources?.taiwan_spread === true;
-}
-
-function derivativeProviderSymbolBatches(
-  bases: CryptoBaseAsset[],
-  assets: readonly CryptoAssetDefinition[] | null | undefined
-) {
-  const symbolsByProvider = new Map<"binance" | "okx", Set<string>>();
-
-  bases.forEach((base) => {
-    if (base === "USDT") return;
-
-    const definition = assetDefinitionByBase(assets, base);
-    const supportsBinance = definition
-      ? definition.resources?.binance_perpetual === true
-      : true;
-    const supportsOkx = definition
-      ? definition.resources?.okx_perpetual === true
-      : true;
-
-    ([
-      ["binance", supportsBinance],
-      ["okx", supportsOkx],
-    ] as const).forEach(([provider, supported]) => {
-      if (!supported) return;
-      const symbols = symbolsByProvider.get(provider) ?? new Set<string>();
-      symbols.add(`${base}-USDT`);
-      symbolsByProvider.set(provider, symbols);
-    });
-  });
-
-  return Array.from(symbolsByProvider.entries()).map(([provider, symbols]) => ({
-    providers: provider,
-    symbols: Array.from(symbols),
-  }));
-}
-
-function liquidationSymbolsForBases(
-  bases: CryptoBaseAsset[],
-  assets: readonly CryptoAssetDefinition[] | null | undefined
-) {
-  const symbols = new Set<string>();
-
-  bases.forEach((base) => {
-    if (base === "USDT") return;
-
-    const definition = assetDefinitionByBase(assets, base);
-    const supportsBinance = definition
-      ? definition.resources?.binance_perpetual === true
-      : true;
-    if (!supportsBinance) return;
-
-    symbols.add(`${base}-USDT`);
-  });
-
-  return Array.from(symbols);
 }
 
 function firstBySymbol(rows: CryptoTicker[], provider: string, symbol: string) {
@@ -888,11 +712,14 @@ function buildLiquidationHeatmap(rows: readonly CryptoLiquidationHeatmapCell[]):
 }
 
 type Props = {
+  selectionRefresh?: MarketSelectionRefresh | null;
   selectedBase: CryptoBaseAsset;
   selectedInstrumentKey: string | null;
 };
 
-function emitCryptoRefreshStatus(results: CryptoRefreshResult[], t: TranslationFunction) {
+function emitCryptoRefreshStatus(results: CryptoRefreshResult[], t: TranslationFunction, source: string) {
+  const incomplete = !results.length || results.some((result) =>
+    result.status !== "success" || result.error_count > 0 || result.skipped_count > 0 || !result.refreshed_count);
   const requestedCount = results.reduce((sum, result) => sum + result.requested_count, 0);
   const refreshedCount = results.reduce((sum, result) => sum + result.refreshed_count, 0);
   const errorCount = results.reduce((sum, result) => sum + result.error_count, 0);
@@ -901,8 +728,8 @@ function emitCryptoRefreshStatus(results: CryptoRefreshResult[], t: TranslationF
 
   emitDataStatusEvent({
     market: "crypto",
-    level: errorCount > 0 ? "warning" : refreshedCount > 0 ? "success" : "info",
-    title: errorCount > 0
+    level: incomplete ? "warning" : "success",
+    title: incomplete
       ? t("crypto.market.refreshPartial")
       : t("crypto.market.refreshComplete"),
     message: t("crypto.market.refreshSummary", {
@@ -912,7 +739,7 @@ function emitCryptoRefreshStatus(results: CryptoRefreshResult[], t: TranslationF
       skipped: skippedCount,
       errors: errorCount,
     }),
-    source: t("crypto.market.eyebrow"),
+    source,
   });
 }
 
@@ -973,7 +800,7 @@ function summarizeCryptoAutoRefreshIssue(
   };
 }
 
-export default function CryptoMarketPanel({ selectedBase, selectedInstrumentKey }: Props) {
+export default function CryptoMarketPanel({ selectedBase, selectedInstrumentKey, selectionRefresh }: Props) {
   const { locale, t } = useI18n();
   const [quotes, setQuotes] = useState<CryptoTicker[]>([]);
   const [orderBooks, setOrderBooks] = useState<CryptoOrderBook[]>([]);
@@ -995,7 +822,10 @@ export default function CryptoMarketPanel({ selectedBase, selectedInstrumentKey 
   const [chartProfessionalMode, setChartProfessionalMode] = useState(false);
   const [klineRefreshRevision, setKlineRefreshRevision] = useState(0);
   const [activeDataView, setActiveDataView] = useState<CryptoDataView>("overview");
-  const onSelectRefreshKeyRef = useRef<string | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
+  const viewRef = useRef<symbol | null>(null);
+  const requestRef = useRef<symbol | null>(null);
+  const policyRef = useRef(0);
   const lastAutoRefreshIssueRef = useRef<string | null>(null);
   const cryptoBaseOptions = useMemo(
     () => cryptoBaseOptionsFromAssets(providerAssets),
@@ -1024,6 +854,9 @@ export default function CryptoMarketPanel({ selectedBase, selectedInstrumentKey 
 
   const loadData = useCallback(async (options?: { silent?: boolean }) => {
     const silent = options?.silent ?? false;
+    const request = Symbol();
+    requestRef.current = request;
+    const policy = policyRef.current;
 
     try {
       const [
@@ -1130,7 +963,7 @@ export default function CryptoMarketPanel({ selectedBase, selectedInstrumentKey 
         ),
         loadOutcome(
           t("crypto.market.subscriptionLabel"),
-          loadMarketDataSubscriptionSettingsForPanel()
+          loadMarketDataSubscriptionSettings()
         ),
         loadRealtime(),
       ]);
@@ -1179,6 +1012,10 @@ export default function CryptoMarketPanel({ selectedBase, selectedInstrumentKey 
         providerContractResult,
       ];
 
+      if (request !== requestRef.current) return;
+      if (policy === policyRef.current) {
+        setSubscriptionSettings(subscriptionSettingsResult.ok ? subscriptionSettingsResult.value : null);
+      }
       if (criticalOutcomes.every((outcome) => !outcome.ok)) {
         throw loadFailures[0].error;
       }
@@ -1210,9 +1047,6 @@ export default function CryptoMarketPanel({ selectedBase, selectedInstrumentKey 
         setProviderAssets(providerContractResult.value.assets ?? null);
         setProviderOhlcvIntervals(providerContractResult.value.ohlcv_intervals ?? null);
       }
-      if (subscriptionSettingsResult.ok) {
-        setSubscriptionSettings(subscriptionSettingsResult.value);
-      }
       if (!silent && userFacingLoadFailures.length) {
         emitDataStatusEvent({
           market: "crypto",
@@ -1236,12 +1070,26 @@ export default function CryptoMarketPanel({ selectedBase, selectedInstrumentKey 
   }, [loadRealtime, selectedBase, t]);
 
   useEffect(() => {
+    viewRef.current = Symbol();
     const timer = window.setTimeout(() => {
       void loadData();
     }, 0);
 
-    return () => window.clearTimeout(timer);
+    return () => {
+      viewRef.current = null;
+      requestRef.current = null;
+      window.clearTimeout(timer);
+    };
   }, [loadData]);
+
+  useEffect(() => {
+    function updatePolicy(event: Event) {
+      policyRef.current++;
+      setSubscriptionSettings((event as CustomEvent<MarketDataSubscriptionSettingsRead>).detail ?? null);
+    }
+    window.addEventListener(MARKET_DATA_SUBSCRIPTIONS_UPDATED_EVENT, updatePolicy);
+    return () => window.removeEventListener(MARKET_DATA_SUBSCRIPTIONS_UPDATED_EVENT, updatePolicy);
+  }, []);
 
   useEffect(() => {
     const interval = window.setInterval(() => {
@@ -1280,170 +1128,35 @@ export default function CryptoMarketPanel({ selectedBase, selectedInstrumentKey 
     return () => window.clearInterval(interval);
   }, [loadData]);
 
-  const refreshCoreData = useCallback(async (options?: { emitStatus?: boolean }) => {
+  const refreshCoreData = useCallback(async (onSelect: boolean) => {
+    if (refreshing || !subscriptionSettings) return;
+    const view = viewRef.current;
+    setRefreshing(true);
     try {
-      const policy =
-        subscriptionSettings ?? (await loadMarketDataSubscriptionSettingsForPanel());
-      setSubscriptionSettings(policy);
-      const results: CryptoRefreshResult[] = [];
-
-      const quoteBatches = spotProviderSymbolBatches(
-        refreshBasesForResource(policy, selectedBase, "quote", cryptoBaseOptions),
-        cryptoKlineInstruments
+      const results = await requestJson<CryptoRefreshResult[]>(
+        `/api/crypto-market/subscriptions/${encodeURIComponent(selectedBase)}/refresh`,
+        { method: "POST" },
+        { on_select: onSelect }
       );
-      const orderBookBatches = spotProviderSymbolBatches(
-        refreshBasesForResource(policy, selectedBase, "order_book", cryptoBaseOptions),
-        cryptoKlineInstruments
-      );
-      const ohlcvBatches = spotProviderSymbolBatches(
-        refreshBasesForResource(policy, selectedBase, "ohlcv", cryptoBaseOptions),
-        cryptoKlineInstruments
-      );
-      const derivativeBatches = derivativeProviderSymbolBatches(
-        refreshBasesForResource(policy, selectedBase, "derivatives", cryptoBaseOptions),
-        providerAssets
-      );
-      const marketCapAssets = refreshBasesForResource(
-        policy,
-        selectedBase,
-        "market_cap",
-        cryptoBaseOptions
-      );
-      const spreadBases = refreshBasesForResource(
-        policy,
-        selectedBase,
-        "taiwan_spread",
-        cryptoBaseOptions
-      ).filter((base) => supportsTaiwanSpread(base, providerAssets));
-      const liquidationSymbols = liquidationSymbolsForBases(
-        refreshBasesForResource(policy, selectedBase, "liquidation_event", cryptoBaseOptions),
-        providerAssets
-      );
-      const longShortSymbols = liquidationSymbolsForBases(
-        refreshBasesForResource(policy, selectedBase, "long_short_ratio", cryptoBaseOptions),
-        providerAssets
-      );
-
-      for (const batch of quoteBatches) {
-        if (!batch.symbols.length) continue;
-        results.push(
-          await requestJson<CryptoRefreshResult>(
-            "/api/crypto-market/quotes/refresh",
-            { method: "POST" },
-            { providers: batch.providers, symbols: batch.symbols.join(",") }
-          )
-        );
-      }
-      for (const batch of orderBookBatches) {
-        if (!batch.symbols.length) continue;
-        results.push(
-          await requestJson<CryptoRefreshResult>(
-            "/api/crypto-market/order-books/refresh",
-            { method: "POST" },
-            { providers: batch.providers, symbols: batch.symbols.join(","), depth_limit: 5 }
-          )
-        );
-      }
-      for (const batch of ohlcvBatches) {
-        if (!batch.symbols.length) continue;
-        results.push(
-          await requestJson<CryptoRefreshResult>(
-            "/api/crypto-market/ohlcv/refresh-bundle",
-            { method: "POST" },
-            {
-              providers: batch.providers,
-              symbols: batch.symbols.join(","),
-            }
-          )
-        );
-      }
-      for (const batch of derivativeBatches) {
-        if (!batch.symbols.length) continue;
-        results.push(
-          await requestJson<CryptoRefreshResult>(
-            "/api/crypto-market/derivatives/refresh",
-            { method: "POST" },
-            { providers: batch.providers, symbols: batch.symbols.join(",") }
-          )
-        );
-      }
-      if (marketCapAssets.length) {
-        results.push(
-          await requestJson<CryptoRefreshResult>(
-            "/api/crypto-market/market-caps/refresh",
-            { method: "POST" },
-            { assets: marketCapAssets.join(","), vs_currency: "usd" }
-          )
-        );
-      }
-      if (spreadBases.length) {
-        results.push(
-          await requestJson<CryptoRefreshResult>(
-            "/api/crypto-market/spreads/refresh",
-            { method: "POST" },
-            { bases: spreadBases.join(","), global_providers: "binance,okx" }
-          )
-        );
-      }
-      if (liquidationSymbols.length) {
-        results.push(
-          await requestJson<CryptoRefreshResult>(
-            "/api/crypto-market/liquidations/refresh",
-            { method: "POST" },
-            {
-              providers: "coinglass",
-              symbols: liquidationSymbols.join(","),
-              range: "24h",
-              allow_local_fallback: true,
-            }
-          )
-        );
-      }
-      if (longShortSymbols.length) {
-        results.push(
-          await requestJson<CryptoRefreshResult>(
-            "/api/crypto-market/long-short-ratios/refresh",
-            { method: "POST" },
-            { providers: "binance", symbols: longShortSymbols.join(",") }
-          )
-        );
-      }
-
-      if (results.length === 0) {
-        results.push({
-          status: "empty",
-          resource: "subscription",
-          requested_count: 0,
-          refreshed_count: 0,
-          error_count: 0,
-          skipped_count: 1,
-        });
-      }
-      if (options?.emitStatus !== false || results.some((result) => result.error_count > 0)) {
-        emitCryptoRefreshStatus(results, t);
-      }
-      await loadData({ silent: options?.emitStatus === false });
-      if (results.some((result) => result.resource === "ohlcv_bundle" && result.refreshed_count > 0)) {
-        setKlineRefreshRevision((value) => value + 1);
+      emitCryptoRefreshStatus(results, t, selectedBase);
+      if (view === viewRef.current) {
+        if (results.some((result) => result.resource === "ohlcv_bundle" && result.refreshed_count > 0)) {
+          setKlineRefreshRevision((value) => value + 1);
+        }
+        await loadData();
       }
     } catch (error) {
       emitDataStatusEvent({
         market: "crypto",
         level: "error",
         title: t("crypto.market.refreshFailed"),
-        message: error instanceof Error ? error.message : "Failed to refresh crypto data",
-        source: t("crypto.market.eyebrow"),
+        message: error instanceof Error ? error.message : t("crypto.market.refreshFailed"),
+        source: selectedBase,
       });
+    } finally {
+      setRefreshing(false);
     }
-  }, [
-    cryptoBaseOptions,
-    cryptoKlineInstruments,
-    loadData,
-    providerAssets,
-    selectedBase,
-    subscriptionSettings,
-    t,
-  ]);
+  }, [loadData, refreshing, selectedBase, subscriptionSettings, t]);
 
   const selectedGlobalQuote = useMemo(
     () => firstBySymbol(quotes, "binance", `${selectedBase}-USDT`),
@@ -1570,25 +1283,23 @@ export default function CryptoMarketPanel({ selectedBase, selectedInstrumentKey 
     () => cryptoSubscriptionItem(subscriptionSettings, selectedBase),
     [selectedBase, subscriptionSettings]
   );
+  const refreshEnabled = subscriptionModeAllowsManualRefresh(selectedSubscription?.mode)
+    && Boolean(selectedSubscription && Object.values(selectedSubscription.resources).some(Boolean));
+  const currentTicker = providerAssets?.find((asset) => asset.asset === selectedBase)?.current_ticker;
+  const assetLabel = currentTicker && currentTicker !== selectedBase
+    ? `${currentTicker} (${selectedBase})` : selectedBase;
   useEffect(() => {
-    if (!subscriptionSettings || selectedSubscription?.mode !== "on_select") return;
+    if (!subscriptionSettings || refreshing) return;
+    if (!selectionRefresh) return;
+    const timer = window.setTimeout(() => {
+      if (selectionRefresh.take(selectedInstrumentKey, selectedSubscription) && refreshEnabled) {
+        void refreshCoreData(true);
+      }
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [refreshCoreData, refreshEnabled, refreshing, selectedInstrumentKey, selectedSubscription,
+    selectionRefresh, subscriptionSettings]);
 
-    const refreshKey = [
-      selectedBase,
-      selectedSubscription.mode,
-      subscriptionSettings.source,
-      subscriptionSettings.version,
-    ].join(":");
-    if (onSelectRefreshKeyRef.current === refreshKey) return;
-
-    onSelectRefreshKeyRef.current = refreshKey;
-    void refreshCoreData({ emitStatus: false });
-  }, [
-    refreshCoreData,
-    selectedBase,
-    selectedSubscription?.mode,
-    subscriptionSettings,
-  ]);
   const healthEntries = useMemo(
     () => sourceHealth?.entries ?? [],
     [sourceHealth]
@@ -1653,10 +1364,18 @@ export default function CryptoMarketPanel({ selectedBase, selectedInstrumentKey 
                 {t("crypto.market.title")}
               </h1>
             </div>
+            <button
+              type="button"
+              disabled={!refreshEnabled || refreshing}
+              className="rounded border border-omi-border-subtle px-3 py-2 text-sm font-semibold hover:bg-omi-surface-subtle disabled:opacity-50"
+              onClick={() => void refreshCoreData(false)}
+            >
+              {t(refreshing ? "crypto.market.refreshing" : "crypto.market.refreshCoreData")}
+            </button>
           </div>
 
           <div className="mt-3 text-xs font-semibold uppercase tracking-[0.18em] text-omi-text-muted">
-            {t("crypto.market.selectedAsset", { asset: selectedBase })} /{" "}
+            {t("crypto.market.selectedAsset", { asset: assetLabel })} /{" "}
             {t("crypto.market.subscription", {
               mode: subscriptionModeLabel(selectedSubscription, t),
             })}

@@ -570,6 +570,7 @@ def ask(
             **kwargs,
         ),
         execute_registered_fill=lambda **kwargs: agentic_tools.execute_tool_plan(db=db, **kwargs),
+        futures_daily_pages=lambda **kwargs: agentic_tools.taiwan_futures_daily_pages(db, **kwargs),
         read_macro_for_fill=lambda sid: agentic_tools.read_us_macro_context(db=db, series_id=sid, market_data_params={"limit": 1}),
         run_tw_watchlist_tool_session=lambda **kwargs: agentic_tools.run_tw_watchlist_tool_session(
             db=db,
@@ -696,7 +697,7 @@ def ask(
             result, db=db, stock_id=response_target["id"], selection=execution_plan.selection, scope_type=scope_type,
         )
     if payload.contract_version == "omi.decision.v4" and scope_type in atlas_intelligence.SCOPES:
-        atlas_intelligence.attach(result, execution_plan.selection, target=response_target)
+        atlas_intelligence.attach(result, execution_plan.selection, target=response_target, db=db, scope_type=scope_type)
     assembled = ask_stages.assemble_response_analysis(
         result=result,
         freshness_result=freshness_result,

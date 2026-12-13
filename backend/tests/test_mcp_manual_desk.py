@@ -269,7 +269,7 @@ def test_scoped_tw_staging_dropped_gateway_ack_is_not_a_rejection(desk, monkeypa
     assert observed["native_readback"]["status"] == "OBSERVED" and len(desk.sdk.broker.attempts) == 1
 
 
-@pytest.mark.parametrize("selected,other_file", [("US", "simulation.sqlite"), ("TW", "simulation.us.sqlite")])
+@pytest.mark.parametrize("selected,other_file", [("US", "production.sqlite"), ("TW", "production.us.sqlite")])
 def test_known_market_order_uses_its_worker_even_with_unreadable_peer_journal(desk, tmp_path, selected, other_file):
     from execution_runtime.market_routing import route
     (tmp_path / other_file).write_bytes(b"unreadable synthetic peer Journal")
@@ -281,7 +281,8 @@ def test_known_market_order_uses_its_worker_even_with_unreadable_peer_journal(de
                 "desk-order", "--market", selected, "--execution-id", "fixture-eid"]
             return {"ok": True, "result": {"ok": True, "result": {"market": market,
                 "execution": {"execution_id": "fixture-eid", "state": "UNKNOWN"}}}}
-        outcome = route(request, forward, ("TW", "US"), state_path=tmp_path, simulation=True)
+        # Exercise the two-market Journal layout, with both files confined to tmp_path.
+        outcome = route(request, forward, ("TW", "US"), state_path=tmp_path, simulation=False)
         if not outcome["ok"]:
             raise ControlUnavailable(outcome["code"])
         return outcome["result"]

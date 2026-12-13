@@ -7,7 +7,7 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from app.ai.evidence_passport import build_evidence_passport
-from app.ai.market_payload_contract import bounded_int_param, payload_level, slot_envelope
+from app.ai.market_payload_contract import bounded_int_param, daily_history_bars, payload_level, slot_envelope
 from app.resource_market.contract import normalize_resource_symbol
 from app.resource_market.sources import normalize_resource_interval
 
@@ -36,12 +36,15 @@ def _row_dict(row: Any, fields: tuple[str, ...]) -> dict[str, Any]:
 
 def _health_status(source_health: dict[str, Any], resource: str) -> str:
     entries = source_health.get("entries") if isinstance(source_health, dict) else []
+    if any(entry.get("ok") and entry.get("resource") == resource and entry.get("status") == "delayed"
+           for entry in entries or [] if isinstance(entry, dict)):
+        return "partial"
     statuses = [
         str(entry.get("status") or "unknown")
         for entry in entries or []
         if isinstance(entry, dict) and entry.get("resource") == resource
     ]
-    if any(status == "current" for status in statuses):
+    if any(status in {"live", "current"} for status in statuses):
         return "ready"
     if any(status in {"stale", "delayed"} for status in statuses):
         return "stale"
@@ -72,7 +75,7 @@ def read_resource_asset_context(
         ("bars", "limit", "ohlcv_limit"),
         default=120,
         minimum=1,
-        maximum=500,
+        maximum=5000,
     )
     level = payload_level(market_data_params)
     quotes = dependencies.resource_service.list_latest_resource_quotes(
@@ -90,14 +93,18 @@ def read_resource_asset_context(
     interval_limits = {}
     for capability, interval in (("daily.ohlcv", "1d"), ("intraday.bars", intraday_interval)):
         if capability in selected:
-            interval_limits[interval] = bounded_int_param(
+            interval_limits[interval] = daily_history_bars(
+                params, {"limits": limits}, default=bar_limit,
+            ) if interval == "1d" else bounded_int_param(
                 limits, (capability,), default=bar_limit, minimum=1, maximum=500,
             )
     if not selected:
         interval_limits[requested_interval] = bar_limit
+    daily_coverage = {}
     bars_by_interval = {
         interval: dependencies.resource_service.list_resource_ohlcv_bars(
             db, symbols=normalized_symbol, interval=interval, limit=limit,
+            **({"coverage": daily_coverage} if interval == "1d" else {}),
         ) for interval, limit in interval_limits.items()
     }
     bars_by_interval = {
@@ -129,15 +136,42 @@ def read_resource_asset_context(
         status = _health_status(health, "ohlcv")
         if instrument.get("root_folder") == "commodity" and any(entry.get("ok") for entry in health["entries"]):
             status = "partial"
+        # Identity and receipt metadata belong to the series. Repeating the
+        # source URL and DB internals on every row truncates real history.
+        points = []
+        for row in reversed(rows):
+            raw = dependencies.resource_service.resource_ohlcv_bar_to_public_dict(row)
+            points.append({k: raw[k] for k in (
+                "provider", "symbol", "interval", "bar_time", "data_date", "open_price", "high_price",
+                "low_price", "close_price", "volume", "open_interest", "fetched_at",
+            ) if k in raw})
+        window = {}
+        limitations = ["watch_only", "best_effort_delayed"]
+        if interval == "1d" and daily_coverage:
+            window = {
+                "coverage_status": daily_coverage["coverage_status"],
+                "requested_bar_count": daily_coverage["requested_bars"],
+                "available_bar_count": daily_coverage["qualified_bars"],
+                "latest_data_date": daily_coverage.get("latest_data_date"),
+                "expected_data_date": daily_coverage.get("expected_data_date"),
+                "official_final": False,
+            }
+            if daily_coverage["invalid_ohlc_count"]:
+                limitations.append("invalid_provider_ohlc_excluded")
+            if daily_coverage["provisional_count"]:
+                limitations.append("provisional_daily_observations_excluded")
+            if instrument.get("root_folder") == "commodity":
+                limitations.append("commodity_holiday_and_halt_calendar_unverified")
         return {
+            **window,
             "interval": interval, "sort_order": "asc",
-            "bars": [dependencies.resource_service.resource_ohlcv_bar_to_public_dict(row) for row in reversed(rows)],
+            "bars": points,
             "point_count": len(rows), "returned_point_count": len(rows),
             "as_of": _json_value(_event_clock(rows[0].bar_time)) if rows else None,
             "event_time": _json_value(_event_clock(rows[0].bar_time)) if rows else None,
             "provider": instrument.get("provider"), "source": instrument.get("provider"),
             "freshness": {"status": status if rows else "missing"},
-            "decision_usable": False, "limitations": ["watch_only", "best_effort_delayed"],
+            "decision_usable": False, "limitations": limitations,
         }
 
     daily_chart = interval_payload("1d")
@@ -192,8 +226,14 @@ def read_resource_asset_context(
         "Resource market data is watch-only and must not be used for order execution.",
         "Yahoo chart resource data is delayed/best-effort; freshness and provider status remain authoritative.",
     ]
-    if not quote_payload:
+    if not quote_payload and (not selected or "quote.snapshot" in selected):
         missing.append("resource_quote")
+    if daily_coverage.get("coverage_status") == "partial":
+        missing.append("resource_ohlcv.1d.coverage")
+        warnings.append(
+            f"Daily OHLC: {daily_coverage['qualified_bars']}/{daily_coverage['requested_bars']} qualified, "
+            f"{daily_coverage['invalid_ohlc_count']} invalid ranges excluded."
+        )
     for interval, rows in bars_by_interval.items():
         if not rows:
             missing.append(f"resource_ohlcv.{interval}")

@@ -10231,14 +10231,49 @@ test.describe("OMI dashboard smoke", () => {
   test("crypto and resource selections stay inside the crypto route", async ({ page }) => {
     const pageErrors: string[] = [];
     let resourceAutoRefreshRequests = 0;
+    const mutations: URL[] = [];
+    page.on("request", (request) => {
+      if (request.method() === "POST" && /\/(crypto|resource)-market\/.+?refresh|\/resource-market\/refresh/.test(request.url())) {
+        mutations.push(new URL(request.url()));
+      }
+    });
     page.on("pageerror", (error) => pageErrors.push(error.message));
     await mockOmiApi(page);
+    let releaseSummary!: () => void;
+    const summaryReady = new Promise<void>((resolve) => { releaseSummary = resolve; });
+    await page.route("**/crypto-market/workspace-summary", async (route) => {
+      await summaryReady;
+      await route.fallback();
+    });
+    await page.route("**/resource-market/source-health?**", async (route) => {
+      const query = new URL(route.request().url()).searchParams;
+      if (query.get("symbols") !== "TWD-USD" || query.get("daily_limit") !== "2190") {
+        return route.fallback();
+      }
+      await fulfillJson(route, {
+        kind: "resource_source_health", summary: {}, entries: [{
+          resource: "ohlcv", target: "TWD-USD:1d", provider: "yahoo_chart", ok: true,
+          row_count: 2192, status: "live", daily_coverage: {
+            requested_bars: 2190, qualified_bars: 2190, coverage_status: "partial",
+            invalid_ohlc_count: 2, latest_data_date: "2026-12-09", expected_data_date: "2026-12-11",
+          },
+        }],
+      });
+    });
     await page.route("**/settings/market-data-subscriptions", async (route) => {
       await fulfillJson(route, {
         kind: "market_data_subscriptions",
         version: "v1",
         source: "playwright.fixture",
         items: [
+          ...["BTC", "ETH"].map((asset) => ({
+            key: `crypto:${asset}`, market: "crypto", label: asset, group: "crypto",
+            mode: asset === "BTC" ? "manual" : "on_select", resources: { ohlcv: true }, intervals: {},
+          })),
+          {
+            key: "commodity:metals:GC", market: "resource", group: "metals", label: "GC",
+            mode: "disabled", resources: { quote: true, ohlcv: true }, intervals: {},
+          },
           {
             key: "currency:twd_to_foreign:TWD-USD",
             market: "resource",
@@ -10255,6 +10290,20 @@ test.describe("OMI dashboard smoke", () => {
           },
         ],
       });
+    });
+    const partial = {
+      status: "partial_success", resource: "ohlcv", requested_count: 1, refreshed_count: 1,
+      skipped_count: 0, error_count: 0,
+    };
+    await page.route("**/crypto-market/subscriptions/*/refresh?**", (route) => fulfillJson(route, [partial]));
+    await page.route("**/crypto-market/ohlcv/refresh?**", (route) => fulfillJson(route, partial));
+    await page.route("**/crypto-market/ohlcv/coverage?**", async (route) => {
+      const query = new URL(route.request().url()).searchParams;
+      await fulfillJson(route, query.get("interval") === "1d" ? [{
+        provider: "binance", symbol: query.get("symbols"), interval: "1d", instrument_type: "spot",
+        row_count: 2190, daily_coverage: { qualified_bars: 2, requested_bars: 2190, coverage_status: "partial",
+          latest_data_date: "2026-12-12" },
+      }] : []);
     });
     await page.route("**/resource-market/refresh?**", async (route) => {
       resourceAutoRefreshRequests += 1;
@@ -10334,6 +10383,9 @@ test.describe("OMI dashboard smoke", () => {
     await expect(page).toHaveURL(/\?market=crypto$/);
     const cryptoHistoryLength = await page.evaluate(() => window.history.length);
 
+    await expect(page.getByTestId("crypto-sidebar-asset-BTC")).toBeVisible();
+    await expect(page.getByTestId("crypto-sidebar-workspace-summary")).toHaveCount(0);
+    releaseSummary();
     await expect(page.getByTestId("crypto-sidebar-workspace-summary")).toContainText(
       "資產庫 9 · 即時 1 · 待更新 8"
     );
@@ -10343,7 +10395,23 @@ test.describe("OMI dashboard smoke", () => {
     await expect(page.getByTestId("crypto-sidebar-maturity-ETH")).toBeVisible();
     await expect(page.getByRole("button", { name: "Reload" })).toHaveCount(0);
     await expect(page.getByRole("button", { name: "重載" })).toHaveCount(0);
-    await expect(page.getByRole("button", { name: "刷新核心資料" })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "刷新核心資料" })).toBeEnabled();
+    await page.getByRole("button", { name: "日K", exact: true }).first().click();
+    await expect(page.getByText(/2\/2190 · partial/)).toBeVisible();
+    expect(mutations).toEqual([]);
+    await page.getByRole("button", { name: "刷新 OHLCV" }).click();
+    await expect.poll(() => mutations.length).toBe(1);
+    expect(Object.fromEntries(mutations[0].searchParams)).toEqual({
+      research: "true", symbols: "BTC-USDT", interval: "1d", limit: "2190",
+    });
+    await page.getByTestId("crypto-sidebar-maturity-ETH").click();
+    await expect.poll(() => mutations.length).toBe(2);
+    expect(mutations[1].pathname).toMatch(/\/subscriptions\/ETH\/refresh$/);
+    expect(mutations[1].searchParams.get("on_select")).toBe("true");
+    await expect(page.getByRole("button", { name: "刷新核心資料" })).toBeEnabled();
+    await page.getByRole("button", { name: "刷新核心資料" }).click();
+    await expect.poll(() => mutations.length).toBe(3);
+    expect(mutations[2].searchParams.get("on_select")).toBe("false");
     await expect(page.getByRole("button", { name: "更新報價/K線" })).toHaveCount(0);
 
     await expect(page.getByTestId("currency-sidebar-group-twd_to_foreign")).toBeVisible();
@@ -10363,7 +10431,12 @@ test.describe("OMI dashboard smoke", () => {
       page.getByRole("heading", { level: 2 }).filter({ hasText: currencySymbol }).first()
     ).toBeVisible();
     await expect(page.getByText("0.031087", { exact: true }).first()).toBeVisible();
-    await expect.poll(() => resourceAutoRefreshRequests).toBeGreaterThanOrEqual(1);
+    await expect.poll(() => resourceAutoRefreshRequests).toBe(1);
+    await expect(page.getByRole("button", { name: "更新報價/K線" })).toBeEnabled();
+    await page.getByRole("button", { name: "更新報價/K線" }).click();
+    await expect.poll(() => resourceAutoRefreshRequests).toBe(2);
+    await page.getByRole("button", { name: "日K", exact: true }).first().click();
+    await expect(page.getByText(/已排除 2 根開高低收不一致的日 K.*應更新至 2026-12-11/)).toBeVisible();
     await expect(page).toHaveURL(/\?market=crypto$/);
 
     const resourceButton = page
@@ -10380,6 +10453,8 @@ test.describe("OMI dashboard smoke", () => {
     ).toBeVisible();
     await expect(page).toHaveURL(/\?market=crypto$/);
     expect(await page.evaluate(() => window.history.length)).toBe(cryptoHistoryLength);
+    await expect(page.getByRole("button", { name: "更新報價/K線" })).toBeDisabled();
+    expect(mutations.slice(3).map((url) => url.searchParams.get("symbols"))).toEqual(["TWD-USD", "TWD-USD"]);
     expect(pageErrors).toEqual([]);
   });
 

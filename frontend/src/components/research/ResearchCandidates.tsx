@@ -352,8 +352,8 @@ export default function ResearchCandidates({ initialMarket, initialSelected, ini
             盤後研究日 {selectedGroup.fixed_basis}{selectedGroup.fixed_status === "NO_SETUP" && " · 無合格方案"}
           </p>}</section>}
     </div>
-    {market === "TW" && <FixedPostclose onRosterSaved={() => { if (fixedView) { resetCandidateList(); reloadList(); } }}
-      open={id => { if (fixedView) { setStrategyEvent(""); resetCandidateList(); } openProposal(id); }} />}
+    <FixedPostclose key={market} market={market} onRosterSaved={() => { if (fixedView) { resetCandidateList(); reloadList(); } }}
+      open={id => { if (fixedView) { setStrategyEvent(""); resetCandidateList(); } openProposal(id); }} />
   </main>;
 }
 

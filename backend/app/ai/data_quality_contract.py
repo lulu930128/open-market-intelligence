@@ -2877,6 +2877,11 @@ def apply_quality_contract(
     projected_data = _dict(evidence.get("data"))
     selected_freshness = _dict(projected_data.get("data.freshness"))
     if selected_freshness:
+        selected = selected_freshness.get("selected_capabilities")
+        diagnostic = _dict(projected_data.get("diagnostics.data_freshness"))
+        diagnostic_only = bool(selected and "diagnostics.data_freshness" in selected
+                               and all(str(name).startswith("diagnostics.") for name in selected))
+        diagnostic_status = _normalized_status(diagnostic.get("status")) if diagnostic_only else None
         selected_freshness["categories"] = deepcopy(freshness_categories)
         selected_freshness["missing"] = list(
             freshness_categories["missing"]
@@ -2912,8 +2917,10 @@ def apply_quality_contract(
         temporal_status = (
             "stale"
             if freshness_categories["stale"]
+            or diagnostic_status == "stale"
             else "unknown"
-            if freshness_categories["missing"]
+            if freshness_categories["missing"] or selected == []
+            or diagnostic_only and diagnostic_status not in {"ready", "current", "fresh"}
             else "current"
         )
         availability_status = (
@@ -2953,6 +2960,10 @@ def apply_quality_contract(
             or freshness_categories["decision_unusable"]
             else "current"
         )
+        if selected == []:
+            selected_freshness.update(status="not_applicable", is_current=False, refresh_recommended=False)
+        elif diagnostic_only and temporal_status != "current" and selected_freshness["is_current"]:
+            selected_freshness.update(status="partial" if diagnostic else "missing", is_current=False)
         selected_freshness["is_current_semantics"] = (
             "selected_required_capabilities_fully_usable_and_current"
         )
@@ -2986,6 +2997,13 @@ def apply_quality_contract(
         }
         projected_data["data.freshness"] = selected_freshness
         evidence["data"] = projected_data
+        # The initial selection precedes continuity and usability resolution.
+        # Publish the final summary through both existing v4 paths.
+        summary = freshness_by_capability.setdefault("data.freshness", {})
+        summary.update({key: deepcopy(selected_freshness[key]) for key in (
+            "status", "is_current", "refresh_recommended", "missing", "temporal_status",
+            "temporal_is_current", "availability_status", "usability_status", "completeness_status"
+        )})
 
     status = _dict(canonical.get("status"))
     previous_readiness = _dict(status.get("readiness"))

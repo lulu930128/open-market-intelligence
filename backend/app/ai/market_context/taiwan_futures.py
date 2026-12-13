@@ -14,11 +14,14 @@ from app.ai.market_context.taiwan_projection import (
     _latest_date_string,
     _with_evidence_passport,
 )
-from app.ai.market_payload_contract import has_payload_value, payload_level, slot_envelope
+from app.ai.market_payload_contract import bounded_int_param, has_payload_value, payload_level, slot_envelope
 from app.market.market_chips import market_chip_daily_to_dict
 from app.market.tw_futures import (
+    has_taiwan_futures_daily_ohlc,
     normalize_taiwan_futures_symbols,
+    resolve_taiwan_futures_daily_refresh_window,
     taiwan_futures_daily_bar_to_dict,
+    taiwan_futures_daily_dates,
     taiwan_futures_intraday_bar_to_dict,
     taiwan_futures_quote_to_dict,
 )
@@ -40,6 +43,10 @@ class TaiwanFuturesDependencies:
     list_market_chip_daily: Callable[..., list[Any]]
     now: Callable[[], datetime]
     build_taiwan_derivatives_summary: Callable[..., dict[str, Any]] | None = None
+
+
+def daily_research_bars(params, default=120):
+    return bounded_int_param(params, ("daily_limit", "bars", "limit"), default=default, minimum=1, maximum=1000)
 
 
 def _json_dict(row: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -281,6 +288,9 @@ def _build_tw_futures_compact(
     symbol: str,
     latest_quote: dict[str, Any] | None,
     latest_daily: dict[str, Any] | None,
+    expected_daily_date: str,
+    required_dates: tuple[str, ...] = (),
+    available_dates: frozenset[str] = frozenset(),
     daily_chart: dict[str, Any],
     intraday_chart: dict[str, Any] | None,
     analysis: dict[str, Any],
@@ -307,7 +317,30 @@ def _build_tw_futures_compact(
         "is_current",
         quote_status == "ready" and quote_freshness.get("is_stale") is not True,
     )
+    day = (latest_daily or {}).get("trade_date")
     daily_status = _slot_status_from_payload((latest_daily or {}).get("close_price"))
+    if daily_status == "ready" and not has_taiwan_futures_daily_ohlc(latest_daily):
+        daily_status = "missing"
+    if daily_status == "ready" and day != expected_daily_date:
+        daily_status = "stale" if day and str(day) < expected_daily_date else "blocked"
+    missing_dates = [d for d in required_dates if d not in available_dates]
+    latest_qualified = daily_status == "ready"
+    if latest_qualified and missing_dates:
+        daily_status = "partial"
+    daily_freshness = {
+        "dataset": "tw.futures.daily.bars", "capability": "daily.ohlcv",
+        "status": "current" if daily_status == "ready" else daily_status,
+        "is_current": latest_qualified, "decision_usable": daily_status == "ready",
+        "requested_count": len(required_dates), "covered_count": len(required_dates) - len(missing_dates),
+        "missing_dates": missing_dates,
+        "expected": expected_daily_date,
+        "latest": day, "refresh_recommended": daily_status in {"stale", "missing", "partial"},
+    }
+    daily_chart = {**daily_chart, "freshness": daily_freshness,
+        "expected_trade_date": expected_daily_date, "latest_trade_date": day,
+        "latest_data_date": day, "as_of": day, "freshness_status": daily_freshness["status"],
+        "is_current": daily_freshness["is_current"], "fetched_at": (latest_daily or {}).get("fetched_at"),
+        "selected_provider": (latest_daily or {}).get("provider")}
     intraday_status = _slot_status_from_payload(intraday_chart) if intraday_chart else "not_requested"
     institutional_values = [
         (institutional_position or {}).get("foreign_futures_net_oi"),
@@ -495,6 +528,7 @@ def _build_tw_futures_compact(
 
     daily_close = {
         "label": "daily_k_close",
+        "freshness": daily_freshness,
         "trade_date": (latest_daily or {}).get("trade_date"),
         "contract_symbol": (latest_daily or {}).get("contract_symbol"),
         "close_price": (latest_daily or {}).get("close_price"),
@@ -630,6 +664,7 @@ def _build_tw_futures_compact(
         },
         "derivatives": _compact_derivatives_summary(derivatives),
         "source_health": source_health,
+        "freshness_by_capability": {"daily.ohlcv": daily_freshness},
         "freshness_by_domain": {
             "quote": quote_domain_freshness,
             "chart": daily_status,
@@ -764,6 +799,9 @@ def read_tw_futures_context(
     dependencies: TaiwanFuturesDependencies,
 ) -> dict[str, Any]:
     normalized_symbol = normalize_taiwan_futures_symbols([symbol])[0]
+    checked_at = dependencies.now()
+    expected_daily_date = resolve_taiwan_futures_daily_refresh_window(
+        now=checked_at)["latest_released_trade_date"].isoformat()
     missing: list[str] = []
     warnings: list[str] = [
         "Taiwan futures context uses TAIFEX futures quote and bar tables, not stock_master or stock daily tables.",
@@ -882,6 +920,8 @@ def read_tw_futures_context(
             ]
         )
 
+    bars = daily_research_bars(market_data_params, default=bars)
+    required_dates = tuple(map(str, taiwan_futures_daily_dates(datetime.fromisoformat(expected_daily_date).date(), bars)))
     daily_rows = dependencies.list_taiwan_futures_daily_bars(
         db=db,
         symbol=normalized_symbol,
@@ -892,6 +932,9 @@ def read_tw_futures_context(
         _json_dict(taiwan_futures_daily_bar_to_dict(row))
         for row in daily_rows
     ]
+    # A missing interior session must not silently extend a technical
+    # window backwards and substitute an older contract day.
+    daily_dicts = [item for item in daily_dicts if item and str(item.get("trade_date")) >= required_dates[0]]
     daily_points = _normalize_technical_points([row for row in daily_dicts if isinstance(row, dict)])
     if not daily_points:
         missing.append("taiwan_futures_daily_bar")
@@ -959,6 +1002,10 @@ def read_tw_futures_context(
     )
     compact = _build_tw_futures_compact(
         symbol=normalized_symbol,
+        expected_daily_date=expected_daily_date,
+        required_dates=required_dates,
+        available_dates=frozenset(str(item["trade_date"]) for item in daily_dicts
+                                  if has_taiwan_futures_daily_ohlc(item)),
         latest_quote=latest_quote,
         latest_daily=daily_dicts[-1] if daily_dicts else None,
         daily_chart=daily_chart,
@@ -971,15 +1018,18 @@ def read_tw_futures_context(
         payload_level_value=payload_level(market_data_params),
     )
 
+    if compact["slots"]["daily_chart"]["status"] in {"stale", "blocked"}:
+        warnings.append(f"TAIFEX_DAILY_DATE_MISMATCH expected={expected_daily_date} "
+                        f"latest={compact['daily_close']['trade_date']}")
     envelope = {
         "kind": "tw_futures_context",
-        "generated_at": dependencies.now(),
+        "generated_at": checked_at,
         "as_of": as_of,
         "scope": {"symbol": normalized_symbol},
         "data": {
             "latest_quote": latest_quote,
             "quotes": quote_dicts,
-            "daily_chart": daily_chart,
+            "daily_chart": {**compact["daily_chart"], **daily_chart},
             "intraday_chart": intraday_chart if intraday_points else None,
             "daily_bars": daily_dicts,
             "intraday_bars": intraday_dicts,

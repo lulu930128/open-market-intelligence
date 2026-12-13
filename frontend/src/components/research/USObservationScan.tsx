@@ -5,7 +5,7 @@ import { fetchJson, requestJson } from "@/lib/api";
 import styles from "./ResearchCandidates.module.css";
 
 type Job = { id: number; status: string; progress_current: number; progress_total: number;
-  message?: string; error_message?: string; result?: { created?: number; nominated?: number; data_blocked?: number; stop_reason?: string | null } };
+  message?: string; error_message?: string; result?: { fixed_pending?: string[]; fixed_unavailable?: string[]; created?: number; nominated?: number; data_blocked?: number; stop_reason?: string | null } };
 type Read = { schedule: { enabled: boolean; state: string; next_check_at?: string | null }; job: Job | null };
 const endpoint = "/api/research/trade-proposals/us-watchlist-scan";
 
@@ -57,8 +57,10 @@ export default function USObservationScan({ onCompleted }: { onCompleted: () => 
     <p role="status">{read?.job ? `工作 ${read.job.id} · ${read.job.progress_current}/${read.job.progress_total} · ${active ? "處理中" : read.job.status === "success" ? "已結束" : "需要檢查"}` : "尚無掃描工作"}</p>
     {read?.job?.message && active && <p>{read.job.message}</p>}
     {result && <p>{active ? "已完成批次：" : "本次結果："}新增觀察 {result.created ?? 0} · 程式提名 {result.nominated ?? 0} · 資料未齊 {result.data_blocked ?? 0}</p>}
+    {!!result?.fixed_pending?.length && <p role="status">固定研究待補資料 · {result.fixed_pending.join("、")}</p>}
+    {!!result?.fixed_unavailable?.length && <p role="status">固定研究資料不可取得 · {result.fixed_unavailable.join("、")}</p>}
     {(result?.stop_reason || read?.job?.error_message) && <p role="alert">{result?.stop_reason || read?.job?.error_message}</p>}
-    {read && <p className={styles.muted}>排程{read.schedule.enabled ? "已啟用" : "未啟用"}；使用紐約已完成交易日。範圍只限啟用中的自選股。</p>}
+    {read && <p className={styles.muted}>排程{read.schedule.enabled ? "已啟用" : "未啟用"}；使用紐約已完成交易日。市場掃描檢查啟用中的自選股，固定名單另外保留逐股研究。</p>}
     <div className={styles.actions}><button disabled={busy || active} onClick={() => void start()}>{busy ? "送出中…" : "掃描自選股並補資料"}</button>
       <button disabled={busy} onClick={() => setRefresh(v => v + 1)}>重新讀取進度</button></div>
     {error && <p role="alert" className={styles.error}>{error}</p>}

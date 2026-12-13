@@ -30,6 +30,12 @@ class ToolDefinition:
 
 
 ALLOWED_TOOLS: dict[str, ToolDefinition] = {
+    "tw.refresh_futures_daily": ToolDefinition(
+        name="tw.refresh_futures_daily",
+        description="Retrieve one released TAIFEX product month and verify active daily contracts.",
+        external_fetch=True,
+        writes_cache=True,
+    ),
     "resource.refresh_quote_daily": ToolDefinition(
         name="resource.refresh_quote_daily",
         description="Refresh one subscribed watch-only commodity quote and needed daily bars with one bounded chart request.",
@@ -278,7 +284,7 @@ def normalize_tool_budget(raw_budget: dict[str, Any] | None) -> dict[str, int]:
         "max_total_seconds": agentic_common._safe_int(
             raw_budget.get("max_total_seconds"),
             DEFAULT_TOOL_BUDGET["max_total_seconds"],
-            minimum=1,
+            minimum=0,
             maximum=MAX_TOTAL_SECONDS,
         ),
     }

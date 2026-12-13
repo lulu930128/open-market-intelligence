@@ -25,6 +25,23 @@ class OmiMcpServerPayloadTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.server = load_server_module()
 
+    def test_transport_errors_preserve_machine_code_and_origin(self):
+        server = self.server
+        for error, code, stage in (
+            (TimeoutError("timed out"), "OMI_BACKEND_TIMEOUT", "backend_transport"),
+            (server.URLError("offline"), "OMI_BACKEND_TRANSPORT_FAILURE", "backend_transport"),
+            (server.BackendHTTPError(503, '{"detail":{"code":"READ_TIMEOUT"}}'), "READ_TIMEOUT", "backend_http"),
+        ):
+            with patch.object(server, "_call_tool", side_effect=error) as call:
+                result = server._handle_request({"id": 42, "method": "tools/call",
+                    "params": {"name": "omi.ask", "arguments": {"question": "daily"}}})["result"]
+                call.assert_called_once()
+            self.assertTrue(result["isError"])
+            for payload in (result["structuredContent"], json.loads(result["content"][0]["text"])):
+                self.assertEqual((payload["code"], payload["error_code"], payload["stage"]), (code, code, stage))
+        domain = {"code": "UNAVAILABLE", "stage": "backend_http"}
+        self.assertEqual(server._tool_result(domain)["structuredContent"], domain)
+
     def setUp(self) -> None:
         self._old_token = self.server.AI_TRUST_TOKEN
         self._old_default_fetch = self.server.TRUSTED_DEFAULT_EXTERNAL_FETCH

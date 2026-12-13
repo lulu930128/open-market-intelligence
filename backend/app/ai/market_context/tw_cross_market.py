@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.jp_market.trading_calendar import expected_jp_daily_price_date, previous_jp_trading_day
+from app.kr_market.daily_projection import read_index_daily_rows
 from app.kr_market.trading_calendar import expected_kr_daily_price_date, previous_kr_trading_day
 from app.jp_market.daily_projection import read_daily_context_asset
 from app.ai.agentic_common import _json_value
@@ -40,7 +41,9 @@ def _event_status(value: datetime | None, *, now: datetime) -> str:
         return "missing"
     normalized = value if value.tzinfo else value.replace(tzinfo=timezone.utc)
     reference = now if now.tzinfo else now.replace(tzinfo=timezone.utc)
-    age_seconds = max(0.0, (reference.astimezone(timezone.utc) - normalized.astimezone(timezone.utc)).total_seconds())
+    age_seconds = (reference.astimezone(timezone.utc) - normalized.astimezone(timezone.utc)).total_seconds()
+    if age_seconds < 0:
+        return "future"
     if age_seconds <= 15 * 60:
         return "current"
     if age_seconds <= 24 * 60 * 60:
@@ -61,9 +64,11 @@ def _daily_asset(
     previous_session: Callable[..., date],
 ) -> dict[str, Any] | None:
     identity_column = getattr(model, identity_field)
-    rows = (
+    rows = read_index_daily_rows(
+        db, index_id=identity, now=now, limit=2, include_provisional_if_empty=True,
+    ) if model is KRIndexDailyPrice else (
         db.query(model)
-        .filter(identity_column == identity)
+        .filter(identity_column == identity, model.fetched_at <= now)
         .order_by(model.trade_date.desc(), model.fetched_at.desc(), model.id.desc())
         .limit(2)
         .all()
@@ -95,7 +100,7 @@ def _daily_asset(
         previous_close = getattr(previous, "close_price", None)
     if previous is not None and previous_close is None:
         previous_close = getattr(previous, "close_value", None)
-    change_pct = getattr(latest, "change_pct", None)
+    change_pct = None if model is KRIndexDailyPrice else getattr(latest, "change_pct", None)
     if change_pct is None and isinstance(close, (int, float)) and isinstance(previous_close, (int, float)) and previous_close:
         change_pct = (float(close) - float(previous_close)) / float(previous_close) * 100
     return {
@@ -206,13 +211,14 @@ def _latest_resource_asset(
 ) -> dict[str, Any] | None:
     row = (
         db.query(ResourceQuoteSnapshot)
-        .filter(ResourceQuoteSnapshot.symbol == symbol)
-        .order_by(ResourceQuoteSnapshot.event_time.desc(), ResourceQuoteSnapshot.fetched_at.desc())
+        .filter(ResourceQuoteSnapshot.symbol == symbol, ResourceQuoteSnapshot.fetched_at <= now,
+                ResourceQuoteSnapshot.event_time <= now)
+        .order_by(ResourceQuoteSnapshot.event_time.desc(), ResourceQuoteSnapshot.fetched_at.desc(), ResourceQuoteSnapshot.id.desc())
         .first()
     )
     if row is None:
         return None
-    event_time = row.event_time or row.fetched_at
+    event_time = row.event_time
     return {
         "id": symbol,
         "label": label,
@@ -237,13 +243,14 @@ def _latest_crypto_asset(
 ) -> dict[str, Any] | None:
     row = (
         db.query(CryptoTickerSnapshot)
-        .filter(CryptoTickerSnapshot.symbol == symbol)
-        .order_by(CryptoTickerSnapshot.event_time.desc(), CryptoTickerSnapshot.fetched_at.desc())
+        .filter(CryptoTickerSnapshot.symbol == symbol, CryptoTickerSnapshot.fetched_at <= now,
+                CryptoTickerSnapshot.event_time <= now)
+        .order_by(CryptoTickerSnapshot.event_time.desc(), CryptoTickerSnapshot.fetched_at.desc(), CryptoTickerSnapshot.id.desc())
         .first()
     )
     if row is None:
         return None
-    event_time = row.event_time or row.fetched_at
+    event_time = row.event_time
     return {
         "id": symbol,
         "label": label,
@@ -364,7 +371,7 @@ def read_tw_cross_market_context(
         ],
         "source_refs": [
             {"type": "table", "name": "us_daily_price"},
-            {"type": "table", "name": "jp_daily_price"},
+            {"type": "table", "name": "jp_bar_evidence" if settings.jp_canonical_daily_mode == "on" else "jp_daily_price"},
             {"type": "table", "name": "kr_index_daily_price"},
             {"type": "table", "name": "resource_quote_snapshot"},
             {"type": "table", "name": "crypto_ticker_snapshot"},

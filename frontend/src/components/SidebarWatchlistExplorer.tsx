@@ -322,6 +322,7 @@ function SidebarCryptoControls({
   const [cryptoKlineInstruments, setCryptoKlineInstruments] =
     useState<CryptoKLineInstrument[]>(CRYPTO_KLINE_INSTRUMENTS);
   const [cryptoWorkspace, setCryptoWorkspace] = useState<CryptoWorkspaceSummary | null>(null);
+  const cryptoReload = useRef(0);
   const commodityInstruments = useMemo(
     () => resourceInstruments.filter((instrument) => instrument.rootFolder === "commodity"),
     [resourceInstruments]
@@ -370,33 +371,32 @@ function SidebarCryptoControls({
   }
 
   async function reloadCryptoWatchlist(nextSelectedGroupId?: number | null) {
+    const requestId = ++cryptoReload.current;
     setCryptoLoading(true);
     try {
+      // Availability is a separate read. It must not delay the watchlist or
+      // make an earlier refresh overwrite a newer selection.
+      const summary = Promise.allSettled([
+        fetchJson<CryptoWorkspaceSummary>("/api/crypto-market/workspace-summary"),
+      ]);
       const [
         treeResult,
         itemsResult,
         providerContractResult,
-        workspaceResult,
         resourceInstrumentsResult,
       ] =
         await Promise.allSettled([
           fetchJson<CryptoWatchlistGroupNode[]>("/api/crypto-market/watchlists/tree"),
           fetchJson<CryptoWatchlistItemRead[]>("/api/crypto-market/watchlists/items"),
           fetchJson<CryptoProviderContract>("/api/crypto-market/provider-contract"),
-          fetchJson<CryptoWorkspaceSummary>("/api/crypto-market/workspace-summary"),
           fetchJson<ResourceInstrumentRead[]>("/api/resource-market/instruments"),
         ]);
-
-      const workspaceValid =
-        workspaceResult.status === "fulfilled" &&
-        workspaceResult.value?.kind === "crypto_workspace_summary" &&
-        Array.isArray(workspaceResult.value.assets);
+      if (requestId !== cryptoReload.current) return;
 
       const failures = [
         treeResult.status === "rejected" ? "tree" : null,
         itemsResult.status === "rejected" ? "items" : null,
         providerContractResult.status === "rejected" ? "contract" : null,
-        workspaceValid ? null : "workspace summary",
         resourceInstrumentsResult.status === "rejected" ? "resource instruments" : null,
       ].filter((value): value is string => Boolean(value));
 
@@ -425,9 +425,6 @@ function SidebarCryptoControls({
           )
         );
       }
-      if (workspaceValid) {
-        setCryptoWorkspace(workspaceResult.value);
-      }
       if (resourceInstrumentsResult.status === "fulfilled") {
         const nextResourceInstruments = resourceInstrumentsResult.value
           .map(resourceMarketInstrumentFromRead)
@@ -435,14 +432,6 @@ function SidebarCryptoControls({
         if (nextResourceInstruments.length > 0) {
           setResourceInstruments(nextResourceInstruments);
         }
-      }
-      if (failures.length) {
-        setCryptoMessage({
-          type: "error",
-          text: t("crypto.sidebar.watchlistLoadPartial", {
-            resources: failures.join(", "),
-          }),
-        });
       }
       const flattened = flattenCryptoGroups(nextTree);
       const resolvedGroupId =
@@ -457,13 +446,35 @@ function SidebarCryptoControls({
       }
       const selected = findCryptoGroupById(nextTree, resolvedGroupId);
       setCryptoRenameValue(selected?.group_name ?? "");
+      setCryptoLoading(false);
+      const [workspaceResult] = await summary;
+      if (requestId !== cryptoReload.current) return;
+      if (
+        workspaceResult.status === "fulfilled" &&
+        workspaceResult.value?.kind === "crypto_workspace_summary" &&
+        Array.isArray(workspaceResult.value.assets)
+      ) {
+        setCryptoWorkspace(workspaceResult.value);
+      } else {
+        setCryptoWorkspace(null);
+        failures.push("workspace summary");
+      }
+      if (failures.length) {
+        setCryptoMessage({
+          type: "error",
+          text: t("crypto.sidebar.watchlistLoadPartial", {
+            resources: failures.join(", "),
+          }),
+        });
+      }
     } catch (error) {
+      if (requestId !== cryptoReload.current) return;
       setCryptoMessage({
         type: "error",
         text: error instanceof Error ? error.message : t("crypto.sidebar.watchlistLoadFailed"),
       });
     } finally {
-      setCryptoLoading(false);
+      if (requestId === cryptoReload.current) setCryptoLoading(false);
     }
   }
 
@@ -471,7 +482,10 @@ function SidebarCryptoControls({
     const timer = window.setTimeout(() => {
       void reloadCryptoWatchlist();
     }, 0);
-    return () => window.clearTimeout(timer);
+    return () => {
+      window.clearTimeout(timer);
+      cryptoReload.current += 1;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -501,7 +515,7 @@ function SidebarCryptoControls({
   const selectedCryptoGroup = findCryptoGroupById(cryptoTree, selectedCryptoGroupId);
   const selectedAssetLabel = selectedResourceInstrument
     ? `${selectedResourceInstrument.displayName} ${selectedResourceInstrument.symbol}`
-    : activeInstrument?.symbol ?? selectedBase;
+    : activeInstrument?.displaySymbol ?? activeInstrument?.symbol ?? selectedBase;
   const cryptoRootSelected =
     selectedResourceInstrumentKey === null &&
     cryptoItems.some((item) => item.asset === selectedBase);
@@ -676,9 +690,13 @@ function SidebarCryptoControls({
             {groupItems.map((item) => {
               const itemSelected = selectedResourceInstrumentKey === null && selectedBase === item.asset;
               const itemMaturity = cryptoWorkspaceByAsset.get(item.asset)?.maturity;
+              const ticker = cryptoKlineInstruments.find(
+                (instrument) => instrument.baseAsset === item.asset && instrument.currentTicker
+              )?.currentTicker;
               return (
                 <div
                   key={item.id}
+                  data-testid={`crypto-sidebar-asset-${item.asset}`}
                   className={[
                     "group relative flex cursor-pointer items-center gap-1 py-1.5 pr-2 text-xs",
                     itemSelected
@@ -692,7 +710,7 @@ function SidebarCryptoControls({
                 >
                   <div className="min-w-0 flex-1">
                     <div className="truncate font-semibold">
-                      {item.asset}
+                      {ticker && ticker !== item.asset ? `${ticker} (${item.asset})` : item.asset}
                       {item.asset_name ? ` ${item.asset_name}` : ""}
                     </div>
                     {item.tags || item.note ? (

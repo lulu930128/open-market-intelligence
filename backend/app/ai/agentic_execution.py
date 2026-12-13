@@ -98,6 +98,7 @@ def _background_job_request(tool_name: str, args: dict[str, Any]) -> dict[str, A
             "to": args.get("to_date") or args.get("end_date") or (args.get("trade_date") if tool_name == "tw.refresh_daily_price" else None),
         },
         "include_today": args.get("include_today"),
+        **({"refresh_latest": bool(args.get("refresh_latest"))} if tool_name == "tw.refresh_futures_daily" else {}),
         **({"observations": args.get("observations")} if tool_name == "us.refresh_macro_series" else {}),
         **({"market_data_params": {
             "trade_date": args.get("trade_date"),
@@ -534,6 +535,11 @@ def _execute_tool(
     cancel_event: Event | None = None,
     us_daily_rollout: CapabilityRolloutState | None = None,
 ) -> dict[str, Any]:
+    if tool_name == "tw.refresh_futures_daily":
+        from app.market.tw_futures import refresh_taiwan_futures_daily_page
+        return refresh_taiwan_futures_daily_page(
+            db, symbol=str(args.get("symbol") or ""), start_date=args["start_date"], end_date=args["end_date"],
+            refresh_latest=args.get("refresh_latest") is True)
     symbol = normalize_us_symbol(args.get("symbol"))
     crypto_symbol = normalize_crypto_symbol(args.get("symbol"))
     crypto_provider = normalize_crypto_provider(args.get("provider"))
@@ -845,8 +851,15 @@ def _execute_tool(
             external_fetch_allowed=True,
         )
 
+    if tool_name in {"jp.refresh_daily_price", "kr.refresh_daily_price", "kr.refresh_index_daily_price"}:
+        daily_window = {
+            "required_bars": agentic_common._safe_int(args.get("bars"), default=90, minimum=1, maximum=5000),
+            "timeframe": str(args.get("timeframe") or "daily"),
+        } if "bars" in args else {}
+
     if tool_name == "jp.refresh_daily_price":
         return jp_market_service.refresh_jp_daily_prices(
+            **daily_window, refresh_requested=args.get("refresh_requested", True) is True,
             db=db,
             symbol=normalize_jp_symbol(str(args.get("symbol") or "")),
             provider=str(args.get("provider") or "auto"),
@@ -880,6 +893,7 @@ def _execute_tool(
 
     if tool_name == "kr.refresh_daily_price":
         return kr_market_service.refresh_kr_daily_prices(
+            **daily_window, refresh_requested=args.get("refresh_requested", True) is True,
             db=db,
             symbol=normalize_kr_symbol(str(args.get("symbol") or "")),
             provider=str(args.get("provider") or "auto"),
@@ -888,7 +902,7 @@ def _execute_tool(
 
     if tool_name == "kr.refresh_index_daily_price":
         return kr_market_service.refresh_kr_index_daily_prices(
-            db=db,
+            **daily_window, db=db,
             index_id=normalize_kr_index_id(str(args.get("index_id") or "")),
             outputsize=str(args.get("outputsize") or "compact"),
         )

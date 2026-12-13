@@ -289,8 +289,11 @@ def read_kr_stock_context(
         chart_points = chart.get("points") if isinstance(chart, dict) else []
         if not chart_points and "kr_index_daily_price" not in missing:
             missing.append("kr_index_daily_price")
+        if chart and chart.get("coverage_status") == "partial":
+            missing.append("kr_index_daily_history")
+            warnings.append(f"KR index history lacks {chart['missing_session_count']} requested sessions.")
         latest_point = chart_points[-1] if chart_points else None
-        latest_trade_date = _json_value(latest_point.get("time")) if isinstance(latest_point, dict) else None
+        latest_trade_date = _json_value(chart.get("latest_data_date") or (latest_point or {}).get("time"))
         latest_close = latest_point.get("close") if isinstance(latest_point, dict) else None
         latest_volume = latest_point.get("volume") if isinstance(latest_point, dict) else None
         label = (
@@ -307,20 +310,22 @@ def read_kr_stock_context(
             )
         except Exception as exc:
             warnings.append(f"KR index source health unavailable: {exc}")
-        try:
-            market_breadth = _json_ready(
-                dependencies.kr_market_service.get_kr_market_breadth(
-                    db=db,
-                    index_id=normalized_id,
+        requested = (market_data_params or {}).get("requested_capabilities") or ()
+        if not requested or "market.breadth" in requested:
+            try:
+                market_breadth = _json_ready(
+                    dependencies.kr_market_service.get_kr_market_breadth(
+                        db=db,
+                        index_id=normalized_id,
+                    )
                 )
-            )
-        except Exception as exc:
-            warnings.append(f"KR direct market breadth unavailable: {exc}")
-        if (
-            not market_breadth
-            or market_breadth.get("status") in {"empty", "unsupported"}
-        ):
-            missing.append("kr_market_breadth")
+            except Exception as exc:
+                warnings.append(f"KR direct market breadth unavailable: {exc}")
+            if (
+                not market_breadth
+                or market_breadth.get("status") in {"empty", "unsupported"}
+            ):
+                missing.append("kr_market_breadth")
         _append_source_ref_once(source_refs, {"type": "table", "name": "kr_market_index"})
         _append_source_ref_once(source_refs, {"type": "table", "name": "kr_index_daily_price"})
         _append_source_ref_once(source_refs, {"type": "derived", "name": "app.kr_market.source_health"})
@@ -654,7 +659,9 @@ def read_kr_stock_context(
                 "url": intraday_summary.get("source_url"),
             },
         )
-    if isinstance(chart, dict) and isinstance(chart.get("resolved_evidence"), dict):
+    if is_index and chart:
+        data["resolved_market_data"] = {"daily_ohlcv": _json_ready(chart)}
+    elif isinstance(chart, dict) and isinstance(chart.get("resolved_evidence"), dict):
         resolved_daily = chart["resolved_evidence"]
         data["resolved_market_data"] = {"daily_ohlcv": _json_ready({**chart, **resolved_daily})}
         warnings.extend(resolved_daily.get("limitations") or [])
@@ -771,11 +778,13 @@ def read_kr_stock_context(
         "kind": "kr_index_freshness" if is_index else "kr_stock_freshness",
         "scope": {"target": target},
         "is_current": context_is_current,
-        "refresh_recommended": not context_is_current,
+        "refresh_recommended": not context_is_current or bool((chart or {}).get("refresh_recommended")),
         "missing": envelope["missing"],
         "warnings": envelope["warnings"],
         "as_of": intraday_as_of or latest_trade_date,
         "daily": {
+            "coverage_status": (chart or {}).get("coverage_status"),
+            "missing_session_count": (chart or {}).get("missing_session_count"),
             "status": (
                 str(chart.get("freshness_status") or "missing")
                 if isinstance(chart, dict)

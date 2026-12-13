@@ -128,6 +128,7 @@ def _crypto_ohlcv_projection(rows: list[Any]) -> list[dict[str, Any]]:
             "provider",
             "exchange",
             "symbol",
+            "provider_symbol",
             "instrument_type",
             "interval",
             "bar_time",

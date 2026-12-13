@@ -112,6 +112,23 @@ def add_raw_source(db: Session, category: str) -> tuple[int, int]:
     return source.id, raw.id
 
 
+def qualify_official_prices(db, raw, trade_date):
+    from app.market.providers.tw_official_daily import TWSE_DAILY_PARSER_VERSION
+    db.get(SourceRegistry, raw.source_id).reliability_level = "official"
+    raw.status_code = 200
+    raw.fetched_at = datetime(trade_date.year, trade_date.month, trade_date.day, 8, tzinfo=timezone.utc)
+    raw.content_hash = "official-daily-test"
+    raw.raw_text = "[]"
+    raw.parser_version = TWSE_DAILY_PARSER_VERSION
+    db.flush()
+    for row in db.query(MarketDailyPrice).filter_by(raw_result_id=raw.id):
+        row.transaction_count = 20
+        row.authority = "exchange"
+        row.official = True
+        row.release_status = "released"
+        row.finalization = "final"
+
+
 def add_daily_price(db: Session, stock_id: str, trade_date: date) -> None:
     source = (
         db.query(SourceRegistry)
@@ -140,8 +157,10 @@ def add_daily_price(db: Session, stock_id: str, trade_date: date) -> None:
             high_price=100.0,
             low_price=100.0,
             close_price=100.0,
+            trade_volume=10_000, trade_value=1_000_000,
         )
     )
+    qualify_official_prices(db, raw, trade_date)
     db.commit()
 
 
@@ -832,10 +851,12 @@ class AiFreshnessGuardTests(unittest.TestCase):
                     ),
                 ]
             )
+            qualify_official_prices(db, db.get(RawFetchResult, raw_result_id), trade_date)
             db.commit()
             payload = AiAskRequest(
                 question="台股市場總覽 brief",
                 target={"type": "market"},
+                market_data_params={"trade_date": "2026-06-04"},
                 mode="brief",
                 market_limit=2,
             )
@@ -844,7 +865,7 @@ class AiFreshnessGuardTests(unittest.TestCase):
                 ai_ask,
                 "_check_freshness",
                 return_value={"is_current": True, "missing": [], "warnings": []},
-            ):
+            ), patch.object(taiwan_market, "expected_daily_price_date", return_value=trade_date):
                 response = ai_ask.ask(db=db, payload=payload)
 
             self.assertEqual(response["mode"]["effective"], "brief")
@@ -852,7 +873,9 @@ class AiFreshnessGuardTests(unittest.TestCase):
             self.assertEqual(response["result"]["kind"], "market_brief")
             self.assertNotIn("prompt", response["result"])
             self.assertEqual(response["analysis"]["kind"], "market_brief_digest")
-            self.assertEqual(response["result"]["latest_trade_date"], "2026-06-04")
+            self.assertEqual(response["result"]["latest_trade_date"], "2026-06-04",
+                             str((response["result"].get("expected_daily_date"),
+                                  response["result"].get("missing"), response["warnings"]))[:1000])
             self.assertEqual(len(response["result"]["top_gainers"]), 2)
             self.assertEqual(len(response["result"]["top_losers"]), 1)
             self.assertEqual(len(response["result"]["value_leaders"]), 2)
@@ -1156,9 +1179,10 @@ class AiFreshnessGuardTests(unittest.TestCase):
                 response = ai_ask.ask(db=db, payload=payload, server_policy=server_policy)
 
             refresh_selected.assert_not_called()
-            self.assertEqual(response["tool_runs"][0]["tool"], "tw.refresh_stock_evidence")
-            self.assertEqual(response["tool_runs"][0]["status"], "blocked")
-            self.assertIn("External fetch is not allowed", response["tool_runs"][0]["error"])
+            # Authorization is checked before scheduling provider work.
+            self.assertEqual(response["tool_runs"], [])
+            self.assertIn("READ_POLICY_FORBIDS_ACQUISITION", response["warnings"])
+            self.assertTrue(response["policy"]["allow_external_fetch"])
             self.assertFalse(response["policy"]["can_external_fetch"])
         finally:
             db.close()

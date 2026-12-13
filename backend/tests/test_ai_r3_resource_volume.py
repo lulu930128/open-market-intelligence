@@ -21,14 +21,14 @@ def test_resource_latest_clock_and_daily_quality_do_not_depend_on_intraday(db, l
     values = {name: getattr(instrument, name) for name in (
         'provider', 'exchange', 'symbol', 'provider_symbol', 'name', 'root_folder',
         'group', 'asset_class', 'base_asset', 'quote_asset', 'instrument_type')}
-    latest = NOW - timedelta(hours=10)
+    latest = (NOW - timedelta(days=3)).replace(hour=4)  # Last completed Friday, midnight New York.
     for interval in ('1d', '1m'):
-        for i in range(95 if interval == '1d' else 3):
+        for i in range(135 if interval == '1d' else 3):
             at = latest - timedelta(days=i) if interval == '1d' else NOW - timedelta(days=20, seconds=(48, 60, 76)[i])
             db.add(ResourceOhlcvBar(**values, contract_key=instrument.contract_type,
                 interval=interval, bar_time=at, open_price=100, high_price=102,
                 low_price=99, close_price=101, volume=0 if i == 0 else None,
-                fetched_at=NOW + timedelta(hours=2), source_url='https://example.invalid/fixture'))
+                fetched_at=NOW, source_url='https://example.invalid/fixture'))
     db.commit()
     original = service.list_resource_ohlcv_bars
     def read(*args, **kwargs):

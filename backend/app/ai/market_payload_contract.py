@@ -61,6 +61,16 @@ def daily_history_bars(params, selection=None, *, default=90, maximum=5000) -> i
     return min(max(bars, limit), maximum)
 
 
+def external_intraday_requested(params, selected, analysis_horizon: str | None) -> bool:
+    """Use the selected capabilities for both tool admission and cache reads."""
+    data = market_data_params(params)
+    if "include_intraday" in data and not data["include_intraday"]:
+        return False
+    if selected:
+        return bool({"intraday.bars", "quote.snapshot"}.intersection(selected))
+    return bool(data.get("include_intraday", analysis_horizon == "intraday"))
+
+
 def intraday_point_limit(params: dict[str, Any] | None) -> int:
     level = payload_level(params)
     default = PAYLOAD_LEVEL_INTRADAY_LIMITS[level]

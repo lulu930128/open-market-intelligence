@@ -23,7 +23,8 @@ NOW = datetime(2026, 8, 23, 4, 0, tzinfo=timezone.utc)
 def test_window_forwards_exact_exchange_and_symbol_to_atlas():
     from app.ai.market_context import atlas_intelligence
 
-    payload = {"contract_version": "1.2", "profile": "latest_events_v1", "data": []}
+    payload = {"contract_version": "1.2", "profile": "latest_events_v1", "data": [],
+               "query": {"stock": {"exchange": "TPEX", "symbol": "2729"}}}
     with patch.object(settings, "omi_atlas_shadow_enabled", True), patch.object(
         atlas_intelligence.atlas_endpoint, "request_json", return_value=(200, payload)
     ) as request:

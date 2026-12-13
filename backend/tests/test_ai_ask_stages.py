@@ -345,7 +345,10 @@ class AiAskStagesTests(unittest.TestCase):
         progress = pipeline_progress.OmiPipelineProgress(lambda event: None)
         payload = AiAskRequest(
             question="日經資料更新後再回答",
+            analysis_horizon="intraday",
             target={"type": "jp_index", "id": "^N225"},
+            selection={"include": ["daily.ohlcv"], "limits": {"daily.ohlcv": 500}},
+            market_data_params={"bars": 60},
             allow_external_fetch=True,
             contract_version="omi.decision.v4",
         )
@@ -405,6 +408,8 @@ class AiAskStagesTests(unittest.TestCase):
         self.assertEqual(captured["market"], "JP")
         self.assertTrue(captured["is_index"])
         self.assertEqual(captured["target_id"], "^N225")
+        self.assertFalse(captured["include_intraday"])
+        self.assertEqual(captured["required_bars"], 500)
         self.assertEqual(
             state.tool_runs[0]["tool"],
             "jp.refresh_daily_price",

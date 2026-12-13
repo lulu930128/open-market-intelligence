@@ -6,7 +6,7 @@ from typing import Any
 from app.ai import capability_contract, pipeline_progress
 from app.ai.ask_stage_models import ToolStageState
 from app.ai.market_date_request import requested_us_trade_date
-from app.ai.market_payload_contract import daily_history_bars, requested_intraday_interval
+from app.ai.market_payload_contract import daily_history_bars, external_intraday_requested, requested_intraday_interval
 from app.ai.schemas import AiAskRequest
 
 
@@ -46,6 +46,7 @@ def execute_tool_stages(
     run_regional_market_tool_session: Callable[..., dict[str, Any]] | None = None,
     run_resource_asset_tool_session: Callable[..., dict[str, Any]] | None = None,
     execute_registered_fill: Callable[..., tuple[list[dict[str, Any]], list[str]]] | None = None,
+    futures_daily_pages: Callable[..., list[dict]] | None = None,
     read_macro_for_fill: Callable[[str], dict] | None = None,
 ) -> ToolStageState:
     query_plan = query_plan or {}
@@ -92,11 +93,13 @@ def execute_tool_stages(
     continuation_selected = bool(
         payload.continuation.get("selected_action_ids")
     )
+    refresh_latest = (continuation_selected or query_plan.get("realtime_policy") == "require_live"
+                      or str((payload.refresh_policy or {}).get("mode") or "").strip().lower() in {"always", "force"})
 
     if (
         scope_type == "resource_asset"
         and run_resource_asset_tool_session is not None
-        and query_plan.get("realtime_policy") == "prefer_live"
+        and query_plan.get("realtime_policy") in {"prefer_live", "require_live"}
         and payload.allow_external_fetch
         and policy.get("can_external_fetch") is True
         and refresh_before_answer_enabled(payload)
@@ -108,6 +111,10 @@ def execute_tool_stages(
                 symbol=require_scope_id(payload, scope_type), policy=policy,
                 raw_budget=payload.tool_budget,
                 requested_capabilities=selected_v4_capabilities or (),
+                required_bars=daily_history_bars(
+                    payload.market_data_params, query_plan.get("selection") or payload.selection, default=120,
+                ),
+                refresh_latest=refresh_latest,
                 realtime_policy=query_plan["realtime_policy"], before_answer=True,
             ),
         )
@@ -209,10 +216,8 @@ def execute_tool_stages(
         if isinstance(payload.market_data_params, dict)
         else {}
     )
-    regional_intraday_requested = (
-        bool(regional_params.get("include_intraday"))
-        if "include_intraday" in regional_params
-        else payload.analysis_horizon == "intraday"
+    regional_intraday_requested = external_intraday_requested(
+        regional_params, selected_v4_capabilities, payload.analysis_horizon
     )
     if (
         scope_type in {"jp_stock", "jp_index", "kr_stock", "kr_index"}
@@ -225,7 +230,7 @@ def execute_tool_stages(
         and (
             current_freshness.get("refresh_recommended")
             or regional_intraday_requested
-            or continuation_selected
+            or refresh_latest
         )
     ):
         market = "JP" if scope_type.startswith("jp_") else "KR"
@@ -242,6 +247,9 @@ def execute_tool_stages(
                 existing_freshness=current_freshness,
                 requested_capabilities=selected_v4_capabilities,
                 include_intraday=regional_intraday_requested,
+                required_bars=daily_history_bars(regional_params, query_plan.get("selection") or payload.selection),
+                timeframe=regional_params.get("timeframe", "daily"),
+                refresh_latest=refresh_latest,
                 force_selected_capabilities=continuation_selected,
                 progress_callback=progress_callback,
             ),
@@ -321,8 +329,11 @@ def execute_tool_stages(
                    and policy.get("can_market_cache_refresh") is True)
     macro_caps = {"macro.observations", "macro.series"}.intersection(selected_v4_capabilities or ())
     macro_fill = scope_type == "us_macro" and bool(macro_caps) and read_macro_for_fill is not None
+    futures_fill = (scope_type == "tw_futures" and futures_daily_pages is not None
+                    and "daily.ohlcv" in (selected_v4_capabilities or ())
+                    and query_plan.get("external_refresh_allowed", True))
     if (
-        (index_fill or volume_fill or macro_fill) and execute_registered_fill is not None
+        (index_fill or volume_fill or macro_fill or futures_fill) and execute_registered_fill is not None
         and refresh_before_answer_enabled(payload)
         and payload.allow_external_fetch and policy.get("can_external_fetch") is True
         and query_plan.get("realtime_policy") != "cache_only"
@@ -334,7 +345,15 @@ def execute_tool_stages(
         deadline = policy.get("request_deadline_monotonic")
         if deadline is not None:
             budget["max_total_seconds"] = min(budget["max_total_seconds"], max(0.0, deadline - monotonic()))
-        if macro_fill:
+        if futures_fill:
+            from app.ai.market_context.taiwan_futures import daily_research_bars
+            pages = futures_daily_pages(
+                symbol=require_scope_id(payload, scope_type),
+                bars=daily_research_bars(payload.market_data_params), refresh_latest=refresh_latest)
+            steps = [{"tool": "tw.refresh_futures_daily", "args": {
+                **page, "requested_capabilities": ["daily.ohlcv"], "provider": "taifex",
+            }, "reason": "Reconcile released TAIFEX daily bars and reread the active contract."} for page in pages]
+        elif macro_fill:
             from app.ai.scope_resolution import request_macro_series
             from app.ai.market_payload_contract import bounded_int_param
 
@@ -369,7 +388,7 @@ def execute_tool_stages(
                 "policy": query_plan.get("realtime_policy") or "prefer_live",
             },
             "reason": "Explicit selected index intraday fill."}
-        tool_plan = {"provider": "capability_registry", "tool_plan": steps if macro_fill else [step]}
+        tool_plan = {"provider": "capability_registry", "tool_plan": steps if macro_fill or futures_fill else [step]}
         tool_runs, fill_warnings = execute_registered_fill(
             plan=tool_plan, budget=budget,
             can_external_fetch=True, progress_callback=progress_callback,

@@ -246,6 +246,10 @@ def read_jp_stock_context(
 ) -> dict[str, Any]:
     normalized_symbol = normalize_jp_symbol(symbol)
     tool_runs = tool_runs or []
+    requested = set((market_data_params or {}).get("requested_capabilities") or ())
+    price_only = bool(requested) and requested <= {
+        "target.identity", "daily.ohlcv", "quote.snapshot", "intraday.bars", "data.freshness",
+    }
     timeframe = _market_data_str(market_data_params, "timeframe", "daily") or "daily"
     bars = _market_data_int(market_data_params, "bars", 90, minimum=1, maximum=5000)
     provider = _market_data_str(market_data_params, "provider", "auto") or "auto"
@@ -311,6 +315,9 @@ def read_jp_stock_context(
             missing.append("jp_daily_price")
         warnings.append(f"JP OHLC chart unavailable: {exc}")
 
+    if chart and chart.get("coverage_status") == "partial":
+        missing.append("jp_daily_history")
+        warnings.append(f"JP daily history lacks {chart['missing_session_count']} requested sessions.")
     chart_freshness_status = (
         str(chart.get("freshness_status") or "missing")
         if isinstance(chart, dict)
@@ -419,7 +426,7 @@ def read_jp_stock_context(
         for warning in (intraday_summary or {}).get("warnings") or []:
             warnings.append(str(warning))
 
-    if not is_index:
+    if not is_index and not price_only:
         try:
             fundamental = dependencies.jp_market_service.get_jp_company_fundamental(
                 db=db,
@@ -441,7 +448,7 @@ def read_jp_stock_context(
         if "jp_daily_price" not in missing:
             missing.append("jp_daily_price")
 
-    if not is_index and fundamental is None and "jp_company_fundamental" not in missing:
+    if not is_index and not price_only and fundamental is None and "jp_company_fundamental" not in missing:
         missing.append("jp_company_fundamental")
 
     unavailable_resources: list[str] = []
@@ -538,13 +545,12 @@ def read_jp_stock_context(
         )
 
     _append_source_ref_once(source_refs, {"type": "dataset" if canonical_daily else "table", "name": daily_source_name})
-    if is_index:
+    if is_index and (not requested or "market.breadth" in requested):
         try:
-            market_overview = dependencies.jp_market_service.get_jp_market_overview(
+            candidate_breadth = dependencies.jp_market_service.get_jp_market_breadth(
                 db=db,
                 now=evaluation_at,
             )
-            candidate_breadth = market_overview.get("breadth")
             if isinstance(candidate_breadth, dict):
                 market_breadth = _json_ready(candidate_breadth)
         except Exception as exc:
@@ -557,6 +563,7 @@ def read_jp_stock_context(
         )
     if not is_index:
         _append_source_ref_once(source_refs, {"type": "table", "name": "jp_stock_master"})
+    if not is_index and not price_only:
         _append_source_ref_once(source_refs, {"type": "table", "name": "jp_company_fundamental"})
         _append_source_ref_once(source_refs, {"type": "table", "name": "jp_margin_interest"})
         _append_source_ref_once(source_refs, {"type": "table", "name": "jp_investor_type"})
@@ -776,7 +783,8 @@ def read_jp_stock_context(
                 if intraday_requested
                 else "not_requested"
             ),
-            "fundamental": "current" if fundamental is not None else "missing" if not is_index else "not_applicable",
+            "fundamental": ("not_applicable" if is_index else "not_requested" if price_only
+                            else "current" if fundamental is not None else "missing"),
         },
         payload_level=payload_level,
     )
@@ -791,11 +799,13 @@ def read_jp_stock_context(
         "kind": "jp_index_freshness" if is_index else "jp_stock_freshness",
         "scope": {"target": envelope["scope"]["target"]},
         "is_current": context_is_current,
-        "refresh_recommended": not context_is_current,
+        "refresh_recommended": not context_is_current or bool((chart or {}).get("refresh_recommended")),
         "missing": envelope["missing"],
         "warnings": envelope["warnings"],
         "as_of": envelope["as_of"],
         "daily": {
+            "coverage_status": (chart or {}).get("coverage_status"),
+            "missing_session_count": (chart or {}).get("missing_session_count"),
             "status": chart_freshness_status,
             "latest_data_date": chart.get("latest_data_date") if chart else None,
             "expected_data_date": chart.get("expected_data_date") if chart else None,

@@ -53,6 +53,7 @@ TARGET_SCOPE_ALIASES = {
 }
 
 SUPPLEMENTAL_GAP_PATTERNS = {
+    "breadth": ("market_breadth", "market breadth"),
     "intraday": (
         "intraday",
         "intraday_bars",
@@ -307,6 +308,13 @@ def _project_selected_freshness(
         }
         and not str(capability_id).startswith("diagnostics.")
     ]
+    if not selected_capabilities:
+        # Standalone diagnostic reads carry their own evidence. Never grant
+        # currency to an empty set or let unrelated diagnostics taint a stock.
+        selected_capabilities = [
+            str(key) for key in selection.get("required") or []
+            if str(key).startswith("diagnostics.")
+        ]
     selected_rows: list[tuple[str, dict[str, Any]]] = []
     for capability_id in selected_capabilities:
         spec = capability_contract.CAPABILITIES.get(capability_id)
@@ -316,7 +324,7 @@ def _project_selected_freshness(
             slot_row = slots.get(spec.slot) if spec and spec.slot else None
             payload = _dict(projected_data.get(capability_id))
             payload_freshness = _dict(payload.get("freshness"))
-            explicit_is_current = payload.get("is_current")
+            explicit_is_current = payload.get("is_current", payload_freshness.get("is_current"))
             payload_status = capability_contract.normalize_status(
                 payload_freshness.get("status")
                 or payload.get("freshness_status")
@@ -342,10 +350,13 @@ def _project_selected_freshness(
                     ),
                     "latest": (
                         payload.get("trade_date")
+                        or payload.get("latest_data_date")
+                        or payload.get("latest_trade_date")
                         or payload.get("as_of")
                         or payload.get("calculated_at")
                         or payload.get("selected_event_at")
                     ),
+                    "expected": payload.get("expected_data_date") or payload.get("expected_trade_date"),
                     "source": "selected_payload",
                 }
                 if payload and payload_status not in {"unknown", "missing"}
@@ -408,12 +419,14 @@ def _project_selected_freshness(
         capability_contract.status_class(row)
         for _, row in selected_rows
     ]
-    is_current = all(
+    is_current = bool(selected_rows) and all(
         status_class == "ready" and row.get("is_current") is not False
         for status_class, (_, row) in zip(readiness, selected_rows)
     )
     status = (
-        "current"
+        "not_applicable"
+        if not selected_rows
+        else "current"
         if is_current
         else "partial"
         if any(
@@ -532,7 +545,7 @@ def _project_selected_freshness(
         "datasets": dependency_datasets,
         "missing": selected_missing,
         "warnings": selected_warnings,
-        "refresh_recommended": not is_current,
+        "refresh_recommended": bool(selected_rows) and not is_current,
     }
     evidence["freshness_by_capability"] = freshness_by_capability
     canonical["evidence"] = evidence
@@ -4678,6 +4691,11 @@ def build(
     preferences = _dict(_dict(canonical.get("execution")).get("policy")).get(
         "response_preferences"
     )
+    readiness = _dict(_dict(canonical.get("status")).get("readiness"))
+    # A quote projection cannot turn a blocked decision into a factual answer.
+    allow_factual_answer = selection.get("output") != "evidence_only" and not (
+        readiness.get("decision_blocked") and readiness.get("answer_kind") == "decision"
+    )
     if (
         scope_type == "stock"
         and "quote.auction" in (*selection.get("required", []), *selection.get("optional", []))
@@ -4688,7 +4706,7 @@ def build(
                 market=_dict(canonical.get("target")).get("market"),
             )
         )
-        and selection.get("output") != "evidence_only"
+        and allow_factual_answer
     ):
         canonical["answer"] = answer_composer.build_quote_consumer_answer(
             target=_dict(canonical.get("target")),
@@ -4701,7 +4719,7 @@ def build(
     stock_selections = set(selection.get("required", [])) | set(selection.get("optional", []))
     if (scope_type == "stock" and "quote.snapshot" in stock_selections
             and stock_selections <= {"target.identity", "data.freshness", "quote.snapshot", "quote.session_close", "quote.official_close"}
-            and selection.get("output") != "evidence_only"):
+            and allow_factual_answer):
         quote = _dict(projected_data.get("quote.snapshot"))
         question = str(source_response.get("question") or "").lower()
         if quote:
@@ -4718,7 +4736,7 @@ def build(
             or ("fundamentals.financials" in selection.get("required", [])
                 and bool(stock_selections & {"technical.structure", "technical.indicators", "quote.snapshot"}))
         ))
-    ) and selection.get("output") != "evidence_only":
+    ) and allow_factual_answer:
         factual_answer = answer_composer.build_selected_technical_consumer_answer(
             target=_dict(canonical.get("target")), projected_data=projected_data,
             quality=quality, response_preferences=preferences,
@@ -4726,7 +4744,7 @@ def build(
         if factual_answer:
             canonical["answer"] = factual_answer
     if (scope_type == "stock" and "fundamentals.financials" in selection.get("required", [])
-            and selection.get("output") != "evidence_only"):
+            and allow_factual_answer):
         financial_answer = answer_composer.build_selected_financial_consumer_answer(
             target=_dict(canonical.get("target")), evidence=_dict(projected_data.get("fundamentals.financials")),
             response_preferences=preferences,
@@ -4745,14 +4763,14 @@ def build(
     us_selected_answer = scope_type in {"us_stock", "us_macro", "us_watchlist"} or (
         scope_type == "market" and _dict(canonical.get("target")).get("market") == "US"
     )
-    if us_selected_answer and selection.get("output") != "evidence_only":
+    if us_selected_answer and allow_factual_answer:
         factual_answer = answer_composer.build_selected_us_consumer_answer(
             target=_dict(canonical.get("target")), projected_data=projected_data, quality=quality,
             response_preferences=preferences, technical_answer=_dict(canonical.get("answer")),
         )
         if factual_answer:
             canonical["answer"] = factual_answer
-    elif scope_type == "market" and selection.get("output") != "evidence_only":
+    elif scope_type == "market" and allow_factual_answer:
         factual_answer = answer_composer.build_selected_market_consumer_answer(
             target=_dict(canonical.get("target")), projected_data=projected_data,
             quality=quality, response_preferences=preferences,
@@ -4811,7 +4829,7 @@ def build(
             summary_limit=max(3, len(_list(answer.get("summary")))) if answer.get("style") in {"selected_market_facts", "selected_financial_facts", "selected_us_facts", "intraday_evidence_gap"} else 3,
         )
         canonical["answer"] = answer
-    if close_fact and selection.get("output") != "evidence_only":
+    if close_fact and allow_factual_answer:
         canonical["answer"] = answer_composer.build_requested_close_answer(close_fact, preferences)
     analysis = _dict(projection_response.get("analysis"))
     context = _dict(analysis.get("position_context"))

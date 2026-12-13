@@ -32,7 +32,7 @@ import TechnicalIndicatorMenu, {
   indicatorTemplates,
   type IndicatorTemplateKey,
 } from "@/components/stock-detail/TechnicalIndicatorMenu";
-import { useI18n, type TranslationFunction } from "@/i18n";
+import { useI18n } from "@/i18n";
 import { buildApiUrl, fetchJson, requestJson } from "@/lib/api";
 import { emitDataStatusEvent } from "@/lib/dataStatusEvents";
 import {
@@ -46,14 +46,12 @@ import {
   type CryptoBaseAsset,
   type CryptoKLineInstrument,
   type CryptoOhlcvInterval,
-  type CryptoProvider,
 } from "@/types/cryptoMarket";
 import type { ChartDrawingSnapshotRead, ChartPoint } from "@/types/market";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 type LoadState = "idle" | "loading" | "success" | "error";
 type CryptoInterval = CryptoOhlcvInterval;
-type CryptoOhlcvRefreshReason = "auto_empty" | "auto_stale" | "auto_poll";
 type SummaryTimeframe = "today" | "daily" | "weekly" | "monthly";
 type VolumeMetric = "base" | "quote";
 
@@ -67,6 +65,7 @@ type CryptoOhlcvBar = {
   instrument_type: string;
   interval: string;
   bar_time: string;
+  data_date?: string | null;
   open_price: number | null;
   high_price: number | null;
   low_price: number | null;
@@ -83,6 +82,12 @@ type CryptoOhlcvCoverage = {
   instrument_type: string;
   interval: string;
   row_count: number;
+  daily_coverage?: {
+    requested_bars: number;
+    qualified_bars: number;
+    coverage_status: string;
+    latest_data_date: string | null;
+  } | null;
   first_bar_time: string | null;
   last_bar_time: string | null;
   latest_fetched_at: string | null;
@@ -144,7 +149,6 @@ type CoverageFetchResult = {
   issues: ProviderFetchIssue[];
 };
 
-const OHLCV_REFRESH_LIMIT_MAX = 1000;
 const CHART_LIMIT_BY_INTERVAL: Record<CryptoInterval, number> = {
   "1m": 4320,
   "5m": 1728,
@@ -186,20 +190,6 @@ const cryptoChartIndicators: IndicatorSettings = {
   rsi: false,
   signals: false,
 };
-const AUTO_REFRESH_STALE_MS_BY_INTERVAL: Record<CryptoInterval, number> = {
-  "1m": 30_000,
-  "5m": 120_000,
-  "15m": 300_000,
-  "30m": 600_000,
-  "1h": 1_200_000,
-  "4h": 3_600_000,
-  "1d": 21_600_000,
-  "1w": 86_400_000,
-  "1M": 86_400_000,
-};
-const AUTO_REFRESH_RETRY_BACKOFF_MS = 60_000;
-const LIVE_OHLCV_REFRESH_INTERVALS = new Set<CryptoInterval>(["1m", "5m", "15m", "30m"]);
-const LIVE_OHLCV_REFRESH_MIN_INTERVAL_MS = 10_000;
 const LIVE_CHART_RENDER_INTERVALS = new Set<CryptoInterval>([
   "1m",
   "5m",
@@ -207,9 +197,6 @@ const LIVE_CHART_RENDER_INTERVALS = new Set<CryptoInterval>([
   "30m",
   "1h",
   "4h",
-  "1d",
-  "1w",
-  "1M",
 ]);
 const LIVE_CHART_RENDER_INTERVAL_MS = 1_000;
 const LIVE_CHART_STREAM_WATCHDOG_MS = 2_500;
@@ -355,7 +342,7 @@ function compactProviderLabel(provider: string) {
 
 function barToChartPoint(bar: CryptoOhlcvBar): ChartPoint {
   return {
-    time: bar.bar_time,
+    time: bar.data_date ?? bar.bar_time,
     open: bar.open_price,
     high: bar.high_price,
     low: bar.low_price,
@@ -638,10 +625,6 @@ function statusClass(state: LoadState) {
   return "border-omi-border text-omi-text-muted";
 }
 
-function intervalSupported(provider: string, interval: CryptoInterval) {
-  return Boolean(provider && interval);
-}
-
 function summaryTimeframeForInterval(interval: CryptoInterval): SummaryTimeframe | null {
   if (interval === "1m") return "today";
   if (interval === "1d") return "daily";
@@ -683,86 +666,8 @@ function compareCryptoBarsByDisplayTime(
   return cryptoTimeMs(left.fetched_at) - cryptoTimeMs(right.fetched_at);
 }
 
-function instrumentSourceProviders(instrument: CryptoKLineInstrument): CryptoProvider[] {
-  return instrument.sourceProviders?.length ? instrument.sourceProviders : [instrument.provider];
-}
-
-function instrumentPrimaryProvider(instrument: CryptoKLineInstrument): CryptoProvider {
-  return instrument.primaryProvider ?? instrument.provider;
-}
-
-function instrumentProvidersForInterval(
-  instrument: CryptoKLineInstrument,
-  interval: CryptoInterval
-) {
-  return instrumentSourceProviders(instrument).filter((provider) => {
-    const providerIntervals = instrument.providerIntervals?.[provider];
-    if (providerIntervals?.length) return providerIntervals.includes(interval);
-    return intervalSupported(provider, interval);
-  });
-}
-
-function instrumentPrimaryProviderForInterval(
-  instrument: CryptoKLineInstrument,
-  interval: CryptoInterval
-) {
-  const providers = instrumentProvidersForInterval(instrument, interval);
-  const primaryProvider = instrumentPrimaryProvider(instrument);
-  return providers.includes(primaryProvider) ? primaryProvider : providers[0] ?? primaryProvider;
-}
-
 function instrumentSupportsInterval(instrument: CryptoKLineInstrument, interval: CryptoInterval) {
-  if (instrument.supportedIntervals?.length) return instrument.supportedIntervals.includes(interval);
-  return instrumentProvidersForInterval(instrument, interval).length > 0;
-}
-
-function mergeProviderBars(
-  rows: CryptoOhlcvBar[],
-  providers: CryptoProvider[],
-  primaryProvider: CryptoProvider,
-  interval: CryptoInterval,
-  limit: number
-) {
-  const providerRank = new Map(
-    [primaryProvider, ...providers.filter((provider) => provider !== primaryProvider)].map(
-      (provider, index) => [provider, index]
-    )
-  );
-  const byDisplayTime = new Map<string, CryptoOhlcvBar>();
-
-  rows.forEach((row) => {
-    const displayTimeKey = cryptoChartDisplayTimeKey(row.bar_time, interval);
-    const current = byDisplayTime.get(displayTimeKey);
-    if (!current) {
-      byDisplayTime.set(displayTimeKey, row);
-      return;
-    }
-
-    const currentRank = providerRank.get(current.provider as CryptoProvider) ?? providers.length;
-    const rowRank = providerRank.get(row.provider as CryptoProvider) ?? providers.length;
-    if (rowRank < currentRank) {
-      byDisplayTime.set(displayTimeKey, row);
-      return;
-    }
-
-    if (rowRank === currentRank) {
-      const currentFetchedAt = cryptoTimeMs(current.fetched_at);
-      const rowFetchedAt = cryptoTimeMs(row.fetched_at);
-      if (
-        rowFetchedAt > currentFetchedAt ||
-        (
-          rowFetchedAt === currentFetchedAt &&
-          cryptoTimeMs(row.bar_time) > cryptoTimeMs(current.bar_time)
-        )
-      ) {
-        byDisplayTime.set(displayTimeKey, row);
-      }
-    }
-  });
-
-  return Array.from(byDisplayTime.values())
-    .sort((left, right) => compareCryptoBarsByDisplayTime(right, left, interval))
-    .slice(0, limit);
+  return !instrument.supportedIntervals?.length || instrument.supportedIntervals.includes(interval);
 }
 
 function chartLimitForInterval(interval: CryptoInterval) {
@@ -789,10 +694,6 @@ function latestFetchedAtForCoverage(rows: CryptoOhlcvCoverage[]) {
   }, null);
 }
 
-function coverageKey(provider: string, interval: string) {
-  return `${provider}:${interval}`;
-}
-
 function compactIssueMessage(error: unknown) {
   const message = error instanceof Error ? error.message : String(error || "Request failed");
   return message.length > 140 ? `${message.slice(0, 137)}...` : message;
@@ -801,26 +702,6 @@ function compactIssueMessage(error: unknown) {
 function formatProviderIssue(issue: ProviderFetchIssue) {
   const source = issue.provider ? compactProviderLabel(issue.provider) : issue.resource;
   return `${source}: ${issue.message}`;
-}
-
-function autoRefreshReasonForBars(
-  rows: CryptoOhlcvBar[],
-  interval: CryptoInterval
-): CryptoOhlcvRefreshReason | null {
-  if (!rows.length) return "auto_empty";
-
-  const latestFetchedAt = latestFetchedAtForBars(rows);
-  if (!latestFetchedAt) return "auto_stale";
-
-  const latestFetchedTime = new Date(latestFetchedAt).getTime();
-  if (Number.isNaN(latestFetchedTime)) return "auto_stale";
-
-  const staleMs = AUTO_REFRESH_STALE_MS_BY_INTERVAL[interval];
-  return Date.now() - latestFetchedTime > staleMs ? "auto_stale" : null;
-}
-
-function autoRefreshReasonLabel(reason: CryptoOhlcvRefreshReason, t: TranslationFunction) {
-  return t(`crypto.kline.refreshReasons.${reason}`);
 }
 
 function valueToneClass(value: number | null | undefined) {
@@ -886,8 +767,7 @@ export default function CryptoKLinePanel({
   const chartDrawingSyncTimerRef = useRef<number | null>(null);
   const chartDrawingLocalRevisionRef = useRef(0);
   const barsRequestIdRef = useRef(0);
-  const autoRefreshAttemptsRef = useRef<Record<string, number>>({});
-  const autoRefreshInFlightRef = useRef<string | null>(null);
+  const chartViewRef = useRef<symbol | null>(null);
   const instrumentUniverse = klineInstruments?.length ? klineInstruments : CRYPTO_KLINE_INSTRUMENTS;
 
   const availableInstruments = useMemo(
@@ -902,34 +782,24 @@ export default function CryptoKLinePanel({
     availableInstruments[0] ??
     instrumentUniverse[0] ??
     CRYPTO_KLINE_INSTRUMENTS[0];
-  const fallbackSourceProviders = useMemo(
-    () => instrumentSourceProviders(selectedInstrument),
-    [selectedInstrument]
-  );
   const effectiveInterval = instrumentSupportsInterval(selectedInstrument, interval)
     ? interval
     : "1d";
 
   const chartData = useMemo<ChartPoint[]>(() => {
-    return [...bars]
+    return bars.filter((row) => row.symbol === selectedInstrument.symbol && row.interval === effectiveInterval &&
+        (!selectedInstrument.provider || row.provider === selectedInstrument.provider))
       .sort((left, right) =>
         compareCryptoBarsByDisplayTime(left, right, effectiveInterval)
       )
       .map(barToChartPoint)
       .filter((point) => point.close !== null);
-  }, [bars, effectiveInterval]);
+  }, [bars, effectiveInterval, selectedInstrument.provider, selectedInstrument.symbol]);
 
-  const selectedSourceProviders = useMemo(() => {
-    const intervalProviders = instrumentProvidersForInterval(selectedInstrument, effectiveInterval);
-    return intervalProviders.length ? intervalProviders : fallbackSourceProviders;
-  }, [effectiveInterval, fallbackSourceProviders, selectedInstrument]);
-  const selectedPrimaryProvider = useMemo(
-    () => instrumentPrimaryProviderForInterval(selectedInstrument, effectiveInterval),
-    [effectiveInterval, selectedInstrument]
-  );
+  const selectedPrimaryProvider = selectedInstrument.provider;
   const chartLimit = chartLimitForInterval(effectiveInterval);
   const activeLiveChartUpdate =
-    liveChartUpdate?.provider === selectedPrimaryProvider &&
+    liveChartUpdate && liveChartUpdate.provider === selectedPrimaryProvider &&
     liveChartUpdate.symbol === selectedInstrument.symbol &&
     liveChartUpdate.instrumentType === selectedInstrument.instrumentType &&
     liveChartUpdate.interval === effectiveInterval
@@ -940,10 +810,10 @@ export default function CryptoKLinePanel({
     [activeLiveChartUpdate, chartData, chartLimit, effectiveInterval]
   );
   const displayChartData = useMemo(
-    () => renderedChartData.map(toCryptoTaipeiChartPoint),
-    [renderedChartData]
+    () => effectiveInterval === "1d" ? renderedChartData : renderedChartData.map(toCryptoTaipeiChartPoint),
+    [effectiveInterval, renderedChartData]
   );
-  const chartTitle = `${selectedInstrument.symbol} ${effectiveInterval}`;
+  const chartTitle = `${selectedInstrument.displaySymbol ?? selectedInstrument.symbol} ${effectiveInterval}`;
   const chartSourceLabel = selectedInstrument.exchange;
   const chartStatusSource = `${chartSourceLabel} ${chartTitle}`;
   const chartIndicatorRevealKey = useMemo(
@@ -955,7 +825,6 @@ export default function CryptoKLinePanel({
         .join(","),
     [chartIndicators]
   );
-  const autoRefreshKey = `${selectedInstrument.key}:${effectiveInterval}`;
   const activeSummaryTimeframe = summaryTimeframeForInterval(effectiveInterval);
   const latestChartPoint = renderedChartData[renderedChartData.length - 1] ?? null;
   const previousChartPoint = renderedChartData[renderedChartData.length - 2] ?? null;
@@ -1007,44 +876,17 @@ export default function CryptoKLinePanel({
         })
       : t("crypto.kline.liveWaiting")
     : null;
-  const activeCoverageRows = useMemo(
-    () =>
-      coverageRows.filter(
-        (row) =>
-          row.symbol === selectedInstrument.symbol &&
-          row.instrument_type === selectedInstrument.instrumentType &&
-          selectedSourceProviders.includes(row.provider as CryptoProvider)
-      ),
-    [
-      coverageRows,
-      selectedInstrument.instrumentType,
-      selectedInstrument.symbol,
-      selectedSourceProviders,
-    ]
-  );
-  const coverageByProviderInterval = useMemo(() => {
-    const entries = new Map<string, CryptoOhlcvCoverage>();
-    activeCoverageRows.forEach((row) => {
-      entries.set(coverageKey(row.provider, row.interval), row);
-    });
-    return entries;
-  }, [activeCoverageRows]);
-  const currentIntervalCoverageRows = useMemo(
-    () =>
-      selectedSourceProviders
-        .map((provider) => coverageByProviderInterval.get(coverageKey(provider, effectiveInterval)))
-        .filter((row): row is CryptoOhlcvCoverage => Boolean(row)),
-    [coverageByProviderInterval, effectiveInterval, selectedSourceProviders]
-  );
-  const currentIntervalCoverageSummary = useMemo(() => {
-    const providerSummaries = selectedSourceProviders.map((provider) => {
-      const row = coverageByProviderInterval.get(coverageKey(provider, effectiveInterval));
-      return `${compactProviderLabel(provider)} ${row?.row_count ?? 0}`;
-    });
-    return providerSummaries.length
-      ? providerSummaries.join(" / ")
-      : t("crypto.kline.coverageEmpty");
-  }, [coverageByProviderInterval, effectiveInterval, selectedSourceProviders, t]);
+  const currentIntervalCoverageRows = coverageRows.filter((row) =>
+    row.symbol === selectedInstrument.symbol && row.instrument_type === selectedInstrument.instrumentType &&
+    row.interval === effectiveInterval && (!selectedPrimaryProvider || row.provider === selectedPrimaryProvider));
+  const currentIntervalCoverageSummary = currentIntervalCoverageRows.map((row) => {
+    const window = row.daily_coverage;
+    return `${compactProviderLabel(row.provider)} ${window
+      ? `${window.qualified_bars}/${window.requested_bars} · ${window.coverage_status} · ${window.latest_data_date ?? "—"}`
+      : row.row_count}`;
+  }).join(" / ") || t("crypto.kline.coverageEmpty");
+  const incompleteCoverage = effectiveInterval === "1d"
+    && currentIntervalCoverageRows[0]?.daily_coverage?.coverage_status !== "complete";
   const latestCoverageFetchedAt = latestFetchedAtForCoverage(currentIntervalCoverageRows);
   const loadIssueLabels = loadIssues.slice(0, 4).map(formatProviderIssue);
   const loadIssueBanner = loadIssueLabels.length ? (
@@ -1054,90 +896,33 @@ export default function CryptoKLinePanel({
     </div>
   ) : null;
 
-  const fetchBars = useCallback(async (): Promise<BarsFetchResult> => {
-    const providerResults = await Promise.allSettled(
-      selectedSourceProviders.map(async (provider) => ({
-        provider,
-        rows: await fetchJson<CryptoOhlcvBar[]>("/api/crypto-market/ohlcv/latest", {
-          provider,
-          symbols: selectedInstrument.symbol,
-          instrument_type: selectedInstrument.instrumentType,
-          interval: effectiveInterval,
-          limit: chartLimit,
-        }),
-      }))
-    );
-    const successfulRows: CryptoOhlcvBar[] = [];
-    const issues: ProviderFetchIssue[] = [];
-
-    providerResults.forEach((result, index) => {
-      const provider = selectedSourceProviders[index];
-      if (result.status === "fulfilled") {
-        successfulRows.push(...result.value.rows);
-        return;
-      }
-      issues.push({
-        provider,
-        resource: "ohlcv",
-        message: compactIssueMessage(result.reason),
-      });
-    });
-
-    if (successfulRows.length === 0 && issues.length > 0) {
-      throw new Error(issues.map(formatProviderIssue).join(" / "));
-    }
-
-    return {
-      rows: mergeProviderBars(
-        successfulRows,
-        selectedSourceProviders,
-        selectedPrimaryProvider,
-        effectiveInterval,
-        chartLimit
-      ),
-      issues,
-    };
-  }, [
-    chartLimit,
-    effectiveInterval,
-    selectedInstrument.instrumentType,
-    selectedInstrument.symbol,
-    selectedPrimaryProvider,
-    selectedSourceProviders,
-  ]);
+  const chartParams = useMemo(() => ({
+    symbols: selectedInstrument.symbol,
+    research: true,
+    interval: effectiveInterval,
+    limit: chartLimit,
+  }), [chartLimit, effectiveInterval, selectedInstrument.symbol]);
+  const fetchBars = useCallback(async (): Promise<BarsFetchResult> => ({
+    rows: await fetchJson<CryptoOhlcvBar[]>("/api/crypto-market/ohlcv/latest", {
+      ...chartParams, closed_only: chartParams.interval === "1d",
+    }),
+    issues: [],
+  }), [chartParams]);
 
   const fetchCoverageRows = useCallback(async (): Promise<CoverageFetchResult> => {
     try {
-      const rows = await fetchJson<CryptoOhlcvCoverage[]>("/api/crypto-market/ohlcv/coverage", {
-        symbols: selectedInstrument.symbol,
-        instrument_type: selectedInstrument.instrumentType,
-      });
       return {
-        rows: rows.filter((row) =>
-          selectedSourceProviders.includes(row.provider as CryptoProvider)
-        ),
+        rows: await fetchJson<CryptoOhlcvCoverage[]>("/api/crypto-market/ohlcv/coverage", chartParams),
         issues: [],
       };
     } catch (error) {
-      return {
-        rows: [],
-        issues: [
-          {
-            resource: "coverage",
-            message: compactIssueMessage(error),
-          },
-        ],
-      };
+      return { rows: [], issues: [{ resource: "coverage", message: compactIssueMessage(error) }] };
     }
-  }, [
-    selectedInstrument.instrumentType,
-    selectedInstrument.symbol,
-    selectedSourceProviders,
-  ]);
+  }, [chartParams]);
 
   const liveRealtimeParams = useMemo(
     () => ({
-      provider: selectedPrimaryProvider,
+      provider: selectedPrimaryProvider ?? "",
       symbol: selectedInstrument.symbol,
       instrument_type: selectedInstrument.instrumentType,
       interval_ms: LIVE_CHART_RENDER_INTERVAL_MS,
@@ -1150,7 +935,7 @@ export default function CryptoKLinePanel({
   );
 
   const fetchLiveChartUpdate = useCallback(async (signal?: AbortSignal) => {
-    if (!LIVE_CHART_RENDER_INTERVALS.has(effectiveInterval)) return null;
+    if (!liveRealtimeParams.provider || !LIVE_CHART_RENDER_INTERVALS.has(effectiveInterval)) return null;
 
     const rows = await fetchJson<CryptoRealtimeLatest[]>("/api/crypto-market/realtime/latest", {
       provider: liveRealtimeParams.provider,
@@ -1164,93 +949,6 @@ export default function CryptoKLinePanel({
   }, [
     effectiveInterval,
     liveRealtimeParams,
-  ]);
-
-  const refreshBars = useCallback(async (
-    reason: CryptoOhlcvRefreshReason,
-    options?: { reloadAfter?: boolean; updateRefreshing?: boolean }
-  ) => {
-    if (!ohlcvRefreshEnabled) {
-      return null;
-    }
-
-    const updateRefreshing = options?.updateRefreshing !== false;
-    if (updateRefreshing) {
-      setRefreshing(true);
-    }
-
-    try {
-      const result = await requestJson<{
-        status: string;
-        refreshed_count: number;
-        skipped_count: number;
-        error_count: number;
-      }>(
-        "/api/crypto-market/ohlcv/refresh",
-        { method: "POST" },
-        {
-          providers: selectedSourceProviders.join(","),
-          symbols: selectedInstrument.symbol,
-          interval: effectiveInterval,
-          limit: Math.min(chartLimit, OHLCV_REFRESH_LIMIT_MAX),
-        }
-      );
-      const shouldShowSuccess = reason === "auto_empty";
-      if (result.error_count > 0 || shouldShowSuccess) {
-        const reasonLabel = autoRefreshReasonLabel(reason, t);
-        emitDataStatusEvent({
-          market: "crypto",
-          level: result.error_count > 0 ? "warning" : "success",
-          title: result.error_count > 0
-            ? t("crypto.kline.status.refreshPartial", { reason: reasonLabel })
-            : t("crypto.kline.status.refreshComplete", { reason: reasonLabel }),
-          message: t("crypto.kline.status.refreshResult", {
-            status: result.status,
-            refreshed: result.refreshed_count,
-            skipped: result.skipped_count,
-            errors: result.error_count,
-          }),
-          source: chartStatusSource,
-        });
-      }
-
-      if (options?.reloadAfter !== false) {
-        const requestId = ++barsRequestIdRef.current;
-        const [barsResult, coverageResult] = await Promise.all([fetchBars(), fetchCoverageRows()]);
-
-        if (barsRequestIdRef.current !== requestId) return result;
-
-        setBars(barsResult.rows);
-        setCoverageRows(coverageResult.rows);
-        setLoadIssues([...barsResult.issues, ...coverageResult.issues]);
-        setLoadState("success");
-      }
-      return result;
-    } catch (error) {
-      const reasonLabel = autoRefreshReasonLabel(reason, t);
-      emitDataStatusEvent({
-        market: "crypto",
-        level: "error",
-        title: t("crypto.kline.status.refreshFailed", { reason: reasonLabel }),
-        message: error instanceof Error ? error.message : "Failed to refresh crypto chart",
-        source: chartStatusSource,
-      });
-      return null;
-    } finally {
-      if (updateRefreshing) {
-        setRefreshing(false);
-      }
-    }
-  }, [
-    chartStatusSource,
-    chartLimit,
-    effectiveInterval,
-    fetchBars,
-    fetchCoverageRows,
-    ohlcvRefreshEnabled,
-    selectedInstrument.symbol,
-    selectedSourceProviders,
-    t,
   ]);
 
   const loadBars = useCallback(async (options?: { silent?: boolean }) => {
@@ -1283,48 +981,6 @@ export default function CryptoKLinePanel({
         });
       }
 
-      const staleRefreshReason = autoRefreshReasonForBars(barsResult.rows, effectiveInterval);
-      const autoRefreshReason =
-        staleRefreshReason ??
-        (LIVE_OHLCV_REFRESH_INTERVALS.has(effectiveInterval) ? "auto_poll" : null);
-      if (!autoRefreshReason || !ohlcvRefreshEnabled) return;
-
-      const now = Date.now();
-      const throttleMs =
-        autoRefreshReason === "auto_empty"
-          ? AUTO_REFRESH_RETRY_BACKOFF_MS
-          : autoRefreshReason === "auto_poll"
-            ? LIVE_OHLCV_REFRESH_MIN_INTERVAL_MS
-            : Math.max(AUTO_REFRESH_RETRY_BACKOFF_MS, AUTO_REFRESH_STALE_MS_BY_INTERVAL[effectiveInterval]);
-      const lockKey = `${autoRefreshKey}:${autoRefreshReason}`;
-      const lastAttemptAt = autoRefreshAttemptsRef.current[lockKey] ?? 0;
-      if (autoRefreshInFlightRef.current || now - lastAttemptAt < throttleMs) return;
-
-      autoRefreshAttemptsRef.current[lockKey] = now;
-      autoRefreshInFlightRef.current = lockKey;
-      try {
-        const result = await refreshBars(autoRefreshReason, {
-          reloadAfter: false,
-          updateRefreshing: autoRefreshReason !== "auto_poll",
-        });
-        if (result !== null) {
-          const [refreshedBarsResult, refreshedCoverageResult] = await Promise.all([
-            fetchBars(),
-            fetchCoverageRows(),
-          ]);
-
-          if (barsRequestIdRef.current !== requestId) return;
-
-          setBars(refreshedBarsResult.rows);
-          setCoverageRows(refreshedCoverageResult.rows);
-          setLoadIssues([...refreshedBarsResult.issues, ...refreshedCoverageResult.issues]);
-          setLoadState("success");
-        }
-      } finally {
-        if (autoRefreshInFlightRef.current === lockKey) {
-          autoRefreshInFlightRef.current = null;
-        }
-      }
     } catch (error) {
       if (!silent && barsRequestIdRef.current === requestId) {
         setLoadIssues([
@@ -1343,19 +999,55 @@ export default function CryptoKLinePanel({
         setLoadState("error");
       }
     }
-  }, [
-    autoRefreshKey,
-    effectiveInterval,
-    fetchBars,
-    fetchCoverageRows,
-    ohlcvRefreshEnabled,
-    refreshBars,
-    chartStatusSource,
-    t,
-  ]);
+  }, [chartStatusSource, fetchBars, fetchCoverageRows, t]);
+
+  const refreshBars = useCallback(async () => {
+    if (refreshing || !ohlcvRefreshEnabled) return;
+    const view = chartViewRef.current;
+    const reason = t("crypto.kline.refreshReasons.manual");
+    setRefreshing(true);
+    try {
+      const result = await requestJson<{
+        status: string;
+        refreshed_count: number;
+        skipped_count: number;
+        error_count: number;
+      }>("/api/crypto-market/ohlcv/refresh", { method: "POST" }, chartParams);
+      const incomplete = result.status !== "success" || result.error_count > 0 ||
+        result.skipped_count > 0 || result.refreshed_count === 0;
+      emitDataStatusEvent({
+        market: "crypto",
+        level: incomplete ? "warning" : "success",
+        title: t(incomplete ? "crypto.kline.status.refreshPartial" : "crypto.kline.status.refreshComplete", { reason }),
+        message: t("crypto.kline.status.refreshResult", {
+          status: result.status,
+          refreshed: result.refreshed_count,
+          skipped: result.skipped_count,
+          errors: result.error_count,
+        }),
+        source: chartStatusSource,
+      });
+      if (view === chartViewRef.current) await loadBars();
+    } catch (error) {
+      emitDataStatusEvent({
+        market: "crypto",
+        level: "error",
+        title: t("crypto.kline.status.refreshFailed", { reason }),
+        message: compactIssueMessage(error),
+        source: chartStatusSource,
+      });
+    } finally {
+      setRefreshing(false);
+    }
+  }, [chartParams, chartStatusSource, loadBars, ohlcvRefreshEnabled, refreshing, t]);
 
   useEffect(() => {
     barsRequestIdRef.current += 1;
+    chartViewRef.current = Symbol();
+    return () => {
+      barsRequestIdRef.current++;
+      chartViewRef.current = null;
+    };
   }, [
     effectiveInterval,
     selectedInstrument.instrumentType,
@@ -1390,7 +1082,7 @@ export default function CryptoKLinePanel({
   }, [loadBars]);
 
   useEffect(() => {
-    if (!LIVE_CHART_RENDER_INTERVALS.has(effectiveInterval)) {
+    if (!liveRealtimeParams.provider || !LIVE_CHART_RENDER_INTERVALS.has(effectiveInterval)) {
       return;
     }
 
@@ -2013,7 +1705,7 @@ export default function CryptoKLinePanel({
               <span>/</span>
               <span>{t("crypto.kline.bars", { count: displayChartData.length })}</span>
               <span>/</span>
-              <span>
+              <span className={incompleteCoverage ? "text-amber-300" : undefined}>
                 {t("crypto.kline.coverage", {
                   interval: effectiveInterval,
                   summary: currentIntervalCoverageSummary,
@@ -2038,6 +1730,14 @@ export default function CryptoKLinePanel({
             </div>
           </div>
           <div className="ml-auto flex min-w-[260px] flex-col items-end gap-2">
+            <button
+              type="button"
+              disabled={!ohlcvRefreshEnabled || refreshing}
+              onClick={() => void refreshBars()}
+              className="rounded border border-omi-border-subtle px-3 py-2 text-sm font-semibold hover:bg-omi-surface-subtle disabled:opacity-50"
+            >
+              {t(refreshing ? "crypto.kline.refreshing" : "crypto.kline.refreshOhlcv")}
+            </button>
             {!professionalMode ? (
               <div className="inline-flex border border-omi-border-subtle bg-omi-surface-subtle">
                 {SUMMARY_TIMEFRAME_OPTIONS.map((option) => {

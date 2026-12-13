@@ -6,6 +6,11 @@ from typing import Any
 from app.ai.question_capabilities import tool_capability
 
 
+def database_source_name(dialect: str) -> str:
+    """Expose a logical database name, never a connection URL or private target."""
+    return {"sqlite": "open_market_intelligence.db", "postgresql": "OMI PostgreSQL"}.get(dialect, "OMI")
+
+
 SOURCE_GRADE_ORDER = {
     "official": 0,
     "local_database": 1,

@@ -73,6 +73,7 @@ EXECUTABLE_FILL_OPERATIONS = {
     "market.index_summary_refresh",
     "tw.refresh_intraday_bars",
     "tw.refresh_daily_price",
+    "tw.refresh_futures_daily",
     "tw.refresh_institutional",
     "tw.refresh_margin",
     "tw.refresh_broker_branch",
@@ -100,6 +101,7 @@ FILL_OPERATION_PRODUCED_CAPABILITIES: dict[str, tuple[str, ...]] = {
     "market.index_summary_refresh": ("market.volume_state",),
     "tw.refresh_intraday_bars": ("intraday.bars",),
     "tw.refresh_daily_price": ("daily.ohlcv",),
+    "tw.refresh_futures_daily": ("daily.ohlcv",),
     "tw.refresh_institutional": ("chips.institutional",),
     "tw.refresh_margin": ("chips.margin",),
     "tw.refresh_broker_branch": ("broker_branch.summary",),
@@ -129,6 +131,7 @@ FILL_OPERATIONS_WRITING_CACHE = {
     "market.index_summary_refresh",
     "tw.refresh_intraday_bars",
     "tw.refresh_daily_price",
+    "tw.refresh_futures_daily",
     "tw.refresh_institutional",
     "tw.refresh_margin",
     "tw.refresh_broker_branch",
@@ -258,10 +261,13 @@ ALL_INSTRUMENT_SCOPES = (
 CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
     *(CapabilitySpec(
         capability_id=capability, schema_version="omi.atlas.intelligence.v1", domain=None, slot=slot,
-        scopes=atlas_read_contract.SCOPES, paths=("compact." + slot, "data." + slot),
+        scopes=atlas_read_contract.COMPANY_SCOPES.get(capability, atlas_read_contract.SCOPES),
+        paths=("compact." + slot, "data." + slot),
         fields=atlas_read_contract.FIELDS, default_fields=atlas_read_contract.FIELDS, default_limit=10,
         title={"macro.official_releases": "Official releases and calendar", "news.changes": "Atlas change feed",
-               "events.window": "Time-aligned Atlas events"}[capability],
+               "events.window": "Time-aligned Atlas events", "company.disclosures": "Official company disclosures",
+               "company.filings": "SEC issuer filings", "company.disclosure_changes": "New and amended disclosure documents by first observation",
+               "company.intelligence": "Company reports, meetings, guidance, relationships and news evidence"}[capability],
         frequency="atlas_scheduler_owned", side_effect_policy="read_only_local_service",
         parameter_schema={"type": "object", "properties": {
             key: atlas_read_contract.PARAMS[key] for key in atlas_read_contract.PARAM_KEYS[capability]
@@ -1601,6 +1607,7 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
         default_limit=30,
         fill_operations=(
             ("stock", "tw.refresh_daily_price"),
+            ("tw_futures", "tw.refresh_futures_daily"),
             ("us_stock", "us.refresh_daily_price"),
             ("jp_stock", "jp.refresh_daily_price"),
             ("jp_index", "jp.refresh_daily_price"),
@@ -8538,11 +8545,12 @@ def build_fill_plan(
                 "target": _fill_target_identity(target),
                 "selection": {
                     "include": [action["capability"]],
-                    "fields": {
-                        action["capability"]: list(action.get("fields") or [])
-                    }
-                    if action.get("fields")
-                    else {},
+                    # An omitted field list already resolves to spec.default_fields.
+                    # Repeating it in every continuation displaced selected evidence.
+                    "fields": {action["capability"]: list(selection["fields"][action["capability"]])}
+                    if (selection.get("fields") or {}).get(action["capability"]) else {},
+                    **({"parameters": {action["capability"]: selection["parameters"][action["capability"]]}}
+                       if (selection.get("parameters") or {}).get(action["capability"]) else {}),
                     "limits": {
                         action["capability"]: action.get("limit")
                     }

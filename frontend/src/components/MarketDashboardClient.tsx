@@ -2,6 +2,7 @@
 
 import SidebarWatchlistExplorer from "@/components/SidebarWatchlistExplorer";
 import BackendConnectionBanner from "@/components/BackendConnectionBanner";
+import { marketSelectionRefresh, type MarketSelectionRefresh } from "@/lib/marketDataSubscriptions";
 import CryptoMarketPanel from "@/components/CryptoMarketPanel";
 import JPMarketPanel from "@/components/JPMarketPanel";
 import JPMarketSidebar from "@/components/JPMarketSidebar";
@@ -265,6 +266,7 @@ export default function MarketDashboardClient({
   formBackendIssueCode,
 }: Props) {
   const t = useT();
+  const [selectionRefresh, setSelectionRefresh] = useState<MarketSelectionRefresh | null>(null);
   const [watchlistTree, setWatchlistTree] = useState<WatchlistGroupNode[]>(initialTree);
   const [watchlistItems, setWatchlistItems] = useState<WatchlistItemRead[]>(initialItems);
   const [usWatchlistTree, setUsWatchlistTree] =
@@ -387,10 +389,7 @@ export default function MarketDashboardClient({
     watchlistItems.length,
     watchlistTree.length,
   ]);
-  useDashboardRuntime({
-    activeMarket,
-    selectedResourceInstrumentKey,
-  });
+  useDashboardRuntime();
   const {
     state: {
       summary: marketIndexSummary,
@@ -1000,6 +999,7 @@ export default function MarketDashboardClient({
   }
 
   function handleMarketChange(market: MarketRegion) {
+    setSelectionRefresh(null);
     setTwChartFocusMode(false);
     setUsChartFocusMode(false);
     setJpChartFocusMode(false);
@@ -1901,9 +1901,11 @@ export default function MarketDashboardClient({
                 onTaiwanFuturesChange(symbol);
               }}
               onSelectCryptoInstrument={(base, instrumentKey) => {
+                setSelectionRefresh(marketSelectionRefresh(instrumentKey));
                 marketSelection.selectCryptoInstrument(base, instrumentKey);
               }}
               onSelectResourceInstrument={(instrument) => {
+                setSelectionRefresh(marketSelectionRefresh(instrument.key));
                 marketSelection.selectResourceInstrument(instrument.key);
               }}
               onMarketChange={handleMarketChange}
@@ -2018,9 +2020,13 @@ export default function MarketDashboardClient({
                 />
               </>
             ) : activeMarket === "crypto" && selectedResourceInstrumentKey ? (
-              <ResourceMarketPanel selectedInstrumentKey={selectedResourceInstrumentKey} />
+              <ResourceMarketPanel
+                selectedInstrumentKey={selectedResourceInstrumentKey}
+                selectionRefresh={selectionRefresh}
+              />
             ) : activeMarket === "crypto" ? (
               <CryptoMarketPanel
+                selectionRefresh={selectionRefresh}
                 selectedBase={selectedCryptoBase}
                 selectedInstrumentKey={selectedCryptoInstrumentKey}
               />

@@ -13,7 +13,6 @@ from sqlalchemy.orm import Session
 from app.db.models import (
     Base,
     CrossMarketSignalSnapshot,
-    MarketDailyPrice,
     RawFetchResult,
     ResourceQuoteSnapshot,
     SourceRegistry,
@@ -41,7 +40,6 @@ from app.market.cross_market.snapshot_store import (
 )
 from app.routers.cross_market import get_cross_market_context
 from app.us_market.trading_calendar import US_MARKET_TIMEZONE, us_session_close_time
-from app.sources.defaults import TWSE_DAILY_TRADING_SOURCE_NAME
 
 
 DECISION_AT = datetime(2026, 8, 9, 1, 0, tzinfo=timezone.utc)
@@ -120,61 +118,12 @@ def add_tw_daily(
     trade_date: date = ADR_TRADE_DATE,
     available_at: datetime = DECISION_AT,
 ) -> None:
-    source = (
-        db.query(SourceRegistry)
-        .filter(SourceRegistry.source_name == TWSE_DAILY_TRADING_SOURCE_NAME)
-        .one_or_none()
-    )
-    if source is None:
-        source = SourceRegistry(
-            source_name=TWSE_DAILY_TRADING_SOURCE_NAME,
-            source_type="official",
-            category="market_daily_price",
-            reliability_level="official",
-        )
-        db.add(source)
-        db.flush()
-    raw = RawFetchResult(
-        source_id=source.id,
-        fetched_at=available_at,
-        method="GET",
-        url="https://example.test/tw",
-        status_code=200,
-        content_hash=f"cross-market-context-tw-{trade_date.isoformat()}",
-        raw_text="{}",
-    )
-    db.add(raw)
-    db.flush()
-    if (
-        db.query(StockMaster)
-        .filter(StockMaster.stock_id == "2330")
-        .one_or_none()
-        is None
-    ):
-        db.add(
-            StockMaster(
-                stock_id="2330",
-                stock_name="台積電",
-                market="TWSE",
-                instrument_type="stock",
-                is_active=True,
-            )
-        )
-    db.add(
-        MarketDailyPrice(
-            source_id=source.id,
-            raw_result_id=raw.id,
-            trade_date=trade_date,
-            stock_id="2330",
-            stock_name="台積電",
-            open_price=close_price,
-            high_price=close_price,
-            low_price=close_price,
-            close_price=close_price,
-            created_at=available_at,
-            updated_at=available_at,
-        )
-    )
+    from test_tw_public_quote_platform import _publish_official_close
+    if db.query(StockMaster).filter_by(stock_id="2330").first() is None:
+        db.add(StockMaster(stock_id="2330", stock_name="台積電", market="TWSE",
+                           instrument_type="stock", is_active=True))
+        db.commit()
+    _publish_official_close(db, "2330", close_price, available_at, trade_date=trade_date)
     db.commit()
 
 
@@ -509,7 +458,10 @@ class CrossMarketContextTests(unittest.TestCase):
     def test_current_read_uses_newer_local_inputs_without_breaking_replay(self) -> None:
         add_verified_tsm_relation(self.db)
         old_trade_date = date(2026, 8, 4)
-        old_decision_at = datetime(2026, 8, 5, 1, tzinfo=timezone.utc)
+        from app.us_market.trading_calendar import us_historical_daily_receipt_boundary
+
+        # A chart acquired at 01:00 UTC is still on its exchange trade date.
+        old_decision_at = us_historical_daily_receipt_boundary(old_trade_date).astimezone(timezone.utc)
         add_adr_close(
             self.db,
             trade_date=old_trade_date,

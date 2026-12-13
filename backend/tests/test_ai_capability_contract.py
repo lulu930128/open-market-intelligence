@@ -1094,7 +1094,7 @@ class AiCapabilityContractTests(unittest.TestCase):
         self,
     ) -> None:
         selection = capability_contract.normalize_selection(
-            selection={"include": ["market.volume_state"]},
+            selection={"include": ["market.volume_state", "market.institutional_flow"]},
             output="evidence_only",
             realtime_policy="cache_only",
             payload_level="compact",
@@ -1103,7 +1103,8 @@ class AiCapabilityContractTests(unittest.TestCase):
             question_intent="market_overview",
         )
 
-        self.assertNotIn("market.volume_state", selection["required"])
+        self.assertIn("market.volume_state", selection["required"])
+        self.assertNotIn("market.institutional_flow", selection["required"])
         self.assertEqual(
             selection["unmet_required_capabilities"][0]["reason_code"],
             "unsupported_market",

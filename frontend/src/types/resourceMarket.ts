@@ -111,6 +111,7 @@ export type ResourceOhlcvBar = {
   contract_month: string | null;
   interval: string;
   bar_time: string;
+  data_date?: string | null;
   open_price: number | null;
   high_price: number | null;
   low_price: number | null;
@@ -145,6 +146,15 @@ export type ResourceSourceHealthEntry = {
   status: string;
   ok: boolean;
   row_count: number;
+  daily_coverage?: {
+    requested_bars: number;
+    qualified_bars: number;
+    coverage_status: string;
+    latest_data_date?: string | null;
+    expected_data_date?: string | null;
+    invalid_ohlc_count?: number;
+    provisional_count?: number;
+  };
   required?: boolean;
   latest_fetched_at?: string | null;
   latest_data_key?: string | null;

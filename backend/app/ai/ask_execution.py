@@ -17,6 +17,7 @@ from app.ai import (
     tools,
 )
 from app.ai import ask_policy
+from app.ai.market_payload_contract import daily_history_bars, external_intraday_requested
 from app.ai.market_date_request import (
     parse_market_trade_date, requested_us_trade_date, requests_latest_us_completed_session, requests_us_daily_close,
 )
@@ -180,16 +181,15 @@ def _external_intraday_market_data_params(
         params["requested_capabilities"] = sorted(selected)
     selection = query_plan.get("selection")
     limits = selection.get("limits", {}) if isinstance(selection, dict) else {}
+    if "daily.ohlcv" in selected:
+        params["bars"] = daily_history_bars(params, selection)
     if isinstance(limits, dict):
-        for capability, parameter in (("daily.ohlcv", "bars"), ("intraday.bars", "intraday_limit")):
-            limit = limits.get(capability)
-            if capability in selected and isinstance(limit, int) and not isinstance(limit, bool) and limit > 0:
-                params.setdefault(parameter, limit)
-    has_explicit_intraday = "include_intraday" in params
-    requested_intraday = bool(params.get("include_intraday")) if has_explicit_intraday else (
-        payload.analysis_horizon == "intraday" or bool(selected & {"intraday.bars", "quote.snapshot"})
-    )
-    if not requested_intraday or (has_explicit_intraday and not params.get("include_intraday")):
+        limit = limits.get("intraday.bars")
+        if "intraday.bars" in selected and isinstance(limit, int) and not isinstance(limit, bool) and limit > 0:
+            params.setdefault("intraday_limit", limit)
+    if not external_intraday_requested(params, selected, payload.analysis_horizon):
+        if selected or "include_intraday" in params:
+            params["include_intraday"] = False
         return params
 
     params["include_intraday"] = bool(
@@ -1367,6 +1367,8 @@ def _check_freshness(
             market=market,
             target_id=_require_scope_id(payload, scope_type),
             is_index=scope_type.endswith("_index"),
+            required_bars=daily_history_bars(payload.market_data_params, payload.selection),
+            timeframe=(payload.market_data_params or {}).get("timeframe", "daily"),
         )
 
     return {}

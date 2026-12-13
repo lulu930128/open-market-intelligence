@@ -6,7 +6,7 @@ from typing import Any, Callable
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from app.ai.evidence_passport import build_evidence_passport
+from app.ai.evidence_passport import build_evidence_passport, database_source_name
 from app.ai.market_payload_contract import slot_envelope
 from app.db.models import (
     BrokerBranchTradeDaily,
@@ -257,7 +257,7 @@ def read_data_freshness(
         },
         "missing": missing,
         "warnings": warnings,
-        "source_refs": [{"type": "database", "name": "open_market_intelligence.db"}],
+        "source_refs": [{"type": "database", "name": database_source_name(db.get_bind().dialect.name)}],
     }
     envelope["evidence_passport"] = build_evidence_passport(
         kind="data_freshness",

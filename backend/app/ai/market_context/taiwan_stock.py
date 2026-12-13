@@ -1170,7 +1170,7 @@ def _stock_decision_evidence(
 def _quote_for_session(db: Session, stock_id: str, dependencies: TaiwanStockDependencies,
                        session_date: date | None, now: datetime, *,
                        acquire: bool = False, capabilities: tuple[str, ...] | None = None) -> dict | None:
-    kwargs: dict[str, Any] = {"db": db, "stock_id": stock_id}
+    kwargs: dict[str, Any] = {"db": db, "stock_id": stock_id, "requested_at": now}
     if session_date:
         from app.market.trading_calendar import has_taiwan_calendar_year, is_taiwan_trading_day
 

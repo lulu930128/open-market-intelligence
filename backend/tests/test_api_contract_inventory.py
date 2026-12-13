@@ -144,8 +144,9 @@ EXPECTED_FUTURES_PARAMETERS = {
             "end_date",
             "active_only",
             "force",
+            "refresh_latest",
         ),
-        {"limit": 180, "lookback_days": 45, "active_only": True, "force": False},
+        {"limit": 180, "active_only": True, "force": False, "refresh_latest": False},
     ),
 }
 
@@ -567,6 +568,9 @@ class APIContractInventoryTests(unittest.TestCase):
                     parameter_names,
                 )
                 parameters_by_name = {parameter["name"]: parameter for parameter in parameters}
+                if method == "post" and path.endswith("/daily/refresh"):
+                    self.assertFalse(parameters_by_name["lookback_days"]["required"])
+                    self.assertIsNone(parameters_by_name["lookback_days"]["schema"].get("default"))
                 for name, default in parameter_defaults.items():
                     self.assertEqual(parameters_by_name[name]["schema"]["default"], default)
 

@@ -42,6 +42,15 @@ export type CryptoAssetResources = {
 
 export type CryptoAssetDefinition = {
   asset: string;
+  current_ticker?: string | null;
+  global_spot?: {
+    provider: CryptoProvider;
+    exchange: string;
+    symbol: string;
+    provider_symbol: string;
+    quote_asset: string;
+    role: string;
+  } | null;
   name?: string | null;
   coin_id?: string | null;
   priority?: string;
@@ -143,9 +152,9 @@ export type CryptoWorkspaceSummary = {
 
 export type CryptoKLineInstrument = {
   key: string;
-  provider: CryptoProvider;
-  sourceProviders?: CryptoProvider[];
-  primaryProvider?: CryptoProvider;
+  provider?: CryptoProvider;
+  displaySymbol?: string;
+  currentTicker?: string;
   exchange: string;
   symbol: string;
   baseAsset: CryptoBaseAsset;
@@ -164,12 +173,6 @@ const FALLBACK_OHLCV_INTERVALS_BY_PROVIDER: CryptoProviderOhlcvIntervals = {
   binance: ["1m", "5m", "15m", "30m", "1h", "4h", "1d", "1w", "1M"],
   okx: ["1m", "5m", "15m", "30m", "1h", "4h", "1d", "1w", "1M"],
 };
-
-function providerLabel(provider: CryptoProvider) {
-  if (provider === "bitopro") return "BitoPro";
-  if (provider === "binance") return "Binance";
-  return "OKX";
-}
 
 export function normalizeCryptoBaseAsset(value: string): CryptoBaseAsset {
   return value.trim().toUpperCase();
@@ -209,20 +212,6 @@ function supportsLocalTwd(
     return definition.resources?.local_twd === true || Boolean(definition.local_twd_provider_symbol);
   }
   return FALLBACK_LOCAL_TWD_BASES.has(normalizeCryptoBaseAsset(base));
-}
-
-function sourceProvidersForGlobalSpot(
-  base: CryptoBaseAsset,
-  definition: CryptoAssetDefinition | null
-): CryptoProvider[] {
-  if (definition) {
-    const providers: CryptoProvider[] = [];
-    if (definition.resources?.binance_spot) providers.push("binance");
-    if (definition.resources?.okx_spot) providers.push("okx");
-    return providers;
-  }
-
-  return normalizeCryptoBaseAsset(base) === "USDT" ? [] : ["binance", "okx"];
 }
 
 function normalizeOhlcvIntervals(intervals: readonly string[] | null | undefined) {
@@ -296,47 +285,24 @@ export function buildCryptoKlineInstruments(
       });
     }
 
-    const sourceProviders = sourceProvidersForGlobalSpot(base, definition);
-    if (!sourceProviders.length) return;
-
-    const primaryProvider = sourceProviders.includes("binance")
-      ? "binance"
-      : sourceProviders[0];
-    const exchangeLabel = sourceProviders.map(providerLabel).join(" / ");
-    const providerIntervals = providerIntervalsFor(sourceProviders, ohlcvIntervals);
-
+    const market = definition?.global_spot;
+    // Keep the saved explorer key usable while the registry is loading.
+    // No live provider is implied by this provisional label.
+    if (definition ? !market : base === "USDT") return;
+    const providerIntervals = providerIntervalsFor(market ? [market.provider] : [], ohlcvIntervals);
     instruments.push({
       key: `global:${base}-USDT:spot`,
-      provider: primaryProvider,
-      sourceProviders,
-      primaryProvider,
-      exchange: exchangeLabel,
-      symbol: `${base}-USDT`,
+      provider: market?.provider,
+      exchange: market?.exchange ?? "—",
+      symbol: market?.symbol ?? `${base}-USDT`,
+      currentTicker: definition?.current_ticker ?? base,
+      displaySymbol: definition?.current_ticker && definition.current_ticker !== base
+        ? `${definition.current_ticker}-USDT (${base})` : undefined,
       baseAsset: base,
-      quoteAsset: "USDT",
+      quoteAsset: market?.quote_asset ?? "USDT",
       instrumentType: "spot",
-      role: sourceProviders.length > 1
-        ? "Global spot composite / primary provider with fallback"
-        : "Global spot reference",
+      role: market?.role ?? "",
       supportedIntervals: unionProviderIntervals(providerIntervals),
-      providerIntervals,
-    });
-
-    sourceProviders.forEach((provider) => {
-      const singleProviderIntervals = providerIntervalsFor([provider], ohlcvIntervals);
-      instruments.push({
-        key: `${provider}:${base}-USDT:spot`,
-        provider,
-        exchange: providerLabel(provider),
-        symbol: `${base}-USDT`,
-        baseAsset: base,
-        quoteAsset: "USDT",
-        instrumentType: "spot",
-        role: provider === "binance" ? "Global high-liquidity spot" : "Secondary global spot",
-        supportedIntervals: unionProviderIntervals(singleProviderIntervals),
-        providerIntervals: singleProviderIntervals,
-        hidden: true,
-      });
     });
   });
 

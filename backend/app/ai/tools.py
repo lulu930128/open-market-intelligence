@@ -5,7 +5,7 @@ from sqlalchemy.orm import Session
 
 from app.ai import market_payload_contract as _market_payload_contract
 from app.ai import tool_catalog
-from app.ai.evidence_passport import build_evidence_passport
+from app.ai.evidence_passport import build_evidence_passport, database_source_name
 from app.ai.market_context import (
     common as _market_context_common,
     regional_freshness,
@@ -252,7 +252,7 @@ def read_data_freshness(
         else "current"
     )
     generated_at = _now()
-    source_refs = [{"type": "database", "name": "open_market_intelligence.db"}]
+    source_refs = [{"type": "database", "name": database_source_name(db.get_bind().dialect.name)}]
     envelope = {
         "kind": "data_freshness",
         "generated_at": generated_at,

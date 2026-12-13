@@ -25,6 +25,7 @@ from backend.tests.test_cross_market_context import (
     add_adr_close,
     add_fx,
     add_tw_daily,
+    make_session,
 )
 
 
@@ -48,11 +49,12 @@ class CrossMarketPointInTimeTests(unittest.TestCase):
         with migration_directory() as directory:
             database_url = sqlite_url(directory / "snapshot-lifecycle.db")
             config = create_alembic_config(database_url)
-            command.upgrade(config, "head")
-
+            # Only roll back the reversible lifecycle migration. Seed its
+            # payload using today's model on a different in-memory database.
+            command.upgrade(config, "20260809_0057")
             engine = create_engine(database_url)
             try:
-                with Session(engine) as db:
+                with make_session() as db:
                     add_adr_close(db)
                     add_tw_daily(db)
                     add_fx(db)
@@ -66,6 +68,17 @@ class CrossMarketPointInTimeTests(unittest.TestCase):
                     )
                     snapshot_id = snapshot.snapshot_id
                     db.commit()
+                    row = db.execute(text("SELECT * FROM cross_market_signal_snapshot")).mappings().one()
+                    from sqlalchemy import MetaData, Table
+                    with engine.begin() as connection:
+                        table = Table("cross_market_signal_snapshot", MetaData(), autoload_with=connection)
+                        columns = list(table.columns.keys())
+                        # Both sides are SQLite. Preserve serialized timestamps and payload bytes.
+                        connection.exec_driver_sql(
+                            f"INSERT INTO cross_market_signal_snapshot ({','.join(columns)}) "
+                            f"VALUES ({','.join('?' for _ in columns)})",
+                            tuple(row[name] for name in columns),
+                        )
             finally:
                 engine.dispose()
 
@@ -166,7 +179,7 @@ class CrossMarketPointInTimeTests(unittest.TestCase):
         with migration_directory() as directory:
             database_url = sqlite_url(directory / "corrupt-legacy.db")
             config = create_alembic_config(database_url)
-            command.upgrade(config, "head")
+            command.upgrade(config, "20260809_0057")
             command.downgrade(config, "20260809_0056")
             engine = create_engine(database_url)
             try:

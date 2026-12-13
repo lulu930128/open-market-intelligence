@@ -459,11 +459,11 @@ ASK_TOOL: dict[str, Any] = {
             "refresh_policy": {
                 "type": "object",
                 "properties": {
-                    "mode": {"type": "string", "enum": ["stale_first", "off"], "default": "stale_first"},
+                    "mode": {"type": "string", "enum": ["stale_first", "always", "off"], "default": "stale_first"},
                     "before_answer": {"type": "boolean", "default": True},
                     "fallback_to_cached": {"type": "boolean", "default": True},
                 },
-                "description": "Controls whether OMI should refresh stale local evidence before answering.",
+                "description": "Use always to request latest evidence even when cache is current. External fetch still requires explicit permission, an eligible policy and before_answer.",
             },
             "branch_days": {"type": "integer", "minimum": 1, "maximum": 120, "default": 5},
             "rank_by": {
@@ -1533,6 +1533,11 @@ def _error(request_id: Any, code: int, message: str, data: Any = None) -> dict[s
 
 def _tool_result(data: Any, *, is_error: bool = False) -> dict[str, Any]:
     safe_data = _sanitize_json_value(data)
+    # Keep transport failures distinct from the host's generic input-error default.
+    if (is_error and isinstance(safe_data, dict)
+            and safe_data.get("stage") in ("backend_http", "backend_transport")
+            and isinstance(safe_data.get("code"), str)):
+        safe_data.setdefault("error_code", safe_data["code"])
     text = json.dumps(safe_data, ensure_ascii=False, default=_json_default)
     return {
         "content": [{"type": "text", "text": text}],

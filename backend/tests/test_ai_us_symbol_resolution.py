@@ -328,9 +328,25 @@ def test_auto_and_explicit_preserve_selected_cached_partial_bars(db, symbol):
     assert auto_bars['is_partial'] is True
     assert auto['evidence']['quality']['capabilities']['intraday.bars']['decision_usable'] is False
     assert auto_bars['returned_point_count'] == 3
+    actions = auto["continuation"]["fill_plan"]["actions"]
+    assert actions and auto["request_status"] == "completed"
+    for action in actions:
+        replay = AiAskV4Request.model_validate(action["invoke"]["arguments"])
+        assert replay.selection["include"] == [action["capability"]]
+        assert not replay.selection.get("fields")
     # Default evidence-only summary omits point rows; the selected reader limit
     # and canonical coverage must survive that existing projection.
     assert len(auto_bars.get('points', [])) <= 3
+
+
+def test_compact_fill_preserves_explicit_requested_fields(db):
+    payload = request_payload("美股 AMD 盤中")
+    payload.selection["fields"] = {"intraday.bars": ["interval", "session_coverage", "points"]}
+    result = ask(db, payload)
+    action = next(a for a in result["continuation"]["fill_plan"]["actions"] if a["capability"] == "intraday.bars")
+    replay = AiAskV4Request.model_validate(action["invoke"]["arguments"])
+    assert set(payload.selection["fields"]["intraday.bars"]) <= set(replay.selection["fields"]["intraday.bars"])
+    assert replay.market_data_params["trade_date"] == "2026-10-09"
 
 
 @pytest.mark.parametrize('failure', [

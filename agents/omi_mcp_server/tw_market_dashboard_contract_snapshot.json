@@ -2066,7 +2066,7 @@
     "title": "TaiwanMarketDashboardRead",
     "type": "object"
   },
-  "digest": "2c60ce00cdc9ba8e30996cca6f7ad6a4b8427876149308192399653196bc6109",
+  "digest": "e255251a70fc0a15c3a88a7e80d495c9271bf27ae786c7f8591725809183ff76",
   "schema_version": "omi.mcp.tw_market_dashboard_snapshot.v1",
   "stock_detail_contract_version": "omi.tw_stock_dashboard_detail.v2",
   "stock_detail_output_schema": {
@@ -2252,6 +2252,18 @@
             ],
             "default": null,
             "title": "Trade Value"
+          },
+          "trade_value_unit": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Trade Value Unit"
           },
           "trading_scope": {
             "anyOf": [
@@ -5881,6 +5893,18 @@
                 ],
                 "default": null,
                 "title": "Trade Value"
+              },
+              "trade_value_unit": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Trade Value Unit"
               },
               "trading_scope": {
                 "anyOf": [

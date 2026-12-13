@@ -5,6 +5,7 @@ from typing import Any
 
 from sqlalchemy import func
 from sqlalchemy.orm import Session
+from app.market.tw_futures import taiwan_futures_daily_pages
 
 from app.ai import agentic_common, agentic_execution, agentic_planning, agentic_policy, freshness, llm
 from app.ai import progress_events
@@ -25,7 +26,6 @@ from app.ai.market_context import (
 from app.ai.market_context import common as market_context_common
 from app.db.models import (
     USCompanyProfile,
-    USCorporateAction,
     USSecCompanyFact,
 )
 from app.crypto_market import service as crypto_market_service
@@ -127,21 +127,6 @@ def _sec_metric_count(db: Session, symbol: str) -> int:
     )
 
 
-def _corporate_action_summary(
-    db: Session,
-    symbol: str,
-) -> tuple[int, Any]:
-    count, fetched_at = (
-        db.query(
-            func.count(USCorporateAction.id),
-            func.max(USCorporateAction.fetched_at),
-        )
-        .filter(USCorporateAction.symbol == symbol)
-        .one()
-    )
-    return int(count or 0), fetched_at
-
-
 def scan_us_stock_gaps(
     db: Session,
     symbol: str,
@@ -211,11 +196,7 @@ def scan_us_stock_gaps(
             warnings.append(str(exc))
     profile = _latest_profile(db, normalized_symbol) if needs_profile else None
     sec_metric_count = _sec_metric_count(db, normalized_symbol) if needs_sec else 0
-    corporate_action_count, corporate_action_fetched_at = (
-        _corporate_action_summary(db, normalized_symbol)
-        if needs_corporate_actions
-        else (0, None)
-    )
+    corporate_action_count, corporate_action_fetched_at = None, None
     if needs_corporate_actions and instrument_type != "index":
         from app.us_market.corporate_action_history import read_research_action_interval
         if corporate_action_interval is None:
@@ -346,8 +327,7 @@ def scan_us_stock_gaps(
     if (
         instrument_type != "index"
         and "us_corporate_action" in required_capabilities
-        and corporate_action_count <= 0
-        and not (corporate_action_interval or {}).get("empty_result_is_valid")
+        and not (corporate_action_interval or {}).get("facts_usable")
     ):
         missing.append("us_corporate_action")
 
@@ -708,6 +688,8 @@ def scan_regional_market_gaps(
     market: str,
     target_id: str,
     is_index: bool,
+    required_bars: int | None = None,
+    timeframe: str = "daily",
 ) -> dict[str, Any]:
     normalized_market = str(market or "").strip().upper()
     if normalized_market == "JP":
@@ -763,6 +745,26 @@ def scan_regional_market_gaps(
         not in ready_statuses
         and str(entry.get("reason") or "").strip()
     ]
+    coverage = None
+    if required_bars:
+        try:
+            args = dict(db=db, bars=required_bars, timeframe=timeframe, ensure_history=False)
+            if normalized_market == "JP":
+                chart = jp_market_service.list_jp_ohlc_chart_data(symbol=normalized_id, **args)
+            elif is_index:
+                chart = kr_market_service.list_kr_index_ohlc_chart_data(index_id=normalized_id, **args)
+            else:
+                chart = kr_market_service.list_kr_ohlc_chart_data(symbol=normalized_id, **args)
+            coverage = chart.get("coverage_status") or (chart.get("resolved_evidence") or {}).get("coverage_status")
+            if coverage is None:
+                coverage = "complete" if chart.get("point_count", 0) >= required_bars else "partial"
+            daily_current = bool(chart.get("is_current"))
+            latest_dates = [str(chart["latest_data_date"])] if chart.get("latest_data_date") else []
+            expected_dates = [str(chart["expected_data_date"])] if chart.get("expected_data_date") else []
+        except (ValueError, LookupError) as exc:
+            coverage = "unknown"
+            daily_current = False
+            warnings.append(f"Regional daily history could not be verified ({type(exc).__name__}).")
     return {
         "kind": f"{normalized_market.lower()}_regional_freshness",
         "scope": {
@@ -777,8 +779,9 @@ def scan_regional_market_gaps(
             }
         },
         "is_current": daily_current,
-        "refresh_recommended": not daily_current,
-        "missing": [] if daily_entries else ["daily.ohlcv"],
+        "coverage_status": coverage,
+        "refresh_recommended": not daily_current or coverage not in (None, "complete"),
+        "missing": [] if daily_entries and coverage in (None, "complete") else ["daily.ohlcv"],
         "warnings": warnings,
         "latest_data_date": max(latest_dates) if latest_dates else None,
         "expected_data_date": max(expected_dates) if expected_dates else None,
@@ -799,29 +802,28 @@ def run_regional_market_tool_session(
     requested_capabilities: tuple[str, ...] | None = None,
     include_intraday: bool = False,
     force_selected_capabilities: bool = False,
+    required_bars: int = 90,
+    timeframe: str = "daily",
+    refresh_latest: bool = False,
     progress_callback: progress_events.ProgressCallback | None = None,
 ) -> dict[str, Any]:
     normalized_market = str(market or "").strip().upper()
     budget = normalize_tool_budget(raw_budget)
     requested = set(requested_capabilities or ())
     wants_daily = not requested or "daily.ohlcv" in requested
-    wants_intraday = include_intraday or (
-        force_selected_capabilities
-        and bool(requested & {"quote.snapshot", "intraday.bars"})
-    )
+    wants_intraday = include_intraday and (not requested or bool(requested & {"quote.snapshot", "intraday.bars"}))
     steps: list[dict[str, Any]] = []
+    daily_args = {"outputsize": "compact", "bars": required_bars, "timeframe": timeframe,
+                  "refresh_requested": refresh_latest or force_selected_capabilities}
+    refresh_daily = wants_daily and (daily_args["refresh_requested"] or existing_freshness.get("refresh_recommended"))
     if normalized_market == "JP":
         normalized_id = normalize_jp_symbol(target_id)
-        if wants_daily and existing_freshness.get("refresh_recommended"):
+        if refresh_daily:
             steps.append(
                 {
                     "tool": "jp.refresh_daily_price",
-                    "args": {
-                        "symbol": normalized_id,
-                        "provider": "auto",
-                        "outputsize": "compact",
-                    },
-                    "reason": "Japan daily evidence is missing or stale.",
+                    "args": {"symbol": normalized_id, "provider": "auto", **daily_args},
+                    "reason": "Verify the requested released Japan daily sessions.",
                 }
             )
         if wants_intraday:
@@ -838,7 +840,7 @@ def run_regional_market_tool_session(
             if is_index
             else normalize_kr_symbol(target_id)
         )
-        if wants_daily and existing_freshness.get("refresh_recommended"):
+        if refresh_daily:
             steps.append(
                 {
                     "tool": (
@@ -847,15 +849,11 @@ def run_regional_market_tool_session(
                         else "kr.refresh_daily_price"
                     ),
                     "args": (
-                        {"index_id": normalized_id, "outputsize": "compact"}
+                        {"index_id": normalized_id, **daily_args}
                         if is_index
-                        else {
-                            "symbol": normalized_id,
-                            "provider": "auto",
-                            "outputsize": "compact",
-                        }
+                        else {"symbol": normalized_id, "provider": "auto", **daily_args}
                     ),
-                    "reason": "Korea daily evidence is missing or stale.",
+                    "reason": "Verify the requested released Korea daily sessions.",
                 }
             )
         if wants_intraday:
@@ -914,7 +912,7 @@ def run_regional_market_tool_session(
         db,
         market=normalized_market,
         target_id=normalized_id,
-        is_index=is_index,
+        is_index=is_index, required_bars=required_bars, timeframe=timeframe,
     )
     return {
         "tool_plan": plan,
@@ -1226,6 +1224,7 @@ def read_crypto_context(
 def run_resource_asset_tool_session(
     *, db: Session, symbol: str, policy: dict[str, Any], raw_budget: dict[str, Any],
     requested_capabilities: tuple[str, ...], realtime_policy: str, before_answer: bool,
+    required_bars: int = 120, refresh_latest: bool = False,
 ) -> dict[str, Any]:
     budget = normalize_tool_budget(raw_budget)
     # A literal zero time budget must not be raised to the shared minimum of 1s.
@@ -1238,6 +1237,7 @@ def run_resource_asset_tool_session(
         db, symbol=symbol, allow_external_fetch=policy.get("can_external_fetch") is True,
         realtime_policy=realtime_policy, before_answer=before_answer, budget=budget,
         requested_capabilities=requested_capabilities,
+        required_bars=required_bars, refresh_latest=refresh_latest,
     )
     summary = receipt.get("result_summary") or {}
     warnings = [f"Resource refresh failed: {item['message']}" for item in summary.get("errors", [])]
@@ -1247,7 +1247,8 @@ def run_resource_asset_tool_session(
                     "error_message": "; ".join(warnings) or receipt.get("reason"),
                     "evidence_status": next((entry.get("status") for entry in
                         (receipt.get("freshness_after") or {}).get("entries", [])
-                        if entry.get("resource") == "quote"), "unverified")})
+                        if entry.get("resource") == ("ohlcv" if "daily.ohlcv" in requested_capabilities
+                                                     else "quote")), "unverified")})
     return {"tool_plan": {"strategy": "bounded_resource_refresh", "budget": budget},
             "tool_runs": [receipt], "warnings": warnings}
 

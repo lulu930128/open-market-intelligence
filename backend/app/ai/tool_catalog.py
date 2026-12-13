@@ -215,11 +215,11 @@ def list_ai_tools(*, include_internal: bool = False) -> dict[str, Any]:
                         "refresh_policy": {
                             "type": "object",
                             "properties": {
-                                "mode": {"type": "string", "enum": ["stale_first", "off"], "default": "stale_first"},
+                                "mode": {"type": "string", "enum": ["stale_first", "always", "off"], "default": "stale_first"},
                                 "before_answer": {"type": "boolean", "default": True},
                                 "fallback_to_cached": {"type": "boolean", "default": True},
                             },
-                            "description": "Controls whether OMI should refresh stale local evidence before answering.",
+                            "description": "Use always to request latest evidence even when cache is current. External fetch still requires explicit permission, an eligible policy and before_answer.",
                         },
                         "branch_days": {
                             "type": "integer",

@@ -37,11 +37,18 @@ def add_fx_history(
     weakening: bool = True,
     days: int = 21,
 ) -> None:
-    start = LATEST_DATE - timedelta(days=days - 1)
-    for index in range(days):
+    # Include the weekend and the open Monday observation, with genuine
+    # business-day labels and post-close receipts for older sessions.
+    labels = [LATEST_DATE - timedelta(days=i) for i in range(3)]
+    cursor = labels[-1]
+    while len(labels) < days:
+        cursor -= timedelta(days=1)
+        if cursor.weekday() < 5:
+            labels.append(cursor)
+    for index, label in enumerate(reversed(labels[:days])):
         close = 31.0 + index * 0.05 if weakening else 32.0 - index * 0.05
         bar_time = datetime.combine(
-            start + timedelta(days=index),
+            label,
             datetime.min.time(),
             tzinfo=timezone.utc,
         ) + timedelta(hours=8)
@@ -62,7 +69,7 @@ def add_fx_history(
                 interval="1d",
                 bar_time=bar_time,
                 close_price=close,
-                fetched_at=bar_time,
+                fetched_at=min(bar_time.replace(hour=22), FIXED_NOW),
             )
         )
     db.commit()
@@ -233,6 +240,10 @@ class FxFlowContextTests(unittest.TestCase):
         add_market_flow(self.db, inflow=False)
         add_stock_flow(self.db, inflow=False)
 
+        # This case isolates stale flow. Monday's FX has since been fetched again.
+        latest = self.db.query(ResourceOhlcvBar).order_by(ResourceOhlcvBar.bar_time.desc()).first()
+        latest.fetched_at = FIXED_NOW.replace(hour=22)
+        self.db.commit()
         report = build_fx_flow_context(
             self.db,
             "2330",
@@ -269,6 +280,13 @@ class FxFlowContextTests(unittest.TestCase):
             "2026-06-05",
         )
         self.assertGreater(report["fx"]["age_seconds"], 72 * 60 * 60)
+
+    def test_stale_monday_observation_does_not_become_a_close_overnight(self) -> None:
+        add_fx_history(self.db)
+        fx = build_fx_flow_context(self.db, "2330", generated_at=FIXED_NOW + timedelta(days=1))["fx"]
+        self.assertEqual(fx["data_date"], "2026-06-05")
+        self.assertEqual(fx["status"], "stale")
+        self.assertEqual(fx["freshness"]["expected_data_date"], "2026-06-08")
 
     def test_overnight_contract_exposes_fx_flow_context_without_changing_score(self) -> None:
         self.db.add(

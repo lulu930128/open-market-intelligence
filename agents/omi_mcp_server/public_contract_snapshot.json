@@ -343,7 +343,7 @@
         "type": "boolean"
       },
       "refresh_policy": {
-        "description": "Controls whether OMI should refresh stale local evidence before answering.",
+        "description": "Use always to request latest evidence even when cache is current. External fetch still requires explicit permission, an eligible policy and before_answer.",
         "properties": {
           "before_answer": {
             "default": true,
@@ -357,6 +357,7 @@
             "default": "stale_first",
             "enum": [
               "stale_first",
+              "always",
               "off"
             ],
             "type": "string"
@@ -374,6 +375,10 @@
                 "broker_branch.summary",
                 "chips.institutional",
                 "chips.margin",
+                "company.disclosure_changes",
+                "company.disclosures",
+                "company.filings",
+                "company.intelligence",
                 "company.profile",
                 "corporate.actions",
                 "cross_market.overnight",
@@ -471,6 +476,10 @@
                 "broker_branch.summary",
                 "chips.institutional",
                 "chips.margin",
+                "company.disclosure_changes",
+                "company.disclosures",
+                "company.filings",
+                "company.intelligence",
                 "company.profile",
                 "corporate.actions",
                 "cross_market.overnight",
@@ -571,6 +580,10 @@
                 "broker_branch.summary",
                 "chips.institutional",
                 "chips.margin",
+                "company.disclosure_changes",
+                "company.disclosures",
+                "company.filings",
+                "company.intelligence",
                 "company.profile",
                 "corporate.actions",
                 "cross_market.overnight",
@@ -655,6 +668,94 @@
             "additionalProperties": false,
             "description": "Capability-keyed typed query parameters. Only capabilities with a registered parameter schema accept entries here.",
             "properties": {
+              "company.disclosure_changes": {
+                "additionalProperties": false,
+                "properties": {
+                  "cursor": {
+                    "maxLength": 2048,
+                    "type": "string"
+                  },
+                  "exchange": {
+                    "enum": [
+                      "TWSE",
+                      "TPEX",
+                      "NASDAQ",
+                      "NYSE"
+                    ],
+                    "type": "string"
+                  },
+                  "symbol": {
+                    "maxLength": 12,
+                    "type": "string"
+                  }
+                },
+                "type": "object"
+              },
+              "company.disclosures": {
+                "additionalProperties": false,
+                "properties": {
+                  "cursor": {
+                    "maxLength": 2048,
+                    "type": "string"
+                  },
+                  "exchange": {
+                    "enum": [
+                      "TWSE",
+                      "TPEX",
+                      "NASDAQ",
+                      "NYSE"
+                    ],
+                    "type": "string"
+                  },
+                  "symbol": {
+                    "maxLength": 12,
+                    "type": "string"
+                  }
+                },
+                "type": "object"
+              },
+              "company.filings": {
+                "additionalProperties": false,
+                "properties": {
+                  "cursor": {
+                    "maxLength": 2048,
+                    "type": "string"
+                  },
+                  "exchange": {
+                    "enum": [
+                      "TWSE",
+                      "TPEX",
+                      "NASDAQ",
+                      "NYSE"
+                    ],
+                    "type": "string"
+                  },
+                  "symbol": {
+                    "maxLength": 12,
+                    "type": "string"
+                  }
+                },
+                "type": "object"
+              },
+              "company.intelligence": {
+                "additionalProperties": false,
+                "properties": {
+                  "exchange": {
+                    "enum": [
+                      "TWSE",
+                      "TPEX",
+                      "NASDAQ",
+                      "NYSE"
+                    ],
+                    "type": "string"
+                  },
+                  "symbol": {
+                    "maxLength": 12,
+                    "type": "string"
+                  }
+                },
+                "type": "object"
+              },
               "corporate.actions": {
                 "additionalProperties": false,
                 "properties": {
@@ -2007,6 +2108,10 @@
                 "broker_branch.summary",
                 "chips.institutional",
                 "chips.margin",
+                "company.disclosure_changes",
+                "company.disclosures",
+                "company.filings",
+                "company.intelligence",
                 "company.profile",
                 "corporate.actions",
                 "cross_market.overnight",
@@ -2184,6 +2289,361 @@
     ],
     "type": "object",
     "x-omi-capabilities": [
+      {
+        "capability_id": "company.disclosures",
+        "compatibility_schema_versions": [],
+        "default_fields": [
+          "schema_version",
+          "provider",
+          "status",
+          "profile",
+          "items",
+          "generated_at",
+          "coverage",
+          "freshness",
+          "pagination",
+          "query",
+          "warnings",
+          "missing",
+          "source_refs",
+          "returned_count",
+          "decision_usable",
+          "time_basis"
+        ],
+        "default_limit": 10,
+        "deprecated": false,
+        "description": "Canonical OMI capability company.disclosures.",
+        "domain": null,
+        "event_time_basis": "capability_defined",
+        "fields": [
+          "schema_version",
+          "provider",
+          "status",
+          "profile",
+          "items",
+          "generated_at",
+          "coverage",
+          "freshness",
+          "pagination",
+          "query",
+          "warnings",
+          "missing",
+          "source_refs",
+          "returned_count",
+          "decision_usable",
+          "time_basis"
+        ],
+        "fill_operations": {},
+        "frequency": "atlas_scheduler_owned",
+        "market_schema_versions": [],
+        "market_scopes": [],
+        "markets": [],
+        "parameter_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "cursor": {
+              "maxLength": 2048,
+              "type": "string"
+            },
+            "exchange": {
+              "enum": [
+                "TWSE",
+                "TPEX",
+                "NASDAQ",
+                "NYSE"
+              ],
+              "type": "string"
+            },
+            "symbol": {
+              "maxLength": 12,
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "paths": [
+          "compact.atlas_disclosures",
+          "data.atlas_disclosures"
+        ],
+        "refresh_requires_market_open_scopes": [],
+        "refresh_strategies": {},
+        "replacement_capabilities": [],
+        "schema_version": "omi.atlas.intelligence.v1",
+        "scopes": [
+          "stock",
+          "us_stock"
+        ],
+        "side_effect_policy": "read_only_local_service",
+        "slot": "atlas_disclosures",
+        "title": "Official company disclosures",
+        "unit_semantics": "field_defined",
+        "writes_cache": false
+      },
+      {
+        "capability_id": "company.filings",
+        "compatibility_schema_versions": [],
+        "default_fields": [
+          "schema_version",
+          "provider",
+          "status",
+          "profile",
+          "items",
+          "generated_at",
+          "coverage",
+          "freshness",
+          "pagination",
+          "query",
+          "warnings",
+          "missing",
+          "source_refs",
+          "returned_count",
+          "decision_usable",
+          "time_basis"
+        ],
+        "default_limit": 10,
+        "deprecated": false,
+        "description": "Canonical OMI capability company.filings.",
+        "domain": null,
+        "event_time_basis": "capability_defined",
+        "fields": [
+          "schema_version",
+          "provider",
+          "status",
+          "profile",
+          "items",
+          "generated_at",
+          "coverage",
+          "freshness",
+          "pagination",
+          "query",
+          "warnings",
+          "missing",
+          "source_refs",
+          "returned_count",
+          "decision_usable",
+          "time_basis"
+        ],
+        "fill_operations": {},
+        "frequency": "atlas_scheduler_owned",
+        "market_schema_versions": [],
+        "market_scopes": [],
+        "markets": [],
+        "parameter_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "cursor": {
+              "maxLength": 2048,
+              "type": "string"
+            },
+            "exchange": {
+              "enum": [
+                "TWSE",
+                "TPEX",
+                "NASDAQ",
+                "NYSE"
+              ],
+              "type": "string"
+            },
+            "symbol": {
+              "maxLength": 12,
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "paths": [
+          "compact.atlas_filings",
+          "data.atlas_filings"
+        ],
+        "refresh_requires_market_open_scopes": [],
+        "refresh_strategies": {},
+        "replacement_capabilities": [],
+        "schema_version": "omi.atlas.intelligence.v1",
+        "scopes": [
+          "us_stock"
+        ],
+        "side_effect_policy": "read_only_local_service",
+        "slot": "atlas_filings",
+        "title": "SEC issuer filings",
+        "unit_semantics": "field_defined",
+        "writes_cache": false
+      },
+      {
+        "capability_id": "company.disclosure_changes",
+        "compatibility_schema_versions": [],
+        "default_fields": [
+          "schema_version",
+          "provider",
+          "status",
+          "profile",
+          "items",
+          "generated_at",
+          "coverage",
+          "freshness",
+          "pagination",
+          "query",
+          "warnings",
+          "missing",
+          "source_refs",
+          "returned_count",
+          "decision_usable",
+          "time_basis"
+        ],
+        "default_limit": 10,
+        "deprecated": false,
+        "description": "Canonical OMI capability company.disclosure_changes.",
+        "domain": null,
+        "event_time_basis": "capability_defined",
+        "fields": [
+          "schema_version",
+          "provider",
+          "status",
+          "profile",
+          "items",
+          "generated_at",
+          "coverage",
+          "freshness",
+          "pagination",
+          "query",
+          "warnings",
+          "missing",
+          "source_refs",
+          "returned_count",
+          "decision_usable",
+          "time_basis"
+        ],
+        "fill_operations": {},
+        "frequency": "atlas_scheduler_owned",
+        "market_schema_versions": [],
+        "market_scopes": [],
+        "markets": [],
+        "parameter_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "cursor": {
+              "maxLength": 2048,
+              "type": "string"
+            },
+            "exchange": {
+              "enum": [
+                "TWSE",
+                "TPEX",
+                "NASDAQ",
+                "NYSE"
+              ],
+              "type": "string"
+            },
+            "symbol": {
+              "maxLength": 12,
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "paths": [
+          "compact.atlas_disclosure_changes",
+          "data.atlas_disclosure_changes"
+        ],
+        "refresh_requires_market_open_scopes": [],
+        "refresh_strategies": {},
+        "replacement_capabilities": [],
+        "schema_version": "omi.atlas.intelligence.v1",
+        "scopes": [
+          "stock",
+          "us_stock"
+        ],
+        "side_effect_policy": "read_only_local_service",
+        "slot": "atlas_disclosure_changes",
+        "title": "New and amended disclosure documents by first observation",
+        "unit_semantics": "field_defined",
+        "writes_cache": false
+      },
+      {
+        "capability_id": "company.intelligence",
+        "compatibility_schema_versions": [],
+        "default_fields": [
+          "schema_version",
+          "provider",
+          "status",
+          "profile",
+          "items",
+          "generated_at",
+          "coverage",
+          "freshness",
+          "pagination",
+          "query",
+          "warnings",
+          "missing",
+          "source_refs",
+          "returned_count",
+          "decision_usable",
+          "time_basis"
+        ],
+        "default_limit": 10,
+        "deprecated": false,
+        "description": "Canonical OMI capability company.intelligence.",
+        "domain": null,
+        "event_time_basis": "capability_defined",
+        "fields": [
+          "schema_version",
+          "provider",
+          "status",
+          "profile",
+          "items",
+          "generated_at",
+          "coverage",
+          "freshness",
+          "pagination",
+          "query",
+          "warnings",
+          "missing",
+          "source_refs",
+          "returned_count",
+          "decision_usable",
+          "time_basis"
+        ],
+        "fill_operations": {},
+        "frequency": "atlas_scheduler_owned",
+        "market_schema_versions": [],
+        "market_scopes": [],
+        "markets": [],
+        "parameter_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "exchange": {
+              "enum": [
+                "TWSE",
+                "TPEX",
+                "NASDAQ",
+                "NYSE"
+              ],
+              "type": "string"
+            },
+            "symbol": {
+              "maxLength": 12,
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "paths": [
+          "compact.atlas_company_intelligence",
+          "data.atlas_company_intelligence"
+        ],
+        "refresh_requires_market_open_scopes": [],
+        "refresh_strategies": {},
+        "replacement_capabilities": [],
+        "schema_version": "omi.atlas.intelligence.v1",
+        "scopes": [
+          "stock",
+          "us_stock"
+        ],
+        "side_effect_policy": "read_only_local_service",
+        "slot": "atlas_company_intelligence",
+        "title": "Company reports, meetings, guidance, relationships and news evidence",
+        "unit_semantics": "field_defined",
+        "writes_cache": false
+      },
       {
         "capability_id": "macro.official_releases",
         "compatibility_schema_versions": [],
@@ -4060,6 +4520,7 @@
           "kr_index": "kr.refresh_index_daily_price",
           "kr_stock": "kr.refresh_daily_price",
           "stock": "tw.refresh_daily_price",
+          "tw_futures": "tw.refresh_futures_daily",
           "us_stock": "us.refresh_daily_price"
         },
         "frequency": "request",
@@ -10949,10 +11410,10 @@
         "writes_cache": false
       }
     ],
-    "x-omi-capability-registry-digest": "1e818763f4052dd793a9e76bff4863cd7897278dca03d6302351e9bbc5649e05",
+    "x-omi-capability-registry-digest": "60a7f4b7be76be4303f32a0fe09cd406eac64a6d83d74a61a720ef9e9f4a6d5c",
     "x-omi-capability-registry-version": "omi.capability.registry.v3",
     "x-omi-capability-selection-version": "omi.capability.selection.v2",
-    "x-omi-public-contract-digest": "1e818763f4052dd793a9e76bff4863cd7897278dca03d6302351e9bbc5649e05",
+    "x-omi-public-contract-digest": "60a7f4b7be76be4303f32a0fe09cd406eac64a6d83d74a61a720ef9e9f4a6d5c",
     "x-omi-targets": [
       {
         "deprecated": false,
@@ -11221,6 +11682,10 @@
     ]
   },
   "capability_ids": [
+    "company.disclosures",
+    "company.filings",
+    "company.disclosure_changes",
+    "company.intelligence",
     "macro.official_releases",
     "events.window",
     "news.changes",
@@ -11301,7 +11766,7 @@
   ],
   "capability_registry_version": "omi.capability.registry.v3",
   "contract_version": "omi.decision.v4",
-  "digest": "1e818763f4052dd793a9e76bff4863cd7897278dca03d6302351e9bbc5649e05",
+  "digest": "60a7f4b7be76be4303f32a0fe09cd406eac64a6d83d74a61a720ef9e9f4a6d5c",
   "schema_version": "omi.mcp.public_contract_snapshot.v1",
   "selection_version": "omi.capability.selection.v2",
   "target_types": [
