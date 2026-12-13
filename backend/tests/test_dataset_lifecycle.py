@@ -36,12 +36,12 @@ def test_full_market_tw_lifecycle_is_derived_from_registry() -> None:
         operation="tw.reconcile_full_market_eod",
     )
 
-    assert lifecycle.owner == "app.market_data.eod_coverage"
+    assert lifecycle.owner == "app.market.tw_full_market_eod"
     assert lifecycle.read_operation == "cached_eod_coverage_projection"
     assert lifecycle.refresh_operation == "tw.reconcile_full_market_eod"
     assert lifecycle.postcondition
-    assert bounds.max_calls == 2
-    assert bounds.max_symbols == 2
+    assert bounds.max_calls == 6
+    assert bounds.max_symbols == 6
     assert bounds.max_range_days == 1
 
 
@@ -233,7 +233,8 @@ def test_dataset_operation_dispatch_is_typed_bounded_and_identity_checked() -> N
     assert result.latest_date == date(2026, 8, 25)
 
     with pytest.raises(ValueError, match="max_calls"):
-        operations.execute(_refresh_requirement(max_calls=3))
+        bounds = dataset_lifecycle_contract("tw.daily.ohlcv.full_market").refresh_bounds
+        operations.execute(_refresh_requirement(max_calls=bounds.max_calls + 1))
 
 
 def test_dataset_operation_missing_binding_and_false_success_fail_closed() -> None:

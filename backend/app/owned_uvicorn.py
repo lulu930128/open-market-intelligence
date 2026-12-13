@@ -241,6 +241,20 @@ async def serve_owned(app, *, fixture_owner=None, boot=None):
     return 72
 
 
+def detach_child_stdin():
+    """Keep the already opened Runner pipe exclusively in this interpreter."""
+    if sys.platform != "win32":
+        return True
+    # Windows can otherwise give a spawned interpreter the same pipe. Its
+    # CRT startup seek waits behind the parent's outstanding control read,
+    # while the parent is sending the snapshot through the spawn pipe.
+    # Do not close or replace the Python stream or its private descriptor.
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.SetStdHandle.argtypes = [wintypes.DWORD, wintypes.HANDLE]
+    kernel.SetStdHandle.restype = wintypes.BOOL
+    return bool(kernel.SetStdHandle(-10, None))  # STD_INPUT_HANDLE
+
+
 def main():
     # Fixed production entry, only through the inherited Launcher/Runner channel.
     boot = read_boot()
@@ -249,6 +263,7 @@ def main():
     if release is None or boot.get("release_id") != release.release_id:
         raise ValueError("APPLICATION_SOURCE_MISMATCH")
     release.verified = True
+    release.reader_stdin_detached = detach_child_stdin()
     # Application stdout must not become control frames or disclose credentials
     # to the owner channel. Runner still needs production stderr/log adoption.
     sys.stdout = sys.stderr

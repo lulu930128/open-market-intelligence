@@ -219,6 +219,7 @@ $script:FailedStartRecoveryAttempted = $false
 $script:LastBackendStartError = $null
 $script:FrontendProcess = $null
 $script:FrontendRunnerIdentity = $null
+$script:FrontendObservation = $null
 $script:LastFrontendStop = $null
 $script:FrontendStopUnconfirmed = $false
 $script:LastFullServiceRestart = $null
@@ -403,6 +404,13 @@ if ($LauncherAction -in @("Activate", "Exit", "RestartServices", "RestartBackend
     exit 3
 }
 
+if (Test-Path -LiteralPath (Join-Path $script:DataRoot '.omi-compact-fence.json')) {
+    Write-LauncherLog "Compact maintenance owns the database. Resume the original ApplyUpdate request." "WARN"
+    $script:Mutex.ReleaseMutex()
+    $script:Mutex.Dispose()
+    exit 2
+}
+
 $script:RunEvent = New-Object System.Threading.EventWaitHandle(
     $false,
     [System.Threading.EventResetMode]::AutoReset,
@@ -439,13 +447,6 @@ try {
 Write-LauncherLog "Launcher started. repo_root=$($script:RepoRoot)"
 Write-LauncherLog "Logs root: $($script:LogRoot). Daily folders: backend, frontend, launcher."
 Write-LauncherLog "Packaged release mode: $($script:IsPackagedRelease). app_data_root=$($script:AppDataRoot)"
-
-function ConvertTo-SqliteUrl {
-    param([Parameter(Mandatory = $true)][string]$Path)
-
-    $absolutePath = [System.IO.Path]::GetFullPath($Path)
-    return "sqlite:///$($absolutePath.Replace('\', '/'))"
-}
 
 function Get-ProcessEnvironmentValue {
     param(
@@ -659,8 +660,8 @@ function Initialize-ReleaseEnvironment {
     }
 
     $env:APP_ENV = "production"
-    $env:DATABASE_URL = ConvertTo-SqliteUrl $script:DatabasePath
-    Write-LauncherLog "Release environment initialized. database=$($script:DatabasePath)"
+    $env:OMI_PACKAGED_SQLITE_PATH = $script:DatabasePath
+    Write-LauncherLog "Release environment initialized. SQLite data path=$($script:DatabasePath)"
 }
 
 Initialize-ReleaseEnvironment
@@ -1011,9 +1012,51 @@ function Test-FrontendHealthMatchesExpected {
     return $true
 }
 
+function Update-FrontendObservation {
+    param($Health)
+    # This handle is for readback only. Stop-FrontendService still needs the
+    # runner birth identity, full tree proof and its own admission checks.
+    $previous = $script:FrontendObservation
+    $script:FrontendObservation = $null
+    $listener = $null
+    try {
+        if (-not $Health -or -not $Health.runtime.pid -or $script:FrontendStopUnconfirmed) { return }
+        $listenerId = [int]$Health.runtime.pid
+        if ($listenerId -le 0 -or $listenerId -eq $PID) { return }
+        $runner = $script:FrontendRunnerIdentity
+        Assert-FrontendRunnerIdentity -Identity $runner
+        if ($previous -and [object]::ReferenceEquals($previous.Runner,$runner) -and
+            $previous.HostName -ceq $script:FrontendHost -and $previous.Port -eq $script:FrontendPort -and
+            $previous.Process.Id -eq $listenerId -and -not $previous.Process.HasExited) {
+            $listener = $previous.Process
+        } else {
+            $listener = Get-Process -Id $listenerId -ErrorAction Stop
+            if ($listener.HasExited -or $listener.Handle -eq [IntPtr]::Zero) { return }
+            Assert-FrontendListenerOwnership -ExpectedListener $listenerId
+            if ($listener.HasExited -or $listener.StartTime.ToUniversalTime() -lt $runner.Created) { return }
+        }
+        $version = [string]$Health.runtime.next_version
+        if ($version -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+$') { $version = $null }
+        $script:FrontendObservation = @{
+            Runner=$runner; Process=$listener; Port=$script:FrontendPort; HostName=$script:FrontendHost
+            Observed=[DateTime]::UtcNow.ToString('o'); NextVersion=$version
+        }
+    }
+    catch { $script:FrontendObservation = $null }
+    finally {
+        if ($previous -and -not [object]::ReferenceEquals($previous.Process,$listener)) {
+            $previous.Process.Dispose()
+        }
+        if ($null -ne $listener -and -not $script:FrontendObservation) { $listener.Dispose() }
+    }
+}
+
 function Test-FrontendOk {
     $frontendHealth = Get-FrontendHealth
-    return ($null -ne $frontendHealth -and (Test-FrontendHealthMatchesExpected -Health $frontendHealth))
+    $matched = ($null -ne $frontendHealth -and (Test-FrontendHealthMatchesExpected -Health $frontendHealth))
+    if ($matched) { Update-FrontendObservation -Health $frontendHealth }
+    else { Update-FrontendObservation -Health $null }
+    return $matched
 }
 
 function Get-ListeningProcessIdsOnPort {
@@ -2711,6 +2754,7 @@ function Assert-FrontendSafeStopAvailable {
 }
 
 function Assert-FrontendListenerOwnership {
+    param([int]$ExpectedListener = 0)
     # Readiness evidence only: one snapshot, listener-to-root ancestry, no tree
     # inventory/handles or pre/post termination scans. Never supplies a kill PID.
     Assert-FrontendRunnerIdentity -Identity $script:FrontendRunnerIdentity
@@ -2720,6 +2764,9 @@ function Assert-FrontendListenerOwnership {
         $rows = @(Get-FrontendProcessSnapshot)
     }
     catch { throw 'FRONTEND_OBSERVATION_UNAVAILABLE' }
+    if ($ExpectedListener -and ($listeners.Count -ne 1 -or $listeners[0] -ne $ExpectedListener)) {
+        throw 'FRONTEND_OWNER_MISMATCH'
+    }
     $identity = $script:FrontendRunnerIdentity
     $root = @($rows | Where-Object { $_.ProcessId -eq $identity.Pid })
     if ($root.Count -eq 0) { throw 'FRONTEND_OBSERVATION_UNAVAILABLE' }

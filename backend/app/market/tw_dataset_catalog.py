@@ -265,7 +265,7 @@ TW_DATASET_OPERATIONS = (
     ),
     TaiwanDatasetOperationSpec(
         operation_id="tw.reconcile_full_market_eod",
-        callable_path="app.market_data.eod_coverage.reconcile_eod_coverage",
+        callable_path="app.pipelines.eod_coverage.reconcile_eod_coverage",
         external_io=True,
         writes_storage=True,
         bounds=_bounds(6, 120, 6, 1),
@@ -727,7 +727,7 @@ TW_DATASET_CONTRACTS = (
         scope="full_market_stock_universe",
         capabilities=("daily.ohlcv",),
         tables=("market_dataset_coverage_checkpoint", "market_daily_price"),
-        read="app.market_data.eod_coverage.cached_eod_coverage_projection",
+        read="app.db.eod_checkpoint.cached_eod_coverage_projection",
         projection="app.routers.market_data.get_eod_coverage",
         frequency=TaiwanDatasetFrequency.DAILY,
         expected=TaiwanExpectedStatePolicy.LATEST_COMPLETED_SESSION,

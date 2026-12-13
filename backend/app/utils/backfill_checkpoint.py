@@ -150,7 +150,8 @@ def validate_period_state(state):
         persisted = [row for row in results if row.get("snapshot_status") == "persisted"]
         evaluated = sum(row["radar_v2_active"]["outcomes"]["evaluated_count"] for row in persisted)
         expected = {
-            "radar_saved_count": len(persisted), "radar_existing_count": 0,
+            "radar_saved_count": len(persisted),
+            "radar_existing_count": sum(row.get("snapshot_status") == "existing" for row in results),
             "radar_evaluated_count": evaluated, "radar_active_outcome_evaluated_count": evaluated,
             "radar_active_persisted_count": sum(row["radar_v2_active"]["evaluation_created_count"] for row in persisted),
             "radar_skipped_count": sum(row.get("snapshot_status") == "skipped" for row in results),

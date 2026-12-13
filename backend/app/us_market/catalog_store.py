@@ -1,15 +1,16 @@
 from __future__ import annotations
 
-from dataclasses import asdict
 from datetime import date, datetime, timezone
 import hashlib
 import json
 from xml.etree.ElementTree import ParseError
 
-from sqlalchemy import func, literal, select
+from sqlalchemy import Boolean, Text, cast, column, func, literal, select
 from sqlalchemy.orm import Session
 
 from app.db.models import FetchLog, RawFetchResult, SourceRegistry, USStockMaster, utc_now
+from app.db.postgres_coordination import reserve_market_writes
+from app.db.query_expressions import json_boolean
 from app.us_market.errors import USStockNotFoundError
 from app.us_market.sources import USSymbolRecord, normalize_us_symbol, parse_symbol_directories
 from app.us_market.providers import nasdaq
@@ -45,6 +46,7 @@ def us_common_stock_universe_filters(table=USStockMaster) -> tuple:
     )
 
 _DIRECTORY_SOURCE = "nasdaq_trader.symbol_directory"
+DIRECTORY_WRITE_KEY = "source:" + _DIRECTORY_SOURCE
 _DIRECTORY_VERSION = "nasdaq_symbol_directory.v1"
 
 
@@ -102,6 +104,7 @@ def _save_nasdaq_files(db, *, source_name, endpoint, job_name, fetched_at, files
 
 
 _HALT_SOURCE = "nasdaq_trader.trade_halts"
+HALT_WRITE_KEY = "source:" + _HALT_SOURCE
 _HALT_VERSION = "nasdaq_trade_halts.v1"
 
 
@@ -154,6 +157,7 @@ def refresh_eod_halts(db, day, *, now, timeout_seconds):
     evidence = _halt_evidence(body, day, fetched_at)
 
     def persist():
+        reserve_market_writes(db, [HALT_WRITE_KEY])
         prior = read_eod_halts(db, day, fetched_at)
         if prior["status"] == "observed":
             db.commit()
@@ -163,7 +167,8 @@ def refresh_eod_halts(db, day, *, now, timeout_seconds):
             content_type="application/rss+xml", files=[(nasdaq.NASDAQ_TRADE_HALTS_URL, body, hashlib.sha256(body.encode()).hexdigest())])
         db.commit()
         return {"status": "observed", "raw_result_id": ids[0], **evidence}
-    return {**run_with_sqlite_write_retry(db, persist, reset_session_before_attempt=True, reserve_writer=True),
+    return {**run_with_sqlite_write_retry(db, persist, reset_session_before_attempt=True,
+                                         reserve_writer=db.get_bind().dialect.name == "sqlite"),
             "external_call_count": 1}
 
 
@@ -179,12 +184,23 @@ def eod_listing_universe(db: Session, day: date, available_at: datetime | None =
         if all(body and hashlib.sha256(body.encode("utf-8")).hexdigest() == by_url[url].content_hash
                for url, body in zip(urls, files)):
             records = parse_symbol_directories(nasdaq_listed_text=files[0], other_listed_text=files[1])
-            entries = func.json_each(json.dumps([asdict(r) for r in records])).table_valued("value")
             fields = ("symbol", "exchange", "security_name", "listing_source", "asset_type",
                       "is_etf", "is_test_issue", "nasdaq_symbol")
-            directory = select(literal(True).label("is_active"), *(
-                func.json_extract(entries.c.value, f"$.{name}").label(name) for name in fields
-            )).select_from(entries).subquery().c
+            payload = json.dumps([{name: getattr(record, name) for name in fields} for record in records])
+            flags = {"is_etf", "is_test_issue"}
+            if db.get_bind().dialect.name == "postgresql":
+                # Materialize each field once. Repeated eligibility predicates
+                # otherwise re-parse the JSON document for every name pattern.
+                from sqlalchemy.dialects.postgresql import JSONB
+                entries = func.jsonb_to_recordset(cast(literal(payload), JSONB)).table_valued(
+                    *(column(name, Boolean if name in flags else Text) for name in fields)
+                ).render_derived(with_types=True)
+                values = [entries.c[name] for name in fields]
+            else:
+                entries = func.json_each(payload).table_valued("value")
+                values = [(json_boolean if name in flags else func.json_extract)(
+                          entries.c.value, f"$.{name}").label(name) for name in fields]
+            directory = select(literal(True).label("is_active"), *values).select_from(entries).subquery().c
             rows = (db.query(directory.symbol, directory.exchange)
                     .filter(*us_common_stock_universe_filters(directory)).order_by(directory.symbol).all())
             return rows, {"status": "source_dated", "source_date": day.isoformat(),
@@ -227,9 +243,10 @@ def upsert_us_symbol_records(
     now = utc_now()
     seen_symbols = {record.symbol for record in records}
 
+    reserve_market_writes(db, [DIRECTORY_WRITE_KEY])
     existing_by_symbol = {
         stock.symbol: stock
-        for stock in db.query(USStockMaster).filter(USStockMaster.symbol.in_(seen_symbols)).all()
+        for stock in db.query(USStockMaster).populate_existing().filter(USStockMaster.symbol.in_(seen_symbols)).all()
     } if seen_symbols else {}
 
     for record in records:

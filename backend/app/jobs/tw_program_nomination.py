@@ -1,6 +1,7 @@
 """One cache-only entry/exit analysis per qualified observation, through JobService."""
 from threading import Lock
 import json
+import logging
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict
@@ -217,6 +218,8 @@ def _recovery_readiness(db, source):
 
 def _observation_head(db, creation_id):
     head = trade_journal.read_journal_head(db, creation_id=creation_id, as_of=utc_now())
+    if head is None and trade_journal.expired(db, creation_id):
+        raise JournalHttpError(410, "RESEARCH_SCREEN_EXPIRED", "Expired Taiwan screen evidence was reclaimed.")
     if head is None or head.deleted_at is not None:
         raise JournalHttpError(404, "OBSERVATION_NOT_FOUND", "The observation is unavailable.")
     if head.contract_version != "research.observation.v1":
@@ -269,10 +272,27 @@ def analysis_outcome(db, creation_id):
 
 
 def enqueue_analysis(db, creation_id, expected_revision_id):
+    from sqlalchemy.exc import IntegrityError
     head = _observation_head(db, creation_id)
     if head.revision_id != expected_revision_id:
         raise JournalHttpError(409, "REVISION_CONFLICT", "Reload the observation before analysis.")
-    return _admit_analysis(db, head, latest_analysis_job(db, creation_id))
+    try:
+        return _admit_analysis(db, head, latest_analysis_job(db, creation_id))
+    except IntegrityError as exc:
+        if str(exc.orig) != "RESEARCH_SCREEN_EXPIRED":
+            raise
+        db.rollback()
+        raise JournalHttpError(410, "RESEARCH_SCREEN_EXPIRED", "Expired Taiwan screen evidence was reclaimed.") from exc
+
+
+def enqueue_checkpoint_analysis(db, creation_id, revision_id):
+    """Expired checkpoint demand is terminal. Preserve retry for every other error."""
+    try:
+        return enqueue_analysis(db, creation_id, revision_id)
+    except JournalHttpError as exc:
+        if exc.code != "RESEARCH_SCREEN_EXPIRED":
+            raise
+        return None
 
 
 def _successor_jobs(db, job):
@@ -392,7 +412,10 @@ def _admit_analysis(db, head, previous):
         if not known_scope or scope != verified_scope:
             hint = _recovery_probe_hint(db, head, verified_scope)
         scope = verified_scope
-        readiness = None if fixed_upgrade else _recovery_readiness(db, source)
+        # The first worker always reads its frozen inputs. Only an actual
+        # blocked result needs a second, comparable recovery token.
+        defer_probe = previous is None and bool(hint) and not fixed_upgrade
+        readiness = None if fixed_upgrade or defer_probe else _recovery_readiness(db, source)
     db.rollback()
     # Compare again after expensive work, in a fresh read transaction and
     # outside admission. Cached tokens already name a completed stable probe.
@@ -414,10 +437,17 @@ def _admit_analysis(db, head, previous):
         probe = {"scope": scope, "hint": hint, "token": readiness} if hint and readiness else None
         write_interrupted = False
         interrupted_watch = False
+        projection_failed = False
         if previous and not fixed_upgrade:
             result = json.loads(previous.result_json or "{}")
             prior_request = json.loads(previous.request_json or "{}")
             write_interrupted = _write_interrupted(previous)
+            projection_failed = (
+                previous.status == "error" and trade_journal.failed_direction_projection(previous.error_message)
+                and prior_request.get("revision_id") == head.revision_id
+                and prior_request.get("evidence_hash") == head.evidence_hash
+                and prior_request.get("recovery_reason") != "DIRECTION_PROJECTION_REPAIRED"
+            )
             # A frozen watch-only analysis returns without writing a proposal or
             # computing a readiness token. After an owned restart the same head
             # can therefore finish safely even with no new market inputs.
@@ -427,7 +457,7 @@ def _admit_analysis(db, head, previous):
                 and prior_request.get("revision_id") == head.revision_id
                 and prior_request.get("evidence_hash") == head.evidence_hash
             )
-            if not interrupted_watch and (readiness is None or (not write_interrupted and
+            if not interrupted_watch and not projection_failed and (readiness is None or (not write_interrupted and
                     readiness == result.get("readiness_token", prior_request.get("readiness_token")))):
                 if probe and not reused:
                     previous = _remember_probe(db, previous, probe)
@@ -435,7 +465,9 @@ def _admit_analysis(db, head, previous):
         payload = {"creation_id": creation_id, "revision_id": head.revision_id, "evidence_hash": head.evidence_hash}
         if fixed_upgrade or prior_request.get("fixed_selection_reassessment") == head.evidence_hash:
             payload["fixed_selection_reassessment"] = head.evidence_hash
-        if write_interrupted:
+        if projection_failed:
+            payload.update(recovery_of_job_id=previous.id, recovery_reason="DIRECTION_PROJECTION_REPAIRED")
+        elif write_interrupted:
             payload.update(recovery_of_job_id=previous.id,
                 recovery_reason=(result.get("reason_codes") or ["RESEARCH_JOURNAL_WRITE_BUSY"])[0])
         elif interrupted_watch:
@@ -444,6 +476,8 @@ def _admit_analysis(db, head, previous):
             payload["readiness_token"] = readiness
         if probe:
             payload["recovery_probe"] = probe
+        elif not previous and hint:
+            payload["recovery_probe"] = {"scope": scope, "hint": hint}
         db.rollback()
         job, _ = jobs.enqueue_job(db, job_type=JOB_TYPE, target=creation_id, request=payload,
             progress_total=1, task=run_analysis, task_args=(payload,), dedupe_active=True,
@@ -451,21 +485,53 @@ def _admit_analysis(db, head, previous):
         return jobs.serialize_job(job)
 
 
+def _recovery_jobs(db, *, basis, after_id, limit):
+    """A single ordered page, even when adjacent jobs contain invalid JSON."""
+    from sqlalchemy import case, exists, func, or_, select, true
+    from sqlalchemy.orm import aliased
+    from app.db.query_expressions import parsed_json_document
+
+    newer = aliased(JobRun)
+    rows = db.query(JobRun).filter(
+        JobRun.job_type == JOB_TYPE, JobRun.id > after_id,
+        ~exists(select(newer.id).where(
+            newer.job_type == JOB_TYPE, newer.target == JobRun.target, newer.id > JobRun.id,
+        )),
+    )
+    raw = JobRun.result_json
+    document = parsed_json_document(db, raw)
+    if db.get_bind().dialect.name == "postgresql":
+        # Both possible matches require one of these exact ASCII strings.
+        # Escaped spellings still take the full JSON path. Never qualify by text.
+        possible = or_(func.strpos(raw, str(basis)) > 0, func.strpos(raw, '"data_blocked"') > 0,
+                       func.strpos(raw, r"\u") > 0)
+        # OFFSET 0 keeps PostgreSQL from inlining the validation and cast
+        # at every field access. Unlike a materialized scan, LIMIT can stop early.
+        decoded = (select(case((possible, document)).label("receipt"))
+                   .correlate(JobRun).offset(0).lateral())
+        rows = rows.join(decoded, true())
+        value = decoded.c.receipt
+        status = value["status"].astext
+        price_status = value[("price_research", "status")].astext
+        review = value["map_review"].astext
+        screening_date = value[("screening", "basis_date")].astext
+    else:
+        status = func.json_extract(document, "$.status")
+        price_status = func.json_extract(document, "$.price_research.status")
+        review = func.json_extract(document, "$.map_review")
+        screening_date = func.json_extract(document, "$.screening.basis_date")
+    return rows.filter(or_(
+        JobRun.status == "error",
+        status == "data_blocked",
+        (status == "watching") & (price_status == "data_unknown") & review.is_(None)
+        & (screening_date == str(basis)),
+    )).order_by(JobRun.id).limit(max(limit, 1)).populate_existing().all()
+
+
 @_page_inputs()
 def resume_ready_analyses(db, *, basis, after_id=0, limit=10, should_yield=None):
     """Rotate bounded existing jobs; only the command owner may enqueue recovery."""
-    from sqlalchemy import exists, func, or_, select
-    from sqlalchemy.orm import aliased
-    newer = aliased(JobRun)
-    rows = db.query(JobRun).filter(JobRun.job_type == JOB_TYPE, JobRun.id > after_id,
-        ~exists(select(newer.id).where(newer.job_type == JOB_TYPE, newer.target == JobRun.target,
-                                       newer.id > JobRun.id)),
-        or_(JobRun.status == "error", func.json_extract(JobRun.result_json, "$.status") == "data_blocked",
-            (func.json_extract(JobRun.result_json, "$.status") == "watching")
-            & (func.json_extract(JobRun.result_json, "$.price_research.status") == "data_unknown")
-            & func.json_extract(JobRun.result_json, "$.map_review").is_(None)
-            & (func.json_extract(JobRun.result_json, "$.screening.basis_date") == str(basis)))
-        ).order_by(JobRun.id).limit(max(limit, 1)).all()
+    rows = _recovery_jobs(db, basis=basis, after_id=after_id, limit=limit)
     receipts, cursor, inspected, yielded = [], after_id, 0, False
     for row in rows:
         if should_yield and should_yield(inspected):
@@ -476,7 +542,15 @@ def resume_ready_analyses(db, *, basis, after_id=0, limit=10, should_yield=None)
         if row.status not in {"success", "error"}:
             continue
         try:
-            prior = json.loads(row.result_json or "{}")
+            try:
+                prior = json.loads(row.result_json or "{}")
+                request = json.loads(row.request_json or "{}")
+            except (ValueError, TypeError):
+                logging.getLogger(__name__).warning("Invalid recovery JSON on nomination job %s", row.id)
+                continue
+            if not isinstance(prior, dict) or not isinstance(request, dict):
+                logging.getLogger(__name__).warning("Invalid recovery envelope on nomination job %s", row.id)
+                continue
             if row.status == "success" and prior.get("status") == "watching" and not _legacy_map_gap(prior):
                 continue
             head = _observation_head(db, row.target)
@@ -484,7 +558,7 @@ def resume_ready_analyses(db, *, basis, after_id=0, limit=10, should_yield=None)
                 continue
             receipt = _admit_analysis(db, head, row)
         except JournalHttpError as exc:
-            if exc.code in {"OBSERVATION_NOT_FOUND", "OBSERVATION_REQUIRED",
+            if exc.code in {"OBSERVATION_NOT_FOUND", "OBSERVATION_REQUIRED", "RESEARCH_SCREEN_EXPIRED",
                                    "SCREENING_CONFIGURATION_RETIRED", "REVISION_CONFLICT"}:
                 continue
             raise
@@ -592,7 +666,7 @@ def _analyze_screening(db, source, payload):
                 and parameter_match):
             if input_gap:
                 return {**result, "status": "data_blocked", "stage": "screening_inputs",
-                        "reason_codes": list(price.reason_codes)}
+                        "reason_codes": list(signal.price_research.reason_codes)}
             assessment, research_mode = latest, successor_mode
             latest = None
     if latest is not None:
@@ -671,6 +745,19 @@ def run_analysis(job_id, payload):
             }) from error
         if "readiness_token" in payload:
             result["readiness_token"] = payload["readiness_token"]
+        elif result.get("status") == "data_blocked" and (probe := payload.get("recovery_probe")):
+            # Never attach today's measurement to a previously blocked read
+            # if the version, inputs or scope changed during analysis.
+            db.rollback()
+            head = _observation_head(db, binding["creation_id"])
+            if asdict(head) == probe["scope"]["head"] and _recovery_probe_hint(db, head, probe["scope"]) == probe["hint"]:
+                source = trade_journal.materialize_journal_head(db, head)
+                token = _recovery_readiness(db, source)
+                db.rollback()
+                if (token and _recovery_probe_hint(db, head, probe["scope"]) == probe["hint"]
+                        and _observation_head(db, binding["creation_id"]) == head):
+                    result.update(readiness_token=token, recovery_probe={**probe, "token": token})
+            db.rollback()
         progress(current=1, total=1, message=result["status"])
         return result
     jobs.run_tracked_job(job_id, worker)

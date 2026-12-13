@@ -13,6 +13,7 @@ from app.db.session import SessionLocal
 from app.runtime_admission import AsyncAdmission
 from app.settings.market_data_subscription import (
     ALWAYS_ON_SUBSCRIPTION_MODES,
+    get_market_data_subscription_settings,
     market_data_subscription_skip_reason,
 )
 from app.crypto_market.realtime import (
@@ -51,13 +52,14 @@ def _subscription_key_for_instrument(instrument: ProviderInstrument) -> str:
     return f"crypto:{instrument.base_asset.strip().upper()}"
 
 
-def _background_realtime_resource_enabled(db, instrument: ProviderInstrument, resource: str) -> bool:
+def _background_realtime_resource_enabled(snapshot, instrument: ProviderInstrument, resource: str) -> bool:
     subscription_resource = REALTIME_SUBSCRIPTION_RESOURCES.get(resource)
     if subscription_resource is None:
         return False
     return (
         market_data_subscription_skip_reason(
-            db,
+            None,
+            snapshot=snapshot,
             key=_subscription_key_for_instrument(instrument),
             resource=subscription_resource,
             allowed_modes=ALWAYS_ON_SUBSCRIPTION_MODES,
@@ -91,13 +93,12 @@ class CryptoRealtimeCollectorManager:
     def _enabled_specs(self) -> list[CryptoRealtimeStreamSpec]:
         enabled_providers = _split_csv(settings.crypto_market_ws_enabled_providers)
         with SessionLocal() as db:
-            policy_specs = build_crypto_realtime_stream_specs(
-                resource_enabled=lambda instrument, resource: _background_realtime_resource_enabled(
-                    db,
-                    instrument,
-                    resource,
-                )
+            snapshot = get_market_data_subscription_settings(db=db)
+        policy_specs = build_crypto_realtime_stream_specs(
+            resource_enabled=lambda instrument, resource: _background_realtime_resource_enabled(
+                snapshot, instrument, resource
             )
+        )
         return [
             spec
             for spec in policy_specs

@@ -144,6 +144,8 @@ def options_large_trader_rows() -> list[dict[str, str]]:
     return [
         {**base, "CallPut": "買權"},
         {**base, "CallPut": "賣權"},
+        {**base, "CallPut": "買權", "TypeOfTraders": "1"},
+        {**base, "CallPut": "賣權", "TypeOfTraders": "1"},
     ]
 
 
@@ -160,6 +162,30 @@ class FakeResponse:
 
 
 class TaiwanDerivativesProviderTests(unittest.TestCase):
+    def test_delta_preserves_publication_clock_rejects_html_and_wrong_day(self):
+        header = "商品,買賣權,到期月份(週別),履約價格,Delta值,契約到期日\r\n"
+        body = (",,,公布日期時間,2026/07/17 04:34:15 PM\r\n" + header
+                + "TXO,買權,202608,100,0.2,20260819\r\n").encode("cp950")
+        dataset = tw_derivatives.OPTION_DELTA_DATASET
+        result = taifex._parse_daily_file(dataset, body, TRADE_DATE, "fixture")
+        self.assertEqual(result[0]["_published_at"], "2026-07-17T16:34:15+08:00")
+        with self.assertRaisesRegex(ValueError, "PUBLICATION_MISMATCH"):
+            taifex._parse_daily_file(dataset, body, TRADE_DATE + timedelta(days=1), "fixture")
+        with self.assertRaisesRegex(ValueError, "PUBLICATION_MISSING"):
+            taifex._parse_daily_file(dataset, b"<html>ok</html>", TRADE_DATE, "fixture")
+
+    def test_traders_download_uses_archive_bucket_and_checks_truncation(self):
+        text = ("日期,商品(契約),商品名稱(契約名稱),到期月份(週別),交易人類別,前五大交易人買方,前五大交易人賣方,"
+                "前十大交易人買方,前十大交易人賣方,全市場未沖銷部位數\r\n"
+                "2026/07/17,TX ,臺股期貨,999999 ,0,4,3,8,9,12\r\n月份類別格式: 666666\r\n")
+        dataset = tw_derivatives.FUTURES_LARGE_TRADER_DATASET
+        rows = taifex._parse_daily_file(dataset, text.encode("cp950"), TRADE_DATE, "fixture")
+        result = tw_derivatives.parse_taifex_large_trader_rows(rows, instrument_type="futures")
+        self.assertEqual(result[0]["settlement_bucket"], "all_contracts")
+        self.assertEqual(result[0]["market_open_interest"], 12)
+        with self.assertRaisesRegex(ValueError, "TRUNCATED"):
+            taifex._parse_daily_file(dataset, (text + "2026/07/17,TX,err").encode(), TRADE_DATE, "fixture")
+
     def test_openapi_provider_uses_bounded_identity_and_validates_rows(self) -> None:
         calls: list[tuple[str, dict]] = []
 
@@ -185,6 +211,13 @@ class TaiwanDerivativesProviderTests(unittest.TestCase):
 
 
 class TaiwanDerivativesParserTests(unittest.TestCase):
+    def test_reports_never_borrow_another_days_delta_or_expiry(self):
+        options = [dict(row, ContractSettlementDay="20260819") for row in option_report_rows()]
+        values = [dict(row, Date="20260716") for row in delta_rows()]
+        rows = tw_derivatives.parse_taifex_option_chain_rows(options, values, spot_close=100)
+        self.assertTrue(rows)
+        self.assertTrue(all(row["expiry_date"] == date(2026, 8, 19) and row["official_delta"] is None for row in rows))
+
     def test_option_parser_joins_official_delta_and_derives_greeks(self) -> None:
         rows = tw_derivatives.parse_taifex_option_chain_rows(
             option_report_rows(),
@@ -251,15 +284,15 @@ class TaiwanDerivativesPersistenceTests(unittest.TestCase):
         self.engine.dispose()
 
     @staticmethod
-    def payload_for(dataset: str, *, target: str):
-        del target
-        return {
+    def payload_for(dataset: str, *, trade_date: date):
+        rows = {
             tw_derivatives.OPTION_REPORT_DATASET: option_report_rows(),
-            tw_derivatives.OPTION_DELTA_DATASET: delta_rows(),
+            tw_derivatives.OPTION_DELTA_DATASET: [dict(row, Date=trade_date.isoformat()) for row in delta_rows()],
             tw_derivatives.FUTURES_REPORT_DATASET: futures_report_rows(),
             tw_derivatives.FUTURES_LARGE_TRADER_DATASET: futures_large_trader_rows(),
             tw_derivatives.OPTIONS_LARGE_TRADER_DATASET: options_large_trader_rows(),
         }[dataset]
+        return [dict(row, _url="https://example.invalid/" + dataset) for row in rows]
 
     def test_refresh_is_bounded_idempotent_and_builds_summary(self) -> None:
         with self.Session() as db:
@@ -299,12 +332,13 @@ class TaiwanDerivativesPersistenceTests(unittest.TestCase):
 
             calls: list[str] = []
 
-            def fake_fetch(dataset: str, *, target: str):
+            def fake_fetch(dataset: str, *, trade_date: date):
                 calls.append(dataset)
-                return self.payload_for(dataset, target=target)
+                return self.payload_for(dataset, trade_date=trade_date)
 
             with (
-                patch.object(tw_derivatives, "fetch_openapi_rows", side_effect=fake_fetch),
+                patch.object(tw_derivatives, "fetch_derivatives_rows", side_effect=fake_fetch),
+                patch.object(tw_derivatives, "repair_taiex_official_month", return_value={"status": "partial"}),
                 patch.object(
                     tw_derivatives,
                     "expected_taiwan_derivatives_date",
@@ -320,12 +354,12 @@ class TaiwanDerivativesPersistenceTests(unittest.TestCase):
             self.assertEqual(first["stale_datasets"], [])
             self.assertEqual(
                 first["unverified_date_datasets"],
-                [tw_derivatives.OPTION_DELTA_DATASET],
+                [],
             )
             self.assertEqual(second["status"], "ready")
             self.assertEqual(len(calls), 10)
             self.assertEqual(db.query(TaiwanOptionChainDaily).count(), 4)
-            self.assertEqual(db.query(TaiwanDerivativesLargeTraderDaily).count(), 5)
+            self.assertEqual(db.query(TaiwanDerivativesLargeTraderDaily).count(), 7)
             self.assertEqual(db.query(TaiwanFuturesTermStructureDaily).count(), 2)
 
             db.add(
@@ -390,8 +424,37 @@ class TaiwanDerivativesPersistenceTests(unittest.TestCase):
                     now=exhausted_now,
                 )
             self.assertEqual(exhausted["release_status"], "release_delayed")
-            self.assertEqual(exhausted["retry"]["retry_status"], "retry_exhausted")
-            self.assertTrue(exhausted["retry"]["final_failure"])
+            self.assertEqual(exhausted["retry"]["retry_status"], "awaiting_reconciliation")
+            self.assertFalse(exhausted["retry"]["final_failure"])
+
+    def test_repair_rereads_spot_and_partial_releases_cannot_combine(self):
+        with (self.Session() as db,
+              patch.object(tw_derivatives, "_spot_close", side_effect=[None, 100]),
+              patch.object(tw_derivatives, "expected_taiwan_derivatives_date", return_value=TRADE_DATE),
+              patch.object(tw_derivatives, "repair_taiex_official_month", return_value={"status": "ready"}) as repair,
+              patch.object(tw_derivatives, "fetch_derivatives_rows", side_effect=self.payload_for)):
+            result = tw_derivatives.refresh_taiwan_derivatives(db, trade_date=TRADE_DATE)
+            repair.assert_called_once_with(db, trade_dates=(TRADE_DATE,), requested_at=None)
+            self.assertEqual(result["calculation"]["spot_reference"], 100)
+            self.assertEqual(tw_derivatives.dated_derivatives_sessions(db, [TRADE_DATE]), {TRADE_DATE})
+            # An earlier file with the missing put scope cannot certify the current attempt.
+            put = db.query(TaiwanDerivativesLargeTraderDaily).filter_by(
+                option_type="put", trader_type="specific_institution").one()
+            put.fetched_at -= timedelta(seconds=10)
+            db.commit()
+            self.assertEqual(tw_derivatives.dated_derivatives_sessions(db, [TRADE_DATE]), set())
+
+    def test_incomplete_delta_file_is_not_a_release_even_with_all_five_responses(self):
+        def partial(dataset, **kwargs):
+            rows = self.payload_for(dataset, **kwargs)
+            return rows[:2] if dataset == tw_derivatives.OPTION_DELTA_DATASET else rows
+        with (self.Session() as db, patch.object(tw_derivatives, "_spot_close", return_value=100),
+              patch.object(tw_derivatives, "expected_taiwan_derivatives_date", return_value=TRADE_DATE),
+              patch.object(tw_derivatives, "fetch_derivatives_rows", side_effect=partial)):
+            result = tw_derivatives.refresh_taiwan_derivatives(db)
+            self.assertEqual(result["status"], "partial")
+            self.assertEqual(result["successful_request_count"], 5)
+            self.assertEqual(tw_derivatives.dated_derivatives_sessions(db, [TRADE_DATE]), set())
 
     def test_read_helpers_are_bounded_and_do_not_refresh(self) -> None:
         with self.Session() as db:
@@ -416,13 +479,14 @@ class TaiwanDerivativesPersistenceTests(unittest.TestCase):
             )
             db.commit()
 
-            def fake_fetch(dataset: str, *, target: str):
+            def fake_fetch(dataset: str, *, trade_date: date):
                 if dataset == tw_derivatives.OPTION_DELTA_DATASET:
                     raise RuntimeError("delta unavailable")
-                return self.payload_for(dataset, target=target)
+                return self.payload_for(dataset, trade_date=trade_date)
 
             with (
-                patch.object(tw_derivatives, "fetch_openapi_rows", side_effect=fake_fetch),
+                patch.object(tw_derivatives, "fetch_derivatives_rows", side_effect=fake_fetch),
+                patch.object(tw_derivatives, "repair_taiex_official_month", return_value={"status": "partial"}),
                 patch.object(tw_derivatives, "observe_provider_fallback", return_value=True),
                 patch.object(
                     tw_derivatives,
@@ -443,6 +507,24 @@ class TaiwanDerivativesPersistenceTests(unittest.TestCase):
                 )
             )
 
+    def test_weekend_recovery_rotates_failed_and_covered_publications(self):
+        from app.jobs import scheduler, service
+        friday = date(2026, 12, 11)
+        with self.Session() as db, patch.object(scheduler, "DELTA_ARCHIVE_SESSIONS", 3):
+            self.assertEqual(scheduler._pending_derivatives_day(db, friday, reconcile=True), friday)
+            key = "scheduler.taiwan_derivatives_refresh"
+            job = service.create_job(db, job_type=key, target="TXF/TXO", request={
+                "expected_trade_date": str(friday), "transport": "dated_files"})
+            job.created_at = datetime(2026, 12, 11, 10, tzinfo=timezone.utc)
+            db.commit()
+            service.fail_job(db, job.id, error_message="official release delayed")
+            self.assertEqual(scheduler._pending_derivatives_day(db, friday, reconcile=True), date(2026, 12, 9))
+            with patch.object(scheduler, "dated_derivatives_sessions", return_value={
+                    friday, date(2026, 12, 9), date(2026, 12, 10)}):
+                self.assertIsNone(scheduler._pending_derivatives_day(db, friday, reconcile=True))
+            with patch.object(scheduler, "dated_derivatives_sessions", return_value={friday}):
+                self.assertIsNone(scheduler._pending_derivatives_day(db, friday, reconcile=False))
+
     def test_refresh_is_partial_when_one_dataset_has_not_reached_expected_date(self) -> None:
         with self.Session() as db:
             db.add(
@@ -456,15 +538,16 @@ class TaiwanDerivativesPersistenceTests(unittest.TestCase):
             )
             db.commit()
 
-            def fake_fetch(dataset: str, *, target: str):
-                rows = [dict(row) for row in self.payload_for(dataset, target=target)]
+            def fake_fetch(dataset: str, *, trade_date: date):
+                rows = [dict(row) for row in self.payload_for(dataset, trade_date=trade_date)]
                 if dataset == tw_derivatives.FUTURES_REPORT_DATASET:
                     for row in rows:
                         row["Date"] = "20260716"
                 return rows
 
             with (
-                patch.object(tw_derivatives, "fetch_openapi_rows", side_effect=fake_fetch),
+                patch.object(tw_derivatives, "fetch_derivatives_rows", side_effect=fake_fetch),
+                patch.object(tw_derivatives, "repair_taiex_official_month", return_value={"status": "partial"}),
                 patch.object(
                     tw_derivatives,
                     "expected_taiwan_derivatives_date",
@@ -503,7 +586,7 @@ class TaiwanDerivativesPersistenceTests(unittest.TestCase):
                 return_value=result,
             ),
             self.assertRaisesRegex(
-                tw_derivatives.TaiwanDerivativesFetchError,
+                backfill_tasks.JobExecutionError,
                 "incomplete",
             ),
         ):
@@ -529,7 +612,7 @@ class TaiwanDerivativesPersistenceTests(unittest.TestCase):
                 return_value=result,
             ),
             self.assertRaisesRegex(
-                tw_derivatives.TaiwanDerivativesFetchError,
+                backfill_tasks.JobExecutionError,
                 "expected trade date",
             ),
         ):

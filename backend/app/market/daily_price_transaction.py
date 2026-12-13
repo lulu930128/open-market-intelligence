@@ -13,6 +13,7 @@ from typing import Literal
 from sqlalchemy.orm import Session
 from sqlalchemy import inspect
 
+from app.db.postgres_coordination import reserve_market_writes
 from app.db.models import (
     DataQualityCheck,
     MarketDailyPrice,
@@ -53,6 +54,61 @@ TAIWAN_TZ = ZoneInfo("Asia/Taipei")
 logger = logging.getLogger(__name__)
 
 
+def finish_orphaned_daily_lineage_cascades(connection, manifest, *, recovering=False):
+    """Complete only audited acquired-lineage cascades under a stopped maintenance owner."""
+    from types import SimpleNamespace
+    from app.market.daily_price_repository import TPEX_DAILY_PARSER_VERSION, verified_daily_receipt_content
+    from app.market.providers.tw_official_daily import TPEX_DAILY_RESOURCE_ID, endpoint_for_resource
+
+    if not connection.in_transaction or connection.execute("PRAGMA foreign_keys").fetchone()[0] != 1:
+        raise RuntimeError("LINEAGE_REPAIR_REQUIRES_FK_WRITE_TRANSACTION")
+    fk = list(connection.execute("PRAGMA foreign_key_list(market_daily_price_lineage)"))
+    if not any((r[2], r[3], r[4], r[6]) == ("market_daily_price", "daily_price_id", "id", "CASCADE") for r in fk):
+        raise RuntimeError("LINEAGE_CASCADE_CONTRACT_CHANGED")
+    if connection.execute("""SELECT 1 FROM pragma_table_list AS t, pragma_foreign_key_list(t.name) AS f
+            WHERE t.schema='main' AND f."table"='market_daily_price_lineage' LIMIT 1""").fetchone():
+        raise RuntimeError("LINEAGE_HAS_EXTERNAL_REFERENCE_CONTRACT")
+    rows = [item["lineage"] for item in manifest["rows"]]
+    if not rows or len({r["id"] for r in rows}) != len(rows):
+        raise ValueError("LINEAGE_EVIDENCE_ROW_IDENTITIES_INVALID")
+    expected = {row["id"]: row for row in rows}
+    live = {row["id"]: dict(row) for row in connection.execute("""SELECT l.* FROM market_daily_price_lineage l
+            WHERE NOT EXISTS (SELECT 1 FROM market_daily_price p WHERE p.id=l.daily_price_id)""")}
+    if live != expected and not (recovering and not live):
+        raise RuntimeError("LINEAGE_ORPHAN_SET_CHANGED")
+    digests = {}
+    for row in rows:
+        if (row["evidence_kind"] != "acquired" or row["source_interval"] != "1d" or
+                any(row[key] is not None for key in ("component_content_hashes_json",
+                    "component_raw_result_ids_json", "materialization_version"))):
+            raise RuntimeError("LINEAGE_EVIDENCE_KIND_CHANGED")
+        raw_id = row["raw_result_id"]
+        if raw_id not in digests:
+            raw = connection.execute("""SELECT r.*, s.source_name FROM raw_fetch_result r
+                    JOIN source_registry s ON s.id=r.source_id WHERE r.id=?""", (raw_id,)).fetchone()
+            if (raw is None or raw["source_name"] != TPEX_DAILY_QUOTES_SOURCE_NAME
+                    or raw["parser_version"] != TPEX_DAILY_PARSER_VERSION
+                    or raw["url"] != endpoint_for_resource(TPEX_DAILY_RESOURCE_ID)
+                    or not verified_daily_receipt_content(SimpleNamespace(**dict(raw)))):
+                raise RuntimeError("LINEAGE_RAW_BODY_UNVERIFIED")
+            digests[raw_id] = raw["content_hash"]
+        if digests[raw_id] != row["lineage_digest"] or digests[raw_id] != manifest["raw_receipts"][str(raw_id)]["sha256"]:
+            raise RuntimeError("LINEAGE_RAW_REFERENCE_CHANGED")
+    if not live:
+        for row in rows:
+            if connection.execute("""SELECT 1 FROM market_daily_price_lineage WHERE id=? OR daily_price_id=?
+                    UNION ALL SELECT 1 FROM market_daily_price WHERE id=? LIMIT 1""",
+                    (row["id"], row["daily_price_id"], row["daily_price_id"])).fetchone():
+                raise RuntimeError("LINEAGE_REPAIR_IDENTITY_REUSED")
+        return {"deleted": len(rows), "recovered_commit": True, "raw_receipts": len(digests)}
+    deleted = connection.executemany("""DELETE FROM market_daily_price_lineage
+            WHERE id=? AND daily_price_id=? AND NOT EXISTS (SELECT 1 FROM market_daily_price WHERE id=?)""",
+            [(r["id"], r["daily_price_id"], r["daily_price_id"]) for r in rows]).rowcount
+    if deleted != len(rows) or connection.execute("PRAGMA foreign_key_check(market_daily_price_lineage)").fetchone():
+        raise RuntimeError("LINEAGE_REPAIR_VALIDATION_FAILED")
+    return {"deleted": deleted, "recovered_commit": False, "raw_receipts": len(digests)}
+
+
 def _persist_published_breadth(db: Session, raw: RawFetchResult, trade_date, *, venue: str = "TWSE") -> str | None:
     from app.parsers.twse_published_breadth import PublishedBreadthNoData, parse_twse_published_breadth, parse_tpex_published_breadth
 
@@ -82,9 +138,10 @@ def _persist_published_breadth(db: Session, raw: RawFetchResult, trade_date, *, 
 
 
 def _source_defaults(receipt: RawFetchReceiptV1) -> dict[str, object]:
-    from app.market.providers.tw_official_daily import ODD_LOT_REPORTS, odd_lot_source
+    from app.market.providers.tw_official_daily import ODD_LOT_REPORTS, TPEX_REGULAR_ACTIVITY_SOURCE, odd_lot_source
     if receipt.source not in {
         *(odd_lot_source(*key) for key in ODD_LOT_REPORTS),
+        TPEX_REGULAR_ACTIVITY_SOURCE,
         TPEX_DATED_DAILY_QUOTES_SOURCE_NAME,
         TPEX_DAILY_CLOSE_QUOTES_SOURCE_NAME,
         TWSE_DAILY_TRADING_SOURCE_NAME,
@@ -485,6 +542,7 @@ class TaiwanOfficialDailyTransaction:
         updated = 0
         limitations = list(acquisition.summary.limitations)
         try:
+            reserve_market_writes(self._db, ("source:" + r.source for r in acquisition.receipts))
             for receipt in acquisition.receipts:
                 key = (receipt.provider, receipt.source)
                 if key in receipts_by_source:

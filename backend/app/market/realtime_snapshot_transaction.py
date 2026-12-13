@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from sqlalchemy.orm import Session
 
+from app.db.postgres_coordination import reserve_market_writes
 from app.db.models import (
     RawFetchResult,
     SourceRegistry,
@@ -159,6 +160,7 @@ class _RealtimeTransactionOwner:
             tuple[SourceRegistry, RawFetchResult, RawFetchReceiptV1],
         ] = {}
         raw_ids: list[int] = []
+        reserve_market_writes(self._db, ("source:" + r.source for r in receipts))
         for receipt in receipts:
             key = (receipt.provider, receipt.source)
             if key in stored:

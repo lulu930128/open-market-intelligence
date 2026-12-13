@@ -318,11 +318,11 @@ def test_valid_published_is_not_refetched_for_partial_daily(seeded, monkeypatch)
         TPEX_DAILY_CLOSE_RESOURCE_ID: lambda _: full_daily_fixture(),
         TPEX_HIGHLIGHT_RESOURCE_ID: highlight}, clock=lambda: NOW, monotonic=lambda: 0.0)
     from app.market.daily_ohlcv_platform import qualify_taiwan_eod_universe
-    from app.market_data.eod_coverage import reconcile_eod_coverage
+    from app.pipelines.eod_coverage import reconcile_eod_coverage
     def refresh(**kwargs):
         return refresh_taiwan_official_daily_venue(**kwargs, requested_at=NOW, acquisition=executor)
-    monkeypatch.setattr("app.market_data.eod_coverage.utc_now", lambda: NOW)
-    monkeypatch.setattr("app.market_data.eod_coverage.taiwan_bulk_eod_refresh_window", lambda **_: (True, None, "test"))
+    monkeypatch.setattr("app.pipelines.eod_coverage.utc_now", lambda: NOW)
+    monkeypatch.setattr("app.pipelines.eod_coverage.taiwan_bulk_eod_refresh_window", lambda **_: (True, None, "test"))
     result = reconcile_eod_coverage(seeded, market="TW", expected_trade_date=DAY,
         taiwan_daily_qualifier=qualify_taiwan_eod_universe, taiwan_venue_refresher=refresh)
     assert result["postcondition_met"] and result["external_call_budget_used"] == 2

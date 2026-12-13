@@ -404,7 +404,7 @@ class TaiwanCurrentMarketRepository:
                 .filter(TaiwanCurrentIndexSnapshot.index_id == target.scope_key)
                 .filter(TaiwanCurrentIndexSnapshot.provider == provider)
                 .filter(TaiwanCurrentIndexSnapshot.source == source_name)
-                .filter(TaiwanCurrentIndexSnapshot.event_at <= requirement.requested_at.astimezone(TAIPEI_TZ).replace(tzinfo=None))
+                .filter(TaiwanCurrentIndexSnapshot.event_at <= requirement.requested_at.astimezone(TAIPEI_TZ))
                 .filter(TaiwanCurrentIndexSnapshot.received_at <= requirement.requested_at.astimezone(timezone.utc))
                 .filter(RawFetchResult.fetched_at <= requirement.requested_at.astimezone(timezone.utc))
             )
@@ -819,7 +819,7 @@ class TaiwanCurrentMarketRepository:
             .filter(TaiwanCurrentBreadthSnapshot.venue == target.scope_key)
             # Apply PIT visibility before LIMIT/deduplication. A later receipt
             # must not replace the observation that was visible to this request.
-            .filter(TaiwanCurrentBreadthSnapshot.event_at <= requirement.requested_at.astimezone(TAIPEI_TZ).replace(tzinfo=None))
+            .filter(TaiwanCurrentBreadthSnapshot.event_at <= requirement.requested_at.astimezone(TAIPEI_TZ))
             .filter(TaiwanCurrentBreadthSnapshot.received_at <= requirement.requested_at.astimezone(timezone.utc))
             .filter(TaiwanCurrentBreadthSnapshot.fetched_at <= requirement.requested_at.astimezone(timezone.utc))
             .filter(RawFetchResult.fetched_at <= requirement.requested_at.astimezone(timezone.utc))
@@ -1068,7 +1068,7 @@ class TaiwanCurrentMarketRepository:
             .join(SourceRegistry, SourceRegistry.id == table.source_id)
             .options(load_only(*raw_columns))
             .filter(scope == requirement.target.scope_key, table.trade_date == trade_date,
-                table.event_at <= as_of.astimezone(TAIPEI_TZ).replace(tzinfo=None),
+                table.event_at <= as_of.astimezone(TAIPEI_TZ),
                 table.received_at <= receipt_cutoff, table.fetched_at <= receipt_cutoff,
                 RawFetchResult.fetched_at <= receipt_cutoff)
             .order_by(table.event_at, table.id))
@@ -1328,7 +1328,7 @@ def _retained_symbol_prices(db, *, venue, symbols, states, expected_date, reques
     rows = db.query(model.stock_id, model.price_as_of, model.component_raw_result_ids_json).filter(
         model.provider == "twse_mis", model.market == venue, model.trade_date == expected_date,
         model.stock_id.in_(symbols), model.has_actual_trade.is_(True), model.price_semantics == "actual_trade",
-        model.price_as_of <= requested_at.astimezone(TAIPEI_TZ).replace(tzinfo=None),
+        model.price_as_of <= requested_at.astimezone(TAIPEI_TZ),
     )
     for code, event, refs in rows:
         prior = states.get(code)
@@ -1355,7 +1355,7 @@ def _retained_symbol_prices(db, *, venue, symbols, states, expected_date, reques
     snapshot = TaiwanCurrentBreadthSnapshot
     anchor = db.query(snapshot.event_at, snapshot.fetched_at, snapshot.raw_result_id, snapshot.source_id).filter_by(
         venue=venue, trade_date=expected_date, source=binding.source).filter(
-        snapshot.event_at <= requested_at.astimezone(TAIPEI_TZ).replace(tzinfo=None))
+        snapshot.event_at <= requested_at.astimezone(TAIPEI_TZ))
     upper = anchor.order_by(snapshot.event_at.desc(), snapshot.id.desc()).first()
     if upper and upper.fetched_at and _aware(upper.fetched_at) > cutoff:
         lower = (anchor.filter(snapshot.event_at < upper.event_at, snapshot.fetched_at <= cutoff)
@@ -1501,7 +1501,7 @@ def read_breadth_price_states(db: Session, *, venue: str, requested_at: datetime
            .filter(TaiwanCurrentBreadthSnapshot.provider == "twse_mis")
            .filter(TaiwanCurrentBreadthSnapshot.source == "twse_mis_live_breadth")
            .filter(TaiwanCurrentBreadthSnapshot.trade_date == expected_date)
-           .filter(TaiwanCurrentBreadthSnapshot.event_at <= requested_at.astimezone(TAIPEI_TZ).replace(tzinfo=None))
+           .filter(TaiwanCurrentBreadthSnapshot.event_at <= requested_at.astimezone(TAIPEI_TZ))
            .filter(TaiwanCurrentBreadthSnapshot.received_at <= visible_at,
                    TaiwanCurrentBreadthSnapshot.fetched_at <= visible_at,
                    RawFetchResult.fetched_at <= visible_at)

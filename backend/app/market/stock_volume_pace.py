@@ -208,7 +208,7 @@ def mutate_market_intraday_history(
         price = _as_number(point.get("price"))
         if point_at is None or price is None:
             continue
-        parsed.append((point, point_at.replace(tzinfo=None)))
+        parsed.append((point, point_at))
     if not parsed:
         return 0
 
@@ -224,11 +224,7 @@ def mutate_market_intraday_history(
         .all()
     )
     existing_by_time = {
-        (
-            row.bar_time.astimezone(market_timezone).replace(tzinfo=None)
-            if row.bar_time.tzinfo is not None
-            else row.bar_time
-        ): row
+        _as_market_datetime(row.bar_time, market_timezone=market_timezone): row
         for row in existing_rows
     }
     changed_count = 0
@@ -415,7 +411,7 @@ def build_stock_volume_pace(
         db.query(MarketIntradayBar)
         .filter(MarketIntradayBar.stock_id == stock_id)
         .filter(MarketIntradayBar.interval == "1m")
-        .filter(MarketIntradayBar.bar_time >= datetime.combine(history_start, datetime.min.time()))
+        .filter(MarketIntradayBar.bar_time >= datetime.combine(history_start, datetime.min.time(), market_timezone))
     )
     if history_market is not None:
         history_query = history_query.filter(MarketIntradayBar.market == history_market)

@@ -777,6 +777,22 @@ class CryptoMarketBackendTests(unittest.TestCase):
         self.assertIn("btcusdt@forceOrder", binance_futures.url)
         self.assertNotIn("ethusdt@forceOrder", binance_futures.url)
 
+    def test_realtime_plan_reads_policy_once_and_reloads_on_next_plan(self) -> None:
+        from app.crypto_market import ws_runtime
+        from app.settings.market_data_subscription import get_market_data_subscription_settings
+
+        manager = ws_runtime.CryptoRealtimeCollectorManager()
+        first = get_market_data_subscription_settings(db=self.db)
+        disabled = first.model_copy(update={"items": []})
+        with patch.object(ws_runtime, "get_market_data_subscription_settings",
+                          side_effect=[first, disabled]) as read, patch.object(
+            ws_runtime.settings, "crypto_market_ws_enabled_providers", "binance,bitopro"
+        ):
+            self.assertTrue(manager.enabled_specs())
+            self.assertEqual(read.call_count, 1)
+            self.assertEqual(manager.enabled_specs(), [])
+            self.assertEqual(read.call_count, 2)
+
     def test_realtime_health_entries_respect_filtered_combined_resources(self) -> None:
         store = CryptoRealtimeStore()
         specs = [
@@ -816,6 +832,40 @@ class CryptoMarketBackendTests(unittest.TestCase):
         self.assertIn("enabled_streams", status)
         self.assertIn("persistence", status)
         CryptoRealtimeStatusRead(**status)
+
+    def test_explicit_selection_never_includes_unrelated_always_on_or_disabled_resources(self):
+        settings = get_market_data_subscription_settings(db=self.db)
+        plans = build_crypto_auto_refresh_plans(settings, selected_asset="GRAM", on_select=True)
+        self.assertTrue(plans)
+        for plan in plans:
+            self.assertTrue(plan.targets())
+            self.assertTrue(all(target.split("-")[0] == "TON" for target in plan.targets()))
+            if plan.resource == "ohlcv":
+                self.assertEqual(plan.ohlcv_intervals, ("1m", "1d"))
+        self.assertEqual(build_crypto_auto_refresh_plans(settings, selected_asset="BTC", on_select=True), [])
+        self.assertEqual(build_crypto_auto_refresh_plans(settings, selected_asset=""), [])
+        for mode in ("manual", "disabled"):
+            settings = update_market_data_subscription_settings(
+                self.db, MarketDataSubscriptionSettingsWrite(items=[
+                    {"key": "crypto:ETH", "mode": mode, "resources": {"quote": False}},
+                ]),
+            )
+            self.assertEqual(build_crypto_auto_refresh_plans(settings, selected_asset="ETH", on_select=True), [])
+            plans = build_crypto_auto_refresh_plans(settings, selected_asset="ETH")
+            self.assertEqual(bool(plans), mode == "manual")
+            self.assertFalse(any(plan.resource == "quote" for plan in plans))
+
+    def test_research_chart_rejects_mixed_or_unregistered_sources(self):
+        from app.routers.crypto_market import _research_chart
+        from fastapi import HTTPException
+        self.assertEqual(_research_chart("BTC-TWD", "1d", None, None), ("bitopro", "BTC-TWD", "spot"))
+        self.assertEqual(_research_chart("GRAM", "1d", None, None), ("binance", "TON-USDT", "spot"))
+        for pair, provider in ((None, None), ("BTC-TWD", "binance"), ("BTC-USDT,ETH-USDT", None),
+                               ("okx:BTC", None), ("BTC-MISSING", None)):
+            with self.assertRaises(HTTPException):
+                _research_chart(pair, "1d", provider, None)
+        asset = next(row for row in provider_contract()["assets"] if row["asset"] == "TON")
+        self.assertEqual(asset["global_spot"]["provider_symbol"], "GRAMUSDT")
 
     def test_auto_refresh_plan_uses_always_on_subscription_only(self) -> None:
         settings_read = get_market_data_subscription_settings(db=self.db)
@@ -1059,6 +1109,9 @@ class CryptoMarketBackendTests(unittest.TestCase):
         self.db.commit()
 
         ton_report = build_crypto_source_health(self.db, base="TON", now=now)
+        self.assertEqual(
+            build_crypto_source_health(self.db, base="GRAM", now=now)["entries"], ton_report["entries"]
+        )
         ton_market_cap = next(
             entry
             for entry in ton_report["entries"]
@@ -1110,6 +1163,19 @@ class CryptoMarketBackendTests(unittest.TestCase):
         self.assertEqual(btc_slots["liquidation_event"]["status"], "event_quiet")
         self.assertEqual(btc_slots["cvd"]["status"], "provider_pending")
         CryptoWorkspaceSummaryRead.model_validate(result)
+
+    def test_workspace_reads_each_instrument_table_once_without_realtime_per_asset(self) -> None:
+        from app.crypto_market import source_health
+        from app.db.models import CryptoOhlcvBar
+        with patch.object(source_health, "crypto_realtime_collector_status",
+                          side_effect=AssertionError("unexpected per-asset live status")), patch.object(
+            source_health, "_instrument_observations", wraps=source_health._instrument_observations
+        ) as read:
+            result = build_crypto_workspace_summary(self.db)
+            self.assertGreater(len(result["assets"]), 1)
+            models = [call.args[1] for call in read.call_args_list]
+            self.assertIn(CryptoOhlcvBar, models)
+            self.assertEqual(len(models), len(set(models)))
 
     def test_workspace_ohlcv_slot_requires_minimum_cached_coverage(self) -> None:
         btc = get_crypto_asset("BTC")
@@ -2004,6 +2070,54 @@ class CryptoMarketBackendTests(unittest.TestCase):
             self.assertEqual(fetch.call_count, 2)
             self.assertEqual(result["status"], "error")
             self.assertIn("non-advancing", result["errors"][0]["error"])
+
+    def test_asset_rebrand_keeps_subscriptions_and_provider_history(self) -> None:
+        from app.crypto_market import service
+        from app.crypto_market.contract import research_instrument
+        from app.crypto_market.realtime import _update_from_binance_order_book
+
+        stable = research_instrument("TON-USDT")
+        self.assertEqual(stable, research_instrument("binance:GRAMUSDT"))
+        self.assertEqual(stable, research_instrument("GRAM/USDT"))
+        self.assertEqual(stable.symbol, "TON-USDT")
+        self.assertEqual(stable.provider_symbol, "GRAMUSDT")
+        now = _utc("2026-07-04T08:00:00Z")
+        update = _update_from_binance_order_book(
+            {"bids": [["1", "2"]], "asks": [["2", "1"]]}, received_at=now,
+            stream_name="gramusdt@depth5@100ms",
+        )
+        self.assertEqual((update.symbol, update.provider_symbol), ("TON-USDT", "GRAMUSDT"))
+
+        def day(date):
+            return [int(_utc(date + "T00:00:00Z").timestamp() * 1000), "1", "2", "0.5", "1", "0"]
+        with (patch.object(service, "_now", return_value=now),
+              patch.object(sources, "_now", return_value=now),
+              patch.object(sources, "_request_json", side_effect=[
+                  [day("2026-07-02"), day("2026-07-03"), day("2026-07-04")],
+                  [day("2026-06-29"), day("2026-06-30")],
+              ]) as fetch):
+            result = refresh_crypto_ohlcv(
+                self.db, providers="binance", symbols="GRAM-USDT", interval="1d", limit=5,
+            )
+            self.assertEqual([c.kwargs["params"]["symbol"] for c in fetch.call_args_list],
+                             ["GRAMUSDT", "TONUSDT"])
+            self.assertEqual(result["status"], "partial_success")
+            window = result["daily_coverage"]["binance:TON-USDT"]
+            self.assertEqual(window["missing_bars"], 1)
+            self.assertTrue(window["current"])
+            bars = list_latest_crypto_ohlcv_bars(
+                self.db, provider="binance", symbols="TON-USDT", interval="1d", closed_only=True, limit=5,
+            )
+            self.assertEqual([row.bar_time.day for row in bars], [29, 30, 2, 3])
+            self.assertEqual([row.provider_symbol for row in bars], ["TONUSDT"] * 2 + ["GRAMUSDT"] * 2)
+
+            from app.routers.crypto_market import get_crypto_ohlcv_coverage, get_latest_crypto_ohlcv
+            from app.crypto_market.schemas import CryptoOhlcvBarRead
+            params = dict(db=self.db, interval="1d", limit=5, symbols="GRAM-USDT", research=True)
+            readback = get_latest_crypto_ohlcv(**params)
+            self.assertEqual([row.id for row in readback], [row.id for row in bars])
+            self.assertEqual(CryptoOhlcvBarRead.model_validate(readback[-1]).data_date, "2026-07-03")
+            self.assertEqual(get_crypto_ohlcv_coverage(**params)[0]["daily_coverage"]["missing_bars"], 1)
 
     def test_refresh_bitopro_daily_ohlcv_uses_interval_sized_default_window(self) -> None:
         with patch.object(sources, "fetch_bitopro_ohlcv", return_value=[]) as fetcher:

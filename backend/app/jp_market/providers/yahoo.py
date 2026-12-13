@@ -24,10 +24,18 @@ YAHOO_QUOTE_SUMMARY_MODULES = (
 def fetch_yahoo_chart_payload(
     *,
     symbol: str,
-    range_value: str,
+    range_value: str | None = None,
     interval: str,
     timeout_seconds: int,
+    period1: int | None = None,
+    period2: int | None = None,
 ) -> tuple[dict[str, Any], str]:
+    if period1 is not None and period2 is not None and period1 < period2 and not range_value:
+        window = {"period1": period1, "period2": period2}
+    elif range_value and period1 is None and period2 is None:
+        window = {"range": range_value}
+    else:
+        raise ValueError("Yahoo chart requires one ordered date window or a range.")
     normalized_symbol = normalize_jp_symbol(symbol)
     response = provider_get(
         YAHOO_CHART_URL.format(symbol=quote(normalized_symbol, safe="")),
@@ -35,7 +43,7 @@ def fetch_yahoo_chart_payload(
         resource="daily_price",
         target=normalized_symbol,
         params={
-            "range": range_value,
+            **window,
             "interval": interval,
             "includePrePost": "false",
         },

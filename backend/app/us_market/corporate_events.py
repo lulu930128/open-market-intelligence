@@ -830,6 +830,27 @@ def list_us_corporate_events(
     }
 
 
+def fixed_session_events(db: Session, *, symbol: str, basis: date, cutoff: datetime) -> dict:
+    """Known local event receipts only. A current table cannot certify historical absence."""
+    end = basis + timedelta(days=40)
+    earnings = (db.query(USCorporateEvent).filter(USCorporateEvent.symbol == symbol,
+        USCorporateEvent.is_active.is_(True), USCorporateEvent.event_type == "earnings",
+        USCorporateEvent.event_date.between(basis, end), USCorporateEvent.fetched_at <= cutoff,
+        USCorporateEvent.last_seen_at <= cutoff)
+        .order_by(USCorporateEvent.event_date, USCorporateEvent.id).limit(11).all())
+    actions = (db.query(USCorporateAction).filter(USCorporateAction.symbol == symbol,
+        USCorporateAction.action_type.in_(("dividend", "split")), USCorporateAction.fetched_at <= cutoff,
+        USCorporateAction.event_date.between(basis, end), USCorporateAction.updated_at <= cutoff)
+        .order_by(USCorporateAction.event_date, USCorporateAction.id).limit(11).all())
+    args = {"as_of": basis, "now": cutoff, "stock_metadata": {}}
+    records = [_earnings_public_event(item, **args) for item in earnings]
+    records.extend(_action_public_event(item, **args) for item in actions)
+    records.sort(key=lambda row: (row["event_date"], row["event_uid"]))
+    return {"status": "partial" if records else "unknown", "scope": "cached_earnings_dividends_splits",
+            "from_date": str(basis), "to_date": str(end), "as_of": cutoff.isoformat(),
+            "items": records[:10], "has_more": len(records) > 10, "absence_verified": False}
+
+
 def read_upcoming_event_evidence(
     db: Session, *, symbol: str, now: datetime, days: int, limit: int,
 ) -> dict[str, Any]:

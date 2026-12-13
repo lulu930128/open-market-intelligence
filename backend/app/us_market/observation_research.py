@@ -73,15 +73,22 @@ def completed_weeks(points, *, basis):
 
 
 @exchange_calendar_read_scope()
-def evaluate_observation(db, *, symbol, basis, cutoff=None):
+def evaluate_observation(db, *, symbol, basis, cutoff=None, policy=None, parameters=None, fixed=False):
     cutoff = cutoff or utc_now()
-    parameters, policy = get_technical_analysis_parameters(), read_settings(db, market="US")
+    parameters = parameters or get_technical_analysis_parameters()
+    policy = policy or read_settings(db, market="US")
     read = read_history(db, symbol=symbol, basis=basis, bars=history_requirement(parameters), cutoff=cutoff)
     raw = daily_points(read)
     missing = []
     if (not read.temporal_postcondition_satisfied or read.projection.get("continuity_status") != "complete"
             or read.projection.get("facts_usable") is not True):
         missing.append("US_COMPLETED_DAILY_HISTORY_INCOMPLETE")
+    if read.projection.get("history_boundary"):
+        missing.append(read.projection["history_boundary"]["reason"])
+    if fixed and (not read.coverage_postcondition_satisfied or not raw or raw[-1]["time"] != str(basis)
+            or any(bar.finalization.value not in {"final", "corrected"} or bar.price_basis != "raw"
+                   for bar in read.result.resolved.bars)):
+        missing.append("US_FIXED_FINAL_RAW_DAILY_WINDOW_REQUIRED")
     coverage = read_coverage(db, symbol=symbol, start=date.fromisoformat(raw[0]["time"]) if raw else basis,
                              end=basis, cutoff=cutoff)
     adjusted, adjustment_reasons = analysis_prices(raw, coverage, basis=basis)
@@ -98,6 +105,12 @@ def evaluate_observation(db, *, symbol, basis, cutoff=None):
         result.update(decision_usable=False, qualified_directions=[], signed_score=None)
     evidence = {"daily": adjusted, "weekly": weekly, "raw_daily": raw,
                 "corporate_action_coverage": coverage, "latest_indicators": points}
+    if read.projection.get("history_boundary"):
+        evidence["history_boundary"] = read.projection["history_boundary"]
+    if fixed:
+        evidence["daily_lineage"] = {"raw_receipt_ids": sorted({bar.lineage.raw_receipt_id for bar in read.result.resolved.bars
+            if bar.lineage.raw_receipt_id}), "finalizations": sorted({bar.finalization.value for bar in read.result.resolved.bars}),
+            "adjustment_reasons": adjustment_reasons}
     result.update(stock_id=symbol, symbol=symbol, market="US", basis_date=str(basis),
         observed_at=cutoff.isoformat(), technical_parameter_revision=parameters.revision,
         input_revision=content_hash(evidence), evidence=evidence,

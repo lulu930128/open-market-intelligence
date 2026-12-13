@@ -2144,6 +2144,9 @@ class TaiwanFuturesDailyBarRead(TaiwanFuturesVolumeRead):
 
 class TaiwanFuturesDailyRefreshRead(BaseModel):
     status: str
+    postcondition_met: bool
+    coverage: dict[str, Any]
+    failures: list[dict[str, str]] = Field(default_factory=list)
     symbol: str
     requested_end_date: date
     effective_end_date: date
@@ -2254,6 +2257,8 @@ class TaiwanDerivativesRefreshRead(BaseModel):
     dataset_trade_dates: dict[str, date | None] = Field(default_factory=dict)
     stale_datasets: list[str] = Field(default_factory=list)
     unverified_date_datasets: list[str] = Field(default_factory=list)
+    rejected_datasets: list[str] = Field(default_factory=list)
+    file_receipts: dict[str, dict[str, Any]] = Field(default_factory=dict)
     provider: str
     provider_request_count: int
     successful_request_count: int

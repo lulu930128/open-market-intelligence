@@ -141,6 +141,34 @@ def _uses_sqlite(db: Session) -> bool:
     return getattr(dialect, "name", None) == "sqlite"
 
 
+def _begin_single_attempt(connection):
+    """Share the existing SQLite timeout across admission probes only.
+
+    SQLite backs off to long sleeps during a continuous series of short WAL
+    commits. A single-attempt writer may miss every free slot. Preserve the
+    configured wait and restore the connection setting before the first read.
+    """
+    import sqlite3
+
+    timeout = connection.exec_driver_sql("PRAGMA busy_timeout").scalar_one()
+    if timeout <= 1:
+        connection.exec_driver_sql("BEGIN IMMEDIATE")
+        return
+    deadline = time.monotonic() + timeout / 1000
+    try:
+        connection.exec_driver_sql("PRAGMA busy_timeout=1")
+        while True:
+            try:
+                connection.exec_driver_sql("BEGIN IMMEDIATE")
+                return
+            except OperationalError as exc:
+                if (getattr(exc.orig, "sqlite_errorcode", None) != sqlite3.SQLITE_BUSY
+                        or time.monotonic() >= deadline):
+                    raise
+    finally:
+        connection.exec_driver_sql(f"PRAGMA busy_timeout={int(timeout)}")
+
+
 def run_with_sqlite_write_retry(
     db: Session,
     action: Callable[[], _T],
@@ -148,15 +176,35 @@ def run_with_sqlite_write_retry(
     retry_delays_seconds: Sequence[float] = SQLITE_WRITE_RETRY_DELAYS_SECONDS,
     reset_session_before_attempt: bool = False,
     reserve_writer: bool = False,
+    reserve_job_target: bool = False,
 ) -> _T:
     """Coordinate and retry one complete SQLite-owned write operation.
 
     ``action`` remains the transaction owner and must commit on success. When
     retrying a read-then-write operation, ``reset_session_before_attempt``
     clears the stale read snapshot before the action rebuilds its inputs.
+    BEGIN IMMEDIATE does not imply a PostgreSQL JobRun reservation. Only
+    JobRun writers share admission. Other owners reserve their own identities.
     """
 
     if not _uses_sqlite(db):
+        if db.get_bind().dialect.name == "postgresql":
+            if reset_session_before_attempt:
+                if db.new or db.dirty or db.deleted:
+                    raise ValueError("WRITE_RESET_REQUIRES_CLEAN_SESSION")
+                db.rollback()
+            try:
+                if reserve_job_target:
+                    from app.db.postgres_coordination import reserve_jobs
+                    if not reserve_jobs(db.connection()):
+                        raise TimeoutError("JOB_TARGET_ADMISSION_BUSY")
+                return action()
+            except Exception:
+                # A caller-owned unit may include staged work. Only reset
+                # transactions whose boundary the caller delegated to us.
+                if reserve_writer or reserve_job_target or reset_session_before_attempt:
+                    db.rollback()
+                raise
         return action()
 
     delays = tuple(max(float(value), 0.0) for value in retry_delays_seconds)
@@ -169,7 +217,10 @@ def run_with_sqlite_write_retry(
                     # The owner enters with no pending changes. Acquire before
                     # the first read so another process cannot invalidate the
                     # read snapshot between its existence check and upsert.
-                    db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+                    if delays:
+                        db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+                    else:
+                        _begin_single_attempt(db.connection())
                 return action()
         except OperationalError as exc:
             db.rollback()

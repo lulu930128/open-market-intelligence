@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict, namedtuple
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from hashlib import sha256
 import json
@@ -116,36 +116,66 @@ def _interval_delta(interval: str) -> timedelta:
     raise ValueError("unsupported persisted intraday interval")
 
 
-def _reconciled_session_gaps(instrument, start, close, receipts, bars, *, closing_total_proof=None):
+def _reconciled_session_gaps(instrument, start, close, receipts, bars, *, closing_total_proof=None,
+                             corroborating_total=None, require_secondary_volume=False, regular_activity=None):
+    from app.market.providers.fugle_realtime import _validate_stock_payload_identity
     from app.market.providers.tw_intraday_bars import _nstock_time, NSTOCK_MINUTE_URL
     from app.market.trading_calendar import TAIWAN_CLOSING_AUCTION_TIME, TAIWAN_CLOSE_RESOLUTION_TIME
     from urllib.parse import urlsplit, parse_qs
     from decimal import InvalidOperation
-    first, second = receipts
+    first, *others = receipts
+    second = others[0] if others else None
     symbol, venue = instrument.symbol, instrument.venue
     cutoff = start.replace(hour=TAIWAN_CLOSING_AUCTION_TIME.hour, minute=TAIWAN_CLOSING_AUCTION_TIME.minute)
     try:
-        fugle, nstock = json.loads(first.raw_text), json.loads(second.raw_text)["data"]
+        fugle = json.loads(first.raw_text)
         url = urlsplit(first.url)
-        if (url.scheme != "https" or url.netloc != "api.fugle.tw"
-                or url.path != f"/marketdata/v1.0/stock/intraday/candles/{symbol}"
-                or any(key not in {"timeframe", "sort"} for key in parse_qs(url.query, keep_blank_values=True))
-                or second.url != f"{NSTOCK_MINUTE_URL}?stock_id={symbol}"
-                or fugle["date"] != start.date().isoformat() or fugle["symbol"] != symbol
-                or fugle["type"] not in {"EQUITY", "ETF"} or str(fugle["timeframe"]) != "1"
-                or fugle["market"] != {"TWSE": "TSE", "TPEX": "OTC"}[venue]
-                or fugle["exchange"] not in ({"TWSE"} if venue == "TWSE" else {"TPEx", "TPEX"})
-                or len(nstock) != 1 or nstock[0]["股票代號"] != symbol
-                or nstock[0]["交易日"] != start.strftime("%Y%m%d")):
+        query = parse_qs(url.query, keep_blank_values=True)
+        day = start.date().isoformat()
+        historical = url.path == f"/marketdata/v1.0/stock/historical/candles/{symbol}"
+        if historical:
+            from app.market.providers.fugle_http import historical_candle_days
+
+            begin, end = date.fromisoformat(query["from"][0]), date.fromisoformat(query["to"][0])
+            if (query != {"timeframe": ["1"], "from": [begin.isoformat()], "to": [end.isoformat()],
+                          "fields": ["open,high,low,close,volume"], "sort": ["asc"]}
+                    or not begin <= start.date() <= end
+                    or start.date() not in historical_candle_days(fugle, begin, end)):
+                return {}
+        elif (url.path != f"/marketdata/v1.0/stock/intraday/candles/{symbol}"
+              or fugle["date"] != day or set(query) - {"timeframe", "sort"}
+              or query.get("timeframe", ["1"]) != ["1"]):
             return {}
-        data = nstock[0]
+        _validate_stock_payload_identity(fugle, instrument)
+        if (url.scheme != "https" or url.netloc != "api.fugle.tw" or url.fragment
+                or fugle["symbol"] != symbol
+                or fugle["type"] not in {"EQUITY", "ETF"} or str(fugle["timeframe"]) != "1"):
+            return {}
         left, right = {}, {}
         for row in fugle["data"]:
             at = datetime.fromisoformat(row["date"])
             if at.utcoffset() is None or at in left:
                 return {}
+            if historical and at.astimezone(TAIPEI_TZ).date() != start.date():
+                continue
             left[at] = tuple(Decimal(str(row[key])) for key in ("open", "high", "low", "close", "volume"))
-        for row in data["分K"]:
+        if not left or any(
+                not (start <= at < cutoff or at == close) or at.second or at.microsecond
+                or any(not n.is_finite() or n <= 0 for n in values)
+                or values[-1] != values[-1].to_integral_value()
+                or not values[2] <= min(values[0], values[3]) <= max(values[0], values[3]) <= values[1]
+                for at, values in left.items()):
+            return {}
+        lots = sum(row[-1] for row in left.values())
+        reported = lots
+        if second is not None:
+            nstock = json.loads(second.raw_text)["data"]
+            if (second.url != f"{NSTOCK_MINUTE_URL}?stock_id={symbol}"
+                    or len(nstock) != 1 or nstock[0]["股票代號"] != symbol
+                    or nstock[0]["交易日"] != start.strftime("%Y%m%d")):
+                return {}
+            reported = Decimal(str(nstock[0]["總成交量"]))
+        for row in nstock[0]["分K"] if second is not None else ():
             at = _nstock_time(row["交易日"], row["交易時間"])
             if at is None or at in right:
                 return {}
@@ -159,9 +189,24 @@ def _reconciled_session_gaps(instrument, start, close, receipts, bars, *, closin
                     or _as_utc(second.fetched_at) < confirmation):
                 return {}
             right[close] = right.pop(confirmation)
-        if not right or not right.keys() <= left.keys():
+        if second is not None and (not right or not right.keys() <= left.keys()):
             return {}
-        extra_minutes = left.keys() - right.keys()
+        # The dated report can itself undercount. Accept only a complete,
+        # already persisted independent stream, with identical prices, closing
+        # auction and positive minutes. Neither provider's total suffices.
+        secondary_total = reported != lots
+        if require_secondary_volume and not secondary_total:
+            return {}
+        if secondary_total:
+            if (not historical or not reported.is_finite() or reported <= lots
+                    or right.keys() != left.keys() or close not in right or right[close] != left[close]
+                    or any(values[:4] != left[at][:4] or not values[-1].is_finite()
+                           or values[-1] != values[-1].to_integral_value()
+                           or values[-1] < left[at][-1] for at, values in right.items())
+                    or sum(values[-1] for values in right.values()) != reported):
+                return {}
+            left, lots = right, reported
+        extra_minutes = left.keys() - right.keys() if second is not None else set()
         # Both reports may name exactly the same positive minutes, but NStock
         # can omit executions within a minute. Only reconcile absent minutes
         # when all prices agree, the secondary volumes are strict lower bounds
@@ -174,12 +219,6 @@ def _reconciled_session_gaps(instrument, start, close, receipts, bars, *, closin
             return {}
         if extra_minutes and (close not in right or not extra_minutes <= {bar.start_at for bar in bars}):
             return {}
-        if (not left or any(
-                not (start <= at < cutoff or at == close) or at.second or at.microsecond
-                or any(not n.is_finite() or n <= 0 for n in values)
-                or values[-1] != values[-1].to_integral_value() for at, values in left.items())
-                or sum(row[-1] for row in left.values()) != Decimal(str(data["總成交量"]))):
-            return {}
         # Validate canonical quantities against the primary receipt, without
         # upgrading the qualification of disputed positive buckets.
         stored_primary = set()
@@ -187,22 +226,41 @@ def _reconciled_session_gaps(instrument, start, close, receipts, bars, *, closin
             if (bar.instrument != instrument or bar.start_at not in left or bar.volume is None
                     or bar.volume.unit is not QuantityUnit.SHARE or bar.interval != "1m"):
                 return {}
+            if secondary_total and (bar.lineage.raw_receipt_id != f"raw_fetch_result:{second.id}"
+                    or bar.lineage.content_hash != second.content_hash
+                    or bar.finalization not in {BarFinalization.FINAL, BarFinalization.CORRECTED}):
+                return {}
             values = (bar.open_price, bar.high_price, bar.low_price, bar.close_price, bar.volume.value / 1000)
             if values == left[bar.start_at]:
                 stored_primary.add(bar.start_at)
             elif (bar.start_at not in smaller_volumes or values != right[bar.start_at] or
                   bar.lineage.raw_receipt_id != f"raw_fetch_result:{second.id}"):
                 return {}
-        if smaller_volumes and not (left.keys() - {close}) <= stored_primary:
+        if (second is None or smaller_volumes or secondary_total) and not (left.keys() - {close}) <= stored_primary:
             return {}
     except (ValueError, KeyError, TypeError, IndexError, AttributeError, InvalidOperation):
         return {}
     refs = tuple(f"raw_fetch_result:{raw.id}" for raw in receipts)
-    if close not in left or extra_minutes or smaller_volumes:
-        if closing_total_proof is None:
-            return {}
+    if second is None or close not in left or extra_minutes or smaller_volumes or secondary_total:
         last = max(left)
-        proof_id = closing_total_proof(last, left[last][3], sum(values[-1] for values in left.values()))
+        # Two independently fetched, identical executions and the NStock
+        # board-lot sum can be corroborated by an explicit closed quote when
+        # no auction print occurred. Never use a same-vendor total alone or
+        # let it resolve any conflicting candle or missing stored positive.
+        proof_id = None
+        if regular_activity is not None:
+            report = regular_activity()
+            if report is not None:
+                session = (left[min(left)][0], max(x[1] for x in left.values()),
+                           min(x[2] for x in left.values()), left[last][3], lots * 1000)
+                if report[2].get(symbol) != session:
+                    return {}
+                proof_id = report[0]
+        if (proof_id is None and corroborating_total is not None and second is not None and close not in left
+                and not extra_minutes and not smaller_volumes and left.keys() == stored_primary):
+            proof_id = corroborating_total(last, left[last][3], lots)
+        if proof_id is None and closing_total_proof is not None:
+            proof_id = closing_total_proof(last, left[last][3], lots)
         if proof_id is None:
             return {}
         refs += (f"raw_fetch_result:{proof_id}",)
@@ -210,15 +268,54 @@ def _reconciled_session_gaps(instrument, start, close, receipts, bars, *, closin
             if start + timedelta(minutes=i) not in left}
 
 
-def _verified_closing_total(payload, row, instrument, close, confirmed_at, fetched_at, last, price, lots):
+def _legacy_closing_receipt_time(payload, row, instrument, close, confirmed_at, fetched_at):
+    """Pre-batch MIS v2, for reconciling an already traded minute series only.
+
+    Its receipt clock belongs to the full response, not a particular batch.
+    Require the actual closing print and its duplicate state projection to
+    agree. Never admit cache rescue, a queue estimate or a malformed v1 batch.
+    """
+    state_version = "tw.market_breadth.stock_state.v2"
+    prefix = "twse_mis_tpex_live_breadth" if instrument.venue == "TPEX" else "twse_mis_live_breadth"
+    if (payload.get("version") != "tw.market.breadth.v2" or "acquisition_diagnostics" in payload
+            or payload.get("source") not in {prefix, prefix + "_partial"}
+            or payload.get("market") != instrument.venue or payload.get("trade_date") != close.date().isoformat()
+            or payload.get("is_provisional") is not False or payload.get("state_contract_version") != state_version
+            or row.get("state_contract_version") != state_version or "observation_received_at" in row
+            or row.get("price_lineage") is not None or row.get("price_source") != "z"
+            or row.get("actual_trade_reason_code") != "ACTUAL_TRADE_PRICE_AVAILABLE"
+            or row.get("price_as_of") != close.isoformat()
+            or payload.get("snapshot_as_of") != confirmed_at.isoformat()
+            or type(payload.get("attempted_batch_count")) is not int or payload["attempted_batch_count"] <= 0):
+        return None
+    state = payload.get("price_states", {}).get(instrument.symbol)
+    if (not state or state.get("lineage") is not None or state.get("has_actual_trade") is not True
+            or state.get("trade_date") != row.get("trade_date") or state.get("price_as_of") != row.get("price_as_of")
+            or state.get("price") != row.get("current_price")
+            or state.get("cumulative_volume_lots") != row.get("cumulative_volume_lots")):
+        return None
+    receipt_time = payload.get("observation_received_at")
+    if not receipt_time or datetime.fromisoformat(receipt_time) != fetched_at:
+        return None
+    return receipt_time
+
+
+def _closing_total_verdict(payload, row, instrument, close, confirmed_at, fetched_at, last, price, lots):
+    """Only a matching legacy print in an incomplete scan permits checking an earlier receipt."""
     receipt_time = row.get("observation_received_at")
-    batches = [b for b in payload["acquisition_diagnostics"]["batches"]
-               if b.get("receipt_at") == receipt_time and b.get("phase") == "scan"
-               and b.get("response_status_code") == 200 and not b.get("error")
-               and all(isinstance(b.get(key), str) and len(b[key]) == 64 for key in
-                       ("message_digest_sha256", "response_digest_sha256"))]
-    return (payload.get("scope") == "full_market_registered_stock_universe" and not payload.get("acquisition_fallback")
-            and len(batches) == 1 and row.get("market") == instrument.venue and row.get("code") == instrument.symbol
+    if "acquisition_diagnostics" in payload:
+        batches = [b for b in payload["acquisition_diagnostics"]["batches"]
+                   if b.get("receipt_at") == receipt_time and b.get("phase") == "scan"
+                   and b.get("response_status_code") == 200 and not b.get("error")
+                   and all(isinstance(b.get(key), str) and len(b[key]) == 64 for key in
+                           ("message_digest_sha256", "response_digest_sha256"))]
+        if len(batches) != 1:
+            return "reject"
+    else:
+        receipt_time = _legacy_closing_receipt_time(payload, row, instrument, close, confirmed_at, fetched_at)
+    matches = (receipt_time is not None and payload.get("scope") == "full_market_registered_stock_universe"
+            and not payload.get("acquisition_fallback")
+            and row.get("market") == instrument.venue and row.get("code") == instrument.symbol
             and row.get("trade_date") == close.date().isoformat() and row.get("market_session") == "closing_auction"
             and row.get("price_source") in {"z", "trade.z"} and row.get("price_semantics") == "actual_trade"
             and row.get("has_actual_trade") is True and type(row.get("cumulative_volume_lots")) is int
@@ -227,6 +324,27 @@ def _verified_closing_total(payload, row, instrument, close, confirmed_at, fetch
             and datetime.fromisoformat(row["price_as_of"]) <= close
             and datetime.fromisoformat(row["price_as_of"]).replace(second=0, microsecond=0) == last
             and confirmed_at <= datetime.fromisoformat(receipt_time) <= fetched_at)
+    if not matches:
+        return "reject"
+    if "acquisition_diagnostics" not in payload:
+        failed, skipped = payload.get("failed_batch_count"), payload.get("skipped_batch_count")
+        errors = payload.get("batch_failures")
+        if (type(failed) is not int or type(skipped) is not int or min(failed, skipped) < 0
+                or not isinstance(errors, list) or any(not isinstance(error, dict) for error in errors)
+                or sum(error.get("attempted") is True for error in errors) != failed
+                or failed >= payload["attempted_batch_count"]):
+            return "reject"
+        # Pre-batch MIS broke out on budget exhaustion and recorded just the
+        # first skipped ordinal for the entire unused suffix.
+        unattempted = [e for e in errors if e.get("attempted") is False]
+        suffix = (skipped > 1 and len(unattempted) == 1 and unattempted[0] == errors[-1]
+                  and errors[-1].get("reason") == "budget_exhausted"
+                  and errors[-1].get("batch_ordinal") == payload["attempted_batch_count"] + 1)
+        if len(errors) != failed + len(unattempted) or (len(unattempted) != skipped and not suffix):
+            return "reject"
+        if errors:
+            return "check_earlier"
+    return "verified"
 
 
 def _verified_intraday_prefix(instrument, start, as_of, bars, exchange, vendor):
@@ -305,6 +423,16 @@ class TaiwanIntradayBarRepository:
         self._db = db
         self._schema_inspector = None
 
+    def has_stored_session_bars(self, day: date) -> bool:
+        """Any stored regular-session row conflicts with a whole-day closure."""
+        from app.market.trading_calendar import TAIWAN_SESSION_OPEN_TIME, TAIWAN_SESSION_CLOSE_TIME, TAIWAN_TZ
+
+        return self._db.query(MarketIntradayBar.id).filter(
+            MarketIntradayBar.canonical_market == "TW",
+            MarketIntradayBar.bar_time.between(datetime.combine(day, TAIWAN_SESSION_OPEN_TIME, TAIWAN_TZ),
+                                               datetime.combine(day, TAIWAN_SESSION_CLOSE_TIME, TAIWAN_TZ)),
+        ).first() is not None
+
     def _reported_zero_session(self, instrument, start, close, as_of):
         """Corroborate an empty regular session with independent, dated venue evidence."""
         from app.db.models import TaiwanIntradayStockState, TaiwanStockQuoteSnapshot
@@ -323,7 +451,7 @@ class TaiwanIntradayBarRepository:
             stock_id=instrument.symbol, trade_date=start.date(), provider="twse_mis").first()
         if state is not None:
             if not (state.lineage_complete and not state.has_actual_trade and state.quality_status == "valid_no_trade"
-                    and state.cumulative_volume_lots == 0 and state.event_time == close.replace(tzinfo=None)):
+                    and state.cumulative_volume_lots == 0 and _as_taipei(state.event_time) == close):
                 return {}
             try:
                 refs = json.loads(state.component_raw_result_ids_json)
@@ -338,9 +466,8 @@ class TaiwanIntradayBarRepository:
             from app.db.models import TaiwanCurrentBreadthSnapshot as Snapshot
             snapshots = self._db.query(Snapshot.raw_result_id).filter_by(venue=instrument.venue,
                 trade_date=start.date(), provider="twse_mis", source="twse_mis_live_breadth")
-            local_close = close.replace(tzinfo=None)
-            before = snapshots.filter(Snapshot.event_at < local_close).order_by(Snapshot.event_at.desc()).first()
-            final = snapshots.filter(Snapshot.event_at == local_close, Snapshot.fetched_at <= _as_utc(as_of)).first()
+            before = snapshots.filter(Snapshot.event_at < close).order_by(Snapshot.event_at.desc()).first()
+            final = snapshots.filter(Snapshot.event_at == close, Snapshot.fetched_at <= _as_utc(as_of)).first()
             if before is None or final is None:
                 return {}
             # Read the PK interval, never the source's entire raw history.
@@ -400,20 +527,113 @@ class TaiwanIntradayBarRepository:
         cutoff = datetime.combine(start.date(), TAIWAN_CLOSING_AUCTION_TIME, start.tzinfo)
         return {start + timedelta(minutes=i): refs for i in range((cutoff - start) // timedelta(minutes=1))}
 
+    def _empty_continuous_report(self, instrument, start, close, as_of):
+        """Recover reports with no persisted minute, including an auction-only day.
+
+        The exact-target index locates raw receipts. Job status, progress and
+        counts are never evidence that any bucket was empty.
+        """
+        from app.db.models import JobRun, TaiwanStockQuoteSnapshot
+        from app.market.daily_price_repository import TaiwanOfficialDailyBarRepository
+        from app.market.providers.fugle_realtime import _validate_stock_payload_identity
+        from app.market.trading_calendar import TAIWAN_CLOSING_AUCTION_TIME
+        from app.market.tw_intraday_capabilities import (
+            FUGLE_INTRADAY_PROVIDER, FUGLE_HTTP_INTRADAY_SOURCE, NSTOCK_INTRADAY_PROVIDER,
+            NSTOCK_INTRADAY_SOURCE, minute_materialization_target,
+        )
+        cutoff = datetime.combine(start.date(), TAIWAN_CLOSING_AUCTION_TIME, start.tzinfo)
+        bar = MarketIntradayBar
+        if self._db.query(bar.id).filter(
+                bar.stock_id == instrument.symbol, bar.market == instrument.venue, bar.interval == "1m",
+                bar.bar_time >= start, bar.bar_time < cutoff).first():
+            return {}
+        target = minute_materialization_target(instrument.venue, instrument.symbol, start.date())
+        attempts = self._db.query(JobRun.result_json).filter(
+            JobRun.target == target, JobRun.created_at <= _as_utc(as_of),
+            JobRun.result_json.is_not(None),
+        ).order_by(JobRun.id.desc())
+        providers = {FUGLE_HTTP_INTRADAY_SOURCE: FUGLE_INTRADAY_PROVIDER, NSTOCK_INTRADAY_SOURCE: NSTOCK_INTRADAY_PROVIDER}
+        reports = {}
+        for (result,) in attempts:
+            try:
+                ids = json.loads(result).get("last_raw_result_ids")
+            except (TypeError, ValueError, AttributeError):
+                continue
+            if not isinstance(ids, list) or not ids or not all(type(i) is int and 0 < i < 2**63 for i in ids):
+                continue
+            raws = self._db.query(RawFetchResult, SourceRegistry.source_name).join(
+                SourceRegistry, SourceRegistry.id == RawFetchResult.source_id).filter(
+                    RawFetchResult.id.in_(ids), SourceRegistry.source_name.in_(providers),
+                    RawFetchResult.fetched_at.between(_as_utc(close), _as_utc(as_of)))
+            for raw, source in raws:
+                binding = intraday_source_binding(provider=providers[source], source=source)
+                if (not binding or source in reports or raw.method != "GET" or raw.status_code != 200
+                        or raw.error_message or raw.parser_version != binding.parser_version
+                        or not raw.raw_text or sha256(raw.raw_text.encode()).hexdigest() != raw.content_hash):
+                    return {}
+                reports[source] = raw
+            if reports:
+                break
+        first = reports.get(FUGLE_HTTP_INTRADAY_SOURCE)
+        if not first:
+            return {}
+        try:
+            data = json.loads(first.raw_text)
+            _validate_stock_payload_identity(data, instrument)
+            if (data["date"] != start.date().isoformat() or data["symbol"] != instrument.symbol
+                    or data["type"] not in {"EQUITY", "ETF"} or str(data["timeframe"]) != "1"
+                    or first.url != f"https://api.fugle.tw/marketdata/v1.0/stock/intraday/candles/{instrument.symbol}"):
+                return {}
+            if data["data"] != []:
+                second = reports.get(NSTOCK_INTRADAY_SOURCE)
+                if not second or len(data["data"]) != 1 or datetime.fromisoformat(data["data"][0]["date"]) != close:
+                    return {}
+                return _reconciled_session_gaps(instrument, start, close, (first, second), ())
+            second = reports.get(NSTOCK_INTRADAY_SOURCE)
+            if second and json.loads(second.raw_text).get("data") not in ([], [{}]):
+                return {}
+        except (KeyError, TypeError, ValueError, AttributeError, IndexError):
+            return {}
+        quote = TaiwanStockQuoteSnapshot
+        if self._db.query(quote.id).filter(
+                quote.stock_id == instrument.symbol, quote.market == instrument.venue,
+                quote.trade_date == start.date(), quote.received_at <= _as_utc(as_of),
+                (quote.total_volume_lots > 0) | quote.last_price.is_not(None)).first():
+            return {}
+        daily = TaiwanOfficialDailyBarRepository(self._db, available_at=as_of)
+        states = daily.resolve_daily_days(instrument=instrument, start_date=start.date(), end_date=start.date(),
+                                          resolved_bars=(), replay_missing_activity=True)
+        proof = daily.unpriced_regular_session(states[0], available_at=as_of) if len(states) == 1 else None
+        if not proof:
+            return {}
+        refs = (f"raw_fetch_result:{first.id}", proof["receipt_id"],
+                *(f"raw_fetch_result:{lane['raw_result_id']}" for lane in proof.get("lanes", {}).values()))
+        return {start + timedelta(minutes=i): refs for i in range((cutoff - start) // timedelta(minutes=1))}
+
+    @staticmethod
+    def _minute_window(instrument, start, end, *, provider):
+        # New historical sources may be absent from PG statistics for millions
+        # of rows after cutover. Bound the work by the existing instrument/time
+        # index before testing source or lineage, even for an empty window.
+        bar = MarketIntradayBar
+        return (select(bar.id, bar.bar_time, bar.source, bar.source_id)
+                .where(bar.provider == provider, bar.stock_id == instrument.symbol,
+                       bar.market == instrument.venue, bar.interval == "1m",
+                       bar.bar_time.between(start, end))
+                .cte("minute_window").prefix_with("MATERIALIZED", dialect="postgresql"))
+
     def _minute_report(self, instrument, start, end, as_of, *, provider, source, received_since):
         """One dated provider report linked to this instrument's actual persisted 1m bars."""
         binding = intraday_source_binding(provider=provider, source=source)
-        bar, lineage, raw = MarketIntradayBar, MarketIntradayBarLineage, RawFetchResult
-        return (self._db.query(raw).select_from(bar).join(lineage, lineage.bar_id == bar.id)
+        window = self._minute_window(instrument, start, end, provider=provider)
+        bar, lineage, raw = window.c, MarketIntradayBarLineage, RawFetchResult
+        return (self._db.query(raw).select_from(window).join(lineage, lineage.bar_id == bar.id)
             .join(raw, raw.id == lineage.raw_result_id).join(SourceRegistry, SourceRegistry.id == raw.source_id)
-            .filter(bar.provider == provider, bar.stock_id == instrument.symbol, bar.interval == "1m",
-                    bar.market == instrument.venue,
-                    bar.bar_time >= start.replace(tzinfo=None), bar.bar_time <= end.replace(tzinfo=None),
-                    bar.source == source, lineage.provider == provider, lineage.source == source,
+            .filter(bar.source == source, lineage.provider == provider, lineage.source == source,
                     bar.source_id == raw.source_id, lineage.source_id == raw.source_id,
                     SourceRegistry.source_name == source, raw.parser_version == binding.parser_version,
-                    raw.fetched_at >= _as_utc(received_since).replace(tzinfo=None),
-                    raw.fetched_at <= _as_utc(as_of).replace(tzinfo=None), raw.status_code == 200,
+                    raw.fetched_at >= _as_utc(received_since),
+                    raw.fetched_at <= _as_utc(as_of), raw.status_code == 200,
                     raw.error_message.is_(None))
             .order_by(bar.bar_time.desc()).first())
 
@@ -464,7 +684,7 @@ class TaiwanIntradayBarRepository:
             return {}
         return _verified_intraday_prefix(instrument, start, as_of, bars, *raw)
 
-    def reconciled_empty_minutes(self, instrument, trade_date, as_of, bars):
+    def reconciled_empty_minutes(self, instrument, trade_date, as_of, bars, *, require_secondary_volume=False):
         """Verify the complete regular-lot stream against an independent session total.
 
         Read only receipts tied to actual bars through the provider/symbol/minute
@@ -474,28 +694,152 @@ class TaiwanIntradayBarRepository:
         from app.market.trading_calendar import TAIWAN_SESSION_OPEN_TIME, TAIWAN_SESSION_CLOSE_TIME
         from app.market.tw_intraday_capabilities import (
             FUGLE_INTRADAY_PROVIDER, FUGLE_HTTP_INTRADAY_SOURCE, NSTOCK_INTRADAY_PROVIDER, NSTOCK_INTRADAY_SOURCE,
+            FUGLE_HISTORY_SOURCE,
         )
         if instrument.instrument_type.value not in {"stock", "etf"}:
             return {}
         start = datetime.combine(trade_date, TAIWAN_SESSION_OPEN_TIME, TAIPEI_TZ)
         close = datetime.combine(trade_date, TAIWAN_SESSION_CLOSE_TIME, TAIPEI_TZ)
+        if require_secondary_volume and (not bars or as_of < close):
+            return {}
         if as_of < close:
             return self._reconciled_intraday_prefix(instrument, start, close, as_of, bars)
         if not bars:
-            return self._reported_zero_session(instrument, start, close, as_of)
-        receipts = []
-        for provider, source in ((FUGLE_INTRADAY_PROVIDER, FUGLE_HTTP_INTRADAY_SOURCE),
-                                 (NSTOCK_INTRADAY_PROVIDER, NSTOCK_INTRADAY_SOURCE)):
-            candidate = self._minute_report(instrument, start, close, as_of, provider=provider, source=source,
-                                            received_since=close)
-            if candidate is None:
-                return self._reconciled_intraday_prefix(instrument, start, close, as_of, bars)
+            return (self._reported_zero_session(instrument, start, close, as_of)
+                    or self._empty_continuous_report(instrument, start, close, as_of))
+        reports = (self._minute_report(instrument, start, close, as_of, provider=FUGLE_INTRADAY_PROVIDER,
+                                       source=source, received_since=close)
+                   for source in (FUGLE_HTTP_INTRADAY_SOURCE, FUGLE_HISTORY_SOURCE))
+        primary = max((row for row in reports if row is not None),
+                      key=lambda row: (_as_utc(row.fetched_at), row.id), default=None)
+        if primary is None:
+            return {} if require_secondary_volume else self._reconciled_intraday_prefix(
+                instrument, start, close, as_of, bars)
+        secondary = self._minute_report(instrument, start, close, as_of, provider=NSTOCK_INTRADAY_PROVIDER,
+                                        source=NSTOCK_INTRADAY_SOURCE, received_since=close)
+        receipts = (primary, secondary) if secondary is not None else (primary,)
+        for candidate in receipts:
             if not candidate.raw_text or sha256(candidate.raw_text.encode()).hexdigest() != candidate.content_hash:
                 return {}
-            receipts.append(candidate)
         return _reconciled_session_gaps(instrument, start, close, receipts, bars,
+            require_secondary_volume=require_secondary_volume,
+            regular_activity=(lambda: self._tpex_regular_activity(instrument, trade_date, as_of))
+                if instrument.venue == "TPEX" and instrument.instrument_type.value == "stock" else None,
+            corroborating_total=lambda last, price, lots: self._confirmed_quote_total(
+                instrument, trade_date, as_of, last, price, lots),
             closing_total_proof=lambda last, price, lots: self._closing_total_receipt(
                 instrument, close, as_of, max(raw.id for raw in receipts), last, price, lots))
+
+    def _tpex_regular_activity(self, instrument, trade_date, as_of):
+        from app.market.daily_price_repository import TaiwanOfficialDailyBarRepository
+        return TaiwanOfficialDailyBarRepository(self._db).tpex_regular_activity(
+            trade_date, as_of=as_of, symbol=instrument.symbol)
+
+    def _confirmed_quote_total(self, instrument, trade_date, as_of, last, price, lots):
+        from app.market.public_quote_repository import TaiwanPublicQuoteRepository
+        read = TaiwanPublicQuoteRepository(self._db).confirmed_board_lot_close(
+            instrument, trade_date=trade_date, requested_at=as_of)
+        if read is not None:
+            quote = read.observation
+            if (quote.lineage.event_at.replace(second=0, microsecond=0) == last
+                    and quote.last_trade_price == price and quote.cumulative_quantity.value == lots * 1000):
+                return read.raw_result_id
+        return None
+
+    def historical_report_days(self, instrument, days):
+        """Exclude already acquired dated pages from range extension.
+
+        A live candle, including an unfinished morning bar, cannot establish
+        that the dated resource has been sampled. Only pending frozen targets
+        are considered here. Each day still reaches its own canonical audit.
+        """
+        if not days:
+            return set()
+        from sqlalchemy import Date, cast
+        from app.market.tw_intraday_capabilities import (
+            FUGLE_INTRADAY_PROVIDER, FUGLE_HISTORY_SOURCE,
+        )
+        bar = self._minute_window(
+            instrument, datetime.combine(min(days), datetime.min.time(), TAIPEI_TZ),
+            datetime.combine(max(days), datetime.max.time(), TAIPEI_TZ),
+            provider=FUGLE_INTRADAY_PROVIDER,
+        ).c
+        local_day = (cast(func.timezone("Asia/Taipei", bar.bar_time), Date)
+                     if self._db.get_bind().dialect.name == "postgresql" else func.date(bar.bar_time))
+        rows = self._db.query(local_day).filter(bar.source == FUGLE_HISTORY_SOURCE).distinct()
+        return {v if isinstance(v, date) else date.fromisoformat(v) for (v,) in rows} & days
+
+    def completed_repair_sample(self, instrument, day, now):
+        """Wait for the next dated release if a verified page was already acquired.
+
+        This affects automatic replay only. It is neither a no-trade proof nor
+        a delay on interactive refresh or the next day's live route.
+        """
+        from app.market.trading_calendar import (
+            TAIWAN_SESSION_CLOSE_TIME, TAIWAN_SESSION_OPEN_TIME, taiwan_presentation_session,
+            latest_released_trading_day, next_taiwan_trading_day, TAIWAN_TZ,
+        )
+        from app.market.tw_intraday_capabilities import (
+            FUGLE_INTRADAY_PROVIDER, FUGLE_HTTP_INTRADAY_SOURCE, FUGLE_HISTORY_SOURCE,
+            NSTOCK_INTRADAY_PROVIDER, NSTOCK_INTRADAY_SOURCE, FUGLE_MINUTE_HISTORY_RELEASE,
+        )
+        from app.market.providers.fugle_http import historical_candle_days
+        start = datetime.combine(day, TAIWAN_SESSION_OPEN_TIME, TAIWAN_TZ)
+        end = datetime.combine(day, TAIWAN_SESSION_CLOSE_TIME, TAIWAN_TZ)
+        def receipt(provider, source, since):
+            raw = self._minute_report(instrument, start, end, now, provider=provider, source=source,
+                                      received_since=since)
+            return raw if raw and raw.raw_text and sha256(raw.raw_text.encode()).hexdigest() == raw.content_hash else None
+
+        window = taiwan_presentation_session(now)
+        if window["trade_date"] == day:
+            primary = receipt(FUGLE_INTRADAY_PROVIDER, FUGLE_HTTP_INTRADAY_SOURCE, end)
+            secondary = receipt(NSTOCK_INTRADAY_PROVIDER, NSTOCK_INTRADAY_SOURCE, end)
+            if not primary or not secondary or self.missing_completed_total(instrument, day, now):
+                return None
+            return window["next_transition_at"], (primary.id, secondary.id)
+        released = latest_released_trading_day(release_time=FUGLE_MINUTE_HISTORY_RELEASE, now=now)
+        raw = receipt(FUGLE_INTRADAY_PROVIDER, FUGLE_HISTORY_SOURCE,
+                      datetime.combine(released, FUGLE_MINUTE_HISTORY_RELEASE, TAIWAN_TZ))
+        if raw is None:
+            return None
+        from urllib.parse import parse_qs, urlsplit
+        try:
+            q = parse_qs(urlsplit(raw.url).query)
+            data = json.loads(raw.raw_text)
+            if data.get("symbol") != instrument.symbol or day not in historical_candle_days(
+                    data, date.fromisoformat(q["from"][0]), date.fromisoformat(q["to"][0])):
+                return None
+        except (AttributeError, TypeError, ValueError, KeyError, IndexError):
+            return None
+        return datetime.combine(next_taiwan_trading_day(released), FUGLE_MINUTE_HISTORY_RELEASE, TAIWAN_TZ), (raw.id,)
+
+    def missing_completed_total(self, instrument, trade_date, as_of):
+        """Which still-reachable close receipts can add new sparse-session evidence?"""
+        from app.market.trading_calendar import (
+            TAIWAN_SESSION_OPEN_TIME, TAIWAN_SESSION_CLOSE_TIME, TAIWAN_CLOSE_RESOLUTION_TIME,
+        )
+        from app.market.public_quote_repository import TaiwanPublicQuoteRepository
+        from app.market.tw_intraday_capabilities import (
+            FUGLE_INTRADAY_PROVIDER, FUGLE_HTTP_INTRADAY_SOURCE, NSTOCK_INTRADAY_PROVIDER, NSTOCK_INTRADAY_SOURCE,
+        )
+        if as_of < datetime.combine(trade_date, TAIWAN_CLOSE_RESOLUTION_TIME, TAIPEI_TZ):
+            return False
+        start = datetime.combine(trade_date, TAIWAN_SESSION_OPEN_TIME, TAIPEI_TZ)
+        close = datetime.combine(trade_date, TAIWAN_SESSION_CLOSE_TIME, TAIPEI_TZ)
+        primary = self._minute_report(instrument, start, close, as_of, provider=FUGLE_INTRADAY_PROVIDER,
+            source=FUGLE_HTTP_INTRADAY_SOURCE, received_since=close)
+        if not primary:
+            return False
+        try:
+            if any(datetime.fromisoformat(row["date"]) == close for row in json.loads(primary.raw_text)["data"]):
+                return False
+        except (ValueError, TypeError, KeyError):
+            return False
+        return bool(self._minute_report(instrument, start, close, as_of, provider=NSTOCK_INTRADAY_PROVIDER,
+            source=NSTOCK_INTRADAY_SOURCE, received_since=close) and not
+            TaiwanPublicQuoteRepository(self._db).confirmed_board_lot_close(
+                instrument, trade_date=trade_date, requested_at=as_of))
 
     def _closing_total_receipt(self, instrument, close, as_of, upper_id, last, price, lots):
         """Check the dated last print and board-lot total against the exchange receipt."""
@@ -507,9 +851,9 @@ class TaiwanIntradayBarRepository:
         confirmed_at = datetime.combine(close.date(), TAIWAN_CLOSE_RESOLUTION_TIME, close.tzinfo)
         if as_of < confirmed_at:
             return None
-        # The bulk MIS stock roster excludes ETFs. TWSE's separately published
-        # regular-session report corroborates the actual closing match in shares.
-        if instrument.venue == "TWSE" and instrument.instrument_type is InstrumentType.ETF and last == close:
+        # Only the explicitly regular-session TWSE table excludes odd lots,
+        # after-hours and block trades. The final daily total cannot substitute.
+        if instrument.venue == "TWSE" and last <= close:
             from app.market.daily_price_repository import TaiwanOfficialDailyBarRepository
             regular = TaiwanOfficialDailyBarRepository(self._db).twse_regular_close_receipt(
                 instrument.symbol, close.date(), as_of=as_of)
@@ -519,7 +863,7 @@ class TaiwanIntradayBarRepository:
         venue_receipts = self._db.query(Snapshot.source_id, Snapshot.raw_result_id).filter_by(
             venue=instrument.venue, provider="twse_mis", source="twse_mis_live_breadth")
         prior = venue_receipts.filter(Snapshot.trade_date == close.date(),
-            Snapshot.event_at <= close.replace(tzinfo=None), Snapshot.fetched_at <= _as_utc(close)
+            Snapshot.event_at <= close, Snapshot.fetched_at <= _as_utc(close)
         ).order_by(Snapshot.event_at.desc(), Snapshot.id.desc()).first()
         if prior is None:
             return None
@@ -532,16 +876,17 @@ class TaiwanIntradayBarRepository:
             upper_id = max(upper_id, self._db.query(func.max(RawFetchResult.id))
                            .filter_by(source_id=prior.source_id).scalar() or upper_id)
         else:
-            following = venue_receipts.filter(Snapshot.event_at > close.replace(hour=23, minute=59, tzinfo=None)
+            following = venue_receipts.filter(Snapshot.event_at > close.replace(hour=23, minute=59)
                                               ).order_by(Snapshot.event_at).first()
             if following:
-                upper_id = max(upper_id, following.raw_result_id)
+                upper_id = following.raw_result_id
         # Use the dated venue anchors and actual candle receipts to bound PKs.
         # Do not scan the full raw history or load a venue's bodies at once.
         ids = self._db.query(RawFetchResult.id).filter(
             RawFetchResult.id.between(prior.raw_result_id, upper_id), RawFetchResult.source_id == prior.source_id,
             RawFetchResult.url == STOCK_INFO_URL, RawFetchResult.parser_version == binding.parser_version,
             RawFetchResult.fetched_at.between(_as_utc(confirmed_at), _as_utc(as_of)),
+            RawFetchResult.fetched_at < _as_utc(close.replace(hour=0, minute=0) + timedelta(days=1)),
             RawFetchResult.status_code == 200,
         ).order_by(RawFetchResult.id.desc()).all()
         for (raw_id,) in ids:
@@ -565,9 +910,14 @@ class TaiwanIntradayBarRepository:
                 rows = [row for row in payload["component_stock_rows"] if row.get("code") == instrument.symbol]
                 if not rows:
                     continue
-                if len(rows) == 1 and _verified_closing_total(payload, rows[0], instrument, close, confirmed_at,
-                        _as_utc(raw.fetched_at), last, price, lots):
+                if len(rows) != 1:
+                    return None
+                verdict = _closing_total_verdict(payload, rows[0], instrument, close, confirmed_at,
+                                                 _as_utc(raw.fetched_at), last, price, lots)
+                if verdict == "verified":
                     return raw.id
+                if verdict == "check_earlier":
+                    continue
             except (ValueError, TypeError, KeyError, AttributeError, ArithmeticError):
                 pass
             return None
@@ -743,7 +1093,7 @@ class TaiwanIntradayBarRepository:
         opening_contract = lineage.raw_contract_version == TAIWAN_INDEX_OPENING_MINUTE_RAW_CONTRACT
         if opening_contract:
             opening = read_qualified_index_opening(self._db, raw=ordered[0],
-                provider=row.provider, index_id=row.symbol, trade_date=row.bar_time.date())
+                provider=row.provider, index_id=row.symbol, trade_date=_as_taipei(row.bar_time).date())
             if (opening is None or opening.value != Decimal(str(row.open_price))
                     or not _as_taipei(row.bar_time) <= opening.lineage.event_at < _as_taipei(row.bar_time) + timedelta(minutes=1)
                     or opening.lineage.fetched_at > _as_utc(lineage.fetched_at)):
@@ -819,6 +1169,64 @@ class TaiwanIntradayBarRepository:
             )
             by_id.update({item.id: item for item in component_rows})
         return by_id
+
+    def _exclude_undercounted_history(self, requirement, by_provider):
+        """Only a verified complete independent series can displace sparse dated bars."""
+        from app.market.tw_intraday_capabilities import (
+            FUGLE_INTRADAY_PROVIDER, FUGLE_HISTORY_SOURCE, NSTOCK_INTRADAY_PROVIDER, NSTOCK_INTRADAY_SOURCE,
+        )
+        request = requirement.request
+        history = (FUGLE_INTRADAY_PROVIDER, FUGLE_HISTORY_SOURCE)
+        secondary = (NSTOCK_INTRADAY_PROVIDER, NSTOCK_INTRADAY_SOURCE)
+        day = request.start_at.astimezone(TAIPEI_TZ).date()
+        if (not request.completed_only or request.interval != "1m" or not by_provider.get(history)
+                or not by_provider.get(secondary) or day != request.end_at.astimezone(TAIPEI_TZ).date()):
+            return False
+        bars = by_provider[secondary]
+        primary = {bar.start_at: bar.volume.value for bar in by_provider[history] if bar.volume}
+        if (len(primary) != len(by_provider[history]) or len(primary) != len(bars)
+                or any(not b.volume or b.start_at not in primary or b.volume.value < primary[b.start_at]
+                       for b in bars)
+                or not any(b.volume.value > primary[b.start_at] for b in bars)):
+            return False
+        # A differing, larger secondary quantity is rejected by the ordinary
+        # reconciliation unless both raw receipts and the exchange agree.
+        if not self.reconciled_empty_minutes(requirement.target.instrument, day, requirement.requested_at, bars,
+                                             require_secondary_volume=True):
+            return False
+        del by_provider[history]
+        return True
+
+    def _disputed_chart_buckets(self, requirement, by_provider):
+        """Keep unknown-scope chart prints out of proven empty board-lot minutes.
+
+        A chart can shift a print into the following minute or include odd lots.
+        Exclude only that point and only after verifying the two independently
+        persisted session reports. Other positive observations still veto gaps.
+        """
+        from app.market.tw_intraday_capabilities import (
+            FUGLE_HTTP_INTRADAY_SOURCE, FUGLE_HISTORY_SOURCE, NSTOCK_INTRADAY_SOURCE,
+            YAHOO_INTRADAY_PROVIDER, YAHOO_INTRADAY_SOURCE,
+        )
+        request = requirement.request
+        chart = (YAHOO_INTRADAY_PROVIDER, YAHOO_INTRADAY_SOURCE)
+        day = request.start_at.astimezone(TAIPEI_TZ).date()
+        if (not request.completed_only or request.interval != "1m" or not by_provider.get(chart)
+                or day != request.end_at.astimezone(TAIPEI_TZ).date()):
+            return set()
+        sources = {key[1] for key in by_provider}
+        if (NSTOCK_INTRADAY_SOURCE not in sources or not sources.intersection(
+                {FUGLE_HTTP_INTRADAY_SOURCE, FUGLE_HISTORY_SOURCE})):
+            return set()
+        other = [bar for key, rows in by_provider.items() if key != chart for bar in rows]
+        chart_only = {b.start_at for b in by_provider[chart]} - {b.start_at for b in other}
+        if not chart_only:
+            return set()
+        empty = self.reconciled_empty_minutes(requirement.target.instrument, day, requirement.requested_at, other)
+        disputed = chart_only.intersection(empty)
+        if disputed:
+            by_provider[chart] = [bar for bar in by_provider[chart] if bar.start_at not in disputed]
+        return disputed
 
     def read_bar_candidates(self, requirement: DataRequirementV2) -> BarCandidateBatch:
         target, request = self._validate(requirement)
@@ -1017,6 +1425,8 @@ class TaiwanIntradayBarRepository:
             limitations_by_provider[identity] = descriptor.limitations
             accepted_counts[identity] += 1
 
+        disputed = self._disputed_chart_buckets(requirement, by_provider)
+        undercounted = self._exclude_undercounted_history(requirement, by_provider)
         candidates: list[BarSeriesCandidate] = []
         event_times: list[datetime] = []
         freshness_values: list[EvidenceFreshness] = []
@@ -1053,6 +1463,10 @@ class TaiwanIntradayBarRepository:
             if candidates
             else ("TW_INTRADAY_CANONICAL_CACHE_MISSING",)
         )
+        if disputed:
+            limitations += ("TW_CHART_PRINT_CONFLICTS_WITH_RECONCILED_BOARD_LOTS",)
+        if undercounted:
+            limitations += ("TW_DATED_MINUTE_VOLUME_BELOW_VERIFIED_BOARD_LOTS",)
         return BarCandidateBatch(
             candidates=tuple(candidates[: requirement.bounds.max_candidates]),
             dataset_health=evaluate_taiwan_candidate_dataset_health(

@@ -141,6 +141,52 @@ def test_completed_date_uses_dated_owner_and_keeps_sparse_unknown_minutes(env, m
     assert len(calls) == 1
 
 
+@pytest.mark.parametrize("ready,expected_calls", [(True, 1), (False, 2)])
+def test_completed_demand_shares_venue_receipt_and_rereads_before_spending_another_call(
+    env, monkeypatch, ready, expected_calls
+):
+    from app.market import daily_ohlcv_platform
+    from app.market_data.integration_contracts import AcquisitionStatus, AcquisitionSummary
+
+    now = NOW.replace(hour=18)
+    env.clock[0] = now
+    calls = []
+    def reread(*args):
+        complete = bool(calls) and ready
+        return dict(reread_ready=complete, reread_trade_date=str(now.date()),
+                    current_session_bar_count=2, target_covered_bucket_count=265 if complete else 2,
+                    target_expected_bucket_count=265, missing_ranges=[] if complete else [{"bucket_count": 263}],
+                    snapshot_revision="new" if complete else "old")
+    def totals(db, **kwargs):
+        assert kwargs["trade_date"] == now.date()
+        calls.append("total")
+        return (AcquisitionSummary(status=AcquisitionStatus.COMPLETED, attempted=True, external_calls=1),
+                SimpleNamespace(committed=True, attempted=True, raw_result_ids=[87]))
+    def minutes(db, **kwargs):
+        assert kwargs["acquisition_bounds"].max_external_calls == 1
+        calls.append("minute")
+        return SimpleNamespace(
+            acquisition=AcquisitionSummary(status=AcquisitionStatus.COMPLETED, attempted=True, external_calls=1),
+            persistence=SimpleNamespace(attempted=True, committed=True, observations_written=0, raw_result_ids=[90]))
+    monkeypatch.setattr(subject, "_reread", reread)
+    monkeypatch.setattr(subject, "refresh_taiwan_intraday_bars", minutes)
+    monkeypatch.setattr(daily_ohlcv_platform, "acquire_tpex_regular_activity", totals)
+    with env.factory() as db:
+        db.add(StockMaster(stock_id="6488", stock_name="test", market="TPEX", instrument_type="stock", is_active=True))
+        db.commit()
+        job, _ = subject.enqueue_intraday_materialization_demand(db, stock_id="6488", requested_at=now,
+            consumer="completed_session_repair", trade_date=str(now.date()), max_external_calls=2)
+        job_id = job.id
+    subject.run_consumer_demand(job_id)
+    with env.factory() as db:
+        item = db.get(JobRun, job_id)
+        result = json.loads(item.result_json)
+        assert calls == ["total", "minute"][:expected_calls]
+        assert result["last_raw_result_ids"] == [87, 90][:expected_calls]
+        assert result["external_call_count"] == result["external_call_budget_used"] == expected_calls
+        assert (item.status == "success") is ready
+
+
 @pytest.mark.parametrize("outcome", ["partial_replay", "stable", "progress", "provider_failure", "backoff"])
 def test_completed_successful_acquisition_without_progress_waits_for_original_repair(env, monkeypatch, outcome):
     now = NOW.replace(hour=16)
@@ -333,13 +379,24 @@ def test_migration_upgrade_downgrade_preserve_legacy_rows(env):
         assert conn.execute(text("SELECT count(*) FROM job_run")).scalar() == 4
 
 
-def test_non_sqlite_metadata_does_not_constrain_all_legacy_jobs():
+@pytest.mark.parametrize("dialect", ["postgresql", "mysql"])
+def test_non_sqlite_metadata_does_not_constrain_all_legacy_jobs(dialect):
     statements = []
     engine = create_mock_engine(
-        "postgresql://", lambda statement, *args, **kwargs: statements.append(str(statement)),
+        f"{dialect}://", lambda statement, *args, **kwargs: statements.append(
+            str(statement.compile(dialect=engine.dialect))
+        ),
     )
     JobRun.__table__.create(engine)
-    assert not any(subject.INDEX_NAME in statement for statement in statements)
+    indexes = [sql for sql in statements if subject.INDEX_NAME in sql]
+    if dialect == "postgresql":
+        assert len(indexes) == 1
+        assert indexes[0].endswith(
+            " WHERE job_type = 'tw.bootstrap_intraday_base_1m' "
+            "AND substr(target, 1, 10) = 'tw-demand:' AND status IN ('queued', 'running')"
+        )
+    else:
+        assert not indexes
 
 
 def test_canonical_ai_dispatch_respects_budget_without_outer_job(env, monkeypatch):
@@ -646,6 +703,8 @@ def test_real_canonical_persistence_and_reread_keep_partial_truth(env, monkeypat
 @pytest.mark.parametrize("stock_id", ["2409", "3481"])
 @pytest.mark.parametrize("complete", [True, False])
 def test_explicit_non_tier_a_demand_converges_only_with_real_provider_minutes(env, monkeypatch, stock_id, complete):
+    from test_tw_bar_service import use_regular_trading_session
+    use_regular_trading_session(monkeypatch, NOW)
     from app.config import settings
     from app.db.models import MarketIntradayBar, MarketIntradayBarLineage
     from app.market.providers.tw_intraday_bars import IntradayProviderPayload, NStockIntradayAdapter

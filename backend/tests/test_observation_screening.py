@@ -154,12 +154,16 @@ def test_retired_job_cannot_deny_or_resume_new_admission_but_attempts_remain(ses
             result_json=json.dumps(original))
         db.add(old); db.commit()
         repair.retire_legacy_history_jobs(db, job_ids=[old.id], now=NOW)
-        result = repair._admit_locked(db, stock_id="2330", basis=NOW.date(), input_revision=1, now=NOW,
-            plan={"dates": {day: ["daily_backfill"]}}, gap_id="replacement", prefix="2330:daily:",
-            operation_budget=64, repair_scope="mid_swing")
+        monkeypatch.setattr(repair, "_read_plan", lambda db, request: (
+            {"requirement_identity": "replacement"}, {"dates": {day: ["daily_backfill"]}, "decision_usable": False}))
+        result = repair.admit_taiwan_historical_input_repair(db, stock_id="2330", basis=NOW.date(),
+            input_revision=1, now=NOW, operation_budget=1, repair_scope="mid_swing")
         assert result["status"] == "queued" and result["job_id"] == 9001
-        inherited = enqueued.call_args.kwargs["request"]["inherited_attempts"]
-        assert inherited["2026-08:daily_backfill"]["date_attempts"][day]["count"] == 1
+        request = enqueued.call_args.kwargs["request"]
+        assert request["requirement_identity"] == "replacement"
+        assert not request.get("inherited_attempts")
+        db.refresh(old)
+        assert json.loads(old.result_json)["attempts"] == original["attempts"]
         continued.assert_not_called()
 
 

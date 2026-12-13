@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 from app.db.models import Base, MarketRefreshPriority, StockMaster, USStockMaster
 from app.config import settings
 from app.jobs.market_refresh_priority import active_market_refresh_priorities, request_market_refresh_priority
-from app.market_data.eod_coverage import reconcile_eod_coverage
+from app.pipelines.eod_coverage import reconcile_eod_coverage
 from app.us_market.full_market_eod import US_FULL_MARKET_EOD_LIFECYCLE
 from test_eod_coverage import EXPECTED, _us_daily_row
 

@@ -109,12 +109,15 @@ def test_legacy_intraday_is_a_bar_adapter_without_independent_resolution() -> No
     for forbidden in ("MarketDataGateway", "build_taiwan_intraday_requirement", "resolve_bars"):
         assert forbidden not in reader
     projection = functions["project_taiwan_intraday_bars"]
-    assert "current_session_coverage" in projection
-    for forbidden in ("datetime.combine", "time(9", "time(13", "265"):
-        assert forbidden not in projection
-    assert "expected_minutes" not in {
-        node.id for node in ast.walk(ast.parse(projection)) if isinstance(node, ast.Name)
-    }
+    assert "project_taiwan_intraday_series_coverage(result)" in projection
+    coverage = functions["project_taiwan_intraday_series_coverage"]
+    assert "result.current_session_coverage" in coverage
+    for adapter in (projection, coverage):
+        for forbidden in ("datetime.combine", "time(9", "time(13", "265"):
+            assert forbidden not in adapter
+        assert "expected_minutes" not in {
+            node.id for node in ast.walk(ast.parse(adapter)) if isinstance(node, ast.Name)
+        }
     outcome = _source("backend/app/watchlists/radar_outcome_service.py")
     assert "read_taiwan_intraday_bars" not in outcome
     assert "TaiwanBarService" in outcome

@@ -19,10 +19,13 @@ from sqlalchemy import (
     Table,
     Time,
     UniqueConstraint,
+    column,
     desc,
     text,
+    true,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+from sqlalchemy.schema import conv
 
 
 def utc_now() -> datetime:
@@ -64,6 +67,31 @@ class FixedResearchResult(Base):
 
     basis: Mapped[date] = mapped_column(ForeignKey("tw_fixed_research_session.basis"), primary_key=True)
     stock_id: Mapped[str] = mapped_column(String(8), primary_key=True)
+    position: Mapped[int] = mapped_column(Integer)
+    status: Mapped[str] = mapped_column(String(24))
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    next_check: Mapped[datetime | None] = mapped_column(DateTime)
+    summary_json: Mapped[str | None] = mapped_column(Text)
+    result_json: Mapped[str | None] = mapped_column(Text)
+
+
+class USFixedResearchSession(Base):
+    __tablename__ = "us_fixed_research_session"
+
+    basis: Mapped[date] = mapped_column(Date, primary_key=True)
+    policy_json: Mapped[str] = mapped_column(Text)
+    policy_revision: Mapped[str] = mapped_column(String(64))
+    roster_revision: Mapped[str] = mapped_column(String(64))
+    enabled_json: Mapped[str] = mapped_column(Text)
+
+
+class USFixedResearchResult(Base):
+    __tablename__ = "us_fixed_research_result"
+    __table_args__ = (Index("ix_us_fixed_due", "status", "next_check", "basis", "stock_id"),
+                      Index("ix_us_fixed_symbol_basis", "stock_id", "basis"))
+
+    basis: Mapped[date] = mapped_column(ForeignKey("us_fixed_research_session.basis"), primary_key=True)
+    stock_id: Mapped[str] = mapped_column(String(32), primary_key=True)
     position: Mapped[int] = mapped_column(Integer)
     status: Mapped[str] = mapped_column(String(24))
     attempts: Mapped[int] = mapped_column(Integer, default=0)
@@ -170,6 +198,14 @@ class RawFetchResult(Base):
     source: Mapped["SourceRegistry"] = relationship(back_populates="raw_results")
 
 
+_US_EOD_OBLIGATION = text("job_type = 'us.intraday_eod_obligation'")
+_TW_ACTIVE_DEMAND = text(
+    "job_type = 'tw.bootstrap_intraday_base_1m' "
+    "AND substr(target, 1, 10) = 'tw-demand:' "
+    "AND status IN ('queued', 'running')"
+)
+
+
 class JobRun(Base):
     __tablename__ = "job_run"
     __table_args__ = (
@@ -178,17 +214,15 @@ class JobRun(Base):
         Index("ix_job_run_type_created", "job_type", "created_at"),
         Index(
             "uq_job_run_us_eod_obligation", "job_type", "target", unique=True,
-            sqlite_where=text("job_type = 'us.intraday_eod_obligation'"),
-        ).ddl_if(dialect="sqlite"),
+            sqlite_where=_US_EOD_OBLIGATION,
+            postgresql_where=_US_EOD_OBLIGATION,
+        ).ddl_if(dialect=("sqlite", "postgresql")),
         Index(
             "uq_job_run_tw_intraday_active_demand",
             "job_type", "target", unique=True,
-            sqlite_where=text(
-                "job_type = 'tw.bootstrap_intraday_base_1m' "
-                "AND substr(target, 1, 10) = 'tw-demand:' "
-                "AND status IN ('queued', 'running')"
-            ),
-        ).ddl_if(dialect="sqlite"),
+            sqlite_where=_TW_ACTIVE_DEMAND,
+            postgresql_where=_TW_ACTIVE_DEMAND,
+        ).ddl_if(dialect=("sqlite", "postgresql")),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
@@ -1354,7 +1388,7 @@ class TaiwanStockAuctionSnapshot(Base):
             "auction_type",
             name="uq_tw_stock_auction_provider_stock_time_type",
         ),
-        CheckConstraint("provisional = 1", name="ck_tw_stock_auction_provisional"),
+        CheckConstraint(column("provisional") == true(), name="ck_tw_stock_auction_provisional"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
@@ -2185,7 +2219,8 @@ class CryptoLiquidityHistory(Base):
             "instrument_type",
             "depth_limit",
             "sampled_at",
-            name="uq_crypto_liquidity_history_provider_symbol_instrument_depth_sampled",
+            # Preserve legacy SQLite names while allowing dialect-length hash suffixes.
+            name=conv("uq_crypto_liquidity_history_provider_symbol_instrument_depth_sampled"),
         ),
     )
 
@@ -2228,7 +2263,7 @@ class CryptoDerivativesMetricHistory(Base):
             "symbol",
             "instrument_type",
             "sampled_at",
-            name="uq_crypto_derivatives_history_provider_symbol_instrument_sampled",
+            name=conv("uq_crypto_derivatives_history_provider_symbol_instrument_sampled"),
         ),
     )
 
@@ -2584,7 +2619,7 @@ class ResourceOhlcvBar(Base):
             "contract_key",
             "interval",
             "bar_time",
-            name="uq_resource_ohlcv_provider_symbol_instrument_contract_interval_time",
+            name=conv("uq_resource_ohlcv_provider_symbol_instrument_contract_interval_time"),
         ),
         Index(
             "ix_resource_ohlcv_symbol_interval_bar_time",
@@ -2966,7 +3001,7 @@ class TaiwanMarketMinuteState(Base):
         index=True,
     )
     breadth_status: Mapped[str] = mapped_column(String(30), index=True)
-    breadth_scope: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    breadth_scope: Mapped[str | None] = mapped_column(String(40).with_variant(String(), "postgresql"), nullable=True)
     trade_value_quality_status: Mapped[str] = mapped_column(
         String(30),
         default="unknown",
@@ -4672,7 +4707,7 @@ class TaiwanEtfInavSnapshot(Base):
     market_price: Mapped[Decimal | None] = mapped_column(Numeric(20, 6), nullable=True)
     price_change: Mapped[Decimal | None] = mapped_column(Numeric(20, 6), nullable=True)
     premium_discount_pct: Mapped[Decimal | None] = mapped_column(
-        Numeric(14, 6), nullable=True
+        Numeric(14, 6).with_variant(Numeric(), "postgresql"), nullable=True
     )
 
     source: Mapped[str] = mapped_column(String(80), default="yuanta_etfs", index=True)
@@ -4752,7 +4787,7 @@ class USStockMaster(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
 
     symbol: Mapped[str] = mapped_column(String(32), unique=True, index=True)
-    security_name: Mapped[str | None] = mapped_column(String(240), nullable=True)
+    security_name: Mapped[str | None] = mapped_column(String(240).with_variant(String(), "postgresql"), nullable=True)
 
     exchange: Mapped[str | None] = mapped_column(String(40), nullable=True, index=True)
     asset_type: Mapped[str] = mapped_column(String(40), default="unknown", index=True)
@@ -5565,7 +5600,7 @@ class USSecCompanyFact(Base):
     entity_name: Mapped[str | None] = mapped_column(String(240), nullable=True)
 
     taxonomy: Mapped[str] = mapped_column(String(40), index=True)
-    tag: Mapped[str] = mapped_column(String(160), index=True)
+    tag: Mapped[str] = mapped_column(String(160).with_variant(String(), "postgresql"), index=True)
     label: Mapped[str | None] = mapped_column(String(240), nullable=True)
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
     unit: Mapped[str] = mapped_column(String(80), index=True)
@@ -5780,7 +5815,7 @@ class USSecurityIdentifierMap(Base):
     share_class_figi: Mapped[str | None] = mapped_column(String(20), nullable=True, index=True)
     symbol: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
     issuer_cik: Mapped[str | None] = mapped_column(String(20), nullable=True, index=True)
-    exchange_code: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    exchange_code: Mapped[str | None] = mapped_column(String(20).with_variant(String(), "postgresql"), nullable=True)
     market_sector: Mapped[str | None] = mapped_column(String(40), nullable=True)
     security_type: Mapped[str | None] = mapped_column(String(80), nullable=True)
     security_type2: Mapped[str | None] = mapped_column(String(80), nullable=True)

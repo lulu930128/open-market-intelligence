@@ -14,11 +14,11 @@ $recoveryId=[Guid]::NewGuid().ToString('D');$recoveryOwner=[Guid]::NewGuid().ToS
 function Read-OmiUpdateOwnerStatus {throw 'OLD_STATUS_MUST_NOT_BE_REQUIRED'}
 function Read-OmiUpdateOwnerOperation {throw 'OLD_RECONCILIATION_MUST_NOT_BE_REQUIRED'}
 foreach($case in @('graceful','blocked','owner-mismatch','startup-failure','new-owner-unverified',
-    'legacy-schema-unknown','schema-worker-active','worker-exit-lost-result')){
+    'legacy-schema-unknown','schema-worker-active','worker-exit-lost-result','compact-graceful','compact-worker-failed')){
     $root=Join-Path $OutputRoot $case
     $null=New-Item -ItemType Directory -Path (Join-Path $root ('logs\'+(Get-Date -Format 'yyyy-MM-dd'))) -Force
     $name='omi-update-cutoff-'+[guid]::NewGuid().ToString('N')
-    $mode=if($case -in @('graceful','legacy-schema-unknown','worker-exit-lost-result')){'graceful'}else{'blocked'}
+    $mode=if($case -in @('graceful','legacy-schema-unknown','worker-exit-lost-result') -or $case -like 'compact-*'){'graceful'}else{'blocked'}
     $fixtureOwner=Start-Process -FilePath $shell -ArgumentList ('-NoProfile -File "{0}" -Name {1} -Root "{2}" -Mode {3} -Python "{4}"' -f
         (Join-Path $PSScriptRoot 'update-owner-fixture.ps1'),$name,$root,$mode,$python) -WindowStyle Hidden -PassThru
     $null=$fixtureOwner.Handle
@@ -33,7 +33,21 @@ foreach($case in @('graceful','blocked','owner-mismatch','startup-failure','new-
         $script:fixtureChild=$child
         $foreign=[Diagnostics.Process]::GetProcessById([int](Get-Content -LiteralPath (Join-Path $root 'foreign')));$null=$foreign.Handle
         try{
-            $result=Invoke-OmiApplyUpdate -LogRoot (Join-Path $root 'logs') -TimeoutSeconds 2 -MutexName $name -ExitEventName "$name.Exit" -CaptureOwner {
+            # The production stopwatch includes both real CIM snapshots before
+            # the exit signal. Give graceful fixtures time to observe that signal.
+            $fixtureSeconds=if ($mode -eq 'graceful') {10} else {2}
+            $compact=@{}
+            if ($case -like 'compact-*') {
+                $compact=@{CompactId=[Guid]::NewGuid().ToString('D');Volume='fixture';StoppedMaintenance={
+                    param($id,$volume,$resume)
+                    $r=Get-Content -Raw -LiteralPath (Join-Path $root ('logs\updates\'+$id+'.json')) | ConvertFrom-Json
+                    Assert ($r.phase -ceq 'OFFLINE_COMPACTION' -and $r.old_owner_stop -ceq 'CONFIRMED' -and
+                        $r.compact_volume -ceq $volume -and $r.schema_recovery.active_schema_workers -eq 0) 'COMPACT_STOP_UNVERIFIED'
+                    Assert ($fixtureOwner.HasExited -and $child.HasExited -and $script:launches -eq 0) 'COMPACT_ORDER_WRONG'
+                    if ($case -eq 'compact-worker-failed') {throw 'UPDATE_COMPACT_WORKER_FAILED'}
+                }}
+            }
+            $result=Invoke-OmiApplyUpdate @compact -LogRoot (Join-Path $root 'logs') -TimeoutSeconds $fixtureSeconds -MutexName $name -ExitEventName "$name.Exit" -CaptureOwner {
                 $rows=@(Get-OmiCutoffSnapshot);$row=@($rows|Where-Object{$_.ProcessId -eq $fixtureOwner.Id})[0]
                 $script:captured=[pscustomobject]@{Process=$fixtureOwner;Pid=$fixtureOwner.Id;Created=$fixtureOwner.StartTime.ToUniversalTime();CommandLine=$row.CommandLine;ExecutablePath=$row.ExecutablePath;Nodes=@();Repo=$repo;RootRole='launcher'}
                 $script:captured.Nodes=@(Get-OmiCutoffTree $script:captured $rows)
@@ -53,6 +67,8 @@ foreach($case in @('graceful','blocked','owner-mismatch','startup-failure','new-
         if($case -eq 'schema-worker-active'){
             Assert ($errorText -eq 'UPDATE_SCHEMA_WORKER_ACTIVE' -and $script:launches -eq 0) 'ACTIVE_WORKER_REFUSAL_LOST'
             Assert (-not $fixtureOwner.HasExited -and -not $child.HasExited) 'ACTIVE_WORKER_KILLED'
+        }elseif($case -eq 'compact-worker-failed'){
+            Assert ($errorText -eq 'UPDATE_COMPACT_WORKER_FAILED' -and $script:launches -eq 0) 'COMPACT_FAILURE_NOT_FENCED'
         }elseif($case -eq 'owner-mismatch'){
             Assert ($errorText -like '*GENERATION_MISMATCH*' -and $script:launches -eq 0) 'MISMATCH_ACCEPTED'
             Assert (-not $fixtureOwner.HasExited -and -not $child.HasExited) 'MISMATCH_KILLED'
@@ -66,7 +82,7 @@ foreach($case in @('graceful','blocked','owner-mismatch','startup-failure','new-
                 Assert ($result.status -eq 'UPDATE_BACKEND_READY') 'SUCCESS_PATH_NOT_REACHED'
                 Assert ($result.frontend_readiness -eq 'UNVERIFIED' -and $result.services_ready -ne 'VERIFIED') 'FALSE_FRONTEND_READY'
             }
-            if($case -in @('graceful','legacy-schema-unknown','worker-exit-lost-result')){Assert ($result.stop_kind -eq 'GRACEFUL') 'GRACEFUL_LOST'}
+            if($mode -eq 'graceful'){Assert ($result.stop_kind -eq 'GRACEFUL') 'GRACEFUL_LOST'}
             else{Assert ($result.stop_kind -eq 'HARD_CUTOFF' -and $result.recovery_state -eq 'RECONCILIATION_REQUIRED') 'FORCE_FALSE_GRACEFUL'}
         }
         $files=@(Get-ChildItem -LiteralPath (Join-Path $root 'logs\updates') -Filter '*.json')

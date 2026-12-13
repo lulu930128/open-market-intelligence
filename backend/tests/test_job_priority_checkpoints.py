@@ -1,5 +1,6 @@
 """Offline regression for the production daily/margin and Radar loops."""
 from datetime import date
+from types import SimpleNamespace
 import json
 
 import pytest
@@ -25,7 +26,8 @@ def test_radar_job_receipt_distinguishes_saved_scopes_from_pending_outcomes(monk
     monkeypatch.setattr(backfill_tasks, "run_watchlist_radar_automation",
                         lambda **kw: {"status": "partial_success", "coverage": coverage, "error_count": 0})
     monkeypatch.setattr(backfill_tasks, "run_tracked_job",
-                        lambda job_id, worker: receipts.append(worker(None, lambda *args: None)))
+                        lambda job_id, worker: receipts.append(worker(
+                            SimpleNamespace(get=lambda *_: SimpleNamespace(request_json="{}")), lambda *args: None)))
     backfill_tasks.run_watchlist_radar_auto_snapshot_job(
         1, None, "action", True, True, 30, 100, False, 30, date(2026, 11, 26), 10, True,
     )

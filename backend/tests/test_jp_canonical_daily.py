@@ -308,7 +308,10 @@ def test_historical_close_time_uses_effective_date():
     assert jp_daily_session_end(date(2024, 11, 5)).minute == 30
 
 
-def test_get_cache_miss_never_acquires_and_get_flags_fail_closed(db):
+@pytest.mark.parametrize("mode", ["off", "on"])
+def test_get_cache_miss_never_acquires_and_get_flags_fail_closed(db, monkeypatch, mode):
+    from app.config import settings
+    monkeypatch.setattr(settings, "jp_canonical_daily_mode", mode)
     with patch("app.jp_market.service.fetch_yahoo_chart_payload", side_effect=AssertionError("GET acquired")), patch("app.jp_market.service._get_fresh_jp_intraday_cache", return_value=None):
         assert get_jp_intraday_trend(symbol="7203.T", db=db)["point_count"] == 0
         assert get_jp_intraday_trend_api(symbol="7203.T", db=db)["point_count"] == 0
@@ -317,3 +320,104 @@ def test_get_cache_miss_never_acquires_and_get_flags_fail_closed(db):
         assert exc.value.status_code == 400
         with pytest.raises(HTTPException):
             get_jp_ohlc_chart_data(symbol="7203.T", ensure_history=True, db=db)
+
+
+def test_jp_canonical_watchlist_and_market_breadth_share_dated_evidence(db, monkeypatch):
+    from app.config import settings
+    from app.jp_market import service
+    from app.db.models import JPWatchlistGroup, JPWatchlistItem
+    monkeypatch.setattr(settings, "jp_canonical_daily_mode", "on")
+    seed_master(db)
+    JPBarTransaction(db).persist_daily(adapted())
+    group = JPWatchlistGroup(group_name="test")
+    db.add(group)
+    db.flush()
+    db.add(JPWatchlistItem(group_id=group.id, symbol="7203.T", enabled=True))
+    db.commit()
+    with patch.object(service, "_latest_distinct_jp_daily_rows", side_effect=AssertionError("per-stock read")):
+        ranked = service.get_jp_watchlist_ranking(db, now=FETCHED)
+        assert ranked["current_symbol_count"] == ranked["ranked_count"] == 1
+        assert ranked["results"][0]["close"] == 105
+        with patch.object(service, "get_jp_watchlist_ranking", side_effect=AssertionError("unused ranking")):
+            breadth = service.get_jp_market_breadth(db, now=FETCHED)
+            assert breadth["coverage_count"] == 1
+            assert breadth["no_comparison_count"] == 1
+            assert breadth["status"] == "partial"
+            assert service.get_jp_market_breadth(db, now=FETCHED - timedelta(minutes=1))["status"] == "missing"
+    overview = service.get_jp_market_overview(db, now=FETCHED)
+    assert overview["breadth"] == breadth
+    assert {item["symbol"]: item["freshness_status"] for item in overview["indices"]} == {
+        "^N225": "missing", "1306.T": "missing",
+    }
+    with pytest.raises(ValueError, match="persisted Tokyo"):
+        service.refresh_jp_daily_prices(db, symbol="1306.T")
+
+
+def test_rule_holidays_are_immutable_across_lookups():
+    from app.jp_market import trading_calendar as calendar
+    names = calendar.jp_market_holiday_names(2026)
+    names.clear()
+    assert date(2026, 1, 1) in calendar.jp_market_holiday_names(2026)
+    assert date(2026, 12, 31) not in calendar.jp_national_holiday_names(2026)
+
+
+def test_dated_refresh_forces_new_receipt_and_checks_interior_sessions(db, monkeypatch):
+    from app.config import settings
+    from app.jp_market import daily_acquisition, service
+
+    seed_master(db)
+    monkeypatch.setattr(settings, "jp_canonical_daily_mode", "on")
+    monkeypatch.setattr(settings, "jquants_api_key", None)
+    now = FETCHED + timedelta(minutes=1)
+    monkeypatch.setattr(service, "utc_now", lambda: now)
+    JPBarTransaction(db).persist_daily(adapted())
+    received = []
+    def fetch(**kwargs):
+        received.append(kwargs)
+        return payload(), "https://example.invalid/jp"
+    monkeypatch.setattr(daily_acquisition, "fetch_yahoo_chart_payload", fetch)
+    from app.jp_market import daily_platform
+    monkeypatch.setattr(daily_platform, "JPDailyAcquisition",
+                        lambda: daily_acquisition.JPDailyAcquisition(clock=lambda: now))
+    result = service.refresh_jp_daily_prices(db, symbol="7203.T", required_bars=1)
+    assert result["target_received"] and result["status"] == "success"
+    assert result["fetched_count"] == 1 and result["inserted_count"] == 0
+    assert received[0]["period1"] == int(datetime(2026, 9, 10, tzinfo=TOKYO).timestamp())
+    assert received[0]["period2"] == int(datetime(2026, 9, 11, tzinfo=TOKYO).timestamp())
+    assert "range_value" not in received[0]
+    # Stale-first reuse respects the same target, then detects missing sessions.
+    result = service.refresh_jp_daily_prices(db, symbol="7203.T", required_bars=1, refresh_requested=False)
+    assert result["status"] == "success" and len(received) == 1
+    result = service.refresh_jp_daily_prices(db, symbol="7203.T", required_bars=3, refresh_requested=False)
+    assert result["status"] == "partial_success" and result["missing_session_count"] == 2
+    assert received[1]["period1"] == int(datetime(2026, 9, 8, tzinfo=TOKYO).timestamp())
+    assert len(received) == 2
+    chart = service.list_jp_ohlc_chart_data(db, symbol="7203.T", bars=3, requested_at=now)
+    assert chart["coverage_status"] == "partial" and chart["refresh_recommended"]
+    assert chart["is_current"] and chart["missing_session_count"] == 2
+
+    def unavailable(**kwargs):
+        raise OSError("offline fixture")
+    monkeypatch.setattr(daily_acquisition, "fetch_yahoo_chart_payload", unavailable)
+    result = service.refresh_jp_daily_prices(db, symbol="7203.T", required_bars=1)
+    assert result["status"] != "success" and not result["target_received"]
+    assert "JP_REFRESH_TARGET_NOT_RECEIVED" in result["limitations"]
+
+
+def test_regional_page_boundary_keeps_adjacent_trading_sessions(db, monkeypatch):
+    from app.jp_market import daily_projection
+    from app.jp_market.daily_platform import JPDailyPlatform
+    from app.jp_market.trading_calendar import previous_jp_trading_day
+
+    seed_master(db)
+    calls = []
+    original = JPDailyPlatform.read
+    def read(self, **kwargs):
+        calls.append((kwargs["start_date"], kwargs["end_date"]))
+        return original(self, **kwargs)
+    monkeypatch.setattr(JPDailyPlatform, "read", read)
+    assert not daily_projection.read_daily_rows(
+        db, symbol="7203.T", from_date=DAY - timedelta(days=3870), requested_at=FETCHED,
+    )
+    assert len(calls) == 2 and all((last - first).days < 3650 for first, last in calls)
+    assert calls[1][1] == previous_jp_trading_day(calls[0][0], include_value=False)

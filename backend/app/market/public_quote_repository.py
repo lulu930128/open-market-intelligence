@@ -100,9 +100,57 @@ class TaiwanPublicQuoteRepository:
             RawFetchResult.fetched_at <= _as_utc(requested_at),
             model.stock_id == instrument.symbol, model.market == instrument.venue, model.trade_date == trade_date,
             model.received_at <= _as_utc(requested_at),
-            model.quote_time <= _as_taiwan(requested_at).replace(tzinfo=None),
+            model.quote_time <= _as_taiwan(requested_at),
         ).order_by(model.id)
-        return sha256(repr(rows.all()).encode()).hexdigest()
+        # Keep the original UTC receipt representation stable across DB drivers.
+        visible = [(pk, raw, _as_utc(stamp).replace(tzinfo=None)) for pk, raw, stamp in rows]
+        return sha256(repr(visible).encode()).hexdigest()
+
+    def confirmed_board_lot_close(self, instrument, *, trade_date, requested_at):
+        """Corroborating close *total* only. An earlier print keeps its real event time."""
+        from hashlib import sha256
+        from app.market.providers.fugle_http import BASE_URL
+        from app.market.providers.fugle_realtime import confirmed_board_lot_total
+        from app.market.tw_realtime_capabilities import FUGLE_PROVIDER, FUGLE_HTTP_QUOTE_SOURCE
+        model = TaiwanStockQuoteSnapshot
+        cutoff = datetime.combine(trade_date, TAIWAN_CLOSE_RESOLUTION_TIME, TAIWAN_TZ)
+        if requested_at < cutoff:
+            return None
+        found = (self._db.query(model, RawFetchResult, SourceRegistry)
+            .join(RawFetchResult, RawFetchResult.id == model.raw_result_id)
+            .join(SourceRegistry, SourceRegistry.id == RawFetchResult.source_id)
+            .filter(model.provider == FUGLE_PROVIDER, model.source == FUGLE_HTTP_QUOTE_SOURCE,
+                    model.market == instrument.venue, model.stock_id == instrument.symbol,
+                    model.source_id == SourceRegistry.id, model.trade_date == trade_date,
+                    model.quote_time <= _as_taiwan(requested_at),
+                    model.received_at.between(_as_utc(cutoff), _as_utc(requested_at)),
+                    RawFetchResult.fetched_at.between(_as_utc(cutoff), _as_utc(requested_at)))
+            .order_by(model.received_at.desc(), model.id.desc()).first())
+        if not found:
+            return None
+        row, raw, source = found
+        if (raw.status_code != 200 or raw.error_message or not raw.raw_text
+                or raw.url != f"{BASE_URL}/quote/{instrument.symbol}" or row.source_url != raw.url
+                or _as_utc(raw.fetched_at) != _as_utc(row.received_at)
+                or sha256(raw.raw_text.encode()).hexdigest() != raw.content_hash):
+            return None
+        try:
+            proof = confirmed_board_lot_total(json.loads(raw.raw_text), instrument=instrument,
+                trade_date=trade_date, received_at=_as_utc(row.received_at))
+            if proof is None:
+                return None
+            stamp, price, lots = proof
+            read = self._decode_row(instrument, row, joined_lineage=(raw, source), lineage_preloaded=True)
+            quote = read.observation
+            if (quote is None or quote.trade_state is not TradeObservationState.TRADE_OBSERVED
+                    or quote.lineage.event_at != stamp or quote.last_trade_price != price
+                    or row.total_volume_lots != lots or quote.cumulative_event_at != stamp
+                    or not quote.cumulative_quantity or quote.cumulative_quantity.unit is not QuantityUnit.SHARE
+                    or quote.cumulative_quantity.value != lots * 1000):
+                return None
+            return read
+        except (ValueError, AttributeError, TypeError, OverflowError):
+            return None
 
     def load_opening_quote_evidence(
         self, instrument: InstrumentKey, *, trade_date: date, requested_at: datetime,
@@ -126,7 +174,7 @@ class TaiwanPublicQuoteRepository:
                 .join(SourceRegistry, model.source_id == SourceRegistry.id)
                 .filter(model.stock_id == instrument.symbol, model.market == instrument.venue,
                         model.trade_date == trade_date,
-                        model.quote_time <= _as_taiwan(requested_at).replace(tzinfo=None),
+                        model.quote_time <= _as_taiwan(requested_at),
                         model.received_at <= _as_utc(requested_at),
                         RawFetchResult.fetched_at <= _as_utc(requested_at)))
             rows = visible.filter(model.total_volume_lots == 0).order_by(model.quote_time.desc(), model.id.desc()).limit(8).all()

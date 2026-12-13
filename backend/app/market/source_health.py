@@ -339,10 +339,10 @@ def _stock_quote_entry(
     if stock_id is not None:
         query = query.filter(
             TaiwanStockQuoteSnapshot.stock_id == stock_id,
-            TaiwanStockQuoteSnapshot.quote_time <= current_time.replace(tzinfo=None),
-            TaiwanStockQuoteSnapshot.fetched_at <= current_time.astimezone(timezone.utc).replace(tzinfo=None),
+            TaiwanStockQuoteSnapshot.quote_time <= current_time,
+            TaiwanStockQuoteSnapshot.fetched_at <= current_time.astimezone(timezone.utc),
             func.coalesce(TaiwanStockQuoteSnapshot.received_at, TaiwanStockQuoteSnapshot.fetched_at)
-            <= current_time.astimezone(timezone.utc).replace(tzinfo=None),
+            <= current_time.astimezone(timezone.utc),
         )
         row_count = query.count()
         latest = _latest_or_none(
@@ -929,28 +929,6 @@ def _stock_intraday_universe_entry(
             "pending_symbols": pending_symbols,
             "targets": target_statuses,
         },
-    )
-    return TaiwanSourceHealthEntry(
-        resource="market_intraday_bar_1m",
-        label="Taiwan stock intraday 1m bars",
-        frequency="realtime",
-        target=_target(stock_id=stock_id),
-        status=status_value,
-        ok=ok,
-        row_count=row_count,
-        required=required,
-        latest_data_date=latest_data_date,
-        latest_data_key=observed_at.isoformat() if observed_at else None,
-        latest_updated_at=getattr(latest, "updated_at", None) if latest else None,
-        expected_data_date=expected_data_date,
-        freshness_lag_days=_freshness_lag(expected_data_date, latest_data_date),
-        data_quality=data_quality,
-        reason=reason,
-        provider=getattr(latest, "provider", None) if latest else "yahoo_finance_chart",
-        source=getattr(latest, "source", None) if latest else None,
-        latest_observed_at=observed_at,
-        age_seconds=age_seconds,
-        stale_after_seconds=stale_after_seconds,
     )
 
 

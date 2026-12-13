@@ -32,8 +32,9 @@ from app.market.overnight_impact import (
     scan_us_overnight_impact_gaps,
 )
 from app.market.schemas import AdrParityRead, OvernightImpactRead
+from app.market.providers.tw_official_daily import TWSE_RWD_DAILY_PARSER_VERSION
 from app.sources.defaults import TWSE_RWD_DAILY_TRADING_SOURCE_NAME
-from app.us_market.trading_calendar import US_MARKET_TIMEZONE, us_session_close_time
+from app.us_market.trading_calendar import US_MARKET_TIMEZONE, us_historical_daily_receipt_boundary, us_session_close_time
 
 
 def make_session() -> Session:
@@ -74,11 +75,7 @@ def add_us_daily(
         )
         db.add(source)
         db.flush()
-    receipt_time = fetched_at or datetime.combine(
-        trade_date,
-        datetime.min.time(),
-        tzinfo=timezone.utc,
-    ).replace(hour=22)
+    receipt_time = fetched_at or us_historical_daily_receipt_boundary(trade_date).astimezone(timezone.utc)
     content_hash = f"{symbol}-{trade_date.isoformat()}-{close_price}"
     raw = RawFetchResult(
         source_id=source.id,
@@ -156,6 +153,7 @@ def add_tw_daily(
         source_id=source.id,
         method="GET",
         url="https://example.test/tw",
+        parser_version=TWSE_RWD_DAILY_PARSER_VERSION,
         status_code=200,
         content_hash=f"{stock_id}-{trade_date.isoformat()}",
         raw_text="{}",
@@ -171,6 +169,9 @@ def add_tw_daily(
         MarketDailyPrice(
             source_id=source.id,
             raw_result_id=raw.id,
+            canonical_market="TW", venue="TWSE", instrument_type="stock",
+            official=True, authority="exchange", release_status="released", finalization="final",
+            trade_volume=1000,
             trade_date=trade_date,
             stock_id=stock_id,
             stock_name="台積電",

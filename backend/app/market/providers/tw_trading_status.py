@@ -172,13 +172,16 @@ def _basis_notice(resume, family):
             **({"subtype": family} if family != "price_basis_change" else {})}
 
 
-def fetch_twse_dated_suspensions(*, instrument, start_date, end_date, timeout_seconds):
+def fetch_twse_dated_suspensions(*, instrument, start_date, end_date, timeout_seconds, max_external_calls=None):
     """Discover exact-symbol listing notices within the supplied publication window."""
     from app.market.providers._http import get
     receipts, events, scoped_issues = [], [], []
     deadline = monotonic() + timeout_seconds
 
     def fetch(path, params):
+        if max_external_calls is not None and len(receipts) >= max_external_calls:
+            # An incomplete list/detail pair must never close a status gap.
+            raise ValueError("SUSPENSION_NOTICE_CALL_BUDGET")
         remaining = deadline - monotonic()
         if remaining <= 0:
             raise TimeoutError("SUSPENSION_NOTICE_DEADLINE")

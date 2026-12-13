@@ -5,11 +5,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 
-from sqlalchemy import and_, case, func, or_
+from sqlalchemy import and_, case, func, or_, select, union_all
 from sqlalchemy.orm import Session
 
 from app.db.models import (
     MarketDailyPrice,
+    MarketDailyPriceRevision,
     MarketDatasetCoverageCheckpoint,
     RawFetchResult,
     SourceRegistry,
@@ -17,6 +18,7 @@ from app.db.models import (
 )
 from app.market.daily_price_repository import (
     TaiwanOfficialDailyBarRepository,
+    taiwan_final_daily_candidate_filter,
     taiwan_official_daily_release_qualified_filter,
 )
 from app.market.taiwan_rules import (
@@ -174,6 +176,48 @@ def latest_taiwan_daily_date(db: Session, *, checked_at: datetime | None = None)
     return read_taiwan_daily_freshness(db, checked_at=now, expected_date=expected).latest_date
 
 
+def _market_session_aggregate(db, *, expected_date, available_at):
+    """Prove the exact aggregate with a smaller set of ranked revisions.
+
+    All possible final rows, including invisible or later-superseded versions,
+    bound the number of distinct days and maximum update time from above. The
+    existing cutoff-aware repository proves a lower bound for selected symbols.
+    Use it only if both bounds coincide in one statement snapshot. Otherwise
+    fall back to ranking the whole scope. The symbol choice affects cost only.
+    """
+    possible = union_all(*(
+        select(model.stock_id, model.trade_date, model.updated_at).where(
+            model.trade_date <= expected_date,
+            taiwan_final_daily_candidate_filter(model),
+            model.open_price.isnot(None), model.high_price.isnot(None),
+            model.low_price.isnot(None), model.close_price.isnot(None),
+        ) for model in (MarketDailyPrice, MarketDailyPriceRevision)
+    )).subquery()
+    by_symbol = select(
+        possible.c.stock_id, func.count().label("n"), func.max(possible.c.updated_at).label("updated"),
+    ).group_by(possible.c.stock_id).cte()
+    def first_by(column):
+        return select(by_symbol.c.stock_id).order_by(column.desc().nulls_last(), by_symbol.c.stock_id).limit(1)
+    symbols = first_by(by_symbol.c.n).union(first_by(by_symbol.c.updated)).cte()
+    price = TaiwanOfficialDailyBarRepository(db, available_at=available_at)._price_rows(
+        symbols=select(symbols.c.stock_id), end_date=expected_date,
+    )
+    qualified = _release_qualified_query(
+        db, expected_date=expected_date, available_at=available_at, price=price,
+    ).with_entities(
+        func.max(price.trade_date).label("latest"),
+        func.count(func.distinct(price.trade_date)).label("days"),
+        func.max(price.updated_at).label("updated"),
+    ).subquery()
+    maximum_days = select(func.count(func.distinct(possible.c.trade_date))).scalar_subquery()
+    maximum_update = select(func.max(by_symbol.c.updated)).scalar_subquery()
+    row = db.execute(select(qualified).where(
+        qualified.c.days == maximum_days,
+        qualified.c.updated.is_not_distinct_from(maximum_update),
+    )).one_or_none()
+    return (*row, 0) if row is not None else None
+
+
 def read_taiwan_daily_freshness(
     db: Session,
     *,
@@ -204,49 +248,44 @@ def read_taiwan_daily_freshness(
         func.max(MarketDailyPrice.trade_date),
         func.count(MarketDailyPrice.id),
     ).one()
-    price = TaiwanOfficialDailyBarRepository(db, available_at=now)._price_rows(
-        symbols=(normalized_stock_id,) if normalized_stock_id else None, end_date=resolved_expected,
-    )
-    query = _release_qualified_query(
-        db,
-        expected_date=resolved_expected,
-        available_at=now,
-        allow_early_regular=allow_early_regular,
-        price=price,
-    )
-    if normalized_venue is not None:
-        query = query.filter(func.upper(StockMaster.market) == normalized_venue)
-    if normalized_stock_id is not None:
-        query = query.filter(price.stock_id == normalized_stock_id)
-    latest_date, row_count, latest_updated_at, early_count = query.with_entities(
-        func.max(price.trade_date),
-        func.count(func.distinct(price.trade_date)),
-        func.max(price.updated_at),
-        func.sum(case((price.release_status == TAIWAN_DAILY_REGULAR_RESEARCH_RELEASE, 1), else_=0)),
-    ).one()
+    market_scope = normalized_stock_id is None and normalized_venue is None and resolved_expected is not None
+    checkpoint = _full_market_checkpoint(
+        db, expected_date=resolved_expected, checked_at=now,
+    ) if market_scope else None
+    aggregate = None
+    if checkpoint is not None and not allow_early_regular and db.get_bind().dialect.name == "postgresql":
+        aggregate = _market_session_aggregate(db, expected_date=resolved_expected, available_at=now)
+    if aggregate is None:
+        price = TaiwanOfficialDailyBarRepository(db, available_at=now)._price_rows(
+            symbols=(normalized_stock_id,) if normalized_stock_id else None, end_date=resolved_expected,
+        )
+        query = _release_qualified_query(
+            db, expected_date=resolved_expected, available_at=now,
+            allow_early_regular=allow_early_regular, price=price,
+        )
+        if normalized_venue is not None:
+            query = query.filter(func.upper(StockMaster.market) == normalized_venue)
+        if normalized_stock_id is not None:
+            query = query.filter(price.stock_id == normalized_stock_id)
+        aggregate = query.with_entities(
+            func.max(price.trade_date),
+            func.count(func.distinct(price.trade_date)),
+            func.max(price.updated_at),
+            func.sum(case((price.release_status == TAIWAN_DAILY_REGULAR_RESEARCH_RELEASE, 1), else_=0)),
+        ).one()
+    latest_date, row_count, latest_updated_at, early_count = aggregate
     limitations: tuple[str, ...] = TAIWAN_DAILY_REGULAR_LIMITATIONS if early_count else ()
     partial = bool(early_count) and normalized_stock_id is None
-    if (
-        normalized_stock_id is None
-        and not early_count
-        and normalized_venue is None
-        and resolved_expected is not None
-    ):
-        checkpoint = _full_market_checkpoint(
-            db,
-            expected_date=resolved_expected,
-            checked_at=now,
+    if checkpoint is not None and not early_count:
+        latest_date = checkpoint.latest_data_date
+        partial = checkpoint.status == "partial"
+        limitations = (
+            "FULL_MARKET_COVERAGE_CHECKPOINT_APPLIED",
+            f"FULL_MARKET_CURRENT_{int(checkpoint.current_count or 0)}_OF_{int(checkpoint.universe_count or 0)}",
+            f"FULL_MARKET_PARTIAL_{int(checkpoint.partial_count or 0)}",
+            f"FULL_MARKET_STALE_{int(checkpoint.stale_count or 0)}",
+            f"FULL_MARKET_MISSING_{int(checkpoint.missing_count or 0)}",
         )
-        if checkpoint is not None:
-            latest_date = checkpoint.latest_data_date
-            partial = checkpoint.status == "partial"
-            limitations = (
-                "FULL_MARKET_COVERAGE_CHECKPOINT_APPLIED",
-                f"FULL_MARKET_CURRENT_{int(checkpoint.current_count or 0)}_OF_{int(checkpoint.universe_count or 0)}",
-                f"FULL_MARKET_PARTIAL_{int(checkpoint.partial_count or 0)}",
-                f"FULL_MARKET_STALE_{int(checkpoint.stale_count or 0)}",
-                f"FULL_MARKET_MISSING_{int(checkpoint.missing_count or 0)}",
-            )
     return TaiwanDailyFreshnessEvidence(
         stock_id=normalized_stock_id,
         latest_date=latest_date,

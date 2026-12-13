@@ -181,7 +181,7 @@ def test_eod_market_specific_backoff_reaches_existing_job_owner(market, backoff)
 
 
 def test_tw_existing_provider_retry_boundary_is_not_shortened_by_scheduler():
-    from app.market_data import eod_coverage as owner
+    from app.pipelines import eod_coverage as owner
 
     now = datetime(2026, 11, 2, 7, 20, tzinfo=timezone.utc)
     row = Mock(status="partial", repair_status="rate_limited", next_retry_at=now + timedelta(hours=1))
@@ -198,7 +198,7 @@ def test_tw_existing_provider_retry_boundary_is_not_shortened_by_scheduler():
 @pytest.mark.parametrize("retry_after,expected_backoff", [(0, 900), (3600, 3600)])
 def test_tw_900s_backoff_preserves_longer_provider_retry_after(retry_after, expected_backoff):
     from app.market.daily_ohlcv_platform import qualify_taiwan_eod_universe
-    from app.market_data import eod_coverage as owner
+    from app.pipelines import eod_coverage as owner
     from app.observability.provider_http import ProviderHttpError, ProviderHttpFailure, ProviderRequestContext
 
     now = datetime(2026, 11, 2, 7, 20, tzinfo=timezone.utc)

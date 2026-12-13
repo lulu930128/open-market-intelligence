@@ -6,6 +6,8 @@ from pydantic import ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.market.exchange_calendar_cache import exchange_calendar_read_scope
+
 from app.db.models import JPBarEvidence, RawFetchResult, SourceRegistry
 from app.jp_market.market_data.descriptors import daily_descriptor
 from app.jp_market.trading_calendar import JP_MARKET_TIMEZONE, is_jp_trading_day
@@ -48,7 +50,7 @@ class JPDailyBarRepository:
             raise CandidateReadLimitExceeded("JP daily revision read exceeded max_rows; narrow the date range")
         return self.decode_rows(query, rows)
 
-    def load_recent_by_instrument(self, *, available_at, max_rows=20000):
+    def load_recent_by_instrument(self, *, available_at, through_date=None, symbols=None, max_rows=20000):
         """One bounded SQL snapshot for market overview; no per-symbol DB queries."""
         identity = (JPBarEvidence.symbol, JPBarEvidence.venue, JPBarEvidence.instrument_type,
                     JPBarEvidence.provider)
@@ -59,7 +61,12 @@ class JPDailyBarRepository:
             func.dense_rank().over(partition_by=identity,
                 order_by=JPBarEvidence.trade_date.desc()).label("date_rank"),
         ).filter(JPBarEvidence.interval == "1d", JPBarEvidence.price_basis == "raw",
-                 JPBarEvidence.available_at <= available_at.astimezone(timezone.utc)).subquery()
+                 JPBarEvidence.available_at <= available_at.astimezone(timezone.utc))
+        if through_date is not None:
+            dates = dates.filter(JPBarEvidence.trade_date <= through_date)
+        if symbols is not None:
+            dates = dates.filter(JPBarEvidence.symbol.in_(symbols))
+        dates = dates.subquery()
         query = self._db.query(JPBarEvidence, RawFetchResult.content_hash, SourceRegistry.source_name).outerjoin(
             RawFetchResult, RawFetchResult.id == JPBarEvidence.raw_result_id,
         ).outerjoin(SourceRegistry, SourceRegistry.id == RawFetchResult.source_id).filter(
@@ -77,6 +84,7 @@ class JPDailyBarRepository:
         return tuple(grouped.values())
 
     @staticmethod
+    @exchange_calendar_read_scope()
     def decode_rows(query, rows) -> DailyBarCandidateRead:
         groups = {}
         rejections = []

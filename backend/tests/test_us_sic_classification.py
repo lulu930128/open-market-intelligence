@@ -267,7 +267,11 @@ def test_coverage_low_no_and_all_current_keeps_canonical_eligibility(db, current
     assert set(result.partial_symbols) == {"PARTIAL", "BADHASH"}
     assert set(result.missing_symbols) == {"MISSING", "FUTURE"}
     history=[(sql,params) for sql,params in queries if "max(us_daily_price.trade_date)" in sql]
-    assert len(queries)==4 and len(history)==1
+    # Dated directory and halt proofs are queried independently. Count only
+    # the expected-session and residual-history reads for the price owner.
+    assert len([sql for sql, _ in queries if "FROM us_daily_price" in sql]) == 2
+    assert len(history) == 1
+    assert any(x["resource"] == "nasdaq_trade_halts" for x in result.provider_diagnostics)
     assert history[0][0].count("us_daily_price.symbol IN") == 1
     for symbol in symbols[:current_count]:
         assert symbol not in history[0][1]

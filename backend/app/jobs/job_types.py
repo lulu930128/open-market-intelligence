@@ -8,6 +8,7 @@ KR_WATCHLIST_RESOURCE_REFRESH_JOB_TYPE = "kr_market.watchlist_resource_refresh"
 KR_SCHEDULED_WATCHLIST_RESOURCE_REFRESH_JOB_TYPE = (
     "kr_market.scheduler.watchlist_resource_refresh"
 )
+TAIWAN_FUTURES_DAILY_REFRESH_JOB_TYPE = "scheduler.taiwan_futures_daily_refresh"
 TAIWAN_DERIVATIVES_SCHEDULED_REFRESH_JOB_TYPE = (
     "scheduler.taiwan_derivatives_refresh"
 )

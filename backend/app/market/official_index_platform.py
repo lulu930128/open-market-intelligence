@@ -15,9 +15,10 @@ from app.market.official_index_repository import TaiwanOfficialIndexRepository
 from app.market.official_index_transaction import TaiwanOfficialIndexTransaction
 from app.market.providers.tw_official_index import (
     TW_OFFICIAL_INDEX_DESCRIPTORS,
+    TWSE_RWD_INDEX_DESCRIPTOR,
 )
 from app.market.official_index_contract import expected_taiwan_index_close_date
-from app.market.trading_calendar import TAIWAN_TZ
+from app.market.trading_calendar import TAIWAN_TZ, has_taiwan_calendar_year, is_taiwan_trading_day
 from app.market_data.contracts import (
     CanonicalModel,
     EvidenceFreshness,
@@ -399,6 +400,49 @@ def read_taiwan_official_index_series(
     )
 
 
+def repair_taiex_official_month(
+    db: Session, *, trade_dates: tuple[date, ...], requested_at: datetime | None = None,
+    acquisition: TaiwanOfficialIndexAcquisitionExecutor | None = None,
+) -> dict:
+    """Bound one repair to one FMTQIK page and the specifically missing sessions."""
+    now = requested_at or datetime.now(TAIWAN_TZ)
+    latest = expected_taiwan_index_close_date(now=now)
+    days = sorted(set(trade_dates))
+    if (not days or latest is None or days[-1] > latest or days[0].replace(day=1) != days[-1].replace(day=1)
+            or not has_taiwan_calendar_year(days[0].year)
+            or not all(is_taiwan_trading_day(d) for d in days)):
+        raise ValueError("TAIEX repair requires released sessions in one calendar month")
+
+    def remaining(cutoff):
+        return tuple(day for day in days if read_taiwan_official_index(
+            db, index_id="TAIEX", trade_date=day, requested_at=cutoff).resolved.market_index is None)
+
+    missing = remaining(now)
+    if not missing:
+        return {"status": "ready", "remaining": (), "external_calls": 0, "raw_result_ids": ()}
+    requirement = RefreshRequirementV1(
+        dataset_id=TW_INDEX_DATASET_ID,
+        target=DatasetTarget(market=Market.TW, dataset_id=TW_INDEX_DATASET_ID, scope_key="TAIEX"),
+        from_date=missing[0], to_date=missing[-1], requested_at=now, purpose=DataPurpose.REPAIR,
+        max_provider_attempts=1, max_external_calls=1, timeout_seconds=30, max_symbols=1,
+        max_range_days=(missing[-1] - missing[0]).days + 1,
+        postcondition="Each missing released TAIEX day has a canonical row with an official receipt.",
+    )
+    plan = plan_refresh_acquisition_v1(requirement, (TWSE_RWD_INDEX_DESCRIPTOR,), ())
+    if plan.unfillable:
+        return {"status": "blocked", "remaining": missing, "external_calls": 0, "raw_result_ids": (),
+                "limitations": plan.limitations}
+    batch = (acquisition or TaiwanOfficialIndexAcquisitionExecutor()).acquire_routes(
+        index_id="TAIEX", trade_date=missing[-1], routes=plan.routes,
+        requested_days=frozenset(missing), timeout_seconds=requirement.timeout_seconds)
+    ids = ()
+    if batch.receipts:
+        ids = TaiwanOfficialIndexTransaction(db).persist_index_acquisition(requirement, batch).raw_result_ids
+    pending = remaining(datetime.now(TAIWAN_TZ))
+    return {"status": "partial" if pending else "ready", "remaining": pending, "raw_result_ids": ids,
+            "external_calls": batch.summary.external_calls, "limitations": batch.summary.limitations}
+
+
 def refresh_taiwan_official_index(
     db: Session,
     *,
@@ -453,4 +497,5 @@ __all__ = [
     "read_taiwan_official_index",
     "read_taiwan_official_index_series",
     "refresh_taiwan_official_index",
+    "repair_taiex_official_month",
 ]

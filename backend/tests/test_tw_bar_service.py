@@ -56,6 +56,15 @@ def isolated_disposition_cache(monkeypatch, tmp_path):
     monkeypatch.setattr(tw_disposition, "_resolved_path", lambda path: path or tmp_path / "disposition.json")
 
 
+def use_regular_trading_session(monkeypatch, at):
+    """An explicit, dated negative list for cases that require continuous trading."""
+    from app.market import tw_disposition
+    monkeypatch.setattr(tw_disposition, "read_taiwan_disposition_cache",
+        lambda **kw: {**tw_disposition._empty_cache(), "providers": {
+            venue: {"fetched_at": at.replace(hour=8, minute=0).isoformat(), "entries": [], "last_error": None}
+            for venue in ("twse", "tpex")}})
+
+
 def test_qualified_formal_close_component_preserves_close_without_making_1m_bar() -> None:
     trade_date = date(2026, 9, 3)
     close_at = datetime.combine(trade_date, time(13, 30), tzinfo=TAIPEI)

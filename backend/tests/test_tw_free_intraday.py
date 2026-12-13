@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import json
 
@@ -64,6 +64,65 @@ def db():
     engine.dispose()
 
 
+@pytest.mark.parametrize("market,venue,kind,ok", [
+    ("TIB", "TWSE", "stock", True), ("TIB", "TPEX", "stock", False),
+    ("TIB", "TWSE", "etf", False), ("ESB", "TPEX", "stock", False), ("OTC", "TWSE", "stock", False),
+])
+def test_fugle_innovation_board_checks_canonical_venue_and_type(market, venue, kind, ok):
+    from app.market.providers.fugle_realtime import _validate_stock_payload_identity
+    instrument = InstrumentKey(market="TW", symbol="4590", venue=venue, instrument_type=kind)
+    payload = dict(quote_payload(), symbol="4590", market=market, exchange=venue)
+    if ok:
+        _validate_stock_payload_identity(payload, instrument)
+    else:
+        with pytest.raises(ValueError):
+            _validate_stock_payload_identity(payload, instrument)
+
+
+@pytest.mark.parametrize("fault", [None, "no_close", "trial", "stale", "total", "last", "future", "tamper"])
+def test_completed_total_never_moves_last_trade_or_becomes_exchange_price(db, fault):
+    from app.market.public_quote_acquisition import TaiwanPublicQuoteAcquisitionExecutor
+    from app.market.public_quote_platform import acquire_taiwan_session_close, read_taiwan_session_close
+    from app.db.models import RawFetchResult
+    close = NOW.replace(hour=13, minute=30, second=0)
+    after = NOW.replace(hour=7) + timedelta(days=1)
+    payload = dict(quote_payload(), isClose=True, closeTime=int(NOW.timestamp()*1e6),
+                   closePrice=100, lastUpdated=int(close.timestamp()*1e6))
+    if fault == "no_close":
+        payload.pop("isClose")
+    if fault == "trial":
+        payload["isTrial"] = True
+    if fault == "stale":
+        payload["date"] = (NOW - timedelta(days=1)).date().isoformat()
+    if fault == "total":
+        payload["total"]["time"] -= 1
+    if fault == "last":
+        payload["lastTrade"]["price"] += 1
+    if fault == "future":
+        payload["lastUpdated"] = int(after.timestamp()*1e6) + 1
+    adapter = FugleHttpAdapter(clock=lambda: after,
+        reader=lambda *args: FugleHttpPayload(json.dumps(payload), 200, None, 1))
+    result = acquire_taiwan_session_close(db, stock_id="6488", requested_at=after,
+        acquisition=TaiwanPublicQuoteAcquisitionExecutor(fugle=adapter), board_lot_evidence=True)
+    assert result.acquisition.external_calls == 1 and result.persistence.committed, result.acquisition
+    from app.market.public_quote_platform import project_taiwan_session_close
+    assert not project_taiwan_session_close(result)["available"]
+    owner = TaiwanPublicQuoteRepository(db)
+    if fault == "tamper":
+        db.query(RawFetchResult).one().raw_text += " "
+        db.commit()
+    assert owner.confirmed_board_lot_close(INSTRUMENT, trade_date=NOW.date(), requested_at=close) is None
+    read = owner.confirmed_board_lot_close(INSTRUMENT, trade_date=NOW.date(), requested_at=after)
+    if fault:
+        assert read is None
+    else:
+        assert read.observation.lineage.event_at == NOW and read.observation.lineage.authority.value == "vendor"
+        assert read.observation.cumulative_quantity.value == 6000
+        assert read.raw_result_id == result.persistence.raw_result_ids[0]
+        cached = read_taiwan_session_close(db, stock_id="6488", requested_at=after)
+        assert not project_taiwan_session_close(cached)["available"]
+
+
 def test_quote_totals_persist_reread_with_separate_event_clock(db):
     payload = quote_payload()
     payload["lastTrade"]["time"] -= 60_000_000
@@ -78,6 +137,356 @@ def test_quote_totals_persist_reread_with_separate_event_clock(db):
     assert quote.lineage.event_at == NOW - timedelta(minutes=1)
     assert quote.lineage.authority.value == "vendor"
     assert quote.cumulative_scope == "regular_board_lot"
+
+
+def test_completed_session_http_rollover_and_history_share_one_provider_key(db):
+    from app.market.tw_intraday_capabilities import intraday_session_descriptors, FUGLE_HISTORY_RESOURCE_ID
+    from app.db.models import RawFetchResult
+    owner = TaiwanIntradayBarTransaction(db)
+    def collect(now, payload):
+        req = build_taiwan_intraday_requirement(instrument=INSTRUMENT, interval="1m", range_value="1d",
+            policy=RealtimePolicy.PREFER_LIVE, requested_at=now, acquiring=True, target_trade_date=NOW.date())
+        catalog = intraday_session_descriptors(target=NOW.date(), now=now, fugle_available=True)
+        route = plan_data_acquisition_v2(req, catalog).routes[0]
+        def reader(kind, symbol, timeout, **kwargs):
+            if route.resource_id == FUGLE_HISTORY_RESOURCE_ID:
+                assert kind == "historical_candles" and kwargs == dict(from_date=NOW.date(), to_date=NOW.date())
+            else:
+                assert kind == "candles"
+            return FugleHttpPayload(json.dumps(payload), 200, None, 1)
+        result = FugleHttpAdapter(clock=lambda: now, reader=reader).acquire_route(req, route)
+        return req, result
+    preopen = NOW.replace(hour=7) + timedelta(days=1)
+    req, latest = collect(preopen, candles_payload())
+    assert latest.receipts[0].source == "fugle_intraday_candles" and len(latest.observations) == 3
+    owner.persist_bar_acquisition(req, latest)
+    from app.market.intraday_repository import TaiwanIntradayBarRepository
+    repo = TaiwanIntradayBarRepository(db)
+    assert repo.historical_report_days(INSTRUMENT, {NOW.date()}) == set()
+    bad = dict(candles_payload(), date=preopen.date().isoformat())
+    assert not collect(preopen, bad)[1].observations
+    historical = candles_payload()
+    historical.pop("date")
+    old_req, old = collect(NOW + timedelta(days=60), historical)
+    assert len(old.observations) == 3 and old.observations[0].volume.value == 1000
+    assert old.receipts[0].source == "fugle_historical_candles"
+    owner.persist_bar_acquisition(old_req, old)
+    owner.persist_bar_acquisition(req, latest)
+    assert repo.historical_report_days(INSTRUMENT, {NOW.date()}) == {NOW.date()}
+    assert db.query(RawFetchResult).count() == 3
+    assert [r.source for r in db.query(MarketIntradayBar)] == ["fugle_historical_candles"] * 3
+    historical["data"][0]["date"] = preopen.isoformat()
+    assert not collect(NOW + timedelta(days=60), historical)[1].observations
+
+
+@pytest.mark.parametrize("fault", [None, "sha", "different_day", "wrong_total", "positive_minute",
+                                   "other_target", "unreleased", "rejected", "no_pointer"])
+def test_auction_only_has_no_regular_minutes_and_requires_matching_receipts(db, fault):
+    from hashlib import sha256
+    from app.db.models import SourceRegistry, RawFetchResult, JobRun
+    from app.market.providers.tw_intraday_bars import NSTOCK_MINUTE_URL
+    from app.market.intraday_repository import TaiwanIntradayBarRepository
+    from app.market.tw_intraday_capabilities import (
+        FUGLE_HTTP_INTRADAY_SOURCE, NSTOCK_INTRADAY_SOURCE, FUGLE_INTRADAY_PROVIDER,
+        NSTOCK_INTRADAY_PROVIDER, intraday_source_binding, minute_materialization_target,
+    )
+    after = NOW.replace(hour=16)
+    close = NOW.replace(hour=13, minute=30, second=0)
+    payload = candles_payload()
+    payload["data"] = [dict(payload["data"][0], date=close.isoformat())]
+    if fault == "positive_minute":
+        payload["data"].append(candles_payload()["data"][0])
+    if fault == "different_day":
+        payload["date"] = (NOW.date() + timedelta(days=1)).isoformat()
+    witness = {"data": [{"股票代號": "6488", "交易日": "20261028",
+                "總成交量": "2" if fault == "wrong_total" else "1", "分K": [
+                    {"交易日": "20261028", "交易時間": "133000", "開盤價": "99", "最高價": "103",
+                     "最低價": "98", "收盤價": "102", "成交量": "1"}]}]}
+    ids = []
+    for provider, source, report, url in (
+            (FUGLE_INTRADAY_PROVIDER, FUGLE_HTTP_INTRADAY_SOURCE, payload,
+             "https://api.fugle.tw/marketdata/v1.0/stock/intraday/candles/6488"),
+            (NSTOCK_INTRADAY_PROVIDER, NSTOCK_INTRADAY_SOURCE, witness, NSTOCK_MINUTE_URL + "?stock_id=6488")):
+        binding = intraday_source_binding(provider=provider, source=source)
+        origin = SourceRegistry(source_name=source, source_type=binding.source_type, category="market_data")
+        db.add(origin)
+        db.flush()
+        raw = json.dumps(report)
+        receipt = RawFetchResult(
+            source_id=origin.id, url=url, method="GET", status_code=200, parser_version=binding.parser_version,
+            raw_text=raw, content_hash="0" * 64 if fault == "sha" else sha256(raw.encode()).hexdigest(),
+            error_message="rejected" if fault == "rejected" else None,
+            fetched_at=(after if fault != "unreleased" else after + timedelta(seconds=1)).astimezone(timezone.utc))
+        db.add(receipt)
+        db.flush()
+        ids.append(receipt.id)
+    db.add(JobRun(target=minute_materialization_target("TPEX", "6489" if fault == "other_target" else "6488",
+                                                      NOW.date()), job_type="tw.bootstrap_intraday_base_1m",
+                  status="error" if not fault else "success", created_at=close.astimezone(timezone.utc),
+                  result_json=json.dumps({"last_raw_result_ids": ids if fault != "no_pointer" else []})))
+    db.commit()
+    gaps = TaiwanIntradayBarRepository(db).reconciled_empty_minutes(INSTRUMENT, NOW.date(), after, ())
+    assert len(gaps) == (0 if fault else 265)
+    assert close not in gaps and not db.query(MarketIntradayBar).count()
+    if not fault:
+        assert set(gaps.values()) == {tuple(f"raw_fetch_result:{i}" for i in ids)}
+
+
+def test_provisional_last_minute_does_not_close_completed_repair(db):
+    from app.market.tw_intraday_acquisition import TaiwanIntradayAcquisitionExecutor
+    from app.market.tw_intraday_platform import refresh_taiwan_intraday_bars
+    from app.db.models import MarketIntradayBarLineage
+
+    payload = candles_payload()
+    start = NOW.replace(minute=0, second=0)
+    payload["data"] = [dict(payload["data"][0], date=(start + timedelta(minutes=i)).isoformat())
+                       for i in range(265)]
+    calls = []
+    def collect(at):
+        def fetch(*args, **kwargs):
+            calls.append(at)
+            return FugleHttpPayload(json.dumps(payload), 200, None, 1)
+        return refresh_taiwan_intraday_bars(
+            db, stock_id="6488", target_trade_date=at.date(), requested_at=at,
+            descriptors=(FUGLE_HTTP_INTRADAY_DESCRIPTOR,),
+            acquisition=TaiwanIntradayAcquisitionExecutor(
+                clock=lambda: at, fugle=FugleHttpAdapter(clock=lambda: at, reader=fetch)))
+
+    before = start + timedelta(minutes=264, seconds=30)
+    after = start.replace(hour=15)
+    collect(before)
+    assert db.query(MarketIntradayBarLineage).filter_by(finalization="provisional").count() == 1
+    collect(after)
+    assert calls == [before, after]
+    assert db.query(MarketIntradayBarLineage).filter_by(finalization="final").count() == 265
+    collect(after)
+    assert calls == [before, after]
+
+
+def _history_pair(db, *, mutate=None, symbol="6488", received=None, gate=None):
+    from app.market.tw_intraday_acquisition import TaiwanIntradayAcquisitionExecutor
+    from app.market.tw_intraday_platform import refresh_taiwan_intraday_bars
+    calls = []
+    days = (NOW.date(), NOW.date() + timedelta(days=1))
+    first = candles_payload()
+    first.pop("date")
+    first["symbol"] = symbol
+    first["data"] += [dict(v, date=(datetime.fromisoformat(v["date"]) + timedelta(days=1)).isoformat())
+                      for v in first["data"]]
+    if mutate:
+        mutate(first)
+    at = received or NOW + timedelta(days=40)
+    def read(kind, target, timeout, **kw):
+        if gate is not None:
+            gate.wait(timeout=12)
+        assert target == symbol and kind == "historical_candles"
+        assert kw == dict(from_date=days[0], to_date=days[1])
+        calls.append(target)
+        return FugleHttpPayload(json.dumps(first), 200, None, 1)
+    result = refresh_taiwan_intraday_bars(db, stock_id=symbol, target_trade_date=days[1],
+        requested_at=at, repair_days=days, acquisition=TaiwanIntradayAcquisitionExecutor(
+            clock=lambda: at, fugle=FugleHttpAdapter(clock=lambda: at, reader=read)))
+    assert len(calls) == 1
+    return days, at, result
+
+
+def exercise_tpex_regular_activity(db, symbol, monkeypatch, fault=None):
+    from types import SimpleNamespace
+    from app.db.models import RawFetchResult, TaiwanIntradayRepairItem as Item
+    from app.jobs import taiwan_intraday_demand as demand, taiwan_intraday_repair as repair
+    from app.market.daily_ohlcv_platform import acquire_tpex_regular_activity
+    from app.market.daily_price_repository import TaiwanOfficialDailyBarRepository
+    from app.market.providers import _http, tw_official_daily as official
+
+    days, at, result = _history_pair(db, symbol=symbol)
+    assert result.persistence.committed
+    target = days[0]
+    request = {"trade_date": target.isoformat(), "consumer": "completed_session_repair"}
+    partial = {"current_session_bar_count": 3, "missing_ranges": [{"bucket_count": 262}]}
+    instrument = INSTRUMENT.model_copy(update={"symbol": symbol})
+    assert demand._needs_tpex_regular_activity(db, request, partial, instrument, at)
+    assert not demand._needs_tpex_regular_activity(db, dict(request, repair_days=["a"]), partial, instrument, at)
+    assert not demand._needs_tpex_regular_activity(db, dict(request, consumer="viewer"), partial, instrument, at)
+    positive = [symbol, "Test", "102", "+1", "99", "103", "98", "6,000", "600000", "4"]
+    table = {
+        "date": "115/10/28", "title": "上櫃股票每日收盤行情(不含定價)", "category": "所有證券(不含權證、牛熊證)",
+        "fields": ["代號", "名稱", "收盤 ", "漲跌", "開盤", "最高", "最低", "成交股數", "成交金額(元)", "成交筆數"],
+        "data": [positive], "totalCount": 1,
+    }
+    if fault == "volume":
+        positive[7] = "7,000"
+    if fault == "price":
+        positive[5] = "104"
+    if fault == "duplicate":
+        table.update(data=[positive, positive], totalCount=2)
+    if fault == "wrong_day":
+        table["date"] = "115/10/29"
+    if fault == "wrong_scope":
+        table["title"] = "上櫃股票行情"
+    if fault == "truncated":
+        table["totalCount"] = 2
+    raw = json.dumps({"stat": "ok", "date": "20261028", "tables": [table]})
+    def get(url, **kw):
+        assert url == official.tpex_regular_activity_url(target)
+        assert not db.in_transaction()
+        return SimpleNamespace(raise_for_status=lambda: None, status_code=200, content=raw.encode())
+    monkeypatch.setattr(_http, "get", get)
+    fetch = official.fetch_tpex_regular_receipt
+    monkeypatch.setattr(official, "fetch_tpex_regular_receipt", lambda *args:
+                        fetch(*args).model_copy(update={"fetched_at": at}))
+    summary, saved = acquire_tpex_regular_activity(db, trade_date=target, requested_at=at, timeout_seconds=10)
+    assert saved.committed and not saved.observations_written and summary.external_calls == 1
+    assert len(saved.raw_result_ids) == 1
+    owner = TaiwanOfficialDailyBarRepository(db)
+    assert not owner.tpex_regular_activity(target, as_of=at - timedelta(seconds=1))
+    assert not owner.tpex_regular_activity(days[1], as_of=at)
+    if fault == "hash":
+        db.get(RawFetchResult, saved.raw_result_ids[0]).raw_text = raw + " "
+        db.commit()
+    qualified = fault in (None, "volume", "price")
+    assert bool(owner.tpex_regular_activity(target, as_of=at)) == qualified
+    series = TaiwanBarService(db).read_bars(
+        instrument_id=symbol, interval="1m", requested_at=at,
+        from_time=NOW.replace(minute=0, second=0), to_time=NOW.replace(hour=13, minute=30, second=0))
+    assert len(series.bars) == 3
+    proven = [x for x in series.bucket_coverage if x.status.value == "verified_no_trade"]
+    if fault:
+        assert not proven
+        return
+    assert len(proven) == 262 and f"raw_fetch_result:{saved.raw_result_ids[0]}" in proven[0].evidence_refs
+    assert not demand._needs_tpex_regular_activity(db, request, partial, instrument, at)
+    row, state = repair.checkpoint(db, "test-tpex-receipt-" + symbol)
+    due = at + timedelta(hours=8)
+    frozen = {}
+    for index, status in enumerate(("pending", "active", "complete", "unfillable", "pending")):
+        code = str(int(symbol) + index)
+        frozen[code] = {"venue": "TPEX", "instrument_type": "stock"}
+        db.add(Item(trade_date=target, stock_id=code, status=status, acquisition_lane="repair",
+                    next_check_at=due, last_reason="WAITING_FOR_NEW_MINUTE_EVIDENCE"))
+    db.commit()
+    repair._wake_regular_activity(db, row, state, target, frozen, at)
+    assert state["tpex_regular_receipt"]["rechecks"] == 1
+    assert repair._scheduler_time(db.get(Item, (target, symbol)).next_check_at) == at
+    assert all(repair._scheduler_time(db.get(Item, (target, s)).next_check_at) == due for s in frozen if s != symbol)
+    db.get(Item, (target, symbol)).next_check_at = due
+    db.commit()
+    repair._wake_regular_activity(db, row, state, target, frozen, at)
+    assert repair._scheduler_time(db.get(Item, (target, symbol)).next_check_at) == due
+
+
+@pytest.mark.parametrize("fault", [None, "volume", "price", "duplicate", "wrong_day", "wrong_scope", "truncated", "hash"])
+def test_tpex_venue_proof_matches_only_exact_stored_ohlcv(db, monkeypatch, fault):
+    exercise_tpex_regular_activity(db, "6488", monkeypatch, fault)
+
+
+def exercise_verified_secondary_bars(db, symbol, fault=None):
+    from unittest.mock import patch
+    from app.market.intraday_repository import TaiwanIntradayBarRepository
+    from app.market.providers.tw_intraday_bars import IntradayProviderPayload, NStockIntradayAdapter, NSTOCK_MINUTE_URL
+    from app.market.tw_intraday_capabilities import NSTOCK_INTRADAY_DESCRIPTOR
+
+    inst = INSTRUMENT.model_copy(update={"symbol": symbol})
+    close = NOW.replace(hour=13, minute=30, second=0)
+    requested = close + timedelta(minutes=10)
+    req = build_taiwan_intraday_requirement(instrument=inst, interval="1m", range_value="1d",
+        policy=RealtimePolicy.PREFER_LIVE, requested_at=requested, acquiring=True, target_trade_date=NOW.date())
+    route = plan_data_acquisition_v2(req, (NSTOCK_INTRADAY_DESCRIPTOR,)).routes[0]
+    points = [{"交易日": "20261028", "交易時間": t, "開盤價": "99", "最高價": "103",
+               "最低價": "98", "收盤價": "102", "成交量": str(q)}
+              for t, q in zip(("090000", "090100", "090200", "133000"), (2, 2, 3, 1))]
+    if fault == "price":
+        points[0]["最高價"] = "104"
+    elif fault == "opposite":
+        points[0]["成交量"], points[1]["成交量"] = "3", "1"
+    elif fault == "closing":
+        points[-1]["成交量"] = "2"
+    elif fault == "other_bucket":
+        points[0]["交易時間"] = "090300"
+    raw = json.dumps({"data": [{"股票代號": symbol, "交易日": "20261028", "分K": points,
+                                 "總成交量": "9" if fault in {"total", "closing"} else "8"}]})
+    payload = IntradayProviderPayload(raw, "available", NSTOCK_MINUTE_URL + "?stock_id=" + symbol, 200)
+    data = NStockIntradayAdapter(reader=lambda *a: payload, clock=lambda: requested).acquire_route(req, route)
+    secondary = TaiwanIntradayBarTransaction(db).persist_bar_acquisition(req, data)
+    assert secondary.observations_written == 3
+
+    def auction(report):
+        report["data"].insert(3, dict(report["data"][0], date=close.isoformat()))
+    days, at, result = _history_pair(db, symbol=symbol, mutate=auction)
+    assert result.persistence.committed
+    def confirm(inst, end, cutoff, upper, last, price, lots):
+        return 987 if fault != "exchange" and (last, price, lots) == (close, 102, 8) else None
+    with patch.object(TaiwanIntradayBarRepository, "_closing_total_receipt", new=(
+            lambda owner, *args: confirm(*args))):
+        series = TaiwanBarService(db).read_bars(instrument_id=symbol, interval="1m", requested_at=at,
+            from_time=NOW.replace(minute=0, second=0), to_time=close)
+    proven = "TW_DATED_MINUTE_VOLUME_BELOW_VERIFIED_BOARD_LOTS" in series.limitations
+    assert proven == (fault is None)
+    assert len(series.bars) >= 3
+    if proven:
+        assert [b.volume.value for b in series.bars] == [2000, 2000, 3000]
+        assert {b.lineage.raw_receipt_id for b in series.bars} == {
+            f"raw_fetch_result:{secondary.raw_result_ids[0]}"}
+        assert sum(b.status.value == "verified_no_trade" for b in series.bucket_coverage) == 262
+    else:
+        assert any(b.status.value == "missing_evidence" for b in series.bucket_coverage)
+
+
+@pytest.mark.parametrize("fault", [None, "price", "opposite", "closing", "other_bucket", "total", "exchange"])
+def test_dated_undercount_requires_all_stored_minutes_and_independent_total(db, fault):
+    exercise_verified_secondary_bars(db, "6488", fault)
+
+
+def test_dated_page_persists_once_but_proof_is_scoped_by_day(db):
+    from app.market.intraday_repository import TaiwanIntradayBarRepository
+    from app.db.models import RawFetchResult
+    from unittest.mock import patch
+    days, at, result = _history_pair(db)
+    assert result.persistence.observations_written == 6 and result.persistence.committed
+    assert db.query(MarketIntradayBar).count() == 6 and db.query(RawFetchResult).count() == 1
+    owner = TaiwanIntradayBarRepository(db)
+    for d in days:
+        req = build_taiwan_intraday_requirement(instrument=INSTRUMENT, interval="1m", range_value="1d",
+            policy=RealtimePolicy.CACHE_ONLY, requested_at=at, acquiring=False, target_trade_date=d)
+        bars = owner.read_bar_candidates(req).candidates[0].bars
+        assert len(bars) == 3
+        assert not owner.reconciled_empty_minutes(INSTRUMENT, d, at, bars)
+        with patch.object(owner, "_closing_total_receipt", return_value=987) as verify:
+            gaps = owner.reconciled_empty_minutes(INSTRUMENT, d, at, bars)
+        assert len(gaps) == 262 and all(t.date() == d for t in gaps)
+        assert verify.call_args.args[-1] == 6
+        retry_at, ids = owner.completed_repair_sample(INSTRUMENT, d, at)
+        assert retry_at.hour == 16 and retry_at.minute == 30 and retry_at > at
+        assert ids == tuple(result.persistence.raw_result_ids)
+        assert owner.completed_repair_sample(INSTRUMENT, d, retry_at) is None
+        assert owner.historical_report_days(INSTRUMENT, set(days)) == set(days)
+
+
+@pytest.mark.parametrize("fault", ["scope", "adjusted", "date", "zone"])
+def test_history_rejects_cross_window_or_adjusted_page(db, fault):
+    def alter(payload):
+        if fault == "scope":
+            payload["data"][0]["date"] = (NOW - timedelta(days=1)).isoformat()
+        if fault == "adjusted":
+            payload["adjusted"] = True
+        if fault == "date":
+            payload["date"] = NOW.date().isoformat()
+        if fault == "zone":
+            payload["data"][0]["date"] = NOW.replace(tzinfo=None).isoformat()
+    _, _, result = _history_pair(db, mutate=alter)
+    assert "FUGLE_HISTORY_SCOPE_MISMATCH" in result.acquisition.limitations
+    assert not db.query(MarketIntradayBar).count()
+
+
+def test_history_requires_contiguous_old_completed_days_in_one_typed_page(db):
+    from app.market.tw_intraday_platform import refresh_taiwan_intraday_bars, COMPLETED_SESSIONS_PER_PAGE
+    from app.market.trading_calendar import next_taiwan_trading_day
+    days = [NOW.date()]
+    for _ in range(COMPLETED_SESSIONS_PER_PAGE):
+        days.append(next_taiwan_trading_day(days[-1]))
+    for page in [days, days[:3:2], days[1:3]]:
+        with pytest.raises(ValueError, match="TW_INTRADAY_INVALID_REPAIR_PAGE"):
+            refresh_taiwan_intraday_bars(db, stock_id="6488", target_trade_date=NOW.date(),
+                                        requested_at=NOW + timedelta(days=40), repair_days=tuple(page))
 
 
 @pytest.mark.parametrize("mutation", ["missing_time", "future", "previous_day", "oddlot", "trial"])
@@ -144,9 +553,9 @@ def test_conflicting_duplicate_missing_volume_and_missing_price_are_not_fabricat
     payload["data"][1].pop("high")
     payload["data"].append({**payload["data"][2], "volume": 10})
     _, result = acquire(payload, bars=True)
-    assert len(result.observations) == 1
-    assert result.observations[0].volume is None
-    assert "FUGLE_REJECTED_BAR_COUNT:2" in result.summary.limitations
+    # The equity candle contract requires evidence of a positive trade.
+    assert not result.observations
+    assert "FUGLE_REJECTED_BAR_COUNT:3" in result.summary.limitations
 
 
 @pytest.mark.parametrize("scope,delta,status,reason", [
@@ -272,8 +681,24 @@ def test_provisional_cutoff_never_claims_future_end(db):
     assert result.metadata["trade_value_coverage"]["scope"] == "observed_window"
 
 
+@pytest.fixture
+def continuation_clock(monkeypatch):
+    from app.ai import agentic_common, capability_contract, tools
+
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW.astimezone(tz) if tz else NOW.replace(tzinfo=None)
+
+    monkeypatch.setattr(capability_contract, "datetime", FrozenDateTime)
+    monkeypatch.setattr(tools, "_now", lambda: NOW)
+    calendar_status = tools.build_taiwan_calendar_status
+    monkeypatch.setattr(tools, "build_taiwan_calendar_status", lambda: calendar_status(NOW))
+    monkeypatch.setattr(agentic_common, "_now", lambda: NOW)
+
+
 @pytest.mark.parametrize("explicit_date", [False, True])
-def test_public_generated_continuation_binds_window_before_io(db, monkeypatch, explicit_date):
+def test_public_generated_continuation_binds_window_before_io(db, monkeypatch, explicit_date, continuation_clock):
     from app.ai import ask as ask_module
     from app.ai.schemas import AiAskRequest
     params = {"intraday_interval": "1m", "session_scope": "regular"}
@@ -325,19 +750,13 @@ def test_public_generated_continuation_binds_window_before_io(db, monkeypatch, e
     assert calls == []
 
 
-def test_current_session_projection_continuation_roundtrips_public_scope(db, monkeypatch):
+def test_current_session_projection_continuation_roundtrips_public_scope(db, monkeypatch, continuation_clock):
     from app.ai import ask as ask_module, capability_contract as contract
     from app.ai.schemas import AiAskRequest
     from app.market import tw_intraday_platform
     from test_omi_mcp_server import load_server_module
     from unittest.mock import Mock, patch
 
-    class FrozenDateTime(datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return NOW.astimezone(tz) if tz else NOW.replace(tzinfo=None)
-
-    monkeypatch.setattr(contract, "datetime", FrozenDateTime)
     eligibility = tw_intraday_platform.completed_taiwan_intraday_repair_eligibility
     monkeypatch.setattr(tw_intraday_platform, "completed_taiwan_intraday_repair_eligibility",
         lambda trade_date, **kw: eligibility(trade_date, now=NOW))
@@ -478,15 +897,16 @@ def test_cold_session_close_zero_budget_never_resurrects_defaults(db, seconds, c
     assert "ACQUISITION_BUDGET_ZERO" in bundle.session_close.acquisition.limitations
 
 
-def test_public_continuation_runs_existing_job_persists_rereads_and_replay_deduplicates(db, monkeypatch):
-    from app.ai import ask as ask_module, agentic_common
+def test_public_continuation_runs_existing_job_persists_rereads_and_replay_deduplicates(db, monkeypatch, continuation_clock):
+    from test_tw_bar_service import use_regular_trading_session
+    use_regular_trading_session(monkeypatch, NOW)
+    from app.ai import ask as ask_module
     from app.ai.schemas import AiAskRequest
     from app.jobs import taiwan_intraday_demand as demand
     from app.market.tw_intraday_acquisition import TaiwanIntradayAcquisitionExecutor
     from sqlalchemy.orm import sessionmaker
     monkeypatch.setattr(ask_module.portfolio_service, "get_position_context_for_scope", lambda *a, **kw: None)
     monkeypatch.setattr(demand, "_now", lambda: NOW)
-    monkeypatch.setattr(agentic_common, "_now", lambda: NOW)
     factory = sessionmaker(db.get_bind())
     monkeypatch.setattr(demand.jobs, "SessionLocal", factory)
     requests = []

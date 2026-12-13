@@ -1,14 +1,88 @@
 """KR consumer projections from one Shared-resolved, persisted daily series."""
 
 from datetime import date, datetime, timezone
+from math import isfinite
 
 from sqlalchemy.orm import Session
 
-from app.db.models import KRBarEvidence, RawFetchResult
+from app.db.models import KRBarEvidence, KRIndexDailyPrice, RawFetchResult
 from app.kr_market.daily_ohlcv_platform import KRDailyOhlcvPlatform, KRDailyResult
 from app.kr_market.chart_projection import aggregate_daily_rows
 from app.kr_market.schemas import KRDailyPriceRead
-from app.kr_market.trading_calendar import KR_MARKET_TIMEZONE
+from app.kr_market.sources import KR_INDEX_CONFIG_BY_ID
+from app.kr_market.trading_calendar import (
+    KR_MARKET_TIMEZONE, expected_kr_daily_price_date, is_kr_trading_day, previous_kr_trading_day,
+)
+from app.market.exchange_calendar_cache import exchange_calendar_read_scope
+from app.market_data.candidate_repository import required_daily_sessions
+
+
+def index_daily_target(*, through_date: date | None = None, now: datetime | None = None) -> date:
+    released = expected_kr_daily_price_date(now=now)
+    if released is None:
+        raise ValueError("No KR daily release date is available.")
+    return min(released, previous_kr_trading_day(through_date, include_value=True)) if through_date else released
+
+
+@exchange_calendar_read_scope()
+def index_chart_sessions(*, target: date, timeframe: str, bars: int) -> list[date]:
+    return required_daily_sessions(
+        target=target, timeframe=timeframe, bars=bars, previous_session=previous_kr_trading_day,
+    )
+
+
+def index_daily_eligible(row, *, fetched_at: datetime) -> bool:
+    config = KR_INDEX_CONFIG_BY_ID.get(row.index_id)
+    values = (row.open_value, row.high_value, row.low_value, row.close_value)
+    if (not config or row.provider != config.provider or row.currency != config.currency
+            or not all(v is not None and isfinite(v) and v > 0 for v in values)
+            or row.low_value > min(values) or row.high_value < max(values)
+            or (row.trade_volume is not None and row.trade_volume < 0)):
+        return False
+    return is_kr_trading_day(row.trade_date) and row.trade_date <= index_daily_target(now=fetched_at)
+
+
+@exchange_calendar_read_scope()
+def read_index_daily_rows(
+    db: Session, *, index_id: str, through_date: date | None = None,
+    start_date: date | None = None, limit: int | None = None, now: datetime | None = None,
+    include_provisional_if_empty: bool = False,
+) -> list[KRIndexDailyPrice]:
+    """Read newest released Naver index sessions. Stocks have their own canonical owner."""
+    config = KR_INDEX_CONFIG_BY_ID.get(index_id)
+    if not config:
+        return []
+    cutoff = now or datetime.now(timezone.utc)
+    if cutoff.tzinfo is None:
+        cutoff = cutoff.replace(tzinfo=timezone.utc)
+    target = index_daily_target(through_date=through_date, now=cutoff)
+    upper = cutoff.astimezone(KR_MARKET_TIMEZONE).date() if include_provisional_if_empty else target
+    rows = []
+    provisional = None
+    with db.no_autoflush:
+        query = db.query(KRIndexDailyPrice).filter(
+            KRIndexDailyPrice.index_id == index_id, KRIndexDailyPrice.provider == config.provider,
+            KRIndexDailyPrice.trade_date <= min(upper, through_date or upper),
+            KRIndexDailyPrice.fetched_at <= cutoff.astimezone(timezone.utc),
+        )
+        if start_date:
+            query = query.filter(KRIndexDailyPrice.trade_date >= start_date)
+        query = query.order_by(KRIndexDailyPrice.trade_date.desc(), KRIndexDailyPrice.id.desc())
+        for row in query.yield_per(128):
+            received = row.fetched_at
+            if received.tzinfo is None:
+                received = received.replace(tzinfo=timezone.utc)
+            if row.trade_date <= target and index_daily_eligible(row, fetched_at=received):
+                rows.append(row)
+                if limit and len(rows) >= limit:
+                    break
+            elif (include_provisional_if_empty and provisional is None
+                  and row.close_value and isfinite(row.close_value) and row.close_value > 0
+                  and is_kr_trading_day(row.trade_date)
+                  and row.trade_date == received.astimezone(KR_MARKET_TIMEZONE).date()
+                  and row.trade_date > index_daily_target(now=received)):
+                provisional = row
+    return rows or ([provisional] if provisional is not None else [])
 
 
 def _read_partial_after_refresh(db, owner, result, *, symbol, bars, now, to_date):
@@ -76,7 +150,9 @@ def read_chart(db: Session, *, symbol: str, timeframe="daily", bars=90, to_date=
     if timeframe not in {"daily", "weekly", "monthly"} or not 1 <= bars <= 5000:
         raise ValueError("Invalid KR chart timeframe or bar bound")
     now = now or datetime.now(timezone.utc)
-    required_daily = bars * {"daily": 1, "weekly": 5, "monthly": 23}[timeframe]
+    required_daily = len(index_chart_sessions(
+        target=index_daily_target(through_date=to_date, now=now), timeframe=timeframe, bars=bars,
+    ))
     owner = KRDailyOhlcvPlatform(db)
     result = (owner.refresh if acquire else owner.read)(symbol=symbol,
         bars=min(2500, required_daily), now=now, to_date=to_date,
@@ -111,18 +187,33 @@ def read_chart(db: Session, *, symbol: str, timeframe="daily", bars=90, to_date=
     }
 
 
-def refresh_daily(db: Session, *, symbol, outputsize="compact", to_date=None):
+def refresh_daily(db: Session, *, symbol, outputsize="compact", to_date=None,
+                  required_bars=None, timeframe="daily", refresh_requested=True):
     if outputsize not in {"compact", "full"}:
         raise ValueError("outputsize must be compact or full")
     owner = KRDailyOhlcvPlatform(db)
     now = datetime.now(timezone.utc)
-    bars = 250 if outputsize == "compact" else 2500
-    result = owner.refresh(symbol=symbol, bars=bars, now=now,
+    required = len(index_chart_sessions(
+        target=index_daily_target(through_date=to_date, now=now), timeframe=timeframe, bars=required_bars,
+    )) if required_bars is not None else (250 if outputsize == "compact" else 2500)
+    bars = min(2500, required)
+    result = owner.refresh(symbol=symbol, bars=bars, now=now, refresh_requested=refresh_requested,
         to_date=to_date, require_history_coverage=True)
     persistence = result.result.persistence
     result = _read_partial_after_refresh(db, owner, result, symbol=symbol, bars=bars, now=now, to_date=to_date)
-    return {"status": "success" if result.projection["decision_usable"] else "partial_success" if result.projection["facts_usable"] else "failed",
+    if required > bars:
+        result.projection["limitations"].append("KR_CHART_HISTORY_BOUND_REACHED")
+        result.projection["coverage_status"] = "partial" if result.projection["points"] else "missing"
+        result.projection["decision_usable"] = False
+    selected = result.result.resolved.bars
+    received = (selected and str(selected[-1].lineage.raw_receipt_id) in {str(i) for i in persistence.raw_result_ids}
+                and result.projection["freshness_status"] == "current")
+    if refresh_requested and not received:
+        result.projection["limitations"].append("KR_REFRESH_TARGET_NOT_RECEIVED")
+    ready = result.projection["decision_usable"] and (not refresh_requested or received)
+    return {"status": "success" if ready else "partial_success" if result.projection["facts_usable"] else "failed",
         "provider": result.projection["selected_provider"] or "unavailable", "symbol": result.identity.storage_symbol,
-        "fetched_count": len(result.result.resolved.bars), "inserted_count": persistence.observations_inserted,
+        "fetched_count": persistence.observations_written + persistence.observations_unchanged,
+        "inserted_count": persistence.observations_inserted,
         "updated_count": 0, "message": "; ".join(result.projection["limitations"]),
         "resolved_evidence": {key: value for key, value in result.projection.items() if key != "points"}}

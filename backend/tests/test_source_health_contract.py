@@ -57,6 +57,12 @@ class SourceHealthContractTests(unittest.TestCase):
             **common,
         )
         self.assertEqual(stale[:3], ("stale", False, "stale"))
+        for latest, status in ((date(2026, 7, 11), "future"), (None, "unknown")):
+            result = daily_row_status(
+                row_count=1, latest_data_date=latest, expected_data_date=date(2026, 7, 10),
+                freshness_required=True, **common,
+            )
+            self.assertEqual(result[:3], (status, False, status))
         self.assertIn("2026-07-09", stale[3])
         self.assertEqual(
             daily_row_status(

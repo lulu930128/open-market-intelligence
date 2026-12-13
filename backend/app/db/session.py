@@ -25,6 +25,9 @@ connect_args = {}
 
 if settings.database_url.startswith("sqlite"):
     connect_args = {"check_same_thread": False, "timeout": 30}
+elif make_url(settings.database_url).get_backend_name() == "postgresql":
+    from app.db.postgres_coordination import runtime_options
+    connect_args = runtime_options()
 
 
 engine_options: dict[str, object] = {"connect_args": connect_args}
@@ -38,7 +41,22 @@ engine_options: dict[str, object] = {"connect_args": connect_args}
 if settings.database_url.startswith("sqlite"):
     engine_options["poolclass"] = NullPool
 
+if make_url(settings.database_url).get_backend_name() == "postgresql":
+    engine_options.update(hide_parameters=True, pool_pre_ping=True)
 engine = create_engine(settings.database_url, **engine_options)
+_last_postgres_binding = None
+if engine.dialect.name == "postgresql":
+    from app.db.postgres_coordination import verify_publication
+
+    @event.listens_for(engine, "connect")
+    def _check_postgres_publication(dbapi, _record):
+        global _last_postgres_binding
+        try:
+            binding = verify_publication(dbapi, settings.postgres_publication_id)
+        finally:
+            dbapi.rollback()
+        _last_postgres_binding = dict(binding, verified_at=datetime.now(timezone.utc).isoformat())
+
 engine_admission = EngineAdmission(engine)
 if engine.dialect.name == "sqlite" and engine.dialect.driver == "pysqlite":
     from app.db.write_coordination import observe_sqlite_writers
@@ -83,7 +101,7 @@ def database_binding_metadata() -> dict[str, object]:
         settings_match = make_url(settings.database_url) == _binding_url
     except (ArgumentError, TypeError, ValueError):
         settings_match = False
-    return {
+    result = {
         "diagnostic_contract": "omi.engine-binding.v1",
         "pid": os.getpid(),
         "engine_metadata_captured_at": _binding_captured_at,
@@ -97,6 +115,11 @@ def database_binding_metadata() -> dict[str, object]:
         "loaded_release_identity": "UNATTESTED",
         "source_hash_basis": None,
     }
+    if same_url and _last_postgres_binding is not None:
+        result.update(target=dict(_last_postgres_binding), path_basis=None,
+                      evidence_scope="last_authenticated_physical_connection",
+                      database_handle_binding="VERIFIED_AT_CONNECTION_OPEN")
+    return result
 
 
 if settings.database_url.startswith("sqlite"):
@@ -127,6 +150,32 @@ SessionLocal = sessionmaker(
     autoflush=False,
     bind=engine,
 )
+
+
+@contextmanager
+def journal_maintenance_sessions():
+    if engine.dialect.name != "postgresql":
+        yield SessionLocal
+        return
+    configured = settings.postgres_journal_maintenance_url
+    if configured is None:
+        raise RuntimeError("POSTGRESQL_JOURNAL_MAINTENANCE_LOGIN_REQUIRED")
+    url = make_url(configured.get_secret_value())
+    if (url.drivername != "postgresql+psycopg" or url.host != engine.url.host
+            or url.port != engine.url.port or url.database != engine.url.database):
+        raise RuntimeError("POSTGRESQL_JOURNAL_MAINTENANCE_TARGET_MISMATCH")
+    from app.db.postgres_coordination import runtime_options, verify_publication
+    maintenance = create_engine(url, connect_args=runtime_options(), poolclass=NullPool, hide_parameters=True)
+    @event.listens_for(maintenance, "connect")
+    def _check_publication(driver, _record):
+        try:
+            verify_publication(driver, settings.postgres_publication_id, journal_maintenance=True)
+        finally:
+            driver.rollback()
+    try:
+        yield sessionmaker(bind=maintenance, autoflush=False)
+    finally:
+        maintenance.dispose()
 
 
 def init_db() -> None:

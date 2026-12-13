@@ -65,7 +65,7 @@ def test_eod_236_390_zero_canonical_postconditions_and_retry_bounds():
     def run(now):
         return owner.reconcile_us_intraday_session(
             configured_symbols="SSO,AMD", trade_date=DAY, max_symbols=2,
-            max_external_calls=2, now=now, session_factory=lambda: db,
+            max_external_calls=2, now=now, clock=lambda: now, session_factory=lambda: db,
             platform_factory=lambda _db: platform,
         )
 
@@ -83,11 +83,17 @@ def test_eod_236_390_zero_canonical_postconditions_and_retry_bounds():
     assert amd["status"] == "missing" and amd["coverage"]["missing_slot_count"] == 390
     assert calls == ["SSO", "AMD"]
     assert run(AFTER_HOURS + timedelta(minutes=1))["results"][0]["reason"] == "cooldown"
-    for minutes in (15, 30, 45):
+    retry = run(AFTER_HOURS + timedelta(minutes=15))
+    assert retry["results"][0]["reason"] == "canonical_reread_incomplete"
+    for minutes in (30, 45):
         result = run(AFTER_HOURS + timedelta(minutes=minutes))
-    assert result["results"][0]["reason"] == "canonical_reread_incomplete"
-    assert result["results"][1]["reason"] == "acquisition_plan_unfillable"
-    assert calls == ["SSO", "AMD", "SSO", "SSO", "SSO"]
+        # The same receipt and no new writes block repeated identical IO.
+        assert all(item["reason"] == "acquisition_plan_unfillable" for item in result["results"])
+    assert calls == ["SSO", "AMD", "SSO"]
+    next_day = run(AFTER_HOURS + timedelta(days=1))
+    assert next_day["results"][0]["reason"] == "canonical_reread_incomplete"
+    assert next_day["results"][1]["reason"] == "acquisition_plan_unfillable"
+    assert calls == ["SSO", "AMD", "SSO", "SSO"]
     assert db.query(MarketIntradayBar).count() == 626  # no fabricated bars
     db.close()
 

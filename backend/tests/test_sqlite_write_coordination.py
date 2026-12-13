@@ -20,6 +20,21 @@ def _sqlite_session() -> MagicMock:
 
 
 class SqliteWriteCoordinationTests(unittest.TestCase):
+    def test_single_attempt_restores_timeout_and_never_replays_a_mutation(self):
+        from sqlalchemy import create_engine
+        engine = create_engine("sqlite:///:memory:", connect_args={"timeout": 0.125})
+        calls = []
+        with Session(engine) as db:
+            def action():
+                calls.append(db.connection().exec_driver_sql("PRAGMA busy_timeout").scalar_one())
+                raise OperationalError("UPDATE x", {}, Exception("database is locked"))
+
+            with self.assertRaises(SqliteWriteBusyError):
+                run_with_sqlite_write_retry(db, action, reserve_writer=True, retry_delays_seconds=())
+            self.assertEqual(calls, [125])
+            self.assertEqual(db.connection().exec_driver_sql("PRAGMA busy_timeout").scalar_one(), 125)
+        engine.dispose()
+
     def test_retries_complete_action_after_rolling_back_locked_snapshot(self) -> None:
         db = _sqlite_session()
         action = MagicMock(

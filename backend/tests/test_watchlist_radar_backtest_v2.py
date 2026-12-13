@@ -9,18 +9,15 @@ from sqlalchemy.orm import Session
 
 from app.db.models import (
     Base,
-    MarketDailyPrice,
-    RawFetchResult,
     RadarBacktestRun,
     RadarFeatureSnapshot,
     RadarOutcomePath,
     RadarRuleEvaluation,
     RadarUniverseObservation,
-    SourceRegistry,
     StockMaster,
     WatchlistGroup,
 )
-from app.sources.defaults import TWSE_DAILY_TRADING_SOURCE_NAME
+from test_tw_public_quote_platform import _publish_official_close
 from app.watchlists.radar_backtest_v2 import (
     RadarBacktestRequest,
     build_purged_walk_forward_splits,
@@ -74,13 +71,6 @@ class WatchlistRadarBacktestV2Tests(unittest.TestCase):
         self,
     ) -> None:
         with Session(self.engine) as db:
-            source = SourceRegistry(
-                source_name=TWSE_DAILY_TRADING_SOURCE_NAME,
-                source_type="official",
-                category="market_daily_price",
-                reliability_level="official",
-            )
-            db.add(source)
             db.add_all(
                 [
                     StockMaster(
@@ -99,40 +89,13 @@ class WatchlistRadarBacktestV2Tests(unittest.TestCase):
                 date(2026, 7, 28),
                 date(2026, 7, 29),
             ]
-            raw_result_id = 1
             for stock_id, observed_dates in (
                 ("2330", trade_dates),
                 ("2317", trade_dates[:2]),
             ):
                 for trade_date in observed_dates:
-                    raw = RawFetchResult(
-                        source_id=source.id,
-                        fetched_at=datetime.combine(
-                            trade_date,
-                            datetime.min.time(),
-                            tzinfo=UTC,
-                        ).replace(hour=8),
-                        method="GET",
-                        content_hash=(
-                            f"radar-backtest-{stock_id}-{trade_date.isoformat()}"
-                        ),
-                        parser_version="radar-backtest-test-v1",
-                    )
-                    db.add(raw)
-                    db.flush()
-                    db.add(
-                        MarketDailyPrice(
-                            source_id=source.id,
-                            raw_result_id=raw.id,
-                            trade_date=trade_date,
-                            stock_id=stock_id,
-                            open_price=99,
-                            high_price=101,
-                            low_price=98,
-                            close_price=100,
-                        )
-                    )
-                    raw_result_id += 1
+                    at = datetime.combine(trade_date, datetime.min.time(), tzinfo=UTC).replace(hour=8)
+                    _publish_official_close(db, stock_id, 100, at, ohl=(99, 101, 98))
             db.commit()
 
             result = point_in_time_daily_coverage(

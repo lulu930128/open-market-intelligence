@@ -14,7 +14,9 @@ from sqlalchemy import Column, Integer, MetaData, String, Table, Text, UniqueCon
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
+from app.db.query_expressions import json_integer, json_number
 from app.research.journal_projection import projection, projection_row, read_summary
+from app.research import journal_storage
 from app.research.market_policy import ResearchMarket, frozen_sessions
 from app.research.trade_proposal import (
     MidSwingWindow, ObservationStrategy, PaperCosts, PaperStrategy, ProposalEvidence, ProposalVersion, content_hash, utc_text,
@@ -28,10 +30,26 @@ class ProposalDeletedError(LookupError):
     """The proposal has been removed at the requested knowledge time."""
 
 
+class ScreenExpiredError(Exception):
+    """Frozen TW screen evidence has been physically reclaimed."""
+
+
+def failed_direction_projection(reason: str | None) -> bool:
+    """Recognize the pre-fix, truncated PG proposal-head SELECT receipt only."""
+    message = (reason or "").removeprefix("ProgrammingError:")
+    return (message.startswith("(psycopg.errors.UndefinedFunction) operator does not exist: text = integer\n")
+            and "earch_proposal_list_revision.fields" in message)
+
+
 def write_contention(error: BaseException) -> bool:
-    """Only SQLite BUSY/LOCKED is recoverable; never retry an arbitrary write."""
+    """Recognize admission contention. Never retry an arbitrary write."""
+    from app.db.postgres_coordination import ResearchWriteBusy
+    if isinstance(error, ResearchWriteBusy):
+        return True
     if not isinstance(error, OperationalError):
         return False
+    if getattr(error.orig, "sqlstate", None) in {"55P03", "40P01", "40001"}:
+        return True
     code = getattr(error.orig, "sqlite_errorcode", None)
     return (code & 255) in {5, 6} if isinstance(code, int) else str(error.orig).lower() in {
         "database is locked", "database table is locked", "database is busy"}
@@ -45,6 +63,9 @@ def reserve_write(db: Session) -> None:
     """
     if db.get_bind().dialect.name == "sqlite":
         db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+    elif db.get_bind().dialect.name == "postgresql":
+        from app.db.postgres_coordination import reserve_research
+        reserve_research(db.connection())
 
 
 proposal_versions = Table(
@@ -64,6 +85,8 @@ proposal_versions = Table(
 
 def _decode(row, previous=None) -> ProposalVersion:
     data = json.loads(row.payload_json)
+    if data.get("_storage") == journal_storage.FORMAT:
+        data = journal_storage.unpack(data)
     if data.get("_storage") == "research.tombstone.v1":
         if previous is None or previous.revision_id != row.supersedes or previous.creation_id != row.creation_id:
             raise ValueError("Missing tombstone predecessor")
@@ -84,15 +107,32 @@ def _tombstone_json(version):
 
 
 def _insert(db: Session, version: ProposalVersion) -> ProposalVersion:
+    predecessors = []
+    projected = projection_row(version, predecessors=predecessors)
     payload = _tombstone_json(version) if version.deleted_at is not None else version.model_dump_json()
+    if version.market == "TW" and json.loads(projected["fields"])[17] and version.deleted_at is None:
+        payload = journal_storage.pack(payload, version.market, version.symbol)
     db.execute(insert(proposal_versions).values(
         revision_id=version.revision_id, creation_id=version.creation_id,
         revision=version.revision, supersedes=version.supersedes,
         recorded_at=utc_text(version.recorded_at), effective_at=utc_text(version.effective_at),
-        writer_format=1, payload_json=payload, payload_hash=content_hash(version.model_dump(mode="json")),
+        writer_format=2, payload_json=payload, payload_hash=content_hash(version.model_dump(mode="json")),
     ))
-    db.execute(insert(projection).values(**projection_row(version)))
+    db.execute(insert(projection).values(**projected))
+    if projected["source_id"] and expired(db, projected["source_id"]):
+        raise ScreenExpiredError("RESEARCH_SCREEN_EXPIRED")
+    for parent in predecessors:
+        if expired(db, parent):
+            raise ProposalDeletedError("RESEARCH_SCREEN_EXPIRED")
+        from .retention_schema import predecessor
+        db.execute(insert(predecessor).values(revision_id=version.revision_id, source_id=parent))
     return version
+
+
+def expired(db, creation_id):
+    from .retention_schema import expired as expired_proposals
+    return db.scalar(select(expired_proposals.c.creation_id).where(
+        expired_proposals.c.creation_id == creation_id)) is not None
 
 
 def create_proposal(
@@ -138,6 +178,8 @@ def list_versions(db: Session, *, creation_id: str, as_of: datetime) -> tuple[Pr
         proposal_versions.c.recorded_at <= utc_text(as_of),
     ).order_by(proposal_versions.c.revision)).all()
     versions = []
+    if not rows and expired(db, creation_id):
+        raise ScreenExpiredError("RESEARCH_SCREEN_EXPIRED")
     for row in rows:
         versions.append(_decode(row, versions[-1] if versions else None))
     return tuple(versions)
@@ -183,7 +225,13 @@ _HEAD_FIELD_PATHS = {path: f"$[{i}]" for i, path in enumerate(_HEAD_FIELDS)}
 
 
 def _compact_head_field(columns, path):
-    return func.json_extract(columns.fields, _HEAD_FIELD_PATHS[path])
+    position = _HEAD_FIELD_PATHS[path]
+    if path == "$.strategy.direction":
+        return case((func.json_type(columns.fields, position) == "integer",
+                     json_integer(columns.fields, position)))
+    if path == "$.strategy.screening.right_trend.proximity_fraction":
+        return json_number(columns.fields, position)
+    return func.json_extract(columns.fields, position)
 
 
 @dataclass(frozen=True)
@@ -376,6 +424,8 @@ def list_proposal_heads(db: Session, *, as_of: datetime, limit: int, offset: int
         return tuple(read_summary(raw, as_of) for raw in db.scalars(page.with_only_columns(projection.c.summary_json)))
     # Load payloads only for selected revisions and preserve page ordering.
     ids = db.scalars(page).all()
+    if not ids:
+        return ()
     rows = db.execute(select(proposal_versions).where(proposal_versions.c.revision_id.in_(ids)))
     by_id = {row.revision_id: _decode(row) for row in rows}
     return tuple(by_id[identity] for identity in ids)
@@ -396,7 +446,7 @@ def first_screening_basis(db, *, market, as_of):
     """Earliest saved basis by event and side, bounded by journal knowledge time."""
     fields = projection.c.fields
     event = func.json_extract(fields, "$[11]")
-    side = func.json_extract(fields, "$[6]")
+    side = json_integer(fields, "$[6]")
     basis = func.json_extract(fields, "$[5]")
     query = select(projection.c.symbol, event, side, func.min(basis)).where(
         projection.c.market == market, projection.c.recorded_at <= utc_text(as_of),

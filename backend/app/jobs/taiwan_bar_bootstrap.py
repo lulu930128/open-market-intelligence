@@ -318,7 +318,6 @@ def enqueue_taiwan_index_daily_bootstrap(
         ),
     )
 __all__ = [
-    "TAIWAN_VIEWER_WARMUP_SUCCESS_REUSE_SECONDS",
     "enqueue_taiwan_index_daily_bootstrap",
     "enqueue_taiwan_intraday_bar_bootstrap",
     "enqueue_taiwan_intraday_viewer_warmup",

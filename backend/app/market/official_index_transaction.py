@@ -8,6 +8,7 @@ from decimal import Decimal
 
 from sqlalchemy.orm import Session
 
+from app.db.postgres_coordination import reserve_market_writes
 from app.db.models import (
     DataQualityCheck,
     MarketIndexDailyStat,
@@ -247,6 +248,10 @@ class TaiwanOfficialIndexTransaction:
         observation_counts: dict[tuple[str, str], int] = {}
         limitations = list(acquisition.summary.limitations)
         try:
+            reserve_market_writes(self._db, [
+                *(f"tw-index-source:{receipt.source}" for receipt in acquisition.receipts),
+                *(f"tw-index:{r.index_id}:{r.trade_date}" for r in acquisition.observations),
+            ])
             for receipt in acquisition.receipts:
                 key = (receipt.provider, receipt.source)
                 if key in receipts_by_source:
@@ -256,6 +261,9 @@ class TaiwanOfficialIndexTransaction:
                 receipts_by_source[key] = (source, raw, receipt)
                 raw_ids.append(raw.id)
             for observation in acquisition.observations:
+                if (requirement.from_date is None or requirement.to_date is None
+                        or not requirement.from_date <= observation.trade_date <= requirement.to_date):
+                    raise ValueError("index observation crossed requested date range")
                 if observation.index_id != requirement.target.scope_key:
                     raise ValueError("index observation crossed requested dataset scope")
                 key = (observation.lineage.provider, observation.lineage.source)

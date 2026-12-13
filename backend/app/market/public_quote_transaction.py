@@ -8,6 +8,7 @@ import json
 
 from sqlalchemy.orm import Session
 
+from app.db.postgres_coordination import reserve_market_writes
 from app.db.models import (
     DataQualityCheck,
     RawFetchResult,
@@ -412,6 +413,7 @@ class TaiwanPublicQuoteTransaction:
         transaction_limitations: dict[tuple[str, str], list[str]] = {}
         written = unchanged = 0
         try:
+            reserve_market_writes(self._db, ("source:" + r.source for r in acquisition.receipts))
             for receipt in acquisition.receipts:
                 key = (receipt.provider, receipt.source)
                 if key in receipts:

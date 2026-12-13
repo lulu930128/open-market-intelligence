@@ -25,7 +25,7 @@ from app.market.trading_calendar import (
     previous_taiwan_trading_day,
 )
 from app.market.cross_market.relation_store import build_relation_registry_read
-from app.resource_market.fx_freshness import evaluate_fx_freshness, fx_daily_data_date
+from app.resource_market.fx_freshness import evaluate_fx_freshness, completed_fx_data_date
 from app.us_market.daily_ohlcv_platform import USDailyOhlcvPlatform
 
 
@@ -805,7 +805,7 @@ def _latest_usd_twd(
                 .all()
             )
             for row in rows:
-                data_date = fx_daily_data_date(row.bar_time, row.raw_payload_json)
+                data_date = completed_fx_data_date(row.bar_time, row.raw_payload_json, row.fetched_at)
                 if (
                     data_date != aligned_trade_date
                     or not _positive(row.close_price)

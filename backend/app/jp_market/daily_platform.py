@@ -74,7 +74,7 @@ class JPDailyPlatform:
     @staticmethod
     def requirement(*, instrument: InstrumentKey, start_date: date, end_date: date,
                     requested_at: datetime, max_bars: int = 500, max_rows: int = 5000,
-                    minimum_bars: int = 1, acquire: bool = False):
+                    minimum_bars: int = 1, acquire: bool = False, allow_partial_fallback: bool = False):
         if start_date > end_date or (end_date - start_date).days >= 3650:
             raise ValueError("JP daily date range must be ordered and within 3650 days")
         return DataRequirementV2(
@@ -84,7 +84,8 @@ class JPDailyPlatform:
                 start_at=datetime.combine(start_date, time(9), tzinfo=JP_MARKET_TIMEZONE),
                 end_at=jp_daily_session_end(end_date), max_bars=max_bars,
                 completed_only=True, price_basis="raw",
-                coverage=BarCoverageRequirement(minimum_bar_count=minimum_bars),
+                coverage=BarCoverageRequirement(minimum_bar_count=minimum_bars,
+                                                allow_partial_fallback=allow_partial_fallback),
             ),
             purpose=DataPurpose.RESEARCH,
             realtime_policy=RealtimePolicy.PREFER_LIVE if acquire else RealtimePolicy.CACHE_ONLY,
@@ -99,13 +100,15 @@ class JPDailyPlatform:
         requirement = self.requirement(**kwargs)
         return MarketDataGateway().resolve_bars(requirement, reader=self.reader)
 
-    def refresh_daily_ohlcv(self, *, acquisition_port=None, descriptors=None, **kwargs):
+    def refresh_daily_ohlcv(self, *, acquisition_port=None, descriptors=None,
+                            refresh_requested=False, coverage_satisfied=None, **kwargs):
         requirement = self.requirement(**kwargs, acquire=True)
         available = tuple(d for d in JP_DAILY_DESCRIPTORS if d.provider_key != "jquants" or settings.jquants_api_key)
         result = MarketDataGateway().resolve_bars(
             requirement, reader=self.reader, descriptors=available if descriptors is None else descriptors,
             acquisition_port=acquisition_port or JPDailyAcquisition(),
             transaction_port=JPBarTransaction(self.db), route_resolution_gate=True,
+            refresh_requested=refresh_requested, coverage_satisfied=coverage_satisfied,
         )
         publish_daily_attempts(self.db, symbol=requirement.target.instrument.symbol, result=result)
         return result

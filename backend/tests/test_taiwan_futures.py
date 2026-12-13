@@ -172,8 +172,8 @@ def sample_txf_after_hours_chart_payload() -> dict:
     }
 
 
-def sample_daily_html() -> str:
-    return """
+def sample_daily_html(day=date(2026, 6, 12)) -> str:
+    return day.strftime("%Y/%m/%d") + """&nbsp;&nbsp;08:45~13:45 一般交易時段行情表
     <table>
       <tr>
         <th>契約</th><th>到期月份</th><th>開盤價</th><th>最高價</th><th>最低價</th>
@@ -351,6 +351,14 @@ class TaiwanFuturesParserTests(unittest.TestCase):
         self.assertEqual(row["regular_volume"], 153072)
         self.assertEqual(row["total_volume"], 409092)
         self.assertEqual(row["open_interest"], 25847)
+
+    def test_regular_report_heading_must_prove_the_requested_day(self):
+        from app.market.tw_futures import TaiwanFuturesFetchError
+        for html in (sample_daily_html(date(2026, 6, 11)), sample_daily_html().replace("一般交易時段行情表", "盤後交易時段行情表"),
+                     sample_daily_html().split("<table>")[1]):
+            with self.assertRaisesRegex(TaiwanFuturesFetchError, "DATE_OR_SESSION_UNVERIFIED"):
+                parse_taifex_daily_market_html(symbol="MXF", trade_date=date(2026, 6, 12),
+                    html_text='<input value="2026/06/12">' + html)
 
 
 class TaiwanFuturesMarketStatusTests(unittest.TestCase):
@@ -884,6 +892,14 @@ class TaiwanFuturesPersistenceTests(unittest.TestCase):
         self.assertEqual(window["effective_end_date"], date(2026, 7, 17))
         self.assertTrue(window["skipped_unreleased_end_date"])
 
+    def test_latest_daily_refresh_does_not_request_an_unreleased_weekend(self) -> None:
+        now = datetime(2026, 7, 19, 16, tzinfo=TAIWAN_TZ)
+        window = resolve_taiwan_futures_daily_refresh_window(now=now)
+        self.assertEqual(window["requested_end_date"], date(2026, 7, 17))
+        self.assertFalse(window["skipped_unreleased_end_date"])
+        explicit = resolve_taiwan_futures_daily_refresh_window(end_date=now.date(), now=now)
+        self.assertTrue(explicit["skipped_unreleased_end_date"])
+
     def test_daily_refresh_window_allows_current_trade_date_after_release(self) -> None:
         window = resolve_taiwan_futures_daily_refresh_window(
             start_date=date(2026, 7, 17),
@@ -915,6 +931,62 @@ class TaiwanFuturesPersistenceTests(unittest.TestCase):
 if __name__ == "__main__":
     unittest.main()
 
+def sample_daily_download():
+    from types import SimpleNamespace
+    from app.market.tw_futures import _DAILY_CSV_HEADER
+    records = [",".join(_DAILY_CSV_HEADER)]
+    for day in (11, 12):
+        for session, qty in (("盤後", 300), ("一般", 500)):
+            records.append(f"2026/06/{day},MTX,202606  ,108,112,107,111,-1,-0.3%,{qty},110,80,107,108,130,99,,{session},,")
+    return SimpleNamespace(content="\r\n".join(records).encode("cp950"))
+
+
+def test_daily_download_requires_valid_scope_and_separate_sessions():
+    import pytest
+    import json
+    from app.market.tw_futures import parse_taifex_daily_market_download as parse
+    kwargs = dict(symbol="MXF", days=[date(2026, 6, 11), date(2026, 6, 12)])
+    data = sample_daily_download().content.decode("cp950")
+    cases = [data.replace("MTX", "TX"), data.replace("06/12", "06/13"),
+             data.replace("交易日期", "日期"), data.replace("盤後", "一般"), "<html></html>"]
+    for case in cases:
+        with pytest.raises(TaiwanFuturesFetchError):
+            parse(**kwargs, content=case.encode())
+    rows = parse(**kwargs, content=sample_daily_download().content)
+    assert len(rows) == 2 and rows[0]["total_volume"] == 800 and rows[1]["regular_volume"] == 500
+    assert rows[0]["change"] == -1 and rows[1]["change_pct"] == -0.3
+    assert json.loads(rows[0]["raw_payload_json"])["sessions"]["盤後"][9] == "300"
+    assert not parse(**kwargs, content=data.replace("202606", "202606W2").encode())
+    assert not parse(**kwargs, content="\n".join(r for r in data.splitlines() if "一般" not in r).encode())
+    regular = "\n".join(r for r in data.splitlines() if "盤後" not in r)
+    assert parse(**kwargs, content=regular.encode())[0]["total_volume"] is None
+
+
+def test_daily_throttle_stops_months_and_symbols_and_respects_retry_after(monkeypatch):
+    import pytest
+    from app.observability.provider_http import ProviderHttpError, ProviderHttpFailure, ProviderRequestContext
+    from app.market import tw_futures as tf
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine)
+    calls = []
+    def limited(symbol, days):
+        calls.append(symbol)
+        failure = ProviderHttpFailure(context=ProviderRequestContext(
+            market="tw", provider="taifex", resource="futures_daily_report", target=symbol),
+            status="rate_limited", source_url="https://example.test/", http_status_code=429,
+            rate_limited=True, retry_after_seconds=60)
+        raise TaiwanFuturesFetchError("throttled") from ProviderHttpError("429", failure=failure)
+    monkeypatch.setattr(tf, "_fetch_daily_window", limited)
+    with Session(engine) as db:
+        for reason in ("throttled", "RETRY_AFTER"):
+            with pytest.raises(TaiwanFuturesFetchError, match=reason):
+                refresh_taiwan_futures_daily_bars(db, start_date=date(2026, 6, 11),
+                                                  end_date=date(2026, 7, 17), force=True)
+            assert not db.in_transaction()
+        assert len(calls) == 1
+    engine.dispose()
+
+
 def test_daily_fetch_releases_sqlite_writer_between_provider_calls(tmp_path, monkeypatch):
     import sqlite3
     from contextlib import closing
@@ -922,20 +994,21 @@ def test_daily_fetch_releases_sqlite_writer_between_provider_calls(tmp_path, mon
 
     path = tmp_path / "futures.db"
     engine = create_engine(f"sqlite:///{path.as_posix()}")
-    TaiwanFuturesDailyBar.__table__.create(engine)
+    Base.metadata.create_all(engine)
     calls = []
     def fetch(**kwargs):
         # A second independent writer, such as a JobRun or checkpoint, can
         # enter during every network callback, even after a cold date.
+        assert not db.in_transaction()
         with closing(sqlite3.connect(path, timeout=0)) as other:
             other.execute("BEGIN IMMEDIATE")
             other.rollback()
         calls.append(kwargs["trade_date"])
-        return sample_daily_html(), "https://example.test/daily"
+        return sample_daily_html(kwargs["trade_date"]), "https://example.test/daily"
 
     monkeypatch.setattr(tw_futures, "fetch_taifex_daily_market_html", fetch)
     with Session(engine) as db:
         rows = refresh_taiwan_futures_daily_bars(db, symbols=["MXF"],
-            start_date=date(2026, 6, 11), end_date=date(2026, 6, 12))
+            start_date=date(2026, 6, 30), end_date=date(2026, 7, 1))
         assert len(calls) == len(rows) == db.query(TaiwanFuturesDailyBar).count() == 2
     engine.dispose()

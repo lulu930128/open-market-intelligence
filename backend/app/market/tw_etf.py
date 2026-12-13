@@ -184,6 +184,8 @@ def refresh_etf_trading_units(db, venue, day, *, timeout_seconds):
     except (TaiwanEtfProviderError, TypeError, KeyError, ValueError) as exc:
         units, error = {}, str(exc) if isinstance(exc, TaiwanEtfProviderError) else type(exc).__name__
     def persist():
+        from app.db.postgres_coordination import reserve_market_writes
+        reserve_market_writes(db, ["source:" + name])
         rid = _persist_etf_reference(db, venue, "trading_units", day, receipt, ETF_DUAL_URLS[venue])
         db.commit()
         return rid
@@ -238,6 +240,10 @@ def refresh_etf_listing_catalog(db: Session, *, expected_date: date, fetch=fetch
                 unit_issue = "ETF_DUAL_LISTING_IDENTITY_CONFLICT"
 
             def persist():
+                from app.db.postgres_coordination import reserve_market_writes
+                reserve_market_writes(db, ["tw-etf:listings",
+                    "source:" + _reference_name(venue, "products"),
+                    "source:" + _reference_name(venue, "trading_units")])
                 ids = []
                 for kind, day, receipt, url in (
                         ("products", observation_day, products, ETF_PRODUCT_URLS[venue]),

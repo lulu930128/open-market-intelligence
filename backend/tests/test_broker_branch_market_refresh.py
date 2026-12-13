@@ -375,6 +375,22 @@ class BrokerBranchSchedulerTests(unittest.TestCase):
         )
         fake_db.close.assert_called_once()
 
+    def test_startup_skips_settled_acquisition_with_partial_rank_coverage(self):
+        with (
+            patch.object(scheduler, "build_taiwan_calendar_status", return_value={}),
+            patch.object(scheduler, "expected_trade_date_from_calendar", return_value=date(2026, 7, 20)),
+            patch.object(scheduler, "datetime") as clock,
+            patch.object(scheduler, "SessionLocal", return_value=SimpleNamespace(close=Mock())),
+            patch.object(scheduler, "get_taiwan_broker_branch_market_coverage", return_value={
+                "complete": False, "acquisition_complete": True, "covered_count": 1, "expected_count": 2,
+            }) as plan,
+            patch.object(scheduler.job_service, "enqueue_job") as enqueue,
+        ):
+            clock.now.return_value = datetime(2026, 7, 21, 8, 0, tzinfo=ZoneInfo("Asia/Taipei"))
+            scheduler.enqueue_taiwan_broker_branch_market_refresh()
+            self.assertIs(plan.call_args.kwargs["plan_acquisition"], True)
+            enqueue.assert_not_called()
+
     def test_scheduled_job_supports_update_center_retry(self) -> None:
         job = SimpleNamespace(
             id=99,

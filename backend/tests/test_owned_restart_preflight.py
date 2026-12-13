@@ -173,6 +173,47 @@ def restart_runtime(tmp_path, monkeypatch):
     engine.dispose()
 
 
+@pytest.mark.parametrize("outcome", ["transient", "persistent", "wrong_publication", "transport"])
+def test_pg_writer_lock_retries_only_conflicts_within_original_prepare(
+        restart_runtime, monkeypatch, caplog, outcome):
+    from types import SimpleNamespace
+    from psycopg.errors import LockNotAvailable, ConnectionFailure
+    from app.db.postgres_coordination import PostgresWriterLease
+
+    runtime, _, engine, _ = restart_runtime
+    monkeypatch.setattr(engine.dialect, "name", "postgresql")
+    deadlines = []
+    released = []
+
+    def acquire(database, publication, deadline):
+        assert database is engine and not runtime.http_admission.accepting
+        deadlines.append(deadline)
+        if outcome == "wrong_publication":
+            raise RuntimeError("sensitive-publication-detail")
+        if outcome == "transport":
+            raise ConnectionFailure("sensitive-connection-detail")
+        if len(deadlines) == 1 or outcome == "persistent":
+            raise LockNotAvailable("sensitive-lock-detail")
+        return SimpleNamespace(held=True, release=lambda: released.append(True))
+
+    monkeypatch.setattr(PostgresWriterLease, "acquire", staticmethod(acquire))
+
+    async def check():
+        result = await runtime.prepare_owned_restart(timeout_seconds=.3 if outcome == "persistent" else 2)
+        assert len(set(deadlines)) == 1
+        if outcome == "transient":
+            assert result["state"] == "WRITERS_PREPARED" and len(deadlines) == 2
+            assert runtime.abort_owned_restart() and released == [True]
+        else:
+            assert result["state"] == "PREFLIGHT_REARMED"
+            assert result["stage"] == "POSTGRESQL_EXTERNAL_WRITER_EXCLUSION"
+            assert len(deadlines) > 1 if outcome == "persistent" else len(deadlines) == 1
+            assert "OMI_RESTART_PG_RESERVATION" in caplog.text
+            assert "sensitive-" not in caplog.text
+        assert runtime.http_admission.accepting and runtime._stop_task is None
+    asyncio.run(check())
+
+
 @pytest.mark.parametrize("historical_failures", [0, 1])
 def test_external_writer_refusal_rearms_every_owner(restart_runtime, monkeypatch, historical_failures):
     from app.jobs import service
@@ -782,6 +823,38 @@ def _empty_owned_scheduler_for_restart(monkeypatch):
     with monkeypatch.context() as registration:
         registration.setattr(BackgroundScheduler, "add_job", lambda *args, **kwargs: None)
         return scheduler_module.start_scheduler()
+
+
+def test_coverage_reader_lifetime_belongs_to_the_scheduler(monkeypatch):
+    from app.jobs import postgres_readers, scheduler
+    from concurrent.futures.process import BrokenProcessPool
+
+    events = []
+    class Pool:
+        def __init__(self, *args):
+            events.append("pool")
+        def submit(self, *args):
+            if len(events) == 1:
+                raise BrokenProcessPool("fixture")
+            return args
+        def shutdown(self, *, wait, cancel_futures):
+            assert wait and cancel_futures
+            events.append("drained")
+
+    monkeypatch.setattr(postgres_readers, "admitted_release", lambda: True)
+    monkeypatch.setattr(postgres_readers, "reader_pool", Pool)
+    monkeypatch.setattr("os.cpu_count", lambda: 4)
+    owner = _empty_owned_scheduler_for_restart(monkeypatch)
+    try:
+        with pytest.raises(BrokenProcessPool):
+            owner.submit_coverage_read(str, 1)
+        assert owner.submit_coverage_read(str, 2) == (str, 2)
+        assert owner.submit_coverage_read(str, 3) == (str, 3)
+        owner.pause_for_restart()
+        assert owner.submit_coverage_read(str, 4) is None
+    finally:
+        scheduler.stop_scheduler(owner).completion.result(timeout=10)
+    assert events == ["pool", "drained", "pool", "drained"]
 
 
 def test_owned_scheduler_zero_key_is_idle_but_invalid_counters_remain_blocking(monkeypatch):

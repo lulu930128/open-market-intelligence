@@ -899,9 +899,7 @@ def project_taiwan_current_breadth(result: MarketDataResultV1) -> dict[str, obje
             item.model_dump(mode="json") for item in result.candidate_rejections
         ],
         "limitations": list(result.limitations),
-        "warnings": [reason for reason in result.limitations
-            if not (reason == "PRE_RESOLUTION_SATISFIED" and not result.acquisition.attempted
-                    and reason in result.acquisition.limitations)],
+        "warnings": list(result.limitations),
     }
 
 

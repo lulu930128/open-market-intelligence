@@ -20,6 +20,7 @@ sys.path.insert(0, str(ROOT / "backend"))
 class ApplicationSource(importlib.abc.MetaPathFinder, importlib.abc.Loader):
     def __init__(self):
         self.files = {}
+        self.entry_digest = hashlib.sha256(Path(__file__).read_bytes()).digest()
         digest = hashlib.sha256()
         paths = sorted((ROOT / "backend" / "app").rglob("*.py"), key=lambda path: path.as_posix())
         for path in paths:
@@ -36,6 +37,27 @@ class ApplicationSource(importlib.abc.MetaPathFinder, importlib.abc.Loader):
             digest.update(name.encode("utf-8") + b"\0" + hashlib.sha256(data).digest())
         self.release_id = digest.hexdigest()
         self.verified = False
+
+    def reader_initializer(self):
+        """Pass the verified parent's immutable files to spawned readers."""
+        if not self.verified or self.entry_digest != hashlib.sha256(Path(__file__).read_bytes()).digest():
+            raise RuntimeError("READER_ENTRY_CHANGED")
+        return self.install_reader_snapshot
+
+    def install_reader_snapshot(self):
+        # Runs in the new interpreter before the task module is imported.
+        # A data reader never has a Backend control channel or owner marker.
+        if ("_omi_owned_release" in sys.modules or "app" in sys.modules
+                or any(name.startswith("app.") for name in sys.modules)):
+            raise RuntimeError("READER_ALREADY_INITIALIZED")
+        self.reader_initializer()
+        digest = hashlib.sha256()
+        for name, data in sorted(self.files.items()):
+            digest.update(name.encode("utf-8") + b"\0" + hashlib.sha256(data).digest())
+        if digest.hexdigest() != self.release_id:
+            raise RuntimeError("READER_SOURCE_CHANGED")
+        self.verified = False
+        sys.meta_path.insert(0, self)
 
     def find_spec(self, fullname, path=None, target=None):
         if fullname != "app" and not fullname.startswith("app."):

@@ -21,9 +21,9 @@ class StageDecisionExpired(ValueError):
 
 @contextmanager
 def write(db):
+    from .trade_journal import reserve_write
     with db.begin():
-        if db.get_bind().dialect.name == "sqlite":
-            db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+        reserve_write(db)
         yield
 
 

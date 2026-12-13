@@ -320,23 +320,31 @@ def repair_us_index_data(
     daily_result: dict[str, Any] | None = None
     quote_result: dict[str, Any] | None = None
 
-    if missing_daily_symbols:
+    # Queue-time gaps are a maximum scope. Repair only members still absent
+    # in the worker's independent audit, never a prefix of the global roster.
+    daily_targets = tuple(symbol for symbol in PRIORITY_US_INDEX_SYMBOLS
+                          if symbol in missing_daily_symbols and symbol in initial["missing_daily_symbols"])
+    quote_targets = tuple(symbol for symbol in PRIORITY_US_INDEX_SYMBOLS
+                          if symbol in missing_quote_symbols and symbol in initial["missing_quote_symbols"])
+    if daily_targets:
         progress(1, 3, "Repairing bounded US index Daily history.")
         daily_result = daily_reconciler(
             max_runtime_seconds=max_runtime_seconds,
-            max_symbols=len(PRIORITY_US_INDEX_SYMBOLS),
+            required_symbols=daily_targets,
+            required_only=True,
+            max_symbols=len(daily_targets),
             max_external_calls=daily_max_external_calls,
             max_provider_attempts=2,
             requested_at=requested_at,
             repair=True,
         )
 
-    if missing_quote_symbols:
+    if quote_targets:
         progress(2, 3, "Repairing bounded US index Quote snapshots.")
         quote_result = quote_materializer(
             "quote.snapshot",
-            configured_symbols=",".join(missing_quote_symbols),
-            max_symbols=len(PRIORITY_US_INDEX_SYMBOLS),
+            configured_symbols=",".join(quote_targets),
+            max_symbols=len(quote_targets),
             max_provider_calls=2,
             max_external_calls=quote_max_external_calls,
             lane_id="index_repair_gate",

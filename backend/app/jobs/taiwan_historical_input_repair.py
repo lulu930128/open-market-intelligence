@@ -15,6 +15,7 @@ from hashlib import sha256
 import json
 import logging
 
+from app.db.query_expressions import json_integer
 from app.db.models import JobRun
 from app.config import settings
 from app.market.backfill import MAX_MISSING_ONLY_FETCH_MONTHS
@@ -226,17 +227,51 @@ def _next_step(plan, state, now):
     return None
 
 
-def _pending_terminal_query(db):
+def _pending_terminal_query(db, *, basis=None, stock_id=None, scopes=None):
     successor = aliased(JobRun)
     action = func.json_extract(JobRun.result_json, "$.next_action")
     successor_identity = func.json_extract(JobRun.result_json, "$.observed_successor_identity")
+    successor_requirement = func.json_extract(successor.request_json, "$.requirement_identity")
+    query = db.query(JobRun)
+    if db.get_bind().dialect.name == "postgresql":
+        # The Price Map header walk spans all original bases. Parse the single
+        # action once per eligible receipt, before looking up successor, retry
+        # and retirement metadata. Never constrain the actual successor by
+        # the predecessor's status, basis or scope.
+        from sqlalchemy import cast
+        from sqlalchemy.dialects.postgresql import JSON
+        request = cast(JobRun.request_json, JSON)
+        ids = select(JobRun.id, cast(JobRun.result_json, JSON)["next_action"].astext.label("action")).where(
+            JobRun.job_type == JOB_TYPE, JobRun.status.in_(jobs.TERMINAL_STATUSES))
+        if stock_id is not None:
+            ids = ids.where(JobRun.target.startswith(stock_id + ":daily:"))
+        if basis is not None:
+            ids = ids.where(request["basis"].astext == str(basis))
+        if scopes:
+            ids = ids.where(func.coalesce(request["repair_scope"].astext, "daily").in_(scopes))
+        eligible = ids.cte("eligible_repair_jobs").prefix_with("MATERIALIZED")
+        action = eligible.c.action
+        actionable = select(eligible.c.id, action).where(
+            action.in_((CONTINUE, WAIT_RETRY, READBACK_FAILURE, WAIT_SUCCESSOR))
+        ).cte("actionable_repair_jobs").prefix_with("MATERIALIZED")
+        query = query.join(actionable, actionable.c.id == JobRun.id)
+        action = actionable.c.action
+        successor_requirement = cast(successor.request_json, JSON)["requirement_identity"].astext
+    else:
+        query = query.filter(JobRun.job_type == JOB_TYPE, JobRun.status.in_(jobs.TERMINAL_STATUSES))
+        if scopes:
+            query = query.filter(func.coalesce(func.json_extract(JobRun.request_json, "$.repair_scope"),
+                                               "daily").in_(scopes))
+        if basis is not None:
+            query = query.filter(func.json_extract(JobRun.request_json, "$.basis") == str(basis))
+        if stock_id is not None:
+            query = query.filter(JobRun.target.startswith(stock_id + ":daily:"))
     successor_exists = select(successor.id).where(successor.job_type == JOB_TYPE,
-        func.json_extract(successor.request_json, "$.requirement_identity") == successor_identity,
+        successor_requirement == successor_identity,
         func.json_extract(successor.result_json, "$.retirement").is_(None),
         func.coalesce(func.json_extract(successor.result_json, "$.resolution.status"), "") != "superseded",
     ).exists()
-    return db.query(JobRun).filter(
-        JobRun.job_type == JOB_TYPE, JobRun.status.in_(jobs.TERMINAL_STATUSES),
+    return query.filter(
         or_(action.in_((CONTINUE, WAIT_RETRY, READBACK_FAILURE)),
             and_(action == WAIT_SUCCESSOR, successor_exists)),
         func.json_extract(JobRun.result_json, "$.retirement").is_(None),
@@ -244,8 +279,16 @@ def _pending_terminal_query(db):
 
 
 def _terminal_is_due(state, now):
-    return state.get("next_action") in {CONTINUE, WAIT_SUCCESSOR} or bool(state.get("next_retry_at") and
-        datetime.fromisoformat(state["next_retry_at"]) <= now)
+    if state.get("next_action") in {CONTINUE, WAIT_SUCCESSOR}:
+        return True
+    retry_at = state.get("next_retry_at")
+    if not retry_at:
+        return state.get("next_action") == READBACK_FAILURE
+    try:
+        return datetime.fromisoformat(retry_at) <= now
+    except (TypeError, ValueError, OverflowError):
+        logger.warning("Historical repair has an invalid retry timestamp")
+        return False
 
 
 def read_pending_historical_repair_stocks(db, *, now, basis=None, repair_scope=None):
@@ -256,22 +299,16 @@ def read_pending_historical_repair_stocks(db, *, now, basis=None, repair_scope=N
     """
     action = func.json_extract(JobRun.result_json, "$.next_action")
     retry = func.json_extract(JobRun.result_json, "$.next_retry_at")
-    scope = func.coalesce(func.json_extract(JobRun.request_json, "$.repair_scope"), "daily")
-    query = _pending_terminal_query(db).with_entities(JobRun.target, action, retry).filter(
-        scope == repair_scope if repair_scope is not None else scope.in_(MAP_REPAIR_SCOPES))
-    if basis is not None:
-        query = query.filter(func.json_extract(JobRun.request_json, "$.basis") == str(basis))
+    scopes = (repair_scope,) if repair_scope is not None else MAP_REPAIR_SCOPES
+    query = _pending_terminal_query(db, basis=basis, scopes=scopes).with_entities(JobRun.target, action, retry)
     rows = query.all()
     return {target.split(":", 1)[0] for target, next_action, retry_at in rows
             if _terminal_is_due({"next_action": next_action, "next_retry_at": retry_at}, now)}
 
 
 def continue_existing_historical_input_repair(db, *, stock_id, now, repair_scope=None, basis=None, operation_budget=None):
-    scope = func.coalesce(func.json_extract(JobRun.request_json, "$.repair_scope"), "daily")
-    rows = _pending_terminal_query(db).filter(JobRun.target.startswith(stock_id + ":daily:"),
-        scope == repair_scope if repair_scope is not None else scope.in_(MAP_REPAIR_SCOPES))
-    if basis is not None:
-        rows = rows.filter(func.json_extract(JobRun.request_json, "$.basis") == str(basis))
+    scopes = (repair_scope,) if repair_scope is not None else MAP_REPAIR_SCOPES
+    rows = _pending_terminal_query(db, basis=basis, stock_id=stock_id, scopes=scopes)
     rows = rows.order_by(JobRun.updated_at, JobRun.id)
     disposition = {"submitted": False}
     for job in rows.all():
@@ -284,7 +321,7 @@ def continue_existing_historical_input_repair(db, *, stock_id, now, repair_scope
     return disposition
 
 
-def read_due_mid_swing_history_repairs(db, *, stock_ids, now, after_stock="", repair_scope=None, basis=None):
+def read_due_mid_swing_history_repairs(db, *, stock_ids, now, after_stock="", repair_scope=None, basis=None, limit=None):
     """Bounded existing JobRun obligations for this tick, including crash recovery.
 
     Rotation lives in the original research checkpoint; future retries yield.
@@ -295,19 +332,19 @@ def read_due_mid_swing_history_repairs(db, *, stock_ids, now, after_stock="", re
     symbol = func.substr(JobRun.target, 1, func.instr(JobRun.target, ":") - 1)
     recorded_scope = func.json_extract(JobRun.request_json, "$.repair_scope")
     recorded_basis = func.json_extract(JobRun.request_json, "$.basis")
-    due = _pending_terminal_query(db).filter(
-        recorded_scope == repair_scope if repair_scope else recorded_scope.in_(("mid_swing", "screening_daily")),
+    scopes = (repair_scope,) if repair_scope else ("mid_swing", "screening_daily")
+    due = _pending_terminal_query(db, basis=basis, scopes=scopes).filter(
         symbol.in_(stock_ids), or_(func.json_extract(JobRun.result_json, "$.next_action").in_((CONTINUE, WAIT_SUCCESSOR)),
+            and_(func.json_extract(JobRun.result_json, "$.next_action") == READBACK_FAILURE,
+                 func.json_extract(JobRun.result_json, "$.next_retry_at").is_(None)),
             func.julianday(func.json_extract(JobRun.result_json, "$.next_retry_at")) <= func.julianday(now.isoformat())),
     )
-    if basis is not None:
-        due = due.filter(recorded_basis == str(basis))
     ranked = due.with_entities(symbol.label("symbol"), JobRun.id.label("job_id"),
         recorded_basis.label("basis"), recorded_scope.label("scope"),
         func.row_number().over(partition_by=symbol, order_by=(JobRun.updated_at, JobRun.id)).label("rank"),
     ).subquery()
     rows = db.query(ranked).filter(ranked.c.rank == 1).order_by(
-        case((ranked.c.symbol > after_stock, 0), else_=1), ranked.c.symbol).limit(10).all()
+        case((ranked.c.symbol > after_stock, 0), else_=1), ranked.c.symbol).limit(limit).all()
     return {"stock_ids": [row.symbol for row in rows], "examined": len(rows),
             "obligations": {row.symbol: {"job_id": row.job_id, "basis": row.basis, "repair_scope": row.scope} for row in rows},
             "after_stock": rows[-1].symbol if rows else after_stock}
@@ -343,7 +380,7 @@ def read_mid_swing_repaired_handoffs(db, *, records, after_stock="", basis=None,
         & (receipt("input_receipt.dependency_fingerprint") == dependency)
         & (receipt("remaining.requirement_identity") == identity)
         & (receipt("remaining.dependency_fingerprint") == dependency)
-        & (receipt("remaining.decision_usable") == 1) & (receipt("remaining.dates") == "{}")
+        & (json_integer(JobRun.result_json, "$.remaining.decision_usable") == 1) & (receipt("remaining.dates") == "{}")
         & (receipt("remaining.blocked") == "[]")
         & (request("stock_id") == symbol)
     )
@@ -555,7 +592,7 @@ def summarize_historical_input_job(job, *, now):
 
 def _read_plan(db, request):
     basis = date.fromisoformat(request["basis"])
-    options = {key: request[key] for key in ("repair_scope", "research_mode", "frozen_policy")
+    options = {key: request[key] for key in ("repair_scope", "research_mode", "frozen_policy", "screening_history_sessions")
                if request.get(key) is not None and (key != "repair_scope" or request[key] != "daily")}
     if request.get("research_mode") == "point_in_time" and request.get("knowledge_cutoff"):
         options["knowledge_cutoff"] = datetime.fromisoformat(request["knowledge_cutoff"])
@@ -857,8 +894,43 @@ def _find_active_consumer_job(db, *, stock_id, basis, repair_scope, research_mod
     return None
 
 
+def _resume_screening_job(db, job_id, *, stock_id, basis, input_revision, now, deadline, operation_budget,
+                          research_mode, frozen_policy):
+    """Spend this turn on the exact due JobRun selected by the rotation.
+
+    Matching only the latest requirement hash misses both a pre-versioned
+    request and an older policy on the same day. Their data may help today's
+    projection, but only the original demand can close an old receipt.
+    """
+    job = db.get(JobRun, job_id, populate_existing=True)
+    if (job is None or job.job_type != JOB_TYPE or job.status not in jobs.TERMINAL_STATUSES
+            or not job.target.startswith(stock_id + ":daily:")):
+        return None
+    request, state = _load(job.request_json), _load(job.result_json)
+    if (request.get("stock_id") != stock_id or request.get("basis") != str(basis)
+            or request.get("repair_scope") != "screening_daily" or request.get("timeframe") != "daily"
+            or state.get("retirement") or state.get("resolution") or state.get("owner_denied")
+            or state.get("next_action") not in (CONTINUE, WAIT_RETRY, READBACK_FAILURE, WAIT_SUCCESSOR)
+            or not _terminal_is_due(state, now)):
+        return None
+    if not any(request.get(k) for k in ("requirement_identity", "research_mode", "knowledge_cutoff", "frozen_policy")):
+        # Older jobs recorded the actual calendar window in the read receipt,
+        # before their requests carried a typed research contract. Reconstruct
+        # against the owning checkpoint, never claim a historical PIT read.
+        window = (state.get("after") or {}).get("history_requirement") or (
+            state.get("before") or {}).get("history_requirement")
+        if (not window or window.get("to_date") != str(basis)
+                or window.get("required_weekly_bars") != 0 or not frozen_policy
+                or research_mode not in {"current_basis", "historical_reconstruction"}):
+            return None
+        request.update(research_mode=research_mode, frozen_policy=frozen_policy,
+                       screening_history_sessions=window["required_daily_bars"])
+    return _reconcile_terminal(db, job, request, now=now, operation_budget=operation_budget,
+                               deadline=deadline, input_revision=input_revision)
+
+
 def prepare_taiwan_mid_swing_history(db, *, stock_id, basis, input_revision, now, budget, persist, repair_scope="mid_swing",
-                                    research_mode=None, knowledge_cutoff=None, frozen_policy=None):
+                                    research_mode=None, knowledge_cutoff=None, frozen_policy=None, due_job_id=None):
     """Reserve a bounded existing JobRun batch from the shared tick budget.
 
     The worker owns IO and attempt receipts. Fixed research continues its own
@@ -882,10 +954,16 @@ def prepare_taiwan_mid_swing_history(db, *, stock_id, basis, input_revision, now
     if allowed:
         budget["remaining_calls"] -= reserved  # reserve entire batch before enqueue, including uncertainty
         persist()
-    result = admit_taiwan_historical_input_repair(db, stock_id=stock_id, basis=basis,
-        input_revision=input_revision, now=now, repair_scope=repair_scope,
-        allow_submit=allowed, deadline=budget["deadline"], operation_budget=reserved or 1,
-        research_mode=research_mode, knowledge_cutoff=knowledge_cutoff, frozen_policy=frozen_policy)
+    result = None
+    if allowed and due_job_id is not None and repair_scope == "screening_daily":
+        result = _resume_screening_job(db, due_job_id, stock_id=stock_id, basis=basis,
+            input_revision=input_revision, now=now, deadline=budget["deadline"], operation_budget=reserved,
+            research_mode=research_mode, frozen_policy=frozen_policy)
+    if result is None:
+        result = admit_taiwan_historical_input_repair(db, stock_id=stock_id, basis=basis,
+            input_revision=input_revision, now=now, repair_scope=repair_scope,
+            allow_submit=allowed, deadline=budget["deadline"], operation_budget=reserved or 1,
+            research_mode=research_mode, knowledge_cutoff=knowledge_cutoff, frozen_policy=frozen_policy)
     result["canonical_read_observed"] = True
     result["reserved_operations"] = reserved if result.get("submitted") else 0
     if allowed and not result.get("submitted"):

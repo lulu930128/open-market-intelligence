@@ -62,10 +62,13 @@ def test_default_registration_and_disabled_opt_out(monkeypatch):
     (True, "2026-11-05T15:00:00Z"), (True, "2026-11-26T21:00:00Z"),
     (False, "2026-11-05T22:00:00Z"),
 ])
-def test_closed_window_and_disabled_schedule_never_open_database(monkeypatch, enabled, stamp):
+def test_closed_window_never_starts_market_scan_and_disabled_schedule_never_opens_db(monkeypatch, enabled, stamp, engine):
     monkeypatch.setattr(scans.settings, "enable_us_watchlist_research_scheduler", enabled)
     monkeypatch.setattr(scans, "utc_now", lambda: datetime.fromisoformat(stamp))
-    monkeypatch.setattr("app.db.session.SessionLocal", lambda: pytest.fail("Closed schedule opened database"))
+    from app.db.models import AppSetting
+    AppSetting.__table__.create(engine, checkfirst=True)
+    monkeypatch.setattr(scans, "enqueue_scan", lambda *args: pytest.fail("Closed schedule started market scan"))
+    monkeypatch.setattr("app.db.session.SessionLocal", lambda: Session(engine) if enabled else pytest.fail("Disabled schedule opened database"))
     assert scans.run_scheduled_scan() is None
 
 

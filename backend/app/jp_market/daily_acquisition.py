@@ -1,6 +1,6 @@
 """Bounded JP acquisition port. Provider choice belongs to the shared plan."""
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import time
 
 from app.config import settings
@@ -48,11 +48,13 @@ class JPDailyAcquisition:
         instrument = requirement.target.instrument
         request = requirement.request
         if route.provider_key == "yahoo_chart":
-            days = (request.end_at - request.start_at).days
+            # Yahoo's period2 is exclusive. Relative ranges drift across
+            # weekends and cannot recover an older, explicitly dated page.
+            start = request.start_at.astimezone(JP_MARKET_TIMEZONE).replace(hour=0, minute=0)
+            stop = request.end_at.astimezone(JP_MARKET_TIMEZONE).replace(hour=0, minute=0) + timedelta(days=1)
             return fetch_yahoo_chart_payload(
                 symbol=instrument.symbol, interval="1d",
-                range_value=("1y" if days <= 365 else "2y" if days <= 730
-                             else "5y" if days <= 1826 else "10y"),
+                period1=int(start.timestamp()), period2=int(stop.timestamp()),
                 timeout_seconds=route.timeout_seconds,
             )
         if route.provider_key == "jquants":
@@ -111,7 +113,8 @@ class JPDailyAcquisition:
                 detail = reasons[0] if reasons else "DAILY_CANDIDATES_ACQUIRED" if bars else "EMPTY_CANONICAL_CANDIDATES"
                 operational = OperationalStatus.HEALTHY if bars and not reasons else OperationalStatus.DEGRADED
                 connection, entitlement = ConnectionStatus.CONNECTED, EntitlementStatus.ENTITLED
-                freshness = EvidenceFreshness.FRESH if bars and bars[-1].end_at == requirement.request.end_at else EvidenceFreshness.STALE if bars else EvidenceFreshness.MISSING
+                freshness = (EvidenceFreshness.FRESH if any(bar.end_at == requirement.request.end_at for bar in bars)
+                             else EvidenceFreshness.STALE if bars else EvidenceFreshness.MISSING)
             except Exception as exc:
                 # Never expose exception text: provider failures may contain credentials.
                 status_code = _http_status(exc)

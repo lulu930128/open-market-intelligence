@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import math
 from typing import Any
 
 from app.config import settings
@@ -116,7 +117,8 @@ def _parse_float(value: Any) -> float | None:
     if value is None:
         return None
     try:
-        return float(value)
+        number = float(value)
+        return number if math.isfinite(number) else None
     except (TypeError, ValueError):
         return None
 
@@ -363,13 +365,18 @@ def parse_yahoo_ohlcv_records(
     instrument: ResourceInstrument,
     interval: str,
     source_url: str,
-    limit: int,
+    limit: int | None,
 ) -> list[ResourceOhlcvRecord]:
     normalized_interval = normalize_resource_interval(interval)
     result = _first_result(payload)
     meta = result.get("meta") or {}
     if isinstance(meta, dict):
         _validate_yahoo_symbol(meta, instrument)
+        granularity = meta.get("dataGranularity")
+        if granularity and granularity not in {normalized_interval, YAHOO_INTERVAL_MAP[normalized_interval]}:
+            raise ResourceMarketDataFetchError(
+                f"Requested {normalized_interval} bars but received {granularity}."
+            )
 
     quote_values = _quote_values(result)
     timestamps = result.get("timestamp") or []
@@ -422,4 +429,4 @@ def parse_yahoo_ohlcv_records(
         )
 
     records = sorted(records_by_time.values(), key=lambda record: record.bar_time)
-    return records[-max(limit, 1) :]
+    return records if limit is None else records[-max(limit, 1) :]

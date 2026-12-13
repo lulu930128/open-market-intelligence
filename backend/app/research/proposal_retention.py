@@ -113,18 +113,7 @@ def assessment(db, head, original, *, as_of):
         )
         if db.scalar(upgraded):
             return {**retained, "reason": "UPGRADED_OBSERVATION"}
-        original_fields = json.loads(original.fields)
-        if not original_fields[17]:
-            return {**retained, "status": "blocked", "reason": "AUTOMATIC_ORIGIN_UNVERIFIED"}
-        if original.mid_swing:
-            if not original_fields[18] or not original_fields[19]:
-                return {**retained, "status": "blocked", "reason": "FROZEN_WINDOW_UNVERIFIED"}
-            end = session_close(market, date.fromisoformat(original_fields[18]))
-            if as_of <= end:
-                return {**retained, "reason": "ACTIVE_MID_SWING_WINDOW"}
-        policy = f"{market.lower()}.research.screen.next_complete_close.v2"
-        opening = opening_after(anchor, 1, market=market)
-        expires = session_close(market, opening.date()) if opening else None
+        return screen_deadline(original, as_of)
     elif original.managed_until:
         anchor = datetime.combine(date.fromisoformat(original.managed_until), time.max, zone)
         policy = f"{market.lower()}.research.program.observation_window.v2"
@@ -139,6 +128,27 @@ def assessment(db, head, original, *, as_of):
         "status": "blocked" if expires is None else "due" if as_of >= expires else "scheduled",
         **({"reason": "TRADING_CALENDAR_UNVERIFIED"} if expires is None else {}),
     }
+
+
+def screen_deadline(original, as_of):
+    fields = json.loads(original.fields)
+    market = original.market
+    if fields[17] is not True:
+        return {"status": "blocked", "expires_at": None, "reason": "AUTOMATIC_ORIGIN_UNVERIFIED"}
+    if original.mid_swing:
+        if not fields[18] or not fields[19]:
+            return {"status": "blocked", "expires_at": None, "reason": "FROZEN_WINDOW_UNVERIFIED"}
+        close = session_close(market, date.fromisoformat(fields[18]))
+        if as_of <= close:
+            return {"status": "retained", "expires_at": None, "reason": "ACTIVE_MID_SWING_WINDOW",
+                    "next_check_at": (close + timedelta(microseconds=1)).isoformat()}
+    anchor = datetime.fromisoformat(original.recorded_at)
+    opening = opening_after(anchor, 1, market=market)
+    expires = session_close(market, opening.date()) if opening else None
+    return {"status": "blocked" if expires is None else "due" if as_of >= expires else "scheduled",
+            "anchor_at": anchor.isoformat(), "expires_at": expires.isoformat() if expires else None,
+            "policy": f"{market.lower()}.research.screen.next_complete_close.v2",
+            **({"reason": "TRADING_CALENDAR_UNVERIFIED"} if expires is None else {})}
 
 
 def expire_head(db, head, *, now):

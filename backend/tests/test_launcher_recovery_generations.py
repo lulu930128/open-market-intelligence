@@ -198,6 +198,8 @@ if ('FAULT' -eq 'none') {
         $script:StatusChecked=$true
     }
     $rt=[Management.Automation.Language.Parser]::ParseFile((Join-Path (Split-Path $ast.Extent.File) 'omi-runtime-control.ps1'),[ref]$null,[ref]$null)
+    $definition=$rt.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-OmiFrontendObservation'},$false)
+    . ([scriptblock]::Create($definition.Extent.Text))
     $definition=$rt.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Publish-OmiRuntimeControlStatus'},$false)
     . ([scriptblock]::Create($definition.Extent.Text))
     Publish-OmiRuntimeControlStatus

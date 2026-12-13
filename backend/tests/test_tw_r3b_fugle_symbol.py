@@ -73,7 +73,9 @@ def test_invalid_http_path_segments_never_reach_transport(transport,symbol):
 from test_tw_r3_demand_failure import env
 
 
-def test_etf_demand_rebuilds_cached_141_bars_to_ready_265(env, transport):
+def test_etf_demand_rebuilds_cached_141_bars_to_ready_265(env, transport, monkeypatch):
+    from test_tw_bar_service import use_regular_trading_session
+    use_regular_trading_session(monkeypatch, NOW)
     from app.db.models import StockMaster, JobRun, MarketIntradayBar, MarketIntradayBarLineage
     from app.jobs import taiwan_intraday_demand as demand
     from app.market.intraday_transaction import TaiwanIntradayBarTransaction
@@ -190,6 +192,15 @@ def test_occupied_fugle_transport_waits_within_caller_deadline(transport, monkey
         finish.set()
         assert first.result().status_code == second.result().status_code == 200
     assert len(calls) == 2
+
+
+def test_dated_no_data_is_not_a_transport_failure(transport, monkeypatch):
+    from datetime import date
+    monkeypatch.setattr(http, "get", lambda *args, **kwargs: SimpleNamespace(status_code=404, headers={}))
+    day = date(2026, 11, 13)
+    reply = http.read_fugle_http("historical_candles", "00662", 5, from_date=day, to_date=day)
+    assert reply.status_code == 404 and reply.error == "FUGLE_HISTORY_NO_DATA"
+    assert reply.external_calls == 1
 
 
 def test_verified_intraday_rate_window_does_not_block_historical_calls(transport, monkeypatch):

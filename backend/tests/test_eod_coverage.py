@@ -12,20 +12,16 @@ from app.market.daily_ohlcv_platform import qualify_taiwan_eod_universe
 from app.db.models import (
     Base,
     MarketDailyPrice,
+    MarketDatasetCoverageCheckpoint,
     RawFetchResult,
     SourceRegistry,
     StockMaster,
     USDailyPrice,
     USStockMaster,
 )
-from app.market_data.eod_coverage import (
-    cached_eod_coverage_projection,
-    compute_eod_coverage,
-    persist_eod_coverage,
-    reconcile_eod_coverage,
-    should_enqueue_eod_reconcile,
-    taiwan_bulk_eod_refresh_window,
-)
+from app.db.eod_checkpoint import cached_eod_coverage_projection, persist_eod_coverage
+from app.pipelines.eod_coverage import compute_eod_coverage, reconcile_eod_coverage, should_enqueue_eod_reconcile
+from app.market.tw_full_market_eod import taiwan_bulk_eod_refresh_window
 from app.jobs import eod_coverage as eod_coverage_jobs
 from app.jobs import service as job_service
 from app.sources.defaults import TPEX_DAILY_CLOSE_QUOTES_SOURCE_NAME, TPEX_DAILY_QUOTES_SOURCE_NAME, TWSE_DAILY_TRADING_SOURCE_NAME
@@ -255,6 +251,46 @@ def test_us_coverage_uses_official_active_non_etf_non_test_stock_universe(db: Se
     assert coverage.missing_symbols == {"D"}
 
 
+def test_us_coverage_and_preloaded_pair_respect_original_receipt_cutoff(db):
+    from app.market_data.candidate_repository import DailyBarCandidateQuery
+    from app.market_data.contracts import InstrumentKey, InstrumentType, Market
+    from app.us_market.daily_price_repository import USDailyBarRepository
+    cutoff = datetime(2026, 8, 22, 5, tzinfo=timezone.utc)
+    future = cutoff + timedelta(microseconds=1)
+    for sym in ("CUTX", "CUTY", "CUTZ", "CUTA"):
+        db.add(USStockMaster(symbol=sym, exchange="NYSE", asset_type="stock", is_active=True))
+
+    def store(sym, day, when):
+        row = _us_daily_row(db, symbol=sym, trade_date=day, close_price=110)
+        db.get(RawFetchResult, row.raw_result_id).fetched_at = when
+        db.add(row)
+
+    store("CUTX", EXPECTED, future)
+    store("CUTX", STALE, cutoff)
+    store("CUTY", STALE, future)
+    store("CUTZ", STALE, datetime(2026, 8, 20, 23, tzinfo=timezone.utc))
+    store("CUTA", EXPECTED, cutoff)
+    db.flush()
+    coverage = US_FULL_MARKET_EOD_LIFECYCLE.compute_coverage(db, expected_trade_date=EXPECTED,
+        available_at=cutoff.astimezone(timezone(timedelta(hours=8))))
+    assert "CUTA" in coverage.current_symbols
+    assert "CUTX" in coverage.stale_symbols
+    assert {"CUTY", "CUTZ"} <= coverage.missing_symbols
+    at_receipt = US_FULL_MARKET_EOD_LIFECYCLE.compute_coverage(db, expected_trade_date=EXPECTED,
+        available_at=future)
+    assert {"CUTX", "CUTA"} <= at_receipt.current_symbols
+    assert "CUTY" in at_receipt.stale_symbols
+    assert "CUTZ" in at_receipt.missing_symbols
+    repo = USDailyBarRepository(db)
+    repo.preload_market_pair(start_date=STALE, end_date=EXPECTED, available_at=future, member_symbols=["CUTX"])
+    instrument = InstrumentKey(symbol="CUTX", market=Market.US, venue="NYSE", instrument_type=InstrumentType.STOCK)
+    for start, at, expected in [(STALE, cutoff, 1), (EXPECTED, cutoff, 0), (EXPECTED, future, 1)]:
+        q = DailyBarCandidateQuery(instrument=instrument, start_date=start, end_date=EXPECTED, available_at=at)
+        pair = repo.load_daily_bars(q)
+        assert pair == USDailyBarRepository(db).load_daily_bars(q)
+        assert pair.rows_examined == expected
+
+
 def test_us_coverage_excludes_incompatible_daily_parser_lineage(db: Session) -> None:
     db.add(USStockMaster(symbol="A", exchange="NYSE", asset_type="stock", is_active=True))
     db.add(_us_daily_row(db, symbol="A", trade_date=EXPECTED, close_price=10))
@@ -316,6 +352,14 @@ def test_persisted_checkpoint_is_idempotent_and_cache_projection_is_read_only(db
     checkpoint = projection["checkpoints"][0]
     assert checkpoint["universe_count"] == 1
     assert checkpoint["missing_count"] == 1
+    # Corporate-action proofs share the checkpoint table but have no EOD
+    # universe. Even a newer complete row cannot stand in for the US close.
+    db.add(MarketDatasetCoverageCheckpoint(dataset_id="us.corporate_actions.history", market="US",
+        checkpoint_version="v1", scope_kind="instrument_history", scope_key="EXAMPLE",
+        expected_trade_date=EXPECTED, universe_source="fixture", universe_hash="one", status="complete"))
+    db.commit()
+    assert cached_eod_coverage_projection(db, market="US")["checkpoints"] == []
+    assert [r["market"] for r in cached_eod_coverage_projection(db)["checkpoints"]] == ["TW"]
 
 
 def test_us_repair_rotates_after_cursor_and_resumes_only_unresolved_symbols(db: Session) -> None:
@@ -659,9 +703,9 @@ def test_reconcile_bypasses_expired_release_semantics_but_keeps_pinned_date(
         "expected_trade_date": expected,
     }
     with (
-        patch("app.market_data.eod_coverage.utc_now", return_value=now),
+        patch("app.pipelines.eod_coverage.utc_now", return_value=now),
         patch(
-            "app.market_data.eod_coverage._repair_tw_eod",
+            "app.pipelines.eod_coverage._repair_tw_eod",
             return_value=repair_result,
         ) as repair,
     ):
@@ -723,7 +767,7 @@ def test_tw_healthy_lifecycle_performs_zero_provider_calls(db: Session) -> None:
     _seed_published(db, EXPECTED, "TWSE")
     _seed_published(db, EXPECTED, "TPEX")
 
-    with patch("app.market_data.eod_coverage.refresh_source") as refresh:
+    with patch("app.pipelines.eod_coverage.refresh_source") as refresh:
         result = reconcile_eod_coverage(
             db,
             market="TW",
@@ -810,11 +854,11 @@ def test_tw_lifecycle_repairs_only_unresolved_venue_then_rereads_coverage(
 
     with (
         patch(
-            "app.market_data.eod_coverage.taiwan_bulk_eod_refresh_window",
+            "app.pipelines.eod_coverage.taiwan_bulk_eod_refresh_window",
             return_value=(True, None, "test_completed_session"),
         ),
         patch(
-            "app.market_data.eod_coverage.refresh_source",
+            "app.pipelines.eod_coverage.refresh_source",
             side_effect=fake_refresh,
         ),
     ):
@@ -865,11 +909,11 @@ def test_tw_transport_success_with_previous_date_payload_is_not_repair_success(
 
     with (
         patch(
-            "app.market_data.eod_coverage.taiwan_bulk_eod_refresh_window",
+            "app.pipelines.eod_coverage.taiwan_bulk_eod_refresh_window",
             return_value=(True, None, "test_completed_session"),
         ),
         patch(
-            "app.market_data.eod_coverage.refresh_source",
+            "app.pipelines.eod_coverage.refresh_source",
             return_value={
                 "fetch_status": "success",
                 "parse_status": "success",
@@ -928,7 +972,7 @@ def test_scheduler_decision_recomputes_persisted_coverage_instead_of_trusting_ch
     db.commit()
 
     with patch(
-        "app.market_data.eod_coverage.expected_eod_trade_date",
+        "app.pipelines.eod_coverage.expected_eod_trade_date",
         return_value=EXPECTED,
     ):
         assert should_enqueue_eod_reconcile(db, market="TW", taiwan_daily_qualifier=qualify_taiwan_eod_universe) is True
@@ -953,8 +997,8 @@ def test_daily_healthy_missing_published_repairs_only_highlight(db, monkeypatch)
         TPEX_DAILY_RESOURCE_ID: daily, TPEX_HIGHLIGHT_RESOURCE_ID: highlight}, clock=lambda: NOW)
     def refresh(**kwargs):
         return refresh_taiwan_official_daily_venue(**kwargs, acquisition=executor, requested_at=NOW)
-    monkeypatch.setattr("app.market_data.eod_coverage.utc_now", lambda: NOW)
-    monkeypatch.setattr("app.market_data.eod_coverage.taiwan_bulk_eod_refresh_window", lambda **_: (True, None, "test"))
+    monkeypatch.setattr("app.pipelines.eod_coverage.utc_now", lambda: NOW)
+    monkeypatch.setattr("app.pipelines.eod_coverage.taiwan_bulk_eod_refresh_window", lambda **_: (True, None, "test"))
     result = reconcile_eod_coverage(db, market="TW", expected_trade_date=DAY,
         taiwan_daily_qualifier=qualify_taiwan_eod_universe, taiwan_venue_refresher=refresh)
     assert result["postcondition_met"] is True
@@ -1014,8 +1058,8 @@ def test_published_failure_preserves_daily_and_backs_off_same_job(db, monkeypatc
                 raw.fetched_at = datetime(2026, 10, 22, 5, 0)
             db.commit()
         return result
-    monkeypatch.setattr("app.market_data.eod_coverage.utc_now", lambda: NOW)
-    monkeypatch.setattr("app.market_data.eod_coverage.taiwan_bulk_eod_refresh_window", lambda **_: (True, None, "test"))
+    monkeypatch.setattr("app.pipelines.eod_coverage.utc_now", lambda: NOW)
+    monkeypatch.setattr("app.pipelines.eod_coverage.taiwan_bulk_eod_refresh_window", lambda **_: (True, None, "test"))
     monkeypatch.setattr(eod_coverage_jobs, "refresh_taiwan_official_daily_venue", refresh)
     checkpoint = persist_eod_coverage(db, compute_eod_coverage(db, market="TW", expected_trade_date=DAY,
         taiwan_daily_qualifier=qualify_taiwan_eod_universe))
@@ -1061,8 +1105,8 @@ def test_existing_job_two_call_budget_defers_only_missing_companion(db, monkeypa
     executor = TaiwanOfficialDailyAcquisitionExecutor(fetchers=fetchers, clock=lambda: NOW, monotonic=lambda: 0.0)
     def refresh(**kwargs):
         return refresh_taiwan_official_daily_venue(**kwargs, requested_at=NOW, acquisition=executor)
-    monkeypatch.setattr("app.market_data.eod_coverage.utc_now", lambda: NOW)
-    monkeypatch.setattr("app.market_data.eod_coverage.taiwan_bulk_eod_refresh_window", lambda **_: (True, None, "test"))
+    monkeypatch.setattr("app.pipelines.eod_coverage.utc_now", lambda: NOW)
+    monkeypatch.setattr("app.pipelines.eod_coverage.taiwan_bulk_eod_refresh_window", lambda **_: (True, None, "test"))
     result = reconcile_eod_coverage(db, market="TW", max_symbols=2, expected_trade_date=DAY,
         taiwan_daily_qualifier=qualify_taiwan_eod_universe, taiwan_venue_refresher=refresh, error_backoff_seconds=60)
     assert result["external_call_budget_used"] == 2
@@ -1070,7 +1114,7 @@ def test_existing_job_two_call_budget_defers_only_missing_companion(db, monkeypa
     assert result["missing_published_venues"] == ["TPEX"]
     assert not result["postcondition_met"]
     assert fetchers[TPEX_HIGHLIGHT_RESOURCE_ID].call_count == 0
-    monkeypatch.setattr("app.market_data.eod_coverage.utc_now", lambda: NOW + timedelta(seconds=61))
+    monkeypatch.setattr("app.pipelines.eod_coverage.utc_now", lambda: NOW + timedelta(seconds=61))
     result = reconcile_eod_coverage(db, market="TW", max_symbols=2, expected_trade_date=DAY,
         taiwan_daily_qualifier=qualify_taiwan_eod_universe, taiwan_venue_refresher=refresh)
     assert result["postcondition_met"]
@@ -1091,8 +1135,8 @@ def test_tw_job_remaining_runtime_controls_next_venue(db, monkeypatch, duration,
         received.append(kwargs)
         tick[0] += duration
         return {"external_call_count": 1, "fetch_status": "error", "parse_status": "error"}
-    monkeypatch.setattr("app.market_data.eod_coverage.monotonic", lambda: tick[0])
-    monkeypatch.setattr("app.market_data.eod_coverage.taiwan_bulk_eod_refresh_window", lambda **_: (True, None, "test"))
+    monkeypatch.setattr("app.pipelines.eod_coverage.monotonic", lambda: tick[0])
+    monkeypatch.setattr("app.pipelines.eod_coverage.taiwan_bulk_eod_refresh_window", lambda **_: (True, None, "test"))
     result = reconcile_eod_coverage(db, market="TW", max_symbols=2, expected_trade_date=EXPECTED, max_runtime_seconds=10,
         taiwan_daily_qualifier=qualify_taiwan_eod_universe, taiwan_venue_refresher=refresh)
     assert [item["timeout_seconds"] for item in received] == expected_timeouts
@@ -1110,8 +1154,8 @@ def test_tw_call_budget_reserves_each_venue_before_fallback_and_rotates(db, monk
         venues.append(kwargs["venue"])
         assert kwargs["max_external_calls"] == 1
         return {"external_call_count": 1, "fetch_status": "error", "parse_status": "error"}
-    monkeypatch.setattr("app.market_data.eod_coverage.utc_now", lambda: now[0])
-    monkeypatch.setattr("app.market_data.eod_coverage.taiwan_bulk_eod_refresh_window", lambda **_: (True, None, "test"))
+    monkeypatch.setattr("app.pipelines.eod_coverage.utc_now", lambda: now[0])
+    monkeypatch.setattr("app.pipelines.eod_coverage.taiwan_bulk_eod_refresh_window", lambda **_: (True, None, "test"))
     for _ in range(2):
         result = reconcile_eod_coverage(db, market="TW", max_symbols=2, expected_trade_date=EXPECTED,
             taiwan_daily_qualifier=qualify_taiwan_eod_universe, taiwan_venue_refresher=refresh, error_backoff_seconds=60,

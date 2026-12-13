@@ -8,9 +8,32 @@ from app.market.exchange_calendar_cache import cached_market_holiday
 
 KR_MARKET_TIMEZONE = ZoneInfo("Asia/Seoul")
 KR_DAILY_PRICE_RELEASE_TIME = time(hour=16, minute=10)
-KRX_VERIFIED_CALENDAR_YEARS = frozenset({2026})
+KRX_VERIFIED_CALENDAR_YEARS = frozenset({2025, 2026})
 KRX_CALENDAR_SOURCE = "KRX Market Holidays verified snapshot"
 KRX_MARKET_HOLIDAYS: dict[int, dict[date, str]] = {
+    # KRX KIND notice 11158 (long closures), May and June market notices
+    # including the presidential election. Checked against all three indices.
+    2025: {
+        date(2025, 1, 1): "New Year's Day",
+        date(2025, 1, 27): "Temporary public holiday",
+        date(2025, 1, 28): "Lunar New Year",
+        date(2025, 1, 29): "Lunar New Year",
+        date(2025, 1, 30): "Lunar New Year",
+        date(2025, 3, 3): "Independence Movement Day observed",
+        date(2025, 5, 1): "Labor Day",
+        date(2025, 5, 5): "Children's Day and Buddha's Birthday",
+        date(2025, 5, 6): "Substitute holiday",
+        date(2025, 6, 3): "Presidential election",
+        date(2025, 6, 6): "Memorial Day",
+        date(2025, 8, 15): "Liberation Day",
+        date(2025, 10, 3): "National Foundation Day",
+        date(2025, 10, 6): "Chuseok",
+        date(2025, 10, 7): "Chuseok",
+        date(2025, 10, 8): "Chuseok observed",
+        date(2025, 10, 9): "Hangul Day",
+        date(2025, 12, 25): "Christmas Day",
+        date(2025, 12, 31): "Year-end market close",
+    },
     2026: {
         date(2026, 1, 1): "New Year's Day",
         date(2026, 2, 16): "Lunar New Year",

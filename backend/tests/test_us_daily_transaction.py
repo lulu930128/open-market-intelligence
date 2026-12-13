@@ -150,7 +150,8 @@ def test_index_canonical_reacquisition_repairs_legacy_observed_zero_volume() -> 
         db.close()
 
 
-def test_commit_failure_rolls_back_and_rethrows_original_error() -> None:
+def test_commit_failure_rolls_back_and_preserves_original_error_as_unknown() -> None:
+    from app.utils.owner_checkpoint import OwnerOutcomeUnknown
     db = _session()
     try:
         requirement = _requirement()
@@ -158,12 +159,14 @@ def test_commit_failure_rolls_back_and_rethrows_original_error() -> None:
         with (
             patch.object(db, "commit", side_effect=RuntimeError("commit failed")),
             patch.object(db, "rollback", wraps=db.rollback) as rollback,
-            pytest.raises(RuntimeError, match="commit failed"),
+            pytest.raises(OwnerOutcomeUnknown, match="RECONCILE_BEFORE_RETRY") as raised,
         ):
             transaction.persist_bar_acquisition(requirement, _acquisition(requirement))
         rollback.assert_called_once()
+        assert str(raised.value.__cause__) == "commit failed"
         db.expire_all()
         assert db.query(USDailyPrice).count() == 0
+        assert db.query(RawFetchResult).count() == 0
     finally:
         db.close()
 

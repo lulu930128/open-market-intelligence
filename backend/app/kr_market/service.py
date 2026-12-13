@@ -4,6 +4,7 @@ from collections.abc import Callable
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+from dataclasses import asdict
 from datetime import date, datetime, timedelta, timezone
 import time
 from typing import Any
@@ -14,6 +15,7 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.config import settings
+from app.db.postgres_coordination import reserve_market_writes
 from app.db.models import (
     KRCompanyFundamental,
     KRDailyPrice,
@@ -77,7 +79,12 @@ from app.kr_market.sources import (
     parse_yahoo_intraday_prices,
     parse_yahoo_stock_record,
 )
+from app.market.exchange_calendar_cache import exchange_calendar_read_scope
+from app.kr_market.daily_projection import (
+    index_chart_sessions, index_daily_eligible, index_daily_target, read_index_daily_rows,
+)
 from app.kr_market.trading_calendar import (
+    is_kr_trading_day,
     KR_DAILY_PRICE_RELEASE_TIME,
     KR_MARKET_TIMEZONE,
     expected_kr_daily_price_date,
@@ -135,7 +142,6 @@ KR_CHART_LOOKBACK_MULTIPLIER = {
 }
 KR_PLANNED_RESOURCE_KEYS = ("disclosures",)
 KR_DAILY_PROVIDER_SET = {"auto", "krx_data", "yahoo_chart"}
-KR_INDEX_PROVIDER_SET = {"naver_sise_index"}
 KR_YAHOO_CHART_COMPACT_RANGE = "1y"
 KR_YAHOO_CHART_FULL_RANGE = "10y"
 KR_INDEX_COMPACT_LOOKBACK_DAYS = 370
@@ -445,17 +451,16 @@ def _kr_index_row_dict(row: KRMarketIndex) -> dict:
     }
 
 
-def upsert_kr_index_records(db: Session, records: list[KRIndexRecord]) -> dict:
+def _stage_kr_index_records(db: Session, records: list[KRIndexRecord]) -> dict:
     created_count = 0
     updated_count = 0
     now = utc_now()
 
-    for record in records:
-        existing = (
-            db.query(KRMarketIndex)
-            .filter(KRMarketIndex.index_id == record.index_id)
-            .first()
-        )
+    by_id = {record.index_id: record for record in records}
+    existing_by_id = {row.index_id: row for row in db.query(KRMarketIndex)
+                      .filter(KRMarketIndex.index_id.in_(by_id)).populate_existing()}
+    for record in by_id.values():
+        existing = existing_by_id.get(record.index_id)
         if existing is None:
             db.add(
                 KRMarketIndex(
@@ -492,8 +497,14 @@ def upsert_kr_index_records(db: Session, records: list[KRIndexRecord]) -> dict:
         existing.updated_at = now
         updated_count += 1
 
-    db.commit()
     return {"created_count": created_count, "updated_count": updated_count}
+
+
+def upsert_kr_index_records(db: Session, records: list[KRIndexRecord]) -> dict:
+    reserve_market_writes(db, (f"kr:index:{record.index_id}" for record in records))
+    result = _stage_kr_index_records(db, records)
+    db.commit()
+    return result
 
 
 def sync_kr_index_master(db: Session) -> dict:
@@ -542,58 +553,69 @@ def get_kr_market_index_config(db: Session, *, index_id: str) -> dict:
     return _kr_index_record_dict(record)
 
 
+@exchange_calendar_read_scope()
 def upsert_kr_index_daily_price_records(
     db: Session,
     records: list[KRIndexDailyPriceRecord],
+    *,
+    fetched_at: datetime | None = None,
 ) -> dict:
-    inserted_count = 0
-    updated_count = 0
-
+    received = fetched_at or utc_now()
+    if received.tzinfo is None:
+        received = received.replace(tzinfo=timezone.utc)
+    unique = {}
     for record in records:
-        existing = (
-            db.query(KRIndexDailyPrice)
-            .filter(KRIndexDailyPrice.provider == record.provider)
-            .filter(KRIndexDailyPrice.index_id == record.index_id)
-            .filter(KRIndexDailyPrice.trade_date == record.trade_date)
-            .first()
-        )
-
-        if existing is None:
-            db.add(
-                KRIndexDailyPrice(
-                    provider=record.provider,
-                    index_id=record.index_id,
-                    trade_date=record.trade_date,
-                    currency=record.currency,
-                    open_value=record.open_value,
-                    high_value=record.high_value,
-                    low_value=record.low_value,
-                    close_value=record.close_value,
-                    price_change=record.price_change,
-                    change_pct=record.change_pct,
-                    trade_volume=record.trade_volume,
-                    source_url=record.source_url,
-                    raw_payload_hash=record.raw_payload_hash,
-                    fetched_at=utc_now(),
-                )
-            )
-            inserted_count += 1
+        if not index_daily_eligible(record, fetched_at=received):
             continue
+        key = record.index_id, record.trade_date
+        values = asdict(record)
+        # Naver changes are derived by the parser from response order. The
+        # stored comparison must instead use the adjacent released session.
+        values.pop("price_change")
+        values.pop("change_pct")
+        if key in unique and unique[key] != values:
+            raise KRMarketDataFetchError("Conflicting KR index prices for a single session.")
+        unique[key] = values
+    if not unique:
+        return {"inserted_count": 0, "updated_count": 0}
 
-        existing.currency = record.currency
-        existing.open_value = record.open_value
-        existing.high_value = record.high_value
-        existing.low_value = record.low_value
-        existing.close_value = record.close_value
-        existing.price_change = record.price_change
-        existing.change_pct = record.change_pct
-        existing.trade_volume = record.trade_volume
-        existing.source_url = record.source_url
-        existing.raw_payload_hash = record.raw_payload_hash
-        existing.fetched_at = utc_now()
-        existing.updated_at = utc_now()
-        updated_count += 1
-
+    index_ids = sorted({key[0] for key in unique})
+    dates = [key[1] for key in unique]
+    reserve_market_writes(db, (f"kr:index:{value}" for value in index_ids))
+    _stage_kr_index_records(db, [KR_INDEX_CONFIG_BY_ID[value] for value in index_ids])
+    existing = {
+        (row.index_id, row.trade_date): row
+        for row in db.query(KRIndexDailyPrice).filter(
+            KRIndexDailyPrice.index_id.in_(index_ids),
+            KRIndexDailyPrice.provider == "naver_sise_index",
+            KRIndexDailyPrice.trade_date.between(previous_kr_trading_day(min(dates)), max(dates)),
+        ).populate_existing()
+    }
+    inserted_count = updated_count = 0
+    for key, values in sorted(unique.items()):
+        row = existing.get(key)
+        if row is None:
+            row = KRIndexDailyPrice()
+            existing[key] = row
+            db.add(row)
+            inserted_count += 1
+        else:
+            prior = row.fetched_at
+            if prior and (prior if prior.tzinfo else prior.replace(tzinfo=timezone.utc)) >= received:
+                continue
+            updated_count += 1
+        for field, value in values.items():
+            setattr(row, field, value)
+        row.fetched_at = received
+        previous = existing.get((key[0], previous_kr_trading_day(key[1])))
+        row.price_change = row.change_pct = None
+        if previous is not None and previous.fetched_at:
+            stamp = previous.fetched_at
+            if stamp.tzinfo is None:
+                stamp = stamp.replace(tzinfo=timezone.utc)
+            if stamp <= received and index_daily_eligible(previous, fetched_at=stamp):
+                row.price_change = row.close_value - previous.close_value
+                row.change_pct = row.price_change / previous.close_value * 100
     db.commit()
     return {"inserted_count": inserted_count, "updated_count": updated_count}
 
@@ -607,7 +629,7 @@ def _kr_index_refresh_window(
     if outputsize not in {"compact", "full"}:
         raise ValueError("outputsize must be one of: compact, full.")
 
-    resolved_end_date = end_date or date.today()
+    resolved_end_date = index_daily_target(through_date=end_date, now=utc_now())
     if start_date is not None:
         return start_date, resolved_end_date
 
@@ -627,6 +649,8 @@ def refresh_kr_index_daily_prices(
     outputsize: str = "compact",
     start_date: date | None = None,
     end_date: date | None = None,
+    required_bars: int | None = None,
+    timeframe: str = "daily",
 ) -> dict:
     normalized_index_id = _valid_index_id(index_id)
     index_config = KR_INDEX_CONFIG_BY_ID[normalized_index_id]
@@ -635,25 +659,50 @@ def refresh_kr_index_daily_prices(
         start_date=start_date,
         end_date=end_date,
     )
+    if required_bars is not None:
+        if start_date is not None:
+            raise ValueError("Specify bars or a start date.")
+        resolved_start_date = index_chart_sessions(
+            target=resolved_end_date, timeframe=timeframe, bars=required_bars,
+        )[-1]
     if resolved_start_date > resolved_end_date:
         raise ValueError("start_date must be before or equal to end_date.")
 
-    upsert_kr_index_records(db, [index_config])
     payload_text, source_url = fetch_naver_index_chart_payload(
         provider_symbol=index_config.provider_symbol,
         start_date=resolved_start_date,
         end_date=resolved_end_date,
         timeout_seconds=settings.kr_market_http_timeout_seconds,
     )
+    received = utc_now()
     records = parse_naver_index_daily_prices(
         payload_text,
         index_id=normalized_index_id,
         source_url=source_url,
     )
-    result = upsert_kr_index_daily_price_records(db, records)
+    with exchange_calendar_read_scope():
+        valid = [r for r in records if r.index_id == normalized_index_id
+                 and resolved_start_date <= r.trade_date <= resolved_end_date
+                 and index_daily_eligible(r, fetched_at=received)]
+        if not valid:
+            raise KRMarketDataFetchError("No qualified KR index bars for the requested sessions.")
+        result = upsert_kr_index_daily_price_records(db, valid, fetched_at=received)
+        persisted = read_index_daily_rows(db, index_id=normalized_index_id,
+                                          start_date=resolved_start_date, through_date=resolved_end_date)
+        required = {
+            day for offset in range((resolved_end_date - resolved_start_date).days + 1)
+            if is_kr_trading_day(day := resolved_start_date + timedelta(days=offset))
+        }
+        covered = {r.trade_date for r in persisted}
+        missing = required - covered
+        refreshed_target = any(r.trade_date == resolved_end_date for r in valid)
+        success = not missing and refreshed_target
 
     return {
-        "status": "success",
+        "status": "success" if success else "partial_success",
+        "missing_session_count": len(missing),
+        "latest_data_date": persisted[0].trade_date if persisted else None,
+        "target_received": refreshed_target,
         "provider": "naver_sise_index",
         "index_id": normalized_index_id,
         "provider_symbol": index_config.provider_symbol,
@@ -662,7 +711,9 @@ def refresh_kr_index_daily_prices(
         "fetched_count": len(records),
         "inserted_count": result["inserted_count"],
         "updated_count": result["updated_count"],
-        "message": "KR index daily prices refreshed from Naver Finance.",
+        "message": ("KR index daily prices refreshed from Naver Finance." if success else
+                    f"KR index refresh incomplete. Missing sessions: {len(missing)}, "
+                    f"target received: {refreshed_target}."),
     }
 
 
@@ -677,13 +728,12 @@ def refresh_kr_market_indices(
     progress: ProgressCallback | None = None,
 ) -> dict:
     requested_ids = index_ids or [record.index_id for record in KR_INDEX_RECORDS]
-    normalized_ids = [_valid_index_id(index_id) for index_id in requested_ids]
+    normalized_ids = list(dict.fromkeys(_valid_index_id(index_id) for index_id in requested_ids))
     total = len(normalized_ids)
     results: list[dict] = []
     success_count = 0
     error_count = 0
 
-    sync_kr_index_master(db)
     for current, normalized_index_id in enumerate(normalized_ids, start=1):
         if progress:
             progress(current - 1, total, f"Refreshing KR index {normalized_index_id}.")
@@ -695,7 +745,10 @@ def refresh_kr_market_indices(
                 start_date=start_date,
                 end_date=end_date,
             )
-            success_count += 1
+            if result["status"] == "success":
+                success_count += 1
+            else:
+                error_count += 1
         except Exception as exc:
             db.rollback()
             result = {
@@ -1138,12 +1191,16 @@ def refresh_kr_daily_prices(
     outputsize: str = "compact",
     provider: str = "auto",
     trade_date: date | None = None,
+    required_bars: int | None = None,
+    timeframe: str = "daily",
+    refresh_requested: bool = True,
 ) -> dict:
     if settings.kr_canonical_daily_enabled:
         from app.kr_market.daily_projection import refresh_daily
         if provider != "auto":
             raise ValueError("KR canonical provider selection belongs to backend policy; use auto")
-        return refresh_daily(db, symbol=symbol, outputsize=outputsize, to_date=trade_date)
+        return refresh_daily(db, symbol=symbol, outputsize=outputsize, to_date=trade_date,
+                             required_bars=required_bars, timeframe=timeframe, refresh_requested=refresh_requested)
     normalized_provider = _valid_provider(provider)
 
     if normalized_provider == "yahoo_chart":
@@ -2368,19 +2425,6 @@ def get_kr_resource_summary(db: Session, *, symbol: str) -> dict:
     }
 
 
-def _latest_kr_index_daily_row(db: Session, *, index_id: str) -> KRIndexDailyPrice | None:
-    return (
-        db.query(KRIndexDailyPrice)
-        .filter(KRIndexDailyPrice.index_id == index_id)
-        .order_by(
-            KRIndexDailyPrice.trade_date.desc(),
-            KRIndexDailyPrice.provider.asc(),
-            KRIndexDailyPrice.id.desc(),
-        )
-        .first()
-    )
-
-
 def _kr_stock_daily_close_reference(
     db: Session,
     *,
@@ -2930,14 +2974,19 @@ def _previous_close_from_realtime_or_daily(
     index_id: str,
     realtime_price: float | None,
     realtime_change: float | None,
+    point_time: datetime | None,
 ) -> tuple[float | None, str | None, str | None, str | None]:
     if realtime_price is not None and realtime_change is not None:
         reference = realtime_price - realtime_change
         return reference, "naver_index_realtime", None, "naver_polling"
 
-    latest_daily = _latest_kr_index_daily_row(db, index_id=index_id)
-    if latest_daily is None:
+    if point_time is None:
         return None, None, None, None
+    prior_date = previous_kr_trading_day(point_time.date())
+    daily = read_index_daily_rows(db, index_id=index_id, start_date=prior_date, through_date=prior_date)
+    if not daily:
+        return None, None, None, None
+    latest_daily = daily[0]
     return (
         latest_daily.close_value,
         "kr_index_daily",
@@ -3082,6 +3131,7 @@ def _load_get_kr_index_intraday_trend(
                     index_id=normalized_index_id,
                     realtime_price=None,
                     realtime_change=None,
+                    point_time=_parse_kr_index_intraday_point_time((latest_point or {}).get("time")),
                 )
             )
             payload = {
@@ -3264,15 +3314,17 @@ def _load_get_kr_index_intraday_trend(
         }
         merged_points = _merge_intraday_points(merged_points, [realtime_point])
 
+    latest_point = merged_points[-1] if merged_points else None
+    point_time = _parse_kr_index_intraday_point_time(latest_point.get("time")) if latest_point else None
     previous_close, previous_source, previous_trade_date, previous_provider = (
         _previous_close_from_realtime_or_daily(
             db,
             index_id=normalized_index_id,
             realtime_price=realtime_quote.price if realtime_quote is not None else None,
             realtime_change=realtime_quote.change if realtime_quote is not None else None,
+            point_time=point_time,
         )
     )
-    latest_point = merged_points[-1] if merged_points else None
     continuity = _kr_intraday_continuity(merged_points)
     if continuity["status"] == "partial":
         warnings.append(
@@ -3382,7 +3434,14 @@ def get_kr_index_summary(
         snapshots = []
 
         for index_row in index_rows:
-            latest = _latest_kr_index_daily_row(db, index_id=str(index_row["index_id"]))
+            daily = read_index_daily_rows(
+                db, index_id=str(index_row["index_id"]), through_date=expected_date, limit=2,
+            )
+            latest = daily[0] if daily else None
+            change = change_pct = None
+            if len(daily) == 2 and daily[1].trade_date == previous_kr_trading_day(latest.trade_date):
+                change = latest.close_value - daily[1].close_value
+                change_pct = change / daily[1].close_value * 100
             if latest is None:
                 status = "empty"
             elif expected_date is not None and latest.trade_date < expected_date:
@@ -3395,8 +3454,8 @@ def get_kr_index_summary(
                     **index_row,
                     "latest_date": latest.trade_date if latest else None,
                     "close": latest.close_value if latest else None,
-                    "change": latest.price_change if latest else None,
-                    "change_pct": latest.change_pct if latest else None,
+                    "change": change,
+                    "change_pct": change_pct,
                     "volume": latest.trade_volume if latest else None,
                     "latest_provider": latest.provider if latest else None,
                     "latest_source_url": latest.source_url if latest else None,
@@ -3440,79 +3499,30 @@ def _load_list_kr_index_ohlc_chart_data(
 
     normalized_index_id = _valid_index_id(index_id)
     index_config = get_kr_market_index_config(db, index_id=normalized_index_id)
-    end_date = to_date or date.today()
-    resolved_expected_data_date = (
-        previous_kr_trading_day(end_date, include_value=True)
-        if to_date is not None
-        else expected_kr_daily_price_date()
-    )
-    lookback_days = max(bars * KR_CHART_LOOKBACK_MULTIPLIER[timeframe], bars)
-    start_date = end_date - timedelta(days=lookback_days)
+    resolved_expected_data_date = index_daily_target(through_date=to_date, now=utc_now())
+    end_date = resolved_expected_data_date
+    sessions = index_chart_sessions(target=end_date, timeframe=timeframe, bars=bars)
+    start_date = sessions[-1]
+    lookback_days = (end_date - start_date).days + 1
     backfill_result = None
 
-    def load_points() -> tuple[list[dict], date | None]:
-        rows = (
-            db.query(KRIndexDailyPrice)
-            .filter(KRIndexDailyPrice.index_id == normalized_index_id)
-            .filter(KRIndexDailyPrice.trade_date >= start_date)
-            .filter(KRIndexDailyPrice.trade_date <= end_date)
-            .order_by(
-                KRIndexDailyPrice.trade_date.asc(),
-                KRIndexDailyPrice.provider.asc(),
-                KRIndexDailyPrice.id.asc(),
-            )
-            .all()
+    def load_points() -> tuple[list[dict], date | None, set[date]]:
+        rows = read_index_daily_rows(
+            db, index_id=normalized_index_id, start_date=start_date, through_date=end_date,
         )
-        latest_by_date: OrderedDict[date, KRIndexDailyPrice] = OrderedDict()
-        provider_priority = {"naver_sise_index": 0, "krx_data": 1, "yahoo_chart": 2}
-        for row in rows:
-            current = latest_by_date.get(row.trade_date)
-            if current is None or provider_priority.get(row.provider, 99) < provider_priority.get(current.provider, 99):
-                latest_by_date[row.trade_date] = row
-        selected = _aggregate_kr_index_daily_rows(list(latest_by_date.values()), timeframe)[-bars:]
-        return selected, next(reversed(latest_by_date), None)
+        points = _aggregate_kr_index_daily_rows(rows[::-1], timeframe)
+        missing = set(sessions).difference(row.trade_date for row in rows)
+        return points, rows[0].trade_date if rows else None, missing
 
-    points, latest_data_date = load_points()
-    refresh_reasons: list[str] = []
-    if len(points) < bars:
-        refresh_reasons.append("insufficient_history")
-    if latest_data_date is None or (
-        resolved_expected_data_date is not None
-        and latest_data_date < resolved_expected_data_date
-    ):
-        refresh_reasons.append("stale_latest_date")
-
-    cooldown_active = False
-    if ensure_history and refresh_reasons:
-        refresh_key = f"index:{normalized_index_id}"
-        attempted_at = _KR_DAILY_REFRESH_ATTEMPTS.get(refresh_key)
-        now_monotonic = time.monotonic()
-        cooldown_active = (
-            attempted_at is not None
-            and now_monotonic - attempted_at < KR_DAILY_REFRESH_ATTEMPT_COOLDOWN_SECONDS
-        )
-        if cooldown_active:
-            backfill_result = {
-                "status": "skipped",
-                "provider": "naver_sise_index",
-                "index_id": normalized_index_id,
-                "fetched_count": 0,
-                "inserted_count": 0,
-                "updated_count": 0,
-                "refresh_reasons": refresh_reasons,
-                "message": "KR index daily refresh skipped during the per-index cooldown window.",
-            }
-        else:
-            _KR_DAILY_REFRESH_ATTEMPTS[refresh_key] = now_monotonic
-
-    if ensure_history and refresh_reasons and not cooldown_active:
-        refresh_outputsize = "full" if timeframe in {"weekly", "monthly"} else outputsize
+    points, latest_data_date, missing = load_points()
+    if ensure_history and missing:
+        refresh_reasons = ["insufficient_history"]
+        if end_date in missing:
+            refresh_reasons.append("stale_latest_date")
         try:
             result = refresh_kr_index_daily_prices(
-                db=db,
-                index_id=normalized_index_id,
-                outputsize=refresh_outputsize,
-                end_date=resolved_expected_data_date,
+                db=db, index_id=normalized_index_id, outputsize=outputsize,
+                start_date=min(missing), end_date=max(missing),
             )
             backfill_result = {**result, "refresh_reasons": refresh_reasons}
         except (KRMarketDataFetchError, requests.RequestException, ValueError) as exc:
@@ -3528,7 +3538,7 @@ def _load_list_kr_index_ohlc_chart_data(
                 "refresh_reasons": refresh_reasons,
                 "message": f"KR index daily refresh failed; using cached rows: {exc}",
             }
-        points, latest_data_date = load_points()
+        points, latest_data_date, missing = load_points()
 
     freshness_status = (
         "missing"
@@ -3547,6 +3557,10 @@ def _load_list_kr_index_ohlc_chart_data(
         "name": index_config["name"],
         "short_name": index_config["short_name"],
         "timeframe": timeframe,
+        "selected_provider": KR_INDEX_CONFIG_BY_ID[normalized_index_id].provider,
+        "facts_usable": bool(points),
+        "research_usable": bool(points) and not missing and freshness_status == "current",
+        "decision_usable": False,
         "bars": bars,
         "lookback_days": lookback_days,
         "from_date": start_date,
@@ -3564,8 +3578,10 @@ def _load_list_kr_index_ohlc_chart_data(
         "latest_data_date": latest_data_date,
         "expected_data_date": resolved_expected_data_date,
         "freshness_status": freshness_status,
-        "is_current": freshness_status in {"current", "future"},
-        "refresh_recommended": freshness_status in {"missing", "stale"},
+        "is_current": freshness_status == "current",
+        "coverage_status": "complete" if not missing else "partial" if points else "missing",
+        "missing_session_count": len(missing),
+        "refresh_recommended": freshness_status != "current" or bool(missing),
     }
 
 
@@ -3767,8 +3783,8 @@ def _load_list_kr_ohlc_chart_data(
         "latest_data_date": latest_data_date,
         "expected_data_date": resolved_expected_data_date,
         "freshness_status": freshness_status,
-        "is_current": freshness_status in {"current", "future"},
-        "refresh_recommended": freshness_status in {"missing", "stale"}
+        "is_current": freshness_status == "current",
+        "refresh_recommended": freshness_status != "current"
         or (backfill_result or {}).get("status") in {"error", "partial_success"},
     }
 

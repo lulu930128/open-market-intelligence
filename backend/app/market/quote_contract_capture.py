@@ -129,6 +129,8 @@ def quote_contract_snapshot_semantic_status(
 ) -> dict[str, Any]:
     """Separate transport capture from slot-specific semantic readiness."""
 
+    if row.captured_at is None:
+        return {"status": "missing", "ready": False, "reason": "capture_time_unknown"}
     if not str(row.capture_status or "").startswith("captured"):
         return {"status": "failed", "ready": False, "reason": "capture_failed"}
     if payload is None and row.payload_json:
@@ -325,6 +327,9 @@ def _upsert_snapshot(
             **values,
         )
         db.add(row)
+    elif row.captured_at is None and capture_status == "failed":
+        db.rollback()
+        raise ValueError("Cannot time an unverified historical capture")
     elif str(row.capture_status or "").startswith("captured") and capture_status == "failed":
         # A duplicate scheduler retry must never destroy already persisted
         # acceptance evidence with a later degraded attempt.
@@ -384,7 +389,7 @@ def capture_taiwan_quote_contract_snapshot(
                 # Acquisition health is stamped at transport completion, also
                 # when no observation satisfies the requested live policy.
                 for health in result.provider_health:
-                    projection_time = max(projection_time, health.checked_at)
+                    projection_time = max(projection_time, health.checked_at).astimezone(TAIWAN_TZ)
         payload = get_taiwan_stock_quote_depth(
             db=db,
             stock_id=normalized_stock_id,
@@ -578,6 +583,13 @@ def get_taiwan_quote_contract_replay(
             snapshots.append(
                 {"capture_slot": capture_slot, "status": "missing", "quote": None}
             )
+            continue
+        if row.captured_at is None:
+            snapshots.append({
+                "capture_slot": capture_slot, "status": "missing", "quote": None,
+                "semantic_ready": False, "semantic_reason": "capture_time_unknown",
+                "captured_at": None,
+            })
             continue
         captured_at = _taiwan_exchange_datetime(row.captured_at)
         assert captured_at is not None

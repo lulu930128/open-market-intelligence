@@ -73,7 +73,10 @@ def create_alembic_config(database_url: str | None = None) -> Config:
     return config
 
 
-def get_head_revision() -> str:
+def get_head_revision(database_url: str | None = None) -> str:
+    if database_url and make_url(database_url).get_backend_name() == "postgresql":
+        from postgres.catalog import head_revision
+        return head_revision()
     config = create_alembic_config("sqlite://")
     return ScriptDirectory.from_config(config).get_current_head()
 
@@ -129,8 +132,34 @@ def inspect_database_schema(path: Path, *, check_integrity: bool = False) -> dic
             db.close()
 
 
+def inspect_postgres_publication(database_url: str, expected):
+    from app.db.postgres_coordination import runtime_options, verify_publication
+    engine = create_engine(database_url, connect_args=runtime_options(), hide_parameters=True)
+    try:
+        with engine.connect() as connection:
+            connection.exec_driver_sql("SET TRANSACTION READ ONLY")
+            return verify_publication(connection.connection.driver_connection, expected)
+    finally:
+        engine.dispose()
+
+
 def get_database_revision(database_url: str | None = None, *, existing_only: bool = False) -> str | None:
     resolved_database_url = _database_url(database_url)
+    if make_url(resolved_database_url).get_backend_name() == "postgresql":
+        if existing_only:
+            from app.config import settings
+            return inspect_postgres_publication(resolved_database_url, settings.postgres_publication_id)["revision"]
+        engine = create_engine(resolved_database_url, hide_parameters=True)
+        try:
+            with engine.connect() as connection:
+                connection.exec_driver_sql("SET TRANSACTION READ ONLY")
+                if not connection.exec_driver_sql(
+                    "SELECT pg_catalog.to_regclass('omi.omi_pg_revision') IS NOT NULL"
+                ).scalar_one():
+                    return None
+                return connection.exec_driver_sql("SELECT version_num FROM omi.omi_pg_revision").scalar_one()
+        finally:
+            engine.dispose()
     if existing_only:
         target = make_url(resolved_database_url)
         if (target.drivername not in {"sqlite", "sqlite+pysqlite"} or target.query
@@ -169,6 +198,12 @@ def run_database_migrations(database_url: str | None = None, *, connection=None)
             raise RuntimeError("MIGRATION_TRANSACTION_OR_HEAD_LOST")
         return
     resolved_database_url = _database_url(database_url)
+    if make_url(resolved_database_url).get_backend_name() == "postgresql":
+        # The SQLite graph must never run against a PostgreSQL installation, even
+        # if a developer starts the backend directly instead of through the Launcher.
+        if get_database_revision(resolved_database_url, existing_only=True) != get_head_revision(resolved_database_url):
+            raise RuntimeError("POSTGRESQL_SCHEMA_MAINTENANCE_REQUIRED")
+        return
     _ensure_sqlite_parent(resolved_database_url)
 
     config = create_alembic_config(resolved_database_url)

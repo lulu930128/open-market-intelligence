@@ -80,6 +80,24 @@ def _canonical_payload(fact: CanonicalFact) -> dict[str, Any]:
     }
 
 
+def fixed_session_facts(db: Session, *, symbol: str, basis: date, cutoff: datetime) -> dict:
+    """Bound reported facts by filing period and receipt, then reuse the SEC selector."""
+    metrics = {}
+    for key in ("revenue", "net_income", "assets"):
+        spec = CANONICAL_METRICS[key]
+        rows = (db.query(USSecCompanyFact).filter(fundamentals_store.issuer_fact_filter(db, symbol),
+                USSecCompanyFact.form.in_(SUPPORTED_FORMS), USSecCompanyFact.tag.in_([t.tag for t in spec.tags]),
+                USSecCompanyFact.filed_date <= basis, USSecCompanyFact.period_end_date <= basis,
+                USSecCompanyFact.fetched_at <= cutoff)
+                .order_by(USSecCompanyFact.period_end_date.desc(), USSecCompanyFact.filed_date.desc(),
+                          USSecCompanyFact.id.desc()).limit(100).all())
+        selected = select_canonical_history(tuple(SecFact.from_raw(r) for r in rows), spec=spec,
+                                            expected_currency="USD", period_limit=4)
+        metrics[key] = [_canonical_payload(item.selected) for item in selected if item.selected]
+    return {"source": "SEC companyfacts", "status": "available" if all(metrics.values()) else "partial"
+            if any(metrics.values()) else "missing", "as_of": cutoff.isoformat(), "metrics": metrics}
+
+
 def _derived_payload(value: DerivedValue) -> dict[str, Any]:
     return {
         "metric_code": value.metric_code,

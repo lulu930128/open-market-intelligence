@@ -203,13 +203,17 @@ class RuntimeCoordinator:
         last_job_false_remaining_ms = None
         last_job_false_evidence = None
         last_job_sample_at = 0.0
+        pg_lock_conflicts = 0
 
-        async def until(probe):
+        async def until(probe, *, backoff=False):
+            delay = .02
             while time.monotonic() < deadline:
                 value = probe()
                 if value:
                     return value
-                await asyncio.sleep(.02)
+                await asyncio.sleep(delay)
+                if backoff:
+                    delay = max(.02, min(delay * 2, (deadline - time.monotonic()) / 2))
             raise TimeoutError(stage)
 
         def pause(owner, resume=None):
@@ -314,17 +318,46 @@ class RuntimeCoordinator:
             engine = session_owner.engine_admission.status(deadline=deadline)
             if engine.active_connections or engine.unknown_connections:
                 raise RuntimeError("ENGINE_DRIVER_OWNERSHIP_UNKNOWN")
-            stage = "SQLITE_EXTERNAL_WRITER_EXCLUSION"
-            self._restart_guard = SQLiteWriterLease.acquire(session_owner.engine.url)
+            if session_owner.engine.dialect.name == "postgresql":
+                from app.db.postgres_coordination import PostgresWriterLease
+                from psycopg.errors import LockNotAvailable
+                stage = "POSTGRESQL_EXTERNAL_WRITER_EXCLUSION"
+                authority = "POSTGRESQL_NATIVE_TRANSACTION"
+
+                def reserve_writer():
+                    nonlocal pg_lock_conflicts
+                    try:
+                        return PostgresWriterLease.acquire(
+                            session_owner.engine, settings.postgres_publication_id, deadline)
+                    except LockNotAvailable:
+                        # The failed native transaction is already closed. A
+                        # new attempt verifies publication and all locks again.
+                        # Never retry a migration, identity or transport error.
+                        pg_lock_conflicts += 1
+                        return None
+
+                self._restart_guard = await until(reserve_writer, backoff=True)
+                if pg_lock_conflicts:
+                    logger.info("OMI_RESTART_PG_RESERVATION acquired=true sqlstate=55P03 conflicts=%d",
+                                pg_lock_conflicts)
+            else:
+                stage = "SQLITE_EXTERNAL_WRITER_EXCLUSION"
+                authority = "SQLITE_IMMEDIATE_TRANSACTION"
+                self._restart_guard = SQLiteWriterLease.acquire(session_owner.engine.url)
             if not self._restart_guard.held or time.monotonic() >= deadline:
-                raise RuntimeError("SQLITE_RESERVATION_NOT_HELD")
+                raise RuntimeError("NATIVE_RESERVATION_NOT_HELD")
             # A lost owner/STOP message must not leave admission paused forever.
             self._restart_deadline = time.monotonic() + 5
             self._restart_expiry = asyncio.create_task(self._expire_restart_prepare())
-            return {"state": "WRITERS_PREPARED", "authority": "SQLITE_IMMEDIATE_TRANSACTION",
+            return {"state": "WRITERS_PREPARED", "authority": authority,
                     "terminal_drain_started": False}
         except BaseException as exc:
-            if stage == "COLLECTOR_FINAL_FLUSH":
+            if stage == "POSTGRESQL_EXTERNAL_WRITER_EXCLUSION":
+                logger.warning("OMI_RESTART_PG_RESERVATION failure_type=%s sqlstate=%s conflicts=%d "
+                               "deadline_remaining_ms=%s", type(exc).__name__,
+                               getattr(exc, "sqlstate", None) or "unavailable", pg_lock_conflicts,
+                               round((deadline - time.monotonic()) * 1000))
+            elif stage == "COLLECTOR_FINAL_FLUSH":
                 # Bounded owner/type diagnostics; provider payloads and exception
                 # messages may contain private data and are not restart authority.
                 logger.warning(
@@ -488,7 +521,7 @@ class RuntimeCoordinator:
                 if getattr(sys.modules.get("_omi_owned_release"), "verified", False):
                     from app.db.migrations import get_database_revision, get_head_revision
                     current_revision = get_database_revision(existing_only=True)
-                    head_revision = get_head_revision()
+                    head_revision = get_head_revision(settings.database_url)
                     if current_revision != head_revision:
                         raise RuntimeError(
                             "Owned startup requires existing schema at head; migration is a separate action. "
@@ -502,6 +535,11 @@ class RuntimeCoordinator:
             finally:
                 self.schema_lock.release()
 
+            if session_owner.engine.dialect.name == "postgresql":
+                # Authenticate the distinct scheduler login before startup can
+                # recover jobs or start collectors against a published DB.
+                with session_owner.journal_maintenance_sessions() as factory, factory() as maintenance:
+                    maintenance.connection()
             self.background_leader = self.background_lock.acquire(timeout_seconds=0)
             if not self.background_leader:
                 self.started = True

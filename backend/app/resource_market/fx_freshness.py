@@ -85,6 +85,20 @@ def latest_completed_fx_data_date(now: datetime) -> date:
     return _fx_session(_as_utc(now)).latest_completed_data_date
 
 
+def completed_fx_data_date(
+    bar_time: datetime | None,
+    raw_payload_json: str | dict[str, Any] | None,
+    fetched_at: datetime | None,
+) -> date | None:
+    """A provisional observation cannot become a daily close by aging in cache."""
+    if not bar_time or not fetched_at or _as_utc(bar_time) > _as_utc(fetched_at):
+        return None
+    label = fx_daily_data_date(bar_time, raw_payload_json)
+    if label and label.weekday() < 5 and label <= latest_completed_fx_data_date(fetched_at):
+        return label
+    return None
+
+
 def evaluate_fx_freshness(
     *,
     purpose: FxFreshnessPurpose,

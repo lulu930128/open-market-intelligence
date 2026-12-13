@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy.orm import Session
 
+from app.market.exchange_calendar_cache import exchange_calendar_read_scope
 from app.market_data.contracts import ResolvedEvidenceStatus
 from app.market_data.gateway import MarketDataGateway
 from app.market_data.integration_contracts import (
@@ -136,6 +137,7 @@ class USDailyOhlcvPlatform:
             ),
         )
 
+    @exchange_calendar_read_scope()
     def _run(
         self,
         *,
@@ -213,6 +215,18 @@ class USDailyOhlcvPlatform:
             history_fetch_scope="canonical_cache",
         )
         coverage_postcondition = continuity["coverage_status"] == "complete"
+        boundary = None
+        if (temporal_postcondition and not coverage_postcondition and continuity["continuity_status"] == "complete"
+                and 0 < len(result.resolved.bars) < bars
+                and all(bar.price_basis == "raw" and bar.finalization.value in ("final", "corrected")
+                        for bar in result.resolved.bars)):
+            boundary = USDailyBarRepository(self._db).history_boundary(
+                instrument=identity.instrument, first=continuity["first_data_date"], basis=expected_date,
+                bars=bars, available_at=now)
+            if boundary and boundary["available_bars"] != len(result.resolved.bars):
+                boundary = None
+            if boundary:
+                projection["history_boundary"] = boundary
         postcondition = temporal_postcondition and (
             coverage_postcondition if require_history_coverage else True
         )
@@ -238,7 +252,7 @@ class USDailyOhlcvPlatform:
                 "coverage_postcondition_satisfied": coverage_postcondition,
                 "is_current": temporal_postcondition,
                 "refresh_recommended": not temporal_postcondition,
-                "coverage_refresh_recommended": not coverage_postcondition,
+                "coverage_refresh_recommended": not coverage_postcondition and not boundary,
                 "facts_usable": facts_usable,
                 "decision_usable": decision_usable,
                 "usability_status": (
@@ -253,6 +267,7 @@ class USDailyOhlcvPlatform:
                 "limitations": list(dict.fromkeys((
                     *projection.get("limitations", ()), *result.limitations,
                     "VENDOR_DAILY_NOT_OFFICIAL_CLOSE_PROOF",
+                    *([boundary["reason"]] if boundary else []),
                 ))),
             }
         )

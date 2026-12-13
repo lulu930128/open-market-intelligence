@@ -418,6 +418,55 @@ def test_legacy_identity_compares_frozen_policy_semantically_without_sql_object_
         assert other["submitted"] and other["job_id"] != same["job_id"]
 
 
+@pytest.mark.parametrize("action", [repair.CONTINUE, repair.READBACK_FAILURE, repair.WAIT_RETRY])
+def test_resume_original_screening_window_and_receipts_after_rollover(sessions, monkeypatch, action):
+    saved = {"status": "partial", "next_action": action, "before": {"history_requirement": {
+        "required_daily_bars": 400, "required_weekly_bars": 0, "to_date": str(BASIS)}},
+        "attempts": {"2026-07:daily_backfill": {"count": 1, "status": "attempted",
+                                                "receipt": {"raw_result_id": 41}}}}
+    if action == repair.WAIT_RETRY:
+        saved["next_retry_at"] = (NOW - timedelta(seconds=1)).isoformat()
+    missing = ["2026-08-20"]
+    frozen = {"revision": "known-checkpoint"}
+
+    def read(db, *, stock_id, to_date, repair_scope, research_mode, frozen_policy, screening_history_sessions):
+        assert (stock_id, to_date, repair_scope) == ("2330", BASIS, "screening_daily")
+        assert (research_mode, frozen_policy) == ("historical_reconstruction", frozen)
+        assert screening_history_sessions == 400
+        return {**quality(missing, unknown=False), "repair_scope": repair_scope,
+                "requirement_identity": "original-window", "dependency_fingerprint": "new-read"}
+
+    monkeypatch.setattr(readiness, "read_taiwan_historical_repair_input", read)
+    with sessions() as db:
+        job = jobs.create_job(db, job_type=repair.JOB_TYPE, target="2330:daily:old",
+            request={"basis": str(BASIS), "timeframe": "daily", "stock_id": "2330",
+                     "repair_scope": "screening_daily", "dates": {missing[0]: ["daily_backfill"]}})
+        jobs.complete_job(db, job.id, result=saved)
+        old_id = job.id
+        due = repair.read_due_mid_swing_history_repairs(db, stock_ids=["2330"], now=NOW,
+            basis=BASIS, repair_scope="screening_daily")
+        assert due["obligations"]["2330"]["job_id"] == old_id
+        args = dict(input_revision=2, now=NOW, deadline=None, operation_budget=3,
+                    research_mode="historical_reconstruction", frozen_policy=frozen)
+        assert repair._resume_screening_job(db, old_id, stock_id="2330", basis=BASIS - timedelta(days=1), **args) is None
+        assert repair._resume_screening_job(db, old_id, stock_id="1309", basis=BASIS, **args) is None
+        budget = {"deadline": None, "remaining_calls": 3, "batch_steps": 3}
+        with patch.object(jobs, "submit_job_task") as submit:
+            result = repair.prepare_taiwan_mid_swing_history(db, stock_id="2330", basis=BASIS,
+                input_revision=2, now=NOW, budget=budget, persist=lambda: None, repair_scope="screening_daily",
+                research_mode="historical_reconstruction", frozen_policy=frozen, due_job_id=old_id)
+            assert result["submitted"] and result["job_id"] == old_id and budget["remaining_calls"] == 0
+            assert submit.call_args.args[1] == old_id
+        db.expire_all()
+        job = db.get(JobRun, old_id)
+        assert json.loads(job.request_json)["screening_history_sessions"] == 400
+        assert json.loads(job.result_json)["attempts"] == saved["attempts"]
+        assert db.query(JobRun).count() == 1
+    missing.clear()
+    result = step(sessions, old_id)
+    assert result["status"] == "repaired" and result["attempts"] == saved["attempts"]
+
+
 def test_older_changed_identity_does_not_hide_later_due_basis(sessions, monkeypatch):
     old_basis = BASIS - timedelta(days=1)
     def read(*args, to_date, **kw):

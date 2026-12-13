@@ -142,6 +142,17 @@ def _eod_begin(db: Any) -> None:
     Missing migration / unsupported dialect fails closed before acquisition.
     """
     db.rollback()
+    if db.get_bind().dialect.name == "postgresql":
+        from app.db.postgres_coordination import has_job_index, reserve_jobs
+        try:
+            if not reserve_jobs(db.connection()):
+                raise TimeoutError("US_EOD_DURABLE_ADMISSION_BUSY")
+            if not has_job_index(db, "uq_job_run_us_eod_obligation"):
+                raise RuntimeError("US_EOD_DURABLE_ADMISSION_MIGRATION_REQUIRED")
+        except Exception:
+            db.rollback()
+            raise
+        return
     if db.get_bind().dialect.name != "sqlite":
         raise RuntimeError("US_EOD_DURABLE_ADMISSION_UNSUPPORTED_DIALECT")
     db.execute(text("BEGIN IMMEDIATE"))
@@ -168,6 +179,11 @@ def _eod_worker_lease(db: Any):
     This is local SQLite only, not a distributed/network-filesystem lease.
     """
     bind = db.get_bind()
+    if bind.dialect.name == "postgresql":
+        from app.db.postgres_coordination import eod_worker
+        with eod_worker(bind.engine) as acquired:
+            yield acquired
+        return
     if bind.dialect.name != "sqlite":
         raise RuntimeError("US_EOD_DURABLE_ADMISSION_UNSUPPORTED_DIALECT")
     database = bind.url.database
@@ -220,15 +236,23 @@ def _eod_retryable_attempt(attempt: dict[str, Any]) -> bool:
     )
 
 
-def _eod_admit(db: Any, *, symbol: str, trade_date: date, now: datetime,
+def _eod_clock(clock: Callable[[], datetime] | None, at: datetime | None = None) -> datetime:
+    value = clock() if clock else at or datetime.now(timezone.utc)
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError("US_EOD_AWARE_OPERATION_TIME_REQUIRED")
+    return value.astimezone(timezone.utc)
+
+
+def _eod_admit(db: Any, *, symbol: str, trade_date: date, now: datetime | None = None,
                evidence: dict[str, Any], allow_call: bool, recover_orphan: bool = False,
                session_scope: str = "regular",
                planned_resource: ProviderResourceRouteV2 | None = None,
-               route_unavailable: bool = False) -> dict[str, Any]:
+               route_unavailable: bool = False, clock: Callable[[], datetime] | None = None) -> dict[str, Any]:
     _eod_begin(db)
     try:
         target = _eod_target(symbol, trade_date, session_scope)
         job = db.query(JobRun).filter_by(job_type=_EOD_JOB_TYPE, target=target).one_or_none()
+        now = _eod_clock(clock, now)
         if job is None:
             job = job_service.create_job_record(
                 db, _EOD_JOB_TYPE, target=target,
@@ -236,6 +260,7 @@ def _eod_admit(db: Any, *, symbol: str, trade_date: date, now: datetime,
                          "session_scope": session_scope, "interval": "1m", "attempts": []},
             )
             job.status = "error"  # enrolled, no provider reservation yet
+            job.created_at = job.updated_at = now
             db.flush()
         request = json.loads(job.request_json)
         attempts = request["attempts"]
@@ -287,6 +312,26 @@ def _eod_admit(db: Any, *, symbol: str, trade_date: date, now: datetime,
             else "provider_already_reserved" if planned_resource.provider_key in blocked
             else "reserved"
         )
+        if active is not None:
+            # Observation by a competing worker must not replace the owner's
+            # result, reservation timestamps or recovery evidence.
+            active_id = job.id
+            db.rollback()
+            return {**evidence, "job_id": active_id, "attempt_count": len(attempts),
+                    "reason": reason, "acquisition_attempted": False, "checked_at": now.isoformat(),
+                    "next_retry_at": next_retry}
+        new_clock = request.get("clock_version") != 2
+        if new_clock:
+            if job.started_at or job.ended_at or job.result_json:
+                # Preserve the old measurements verbatim. A later cache check
+                # cannot establish when an earlier provider request completed.
+                request["prior_clock"] = {
+                    key: value.isoformat() if value else None for key, value in (
+                        ("created_at", job.created_at), ("started_at", job.started_at),
+                        ("ended_at", job.ended_at), ("updated_at", job.updated_at))
+                }
+            request["clock_version"] = 2
+        job.started_at = now
         if reason == "reserved":
             next_retry = (now + _EOD_COOLDOWN).isoformat()
             attempts.append({"reservation_id": uuid4().hex, "reserved_at": now.isoformat(), "external_call_reservation": 1,
@@ -294,10 +339,10 @@ def _eod_admit(db: Any, *, symbol: str, trade_date: date, now: datetime,
                              "planned_resource": planned_resource.model_dump(mode="json")})
             request["next_retry_at"] = next_retry
             job.status = "running"
-            job.started_at = now
             job.ended_at = None
-        elif active is None:
+        else:
             job.status = "success" if evidence["postcondition_satisfied"] else "error"
+            job.ended_at = now
         item = {**evidence, "job_id": job.id, "attempt_count": len(attempts),
                 "reason": reason, "next_retry_at": next_retry,
                 "acquisition_attempted": reason == "reserved",
@@ -307,9 +352,13 @@ def _eod_admit(db: Any, *, symbol: str, trade_date: date, now: datetime,
                 "planned_resource": planned_resource.model_dump(mode="json") if reason == "reserved" else None,
                 "reservation_id": attempts[-1]["reservation_id"] if attempts else None,
                 "checked_at": now.isoformat(),
+                "operation": "acquisition" if reason == "reserved" else "canonical_check",
                 "unfillable_reason": reason if reason in {"retry_budget_exhausted", "legacy_route_history_unknown", "acquisition_plan_unfillable", "provider_already_reserved"} else None}
-        if reason == "reserved":
+        if reason != "reserved":
+            item["completed_at"] = now.isoformat()
+        if reason == "reserved" or new_clock:
             job.request_json = json.dumps(request)
+        job.progress_current = job.progress_total if evidence["postcondition_satisfied"] else 0
         job.result_json = json.dumps(item)
         job.updated_at = now
         db.commit()
@@ -319,7 +368,8 @@ def _eod_admit(db: Any, *, symbol: str, trade_date: date, now: datetime,
         raise
 
 
-def _eod_finish(db: Any, item: dict[str, Any], *, now: datetime) -> None:
+def _eod_finish(db: Any, item: dict[str, Any], *, now: datetime | None = None,
+                clock: Callable[[], datetime] | None = None) -> None:
     _eod_begin(db)
     try:
         job = db.get(JobRun, item["job_id"])
@@ -328,6 +378,9 @@ def _eod_finish(db: Any, item: dict[str, Any], *, now: datetime) -> None:
         if (len(request["attempts"]) != item["attempt_count"] or job.status != "running"
                 or request["attempts"][-1]["reservation_id"] != item["reservation_id"]):
             raise RuntimeError("US_EOD_RESERVATION_LOST")
+        now = _eod_clock(clock, now)
+        item["completed_at"] = now.isoformat()
+        request["attempts"][-1]["completed_at"] = item["completed_at"]
         request["attempts"][-1]["outcome"] = item["reason"]
         request["attempts"][-1]["error_type"] = item.get("error_type")
         request["attempts"][-1]["acquisition_limitations"] = item.get("acquisition_limitations", [])
@@ -344,6 +397,7 @@ def _eod_finish(db: Any, item: dict[str, Any], *, now: datetime) -> None:
                 for prior in request["attempts"][:-1]))
         job.request_json = json.dumps(request)
         job.status = "success" if item["postcondition_satisfied"] else "error"
+        job.progress_current = job.progress_total if item["postcondition_satisfied"] else 0
         job.result_json = json.dumps(item)
         job.ended_at = now
         job.updated_at = now
@@ -384,8 +438,9 @@ def reconcile_us_intraday_session(
     platform_factory: Callable[[Any], Any] = USIntradayMarketPlatform,
     publish: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     should_pause: Callable[[], bool] | None = None,
+    clock: Callable[[], datetime] | None = None,
 ) -> dict[str, Any]:
-    """Durably reserve bounded attempts, then acquire and canonical reread."""
+    """The evaluation cutoff is separate from the advancing JobRun clock."""
     requested_at = now or datetime.now(timezone.utc)
     start, end = completed_intraday_window(trade_date, now=requested_at, session_scope=session_scope)
     if max_external_calls is not None and max_external_calls < 0:
@@ -396,10 +451,11 @@ def reconcile_us_intraday_session(
     if max_external_calls is None:
         max_external_calls = len(universe["symbols"])
     started = time.monotonic()
-    result = _base_result(capability="intraday.bars", now=requested_at,
+    result = _base_result(capability="intraday.bars", now=_eod_clock(clock),
                           phase=us_session_for_timestamp(requested_at), lane_id="equity_eod",
                           profile=US_BOOTSTRAP_MATERIALIZER_PROFILE)
-    result.update(trade_date=trade_date.isoformat(), session_scope=session_scope, interval="1m",
+    result.update(requested_at=requested_at.isoformat(), trade_date=trade_date.isoformat(),
+                  session_scope=session_scope, interval="1m",
                   budget_scope="durable_job_run", max_attempts=None,
                   cooldown_seconds=int(_EOD_COOLDOWN.total_seconds()), universe=universe,
                   requested_count=len(universe["symbols"]), reserved_external_call_count=0)
@@ -435,6 +491,7 @@ def reconcile_us_intraday_session(
                          getattr(getattr(bar, "lineage", None), "raw_receipt_id", None)) for bar in bars
                     ]).encode()).hexdigest()
                     return {"coverage": coverage, "postcondition_satisfied": complete,
+                            "read_cutoff": read_at.isoformat(),
                             "coverage_revision": revision,
                             "facts_usable": usable,
                             "status": "complete" if complete else "partial" if bars else "missing"}
@@ -448,7 +505,7 @@ def reconcile_us_intraday_session(
                     result["results"].append(item)
                     try:
                         evidence = inspect(symbol)
-                        item.update(_eod_admit(db, symbol=symbol, trade_date=trade_date, now=requested_at, session_scope=session_scope,
+                        item.update(_eod_admit(db, symbol=symbol, trade_date=trade_date, clock=clock, session_scope=session_scope,
                                               evidence=evidence, allow_call=result["reserved_external_call_count"] < max_external_calls,
                                               recover_orphan=True))
                         if item["reason"] != "route_pending":
@@ -456,7 +513,7 @@ def reconcile_us_intraday_session(
 
                         def reserve_route(route: ProviderResourceRouteV2) -> None:
                             admission = _eod_admit(
-                                db, symbol=symbol, trade_date=trade_date, now=requested_at, session_scope=session_scope,
+                                db, symbol=symbol, trade_date=trade_date, clock=clock, session_scope=session_scope,
                                 evidence=inspect(symbol),
                                 allow_call=result["reserved_external_call_count"] < max_external_calls,
                                 planned_resource=route,
@@ -541,10 +598,10 @@ def reconcile_us_intraday_session(
                                 except Exception as exc:
                                     item["consumer_cache_publish_error"] = type(exc).__name__
                         if item["acquisition_attempted"]:
-                            _eod_finish(db, item, now=requested_at)
+                            _eod_finish(db, item, clock=clock)
                         else:
                             item.update(_eod_admit(
-                                db, symbol=symbol, trade_date=trade_date, now=requested_at, session_scope=session_scope,
+                                db, symbol=symbol, trade_date=trade_date, clock=clock, session_scope=session_scope,
                                 evidence=item, allow_call=True, route_unavailable=True,
                             ))
                     except Exception as exc:

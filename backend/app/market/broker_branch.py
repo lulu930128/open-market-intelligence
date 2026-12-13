@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 from datetime import date, datetime
+import json
 import logging
 
 import requests
@@ -37,6 +38,7 @@ from app.utils.hash import sha256_text
 
 NSTOCK_BRANCH_TOP15_URL = "https://shop.nstock.tw/api/v2/branch-data/branch-top15_ad"
 NSTOCK_BRANCH_SOURCE_NAME = "nStock Broker Branch Top 15"
+NSTOCK_BRANCH_PARSER_VERSION = "nstock_broker_branch_top15_v2"
 BRANCH_DAILY_READY_TIME = TAIWAN_BROKER_BRANCH_RELEASE_TIME
 
 
@@ -245,7 +247,7 @@ def _add_raw_fetch_result(
         content_type=fetch_result.content_type,
         content_hash=sha256_text(fetch_result.raw_text),
         raw_text=fetch_result.raw_text,
-        parser_version="nstock_broker_branch_top15_v2",
+        parser_version=NSTOCK_BRANCH_PARSER_VERSION,
         error_message=error_message,
     )
     db.add(raw_result)
@@ -364,6 +366,48 @@ def _persist_fetch_failure_quality(
             expected_trade_date,
             exc_info=True,
         )
+
+
+def prior_branch_release_receipts(
+    db: Session, *, stock_ids: set[str], trade_date: date,
+) -> dict[str, dict]:
+    """Revalidate prior-date observations. These alone never close an acquisition."""
+    if not stock_ids:
+        return {}
+    quality = BrokerBranchSnapshotQuality
+    raw = RawFetchResult
+    receipts = {}
+    for symbol, observed, raw_id, body, digest in (
+        db.query(quality.stock_id, quality.provider_trade_date, raw.id, raw.raw_text, raw.content_hash)
+        .join(SourceRegistry, SourceRegistry.id == quality.source_id)
+        .join(raw, raw.id == quality.raw_result_id)
+        .filter(
+            SourceRegistry.source_name == NSTOCK_BRANCH_SOURCE_NAME,
+            quality.stock_id.in_(stock_ids),
+            quality.expected_trade_date == trade_date,
+            quality.provider_trade_date < trade_date,
+            quality.source_contract_version == NSTOCK_BROKER_BRANCH_CONTRACT_VERSION,
+            quality.fetch_status == BROKER_BRANCH_FETCH_PROVIDER_DATE_MISMATCH,
+            raw.source_id == quality.source_id,
+            raw.parser_version == NSTOCK_BRANCH_PARSER_VERSION,
+            raw.status_code == 200,
+            raw.error_message.is_(None),
+        ).all()
+    ):
+        if not body or sha256_text(body) != digest:
+            continue
+        try:
+            payload = json.loads(body)
+            data = payload.get("data") if isinstance(payload, dict) else None
+            if not isinstance(data, dict) or str(data.get("股票代號") or "").strip() != symbol:
+                continue
+            rows, _ = _normalize_observation_rows(_parse_branch_rows(data))
+            if rows and rows[0]["trade_date"] == observed:
+                receipts[symbol] = {"raw_result_id": raw_id, "provider_trade_date": observed.isoformat(),
+                                    "sha256": digest}
+        except (TypeError, ValueError, AttributeError):
+            continue
+    return receipts
 
 
 def probe_broker_branch_release(stock_id: str = "2330") -> dict:

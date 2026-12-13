@@ -743,6 +743,59 @@ def _parse_tpex_daily_rows(rows, payload_date, target_symbols) -> OfficialDailyP
     )
 
 
+TPEX_REGULAR_ACTIVITY_SOURCE = "TPEX regular session close (excluding fixed-price)"
+TPEX_REGULAR_ACTIVITY_PARSER = "tpex_otc_regular_activity.v1"
+
+
+def tpex_regular_activity_url(day: date) -> str:
+    return "https://www.tpex.org.tw/www/zh-tw/afterTrading/otc?" + urlencode({
+        "date": day.strftime("%Y/%m/%d"), "response": "json", "type": "EW",
+    })
+
+
+def parse_tpex_regular_activity(raw: str, day: date, *, symbol: str | None = None):
+    """Independent regular-lot corroboration, never consolidated EOD volume."""
+    body = json.loads(raw)
+    if (not isinstance(body, dict) or body.get("date") != day.strftime("%Y%m%d")
+            or body.get("stat") != "ok" or not isinstance(body.get("tables"), list)
+            or len(body["tables"]) != 1):
+        raise ValueError("TPEX_REGULAR_DATE_OR_SCOPE_MISMATCH")
+    table = body["tables"][0]
+    if not isinstance(table, dict) or not isinstance(table.get("fields"), list):
+        raise ValueError("TPEX_REGULAR_SCHEMA_MISMATCH")
+    fields = [str(value).strip() for value in table["fields"]]
+    rows = table.get("data")
+    if (table.get("date") != f"{day.year - 1911}/{day:%m/%d}"
+            or table.get("title") != "上櫃股票每日收盤行情(不含定價)"
+            or table.get("category") != "所有證券(不含權證、牛熊證)"
+            or fields[:10] != ["代號", "名稱", "收盤", "漲跌", "開盤", "最高", "最低",
+                               "成交股數", "成交金額(元)", "成交筆數"]
+            or not isinstance(rows, list) or not rows or table.get("totalCount") != len(rows)):
+        raise ValueError("TPEX_REGULAR_SCHEMA_MISMATCH")
+    seen = set()
+    activity = {}
+    for row in rows:
+        if not isinstance(row, list) or len(row) != len(fields) or not isinstance(row[0], str):
+            raise ValueError("TPEX_REGULAR_ROW_MISMATCH")
+        code = row[0].strip()
+        if not code or code in seen:
+            raise ValueError("TPEX_REGULAR_DUPLICATE_OR_EMPTY_CODE")
+        seen.add(code)
+        if (symbol is not None and code != symbol) or not re.fullmatch(r"[1-9][0-9]{3}", code):
+            continue
+        # Exclude unpriced rows and non-standard trading units. A missing or
+        # malformed row is never evidence for an empty session.
+        values = [str(row[i]).strip() for i in (4, 5, 6, 2, 7)]
+        if not all(re.fullmatch(r"(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)(?:\.[0-9]+)?", v)
+                   for v in values):
+            continue
+        opening, high, low, closing, shares = (Decimal(v.replace(",", "")) for v in values)
+        if (0 < low <= min(opening, closing) <= max(opening, closing) <= high
+                and shares > 0 and shares % 1000 == 0):
+            activity[code] = opening, high, low, closing, shares
+    return activity
+
+
 ODD_LOT_REPORTS = {
     ("TWSE", "intraday"): "https://www.twse.com.tw/rwd/zh/afterTrading/TWTC7U",
     ("TWSE", "after"): "https://www.twse.com.tw/rwd/zh/afterTrading/TWT53U",
@@ -801,23 +854,43 @@ def parse_odd_lot_activity(raw, venue, lane, day):
 
 
 def fetch_odd_lot_receipt(venue, lane, day, timeout_seconds):
+    return _fetch_activity_receipt(
+        venue, day, timeout_seconds, url=odd_lot_url(venue, lane, day),
+        resource="odd_lot_" + lane, source=odd_lot_source(venue, lane),
+        parser="tw_odd_lot_activity.v1", validate=lambda raw: parse_odd_lot_activity(raw, venue, lane, day),
+        reason="ODD_LOT_REPORT_UNQUALIFIED",
+    )
+
+
+def fetch_tpex_regular_receipt(day: date, timeout_seconds: int):
+    def validate(raw):
+        if not parse_tpex_regular_activity(raw, day):
+            raise ValueError("TPEX_REGULAR_ACTIVITY_EMPTY")
+
+    return _fetch_activity_receipt(
+        "TPEX", day, timeout_seconds, url=tpex_regular_activity_url(day),
+        resource="tpex_regular_activity", source=TPEX_REGULAR_ACTIVITY_SOURCE,
+        parser=TPEX_REGULAR_ACTIVITY_PARSER, validate=validate, reason="TPEX_REGULAR_REPORT_UNQUALIFIED",
+    )
+
+
+def _fetch_activity_receipt(venue, day, timeout_seconds, *, url, resource, source, parser, validate, reason):
     from app.market.providers._http import get
     from app.market_data.integration_contracts import RawFetchReceiptV1
-    url = odd_lot_url(venue, lane, day)
-    response = get(url, provider=venue.lower(), resource="odd_lot_" + lane, target=day.isoformat(),
+    response = get(url, provider=venue.lower(), resource=resource, target=day.isoformat(),
                    timeout_seconds=timeout_seconds, allow_redirects=False)
     response.raise_for_status()
     raw = response.content.decode("utf-8-sig")
     try:
-        parse_odd_lot_activity(raw, venue, lane, day)
-    except (ValueError, KeyError, IndexError, TypeError) as exc:
-        error = f"ODD_LOT_REPORT_UNQUALIFIED:{type(exc).__name__}"
+        validate(raw)
+    except (ValueError, KeyError, IndexError, TypeError, InvalidOperation) as exc:
+        error = f"{reason}:{type(exc).__name__}"
     else:
         error = None
-    return RawFetchReceiptV1(provider=venue.lower(), source=odd_lot_source(venue, lane),
-        resource_id="odd_lot_" + lane, fetched_at=datetime.now(timezone.utc), method="GET", url=url,
+    return RawFetchReceiptV1(provider=venue.lower(), source=source,
+        resource_id=resource, fetched_at=datetime.now(timezone.utc), method="GET", url=url,
         status_code=response.status_code, raw_text=raw, content_hash=hashlib.sha256(raw.encode()).hexdigest(),
-        parser_version="tw_odd_lot_activity.v1", content_type="application/json", error_message=error)
+        parser_version=parser, content_type="application/json", error_message=error)
 
 
 def official_daily_record_to_bar(

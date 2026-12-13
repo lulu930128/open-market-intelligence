@@ -37,6 +37,10 @@ def database(tmp_path):
     with sqlite3.connect(path) as db:
         db.execute("CREATE TABLE alembic_version(version_num TEXT NOT NULL)")
         db.execute("INSERT INTO alembic_version VALUES ('20261009_0092')")
+        # 0071 already existed at 0092. Exercise the 0108 ADD COLUMN branch.
+        db.execute("CREATE TABLE taiwan_current_index_snapshot(id INTEGER PRIMARY KEY)")
+        db.execute("""CREATE TABLE portfolio_holding(id INTEGER PRIMARY KEY, market TEXT, symbol TEXT,
+                     CONSTRAINT uq_portfolio_holding_market_symbol UNIQUE(market,symbol))""")
         db.execute("CREATE TABLE us_daily_price(id INTEGER PRIMARY KEY, trade_volume BIGINT)")
         db.execute("INSERT INTO us_daily_price VALUES (1, 123)")
     # Market and job tables predate 0092. Later real migrations inspect them.
@@ -44,7 +48,8 @@ def database(tmp_path):
     with engine.begin() as conn:
         for name in ("source_registry", "raw_fetch_result", "stock_master", "market_daily_price",
                      "market_daily_price_lineage", "market_intraday_bar", "us_short_volume_daily",
-                     "job_run", "app_setting", "taiwan_technical_input_revision"):
+                     "job_run", "app_setting", "taiwan_technical_input_revision",
+                     "ai_report", "dispatch_delivery", "dispatch_schedule_run"):
             Base.metadata.tables[name].create(conn)
     engine.dispose()
     return path

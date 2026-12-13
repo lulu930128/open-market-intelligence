@@ -7,7 +7,8 @@ selection, refresh, commit, or rollback while serving these reads.
 
 from __future__ import annotations
 
-from datetime import date, datetime
+from collections.abc import Callable
+from datetime import date, datetime, timedelta
 from typing import Protocol
 
 from pydantic import Field, model_validator
@@ -21,6 +22,33 @@ from app.market_data.contracts import (
 
 
 MAX_DAILY_CANDIDATE_RANGE_DAYS = 36_600
+
+
+def required_daily_sessions(
+    *, target: date, timeframe: str, bars: int, previous_session: Callable[[date], date],
+) -> list[date]:
+    """Expand requested buckets newest first, using the market's session owner."""
+    if timeframe not in {"daily", "weekly", "monthly"} or not 1 <= bars <= 5000:
+        raise ValueError("Invalid daily projection timeframe or bar count")
+    days: list[date] = []
+    bucket = None
+    remaining = bars
+    day = target
+    while True:
+        key = (day if timeframe == "daily" else
+               day - timedelta(days=day.weekday()) if timeframe == "weekly" else day.replace(day=1))
+        if key != bucket:
+            if not remaining:
+                return days
+            remaining -= 1
+            bucket = key
+        days.append(day)
+        if timeframe == "daily" and not remaining:
+            return days
+        prior = previous_session(day)
+        if prior >= day:
+            raise ValueError("Market calendar did not advance to a previous session")
+        day = prior
 
 
 class DailyBarCandidateQuery(CanonicalModel):

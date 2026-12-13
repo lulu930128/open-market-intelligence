@@ -303,7 +303,7 @@ def _read_fixed_monthly_report_input(db, *, stock_id, basis, mode, knowledge_cut
 @exchange_calendar_read_scope()
 @taiwan_bar_read_scope()
 def read_taiwan_historical_repair_input(db, *, stock_id, to_date, research_mode="current_basis",
-                                      knowledge_cutoff=None, frozen_policy=None,
+                                      knowledge_cutoff=None, frozen_policy=None, screening_history_sessions=None,
                                       repair_scope: Literal["daily", "mid_swing", "screening_daily", "fixed_postclose",
                                                             "price_map_daily", "fixed_monthly_report"] = "daily"):
     """Recover older blocker eligibility through the canonical Bar owner.
@@ -355,8 +355,16 @@ def read_taiwan_historical_repair_input(db, *, stock_id, to_date, research_mode=
         minimum_daily = max((method["required_bars"] for method in technical.warmup.values()), default=1)
         if screening:
             minimum_daily = max(minimum_daily, minimum_screening_sessions(policy.screening, parameters))
+        # Pre-versioned screening jobs can owe the whole recorded Wilder
+        # window. A shorter valid warmup does not discharge those dates.
+        # Keep the method minimum separate for a verified shorter listing.
+        if screening_history_sessions is not None and (
+                not screening or type(screening_history_sessions) is not int
+                or not 1 <= screening_history_sessions <= daily_limit):
+            raise ValueError("SCREENING_HISTORY_WINDOW_INVALID")
+        history_sessions = max(minimum_daily, screening_history_sessions or 0)
         requirement = mid_swing_history_requirement(to_date, daily_only=daily_only,
-            include_monthly=repair_scope == "fixed_postclose", daily_sessions=minimum_daily)
+            include_monthly=repair_scope == "fixed_postclose", daily_sessions=history_sessions)
         start = requirement.get("from_date")
         # Retain every observed bar actually consumed by the Wilder seed, and
         # scan known interior gaps. A healthy short seed need not fill a read limit.
@@ -419,7 +427,7 @@ def read_taiwan_historical_repair_input(db, *, stock_id, to_date, research_mode=
         period_limits = period_research_input_requirement(parameters)
         windows = {b.requested_interval: {
             "read_limit": daily_limit if b.requested_interval == "1d" else period_limits["read_limit"],
-            "minimum_sessions": minimum_daily if b.requested_interval == "1d"
+            "minimum_sessions": history_sessions if b.requested_interval == "1d"
                 else max(t.warmup[k]["required_bars"] for k in method_sets[b.requested_interval]),
             "algorithm_version": t.algorithm_version,
             "methods": {k: {"required_bars": t.warmup[k]["required_bars"], "required_fields": m.required_fields,

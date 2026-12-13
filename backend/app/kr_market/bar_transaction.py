@@ -6,6 +6,7 @@ from datetime import timezone
 from sqlalchemy.orm import Session
 
 from app.db.models import KRBarEvidence, RawFetchResult, SourceRegistry
+from app.db.postgres_coordination import reserve_market_writes
 from app.kr_market.daily_semantics import validate_completed_daily_bar
 from app.kr_market.market_data.descriptors import KR_DAILY_DESCRIPTOR_BY_PROVIDER, KR_DAILY_PARSER_VERSION
 from app.kr_market.trading_calendar import KR_MARKET_TIMEZONE
@@ -32,6 +33,7 @@ class KRBarTransaction:
         try:
             if len(acquisition.observations) > requirement.bounds.max_rows:
                 raise ValueError("KR acquisition exceeds the persistence row bound")
+            reserve_market_writes(db, ("source:kr.canonical." + r.resource_id for r in acquisition.receipts))
             for receipt in acquisition.receipts:
                 descriptor = KR_DAILY_DESCRIPTOR_BY_PROVIDER.get(receipt.provider)
                 if (descriptor is None or receipt.resource_id != descriptor.resource_id
@@ -65,6 +67,8 @@ class KRBarTransaction:
                     raise ValueError("Duplicate KR acquisition receipt")
                 receipt_map[key] = (receipt, raw)
                 raw_ids.append(raw.id)
+            pending = {}
+            sessions = {}
             for bar in acquisition.observations:
                 validate_completed_daily_bar(bar)
                 if bar.instrument != requirement.target.instrument or bar.instrument.market != Market.KR:
@@ -83,18 +87,27 @@ class KRBarTransaction:
                 payload = persisted.model_dump_json()
                 digest = observation_digest(payload)
                 observation_id = f"kr.bar:{digest}"
-                existing = db.query(KRBarEvidence).filter_by(observation_id=observation_id).one_or_none()
-                if existing:
-                    if existing.observation_json != payload or existing.observation_hash != digest:
+                session = (bar.lineage.provider, bar.end_at)
+                if sessions.setdefault(session, observation_id) != observation_id:
+                    raise ValueError("Conflicting KR observations for one session")
+                if observation_id in pending:
+                    if pending[observation_id].observation_json != payload:
                         raise ValueError("KR immutable observation conflict")
                     unchanged += 1
                     continue
-                db.add(KRBarEvidence(observation_id=observation_id,
+                pending[observation_id] = KRBarEvidence(observation_id=observation_id,
                     symbol=bar.instrument.symbol, venue=bar.instrument.venue, provider=bar.lineage.provider,
                     interval=bar.interval, trade_date=bar.end_at.astimezone(KR_MARKET_TIMEZONE).date(),
                     available_at=receipt.fetched_at.astimezone(timezone.utc), raw_result_id=raw.id,
-                    observation_json=payload, observation_hash=digest))
-                written += 1
+                    observation_json=payload, observation_hash=digest)
+            existing = db.query(KRBarEvidence).filter(KRBarEvidence.observation_id.in_(list(pending)))
+            for row in existing:
+                candidate = pending.pop(row.observation_id)
+                if row.observation_json != candidate.observation_json or row.observation_hash != candidate.observation_hash:
+                    raise ValueError("KR immutable observation conflict")
+                unchanged += 1
+            written = len(pending)
+            db.add_all(pending.values())
             db.commit()
         except Exception:
             db.rollback()

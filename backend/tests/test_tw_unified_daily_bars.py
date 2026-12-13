@@ -782,6 +782,7 @@ def test_continuous_minutes_without_formal_close_remain_provisional(
         bars=minute_bars,
         bucket_coverage=coverage,
         history=SimpleNamespace(requested_coverage_satisfied=True),
+        current_session_coverage=None,
     )
 
     result = service._read_daily_bars(

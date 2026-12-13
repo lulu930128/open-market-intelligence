@@ -3,10 +3,16 @@ from datetime import timezone
 import json
 from sqlalchemy import func, select
 from sqlalchemy.orm import load_only
-from app.db.models import FixedResearchResult as Result, FixedResearchSession as Day
+from app.db.models import FixedResearchResult, FixedResearchSession
 
 
-def history(db, *, basis=None, stock_id=None, offset=0, limit=100):
+def history(db, *, market="TW", basis=None, stock_id=None, offset=0, limit=100):
+    if market == "US":
+        from app.db.models import USFixedResearchResult as Result, USFixedResearchSession as Day
+    elif market == "TW":
+        Result, Day = FixedResearchResult, FixedResearchSession
+    else:
+        raise ValueError("INVALID_FIXED_RESEARCH_MARKET")
     selected_day = basis
     if not selected_day and not stock_id:
         selected_day = db.scalar(select(func.max(Day.basis)))
@@ -32,13 +38,13 @@ def history(db, *, basis=None, stock_id=None, offset=0, limit=100):
     rows = db.scalars(query.limit(limit + 1).offset(offset)).all()
     for row in rows[:limit]:
         report = json.loads(row.result_json) if detail and row.result_json else None
-        if report:
+        if report and market == "TW":
             from app.jobs.tw_program_nomination import analysis_outcome
             for ref in report.get("observations", []):
                 ref["analysis"] = analysis_outcome(db, ref["creation_id"])
         items.append({"basis": row.basis, "stock_id": row.stock_id, "status": row.status, "attempts": row.attempts,
             "next_check": row.next_check.replace(tzinfo=timezone.utc) if row.next_check else None,
             **(json.loads(row.summary_json) if row.summary_json else {}), **({"report": report} if detail else {})})
-    return {"basis": selected_day, "items": items, "has_more": len(rows) > limit,
+    return {"market": market, "basis": selected_day, "items": items, "has_more": len(rows) > limit,
         "session": session, "session_recorded": session is not None if selected_day else None,
         "execution_ready": False}

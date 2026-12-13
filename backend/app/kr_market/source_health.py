@@ -7,10 +7,10 @@ from typing import Any
 from sqlalchemy.orm import Query, Session
 from app.config import settings
 
+from app.kr_market.daily_projection import read_index_daily_rows
 from app.db.models import (
     KRCompanyFundamental,
     KRDailyPrice,
-    KRIndexDailyPrice,
     KRInvestorTradeDaily,
     KRStockMaster,
 )
@@ -98,7 +98,8 @@ def _latest_or_none(query: Query, *order_by):
 
 def _entry_from_query(
     *,
-    query: Query,
+    query: Query | None = None,
+    eligible: list | None = None,
     resource: str,
     provider: str,
     target: str,
@@ -107,10 +108,15 @@ def _entry_from_query(
     expected_data_date: date | None = None,
     freshness_required: bool = False,
     source_url_attr: str | None = "source_url",
-    order_by: tuple[Any, ...],
+    order_by: tuple[Any, ...] = (),
 ) -> KRSourceHealthEntry:
-    row_count = query.count()
-    latest = _latest_or_none(query, *order_by)
+    if eligible is not None:
+        row_count = len(eligible)
+        latest = eligible[0] if eligible else None
+    else:
+        assert query is not None
+        row_count = query.count()
+        latest = _latest_or_none(query, *order_by)
     latest_data_date = getattr(latest, latest_data_attr, None) if latest and latest_data_attr else None
     latest_fetched_at = getattr(latest, latest_fetched_attr, None) if latest and latest_fetched_attr else None
     source_url = getattr(latest, source_url_attr, None) if latest and source_url_attr else None
@@ -194,12 +200,13 @@ def _index_daily_price_entry(
     *,
     index_id: str,
     expected_daily_price_date: date | None,
+    now: datetime | None,
 ) -> KRSourceHealthEntry:
-    query = db.query(KRIndexDailyPrice).filter(
-        KRIndexDailyPrice.index_id == index_id
+    eligible = read_index_daily_rows(
+        db, index_id=index_id, through_date=expected_daily_price_date, now=now,
     )
     return _entry_from_query(
-        query=query,
+        eligible=eligible,
         resource="index_daily_price",
         provider="naver_sise_index",
         target=index_id,
@@ -207,11 +214,6 @@ def _index_daily_price_entry(
         latest_fetched_attr="fetched_at",
         expected_data_date=expected_daily_price_date,
         freshness_required=True,
-        order_by=(
-            KRIndexDailyPrice.trade_date.desc(),
-            KRIndexDailyPrice.fetched_at.desc(),
-            KRIndexDailyPrice.id.desc(),
-        ),
     )
 
 
@@ -310,6 +312,7 @@ def build_kr_source_health(
                     db,
                     index_id=normalized_index_id,
                     expected_daily_price_date=expected_date,
+                    now=now,
                 )
             ]
             if normalized_index_id

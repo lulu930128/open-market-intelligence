@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 import unittest
 
 from sqlalchemy import create_engine
@@ -8,10 +8,7 @@ from sqlalchemy.orm import Session
 
 from app.db.models import (
     Base,
-    MarketDailyPrice,
     MarketIntradayBar,
-    RawFetchResult,
-    SourceRegistry,
     StockMaster,
     WatchlistGroup,
     WatchlistRadarOutcome,
@@ -20,7 +17,7 @@ from app.db.models import (
 )
 from app.watchlists import radar_outcome_service
 from app.watchlists.schemas import WatchlistRadarOutcomeSummaryRead
-from app.sources.defaults import TWSE_RWD_DAILY_TRADING_SOURCE_NAME
+from test_tw_public_quote_platform import _publish_official_close
 
 
 def make_session() -> Session:
@@ -40,32 +37,9 @@ class WatchlistRadarOutcomeTests(unittest.TestCase):
         self.db.commit()
         return group
 
-    def add_source(self) -> tuple[int, int]:
-        source = SourceRegistry(
-            source_name=TWSE_RWD_DAILY_TRADING_SOURCE_NAME,
-            source_type="official",
-            category="market_daily_price",
-            reliability_level="official",
-        )
-        self.db.add(source)
-        self.db.flush()
-        raw = RawFetchResult(
-            source_id=source.id,
-            method="GET",
-            url="https://example.test/daily",
-            status_code=200,
-            content_hash="test-daily",
-            raw_text="{}",
-        )
-        self.db.add(raw)
-        self.db.flush()
-        return source.id, raw.id
-
     def add_daily_bar(
         self,
         *,
-        source_id: int,
-        raw_result_id: int,
         stock_id: str,
         trade_date: date,
         close_price: float,
@@ -84,20 +58,10 @@ class WatchlistRadarOutcomeTests(unittest.TestCase):
                     is_active=True,
                 )
             )
-        self.db.add(
-            MarketDailyPrice(
-                source_id=source_id,
-                raw_result_id=raw_result_id,
-                trade_date=trade_date,
-                stock_id=stock_id,
-                stock_name=stock_id,
-                trade_volume=trade_volume,
-                open_price=open_price,
-                high_price=high_price,
-                low_price=low_price,
-                close_price=close_price,
-            )
-        )
+        self.db.flush()
+        at = datetime.combine(trade_date, datetime.min.time(), tzinfo=timezone.utc).replace(hour=8)
+        _publish_official_close(self.db, stock_id, close_price, at,
+            ohl=(open_price, high_price, low_price), volume=trade_volume)
         self.db.commit()
 
     def add_intraday_bar(
@@ -284,7 +248,6 @@ class WatchlistRadarOutcomeTests(unittest.TestCase):
 
     def test_evaluate_snapshot_scores_bucket_aware_hits(self) -> None:
         group = self.add_group()
-        source_id, raw_result_id = self.add_source()
         self.save_snapshot(
             group.id,
             [
@@ -293,8 +256,6 @@ class WatchlistRadarOutcomeTests(unittest.TestCase):
             ],
         )
         self.add_daily_bar(
-            source_id=source_id,
-            raw_result_id=raw_result_id,
             stock_id="2330",
             trade_date=date(2026, 7, 7),
             open_price=101,
@@ -304,8 +265,6 @@ class WatchlistRadarOutcomeTests(unittest.TestCase):
             trade_volume=2000,
         )
         self.add_daily_bar(
-            source_id=source_id,
-            raw_result_id=raw_result_id,
             stock_id="6257",
             trade_date=date(2026, 7, 7),
             open_price=49,
@@ -347,7 +306,6 @@ class WatchlistRadarOutcomeTests(unittest.TestCase):
 
     def test_selected_snapshot_returns_all_items_with_frozen_radar_evidence(self) -> None:
         group = self.add_group()
-        source_id, raw_result_id = self.add_source()
         items: list[dict[str, object]] = []
         for rank in range(1, 31):
             stock_id = f"{7000 + rank}"
@@ -363,8 +321,6 @@ class WatchlistRadarOutcomeTests(unittest.TestCase):
             item["factor_scores"] = {"trend": float(rank)}
             items.append(item)
             self.add_daily_bar(
-                source_id=source_id,
-                raw_result_id=raw_result_id,
                 stock_id=stock_id,
                 trade_date=date(2026, 7, 7),
                 open_price=100,
@@ -563,7 +519,6 @@ class WatchlistRadarOutcomeTests(unittest.TestCase):
 
     def test_evaluate_can_target_non_latest_snapshot(self) -> None:
         group = self.add_group()
-        source_id, raw_result_id = self.add_source()
         old_snapshot = self.save_snapshot(
             group.id,
             [self.radar_item(rank=1, stock_id="2330", bucket="volume_up", close=100)],
@@ -583,8 +538,6 @@ class WatchlistRadarOutcomeTests(unittest.TestCase):
             trade_date="2026-07-07",
         )
         self.add_daily_bar(
-            source_id=source_id,
-            raw_result_id=raw_result_id,
             stock_id="2330",
             trade_date=date(2026, 7, 7),
             open_price=101,

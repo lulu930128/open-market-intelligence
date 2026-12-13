@@ -178,6 +178,8 @@ def test_us_revision_retains_market_evidence_and_original_risk(engine, qualified
 
 
 def test_scheduler_runs_one_whole_job_per_session_without_cursor_jobs(engine, monkeypatch):
+    from app.db.models import AppSetting
+    AppSetting.__table__.create(engine, checkfirst=True)
     monkeypatch.setattr("app.db.session.SessionLocal", lambda: Session(engine))
     monkeypatch.setattr(scans, "utc_now", lambda: datetime(2026, 11, 4, 22, tzinfo=timezone.utc))
     monkeypatch.setattr(scans.settings, "enable_us_watchlist_research_scheduler", True)

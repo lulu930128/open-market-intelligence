@@ -29,7 +29,9 @@ from app.market_data.contracts import (
     SourceLineage,
 )
 from app.us_market.market_data.descriptors import US_DAILY_CANDIDATE_DESCRIPTORS
-from app.us_market.daily_price_eligibility import us_daily_candidate_issue, us_daily_exact_volume
+from app.us_market.daily_price_eligibility import (
+    us_daily_candidate_issue, us_daily_exact_volume, us_daily_visible_receipt_filter,
+)
 from app.us_market.symbols import us_symbol_storage_candidates
 from app.us_market.trading_calendar import us_session_close_time
 
@@ -150,6 +152,35 @@ class USDailyBarRepository:
             for descriptor in descriptors
         }
 
+    def priority_revision(self, *, symbols, start, end, available_at):
+        """Fingerprint PG row versions for an existing, dated continuity receipt.
+
+        Only used within one publication and application release. A replacement,
+        VACUUM FULL or row movement can cause a harmless extra full audit. Check
+        visibility independently: an unchanged receipt may have crossed cutoff.
+        Include all aliases and rejected candidates, not just the selected lane.
+        """
+        from sqlalchemy import text
+
+        if self._db.get_bind().dialect.name != "postgresql" or not symbols:
+            return None
+        aliases = sorted({alias for symbol in symbols for alias in us_symbol_storage_candidates(symbol)})
+        rows = self._db.execute(text(r"""
+            SELECT d.symbol, count(*), encode(sha256(convert_to(
+                string_agg(json_build_array(
+                    d.tableoid, d.id, d.xmin::text, d.ctid::text,
+                    r.tableoid, r.id, r.xmin::text, r.ctid::text,
+                    d.fetched_at <= :at, r.fetched_at <= :at,
+                    s.id, s.source_name, s.source_type
+                )::text, E'\n' ORDER BY d.id), 'utf8')), 'hex')
+            FROM us_daily_price d
+            LEFT JOIN raw_fetch_result r ON r.id = d.raw_result_id
+            LEFT JOIN source_registry s ON s.id = d.source_id
+            WHERE d.symbol = ANY(CAST(:symbols AS text[])) AND d.trade_date BETWEEN :lo AND :basis
+            GROUP BY d.symbol ORDER BY d.symbol
+        """), dict(at=available_at, lo=start, symbols=aliases, basis=end))
+        return [list(row) for row in rows]
+
     def preload_market_pair(self, *, start_date, end_date, available_at, member_symbols=None):
         """One bounded two-session join; never duplicate large raw payload text."""
         from app.db.models import USStockMaster
@@ -162,7 +193,7 @@ class USDailyBarRepository:
             .outerjoin(RawFetchResult, RawFetchResult.id == USDailyPrice.raw_result_id)
             .outerjoin(SourceRegistry, SourceRegistry.id == USDailyPrice.source_id)
             .filter(USDailyPrice.trade_date.in_((start_date, end_date)))
-            .filter(or_(RawFetchResult.id.is_(None), RawFetchResult.fetched_at <= _aware_utc(available_at)))
+            .filter(us_daily_visible_receipt_filter(available_at, include_unlinked=True))
             .order_by(USDailyPrice.symbol, USDailyPrice.provider, USDailyPrice.trade_date, USDailyPrice.id))
         query = (query.filter(USDailyPrice.symbol.in_(member_symbols)) if member_symbols is not None else
                  query.filter(*us_common_stock_universe_filters()))
@@ -173,10 +204,60 @@ class USDailyBarRepository:
         for item in rows:
             self._preloaded.setdefault(item[0].symbol, []).append(item)
 
+    def history_boundary(self, *, instrument, first, basis, bars, available_at):
+        """Identify an unavailable prefix only, never qualify a short technical window."""
+        import hashlib
+        import json
+        from app.us_market.daily_price_eligibility import us_daily_sql_eligibility_filters
+        from app.us_market.ohlc_continuity import required_dates
+        from app.us_market.providers.canonical import replay_equity_history_start
+
+        if instrument.instrument_type != InstrumentType.STOCK or first is None:
+            return None
+        canonical = (self._db.query(USDailyPrice, RawFetchResult, SourceRegistry).select_from(USDailyPrice)
+            .join(RawFetchResult, RawFetchResult.id == USDailyPrice.raw_result_id)
+            .join(SourceRegistry, SourceRegistry.id == USDailyPrice.source_id)
+            .filter(USDailyPrice.symbol == instrument.symbol,
+                    us_daily_visible_receipt_filter(available_at),
+                    *us_daily_sql_eligibility_filters(instrument_type=InstrumentType.STOCK)))
+        pair = (canonical.filter(USDailyPrice.trade_date == first, USDailyPrice.price_basis == "raw",
+                                 USDailyPrice.provider.in_(("yahoo_chart", "alpaca"))).all())
+        if {item[0].provider for item in pair} != {"yahoo_chart", "alpaca"}:
+            return None
+        dates = required_dates(basis, bars)
+        if first <= dates[0] or first not in dates:
+            return None
+        # A valid earlier observation (e.g. ticker reuse) is a conflict even
+        # if the selected provider does not include it in its own history.
+        if canonical.with_entities(USDailyPrice.id).filter(USDailyPrice.trade_date < first).first():
+            return None
+        receipts = {}
+        for row, raw, source in pair:
+            expected = {"alpaca": ("alpaca.sip.stock_bars.1d", "alpaca.stock_bars.v2"),
+                        "yahoo_chart": ("yahoo.chart.1d", "yahoo.chart.v8")}
+            if ((source.source_name, raw.parser_version) != expected[row.provider]
+                    or raw.status_code != 200 or raw.method != "GET" or raw.error_message or not raw.raw_text
+                    or hashlib.sha256(raw.raw_text.encode()).hexdigest() != raw.content_hash
+                    or us_daily_candidate_issue(row, raw, source, instrument_type=InstrumentType.STOCK)):
+                return None
+            try:
+                bar = replay_equity_history_start(instrument=instrument, provider=row.provider,
+                    body=json.loads(raw.raw_text), url=raw.url, fetched_at=_aware_utc(raw.fetched_at),
+                    first=first, start=dates[0])
+                if (bar is None or bar.finalization not in (BarFinalization.FINAL, BarFinalization.CORRECTED)
+                        or bar.volume is None or bar.volume.value <= 0 or bar.volume.value != us_daily_exact_volume(row)
+                        or any(float(getattr(bar, field)) != getattr(row, field)
+                               for field in ("open_price", "high_price", "low_price", "close_price"))):
+                    return None
+            except (AttributeError, KeyError, ValueError, TypeError, ArithmeticError, OSError, IndexError):
+                return None
+            receipts[row.provider] = raw.id
+        return {"reason": "US_BEFORE_VENDOR_FIRST_TRADE", "symbol": instrument.symbol,
+                "from_date": str(dates[0]), "first_trade_date": str(first), "through_date": str(basis),
+                "requested_bars": bars, "available_bars": len(dates) - dates.index(first),
+                "unavailable_before_first_trade": dates.index(first), "raw_result_ids": receipts}
+
     def load_daily_bars(self, query: DailyBarCandidateQuery) -> DailyBarCandidateRead:
-        if self._preloaded is not None:
-            rows = self._preloaded.get(query.instrument.symbol, [])
-            return self._decode_rows(query, rows)
         instrument = query.instrument
         if instrument.market is not Market.US:
             raise ValueError("US daily repository requires market=US")
@@ -186,6 +267,12 @@ class USDailyBarRepository:
             InstrumentType.INDEX,
         }:
             raise ValueError("US daily repository supports stock, ETF, and index")
+        if self._preloaded is not None:
+            at = _aware_utc(query.available_at) if query.available_at is not None else None
+            rows = [item for item in self._preloaded.get(instrument.symbol, ())
+                    if query.start_date <= item[0].trade_date <= query.end_date
+                    and (at is None or item[1] is None or _aware_utc(item[1].fetched_at) <= at)]
+            return self._decode_rows(query, rows)
         symbols = us_symbol_storage_candidates(instrument.symbol)
         rows_query = (
             self._db.query(USDailyPrice, RawFetchResult, SourceRegistry)
@@ -208,9 +295,7 @@ class USDailyBarRepository:
             .filter(USDailyPrice.trade_date <= query.end_date)
         )
         if query.available_at is not None:
-            rows_query = rows_query.filter(
-                RawFetchResult.fetched_at <= _aware_utc(query.available_at)
-            )
+            rows_query = rows_query.filter(us_daily_visible_receipt_filter(query.available_at))
         rows = _load_bounded_candidate_rows(
             rows_query,
             max_rows=query.max_rows,

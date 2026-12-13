@@ -7,10 +7,12 @@ import json
 from typing import Any, Callable
 
 from sqlalchemy import func, select
-from sqlalchemy.dialects.sqlite import insert
+from sqlalchemy.dialects.postgresql import insert as postgres_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
 from app.db.models import PortfolioReceipt
+from app.db.postgres_coordination import reserve_portfolio
 
 
 class PortfolioError(ValueError):
@@ -63,10 +65,16 @@ def write_once(
     db: Session, *, operation_id: str, kind: str, market: str, account_ref: str,
     payload: dict, apply: Callable[[PortfolioReceipt], dict],
 ) -> dict:
-    # SQLite serializes writers here, before checking the expected revision. A retry
-    # waits for the original transaction, including its closure and result, to finish.
     evidence = encode(payload)
     try:
+        connection = db.connection()
+        if connection.dialect.name == "postgresql":
+            reserve_portfolio(connection)
+            insert = postgres_insert
+        elif connection.dialect.name == "sqlite":
+            insert = sqlite_insert
+        else:
+            raise PortfolioError("Unsupported portfolio database")
         db.execute(insert(PortfolioReceipt).values(
             operation_id=operation_id, kind=kind, market=market, account_ref=account_ref,
             evidence_json=evidence, result_json="",

@@ -245,6 +245,34 @@ class WatchlistRadarAutomationTests(unittest.TestCase):
         self.assertEqual(result["results"][0]["radar_v1"]["status"], "frozen")
         get_radar.assert_called_once()
 
+    def test_scheduled_recovery_never_overwrites_or_backdates_a_decision(self):
+        from app.db.models import RadarRuleEvaluation
+        from app.utils.backfill_checkpoint import validate_period_state
+
+        group = self.add_group()
+        day = date(2026, 7, 7)
+        radar = self.radar_payload(group_id=group.id, trade_date=str(day), results=[
+            dict(self.radar_item(rank=1, stock_id="2368", bucket="support_break", close=50, trade_date=str(day)),
+                 source_available_at="2026-07-07T06:00:00+00:00")])
+        checkpoints = []
+        def run():
+            return radar_automation.run_watchlist_radar_automation(
+                db=self.db, group_ids=[group.id], modes=["action"], evaluate_before_date=day,
+                scheduled=True, checkpoint=checkpoints.append)
+        with (patch.object(radar_automation, "taiwan_presentation_session") as clock,
+              patch.object(radar_automation.radar_service, "get_watchlist_group_radar_bundle",
+                           return_value=(radar, radar["results"])) as build):
+            clock.return_value = {"trade_date": date(2026, 7, 8)}
+            assert run()["errors"][0]["error_message"] == "RADAR_OBSERVATION_WINDOW_CLOSED"
+            build.assert_not_called()
+            clock.return_value = {"trade_date": day}
+            assert run()["saved_count"] == 1
+            evaluation = self.db.query(RadarRuleEvaluation).one()
+            assert evaluation.decision_at == evaluation.evaluated_at
+            assert run()["existing_count"] == 1
+            build.assert_called_once()
+            validate_period_state(checkpoints[-1]["state"])
+
     def test_automation_defaults_to_all_active_groups(self) -> None:
         root = self.add_group("Root")
         child = self.add_group("Child", parent_id=root.id)

@@ -91,7 +91,10 @@ def _observation_state_snapshots(db: Session, bar_ids: list[int]) -> dict[int, d
 
 def _begin_minute_repair_write(db: Session) -> None:
     connection = db.connection()
-    if connection.dialect.name == "sqlite" and not connection.connection.driver_connection.in_transaction:
+    if connection.dialect.name == "postgresql":
+        from app.db.postgres_coordination import reserve_us_bars
+        reserve_us_bars(connection)
+    elif connection.dialect.name == "sqlite" and not connection.connection.driver_connection.in_transaction:
         connection.exec_driver_sql("BEGIN IMMEDIATE")
 
 

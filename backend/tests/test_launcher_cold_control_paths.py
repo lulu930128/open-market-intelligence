@@ -24,6 +24,7 @@ $script:BackendHost='127.0.0.1'; $script:BackendPort=43121
 $script:FrontendHost='127.0.0.1'; $script:FrontendPort=43122
 $script:Mutex=[pscustomobject]@{SafeWaitHandle=[pscustomobject]@{IsClosed=$false;IsInvalid=$false}}
 $script:RuntimeController=[pscustomobject]@{OwnerId='fixture-owner'}
+$script:RuntimeController | Add-Member ScriptMethod PrepareExecutionExit { param([int]$timeoutMs) return $true }
 $script:LoadedLifecycleSourceId='loaded'; $script:DiskSource='changed'
 $script:FactoryCalls=0
 $script:RealFactory=(Get-Item Function:New-OmiProductionOwnedBackend).ScriptBlock

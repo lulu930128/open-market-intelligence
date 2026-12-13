@@ -11,7 +11,7 @@ from app.market.daily_ohlcv_acquisition import TaiwanOfficialDailyAcquisitionExe
 from app.market.daily_ohlcv_platform import qualify_taiwan_eod_universe, read_taiwan_official_daily, refresh_taiwan_official_daily_venue
 from app.market.official_breadth_platform import read_taiwan_official_breadth
 from app.market.tw_universe import list_taiwan_stock_universe
-from app.market_data import eod_coverage as owner
+from app.pipelines import eod_coverage as owner
 from test_tw_etf_daily_collection import DAY, NOW, db, payload
 from test_tpex_postclose_replay import FIXTURE
 from test_tw_official_daily_platform import FakeResponse
@@ -79,7 +79,13 @@ def test_public_lower_request_budget_keeps_unattempted_routes_pending(db, monkey
     assert attempted == set(calls)
     assert "tpex_dated_daily_quotes" not in attempted and "tpex_after_trading_highlight" not in attempted
     assert "tpex_mainboard_quotes" not in calls if budget == 1 else "tpex_mainboard_quotes" in calls
-    assert result["checkpoint"]["next_retry_at"] is not None
+    # A successful, committed slice continues immediately. An attempted
+    # route without a usable receipt waits for the retry clock.
+    if result["continuation_required"]:
+        assert result["error_count"] == 0 and result["checkpoint"]["next_retry_at"] is None
+        assert any(state.get("pending_resources") for state in states.values())
+    else:
+        assert result["checkpoint"]["next_retry_at"] is not None
 
 
 def test_deadline_stops_admission_and_retains_pending_without_sleep(db, monkeypatch):

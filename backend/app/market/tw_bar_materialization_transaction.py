@@ -8,6 +8,7 @@ import json
 
 from sqlalchemy.orm import Session
 
+from app.db.postgres_coordination import reserve_market_writes
 from app.db.models import (
     MarketIntradayBar,
     MarketIntradayBarLineage,
@@ -38,6 +39,7 @@ from app.market.tw_current_market_capabilities import (
     current_source_binding,
 )
 from app.market.tw_instrument import resolve_taiwan_instrument
+from app.market.trading_calendar import TAIWAN_TZ
 from app.market.tw_current_market_repository import read_qualified_index_opening
 from app.market_data.contracts import BarObservation, InstrumentType, Market
 from app.market_data.integration_contracts import PersistenceSummary, RawFetchReceiptV1
@@ -47,9 +49,9 @@ _BarKey = tuple[str, str, str, datetime]
 
 
 def _bar_key(provider: str, symbol: str, interval: str, start_at: datetime) -> _BarKey:
-    # Index events are materialized in Taiwan local wall time. SQLite drops
-    # tzinfo on read, as it does for the existing bar_time equality filter.
-    return provider, symbol, interval, start_at.replace(tzinfo=None)
+    # SQLite returns local wall time; PostgreSQL may return the instant in UTC.
+    local = start_at.replace(tzinfo=TAIWAN_TZ) if start_at.tzinfo is None else start_at.astimezone(TAIWAN_TZ)
+    return provider, symbol, interval, local
 
 
 class TaiwanBarMaterializationTransaction:
@@ -257,6 +259,8 @@ class TaiwanBarMaterializationTransaction:
         written = unchanged = 0
         coalesced = 0
         try:
+            reserve_market_writes(self._db, (f"tw-bar:{c.observation.lineage.provider}:{c.observation.instrument.symbol}"
+                                             for c in candidates))
             raw_metadata = self._load_raw_metadata(candidates)
             # The existing legacy unique key cannot retain two sources of one
             # provider/minute. Preserve its existing final-in-batch result,
@@ -330,6 +334,7 @@ class TaiwanBarMaterializationTransaction:
             or candidate.source_interval != "5s"
         ):
             raise ValueError("TPEX_COMPLETED_DERIVED_DAILY_REQUIRED")
+        reserve_market_writes(self._db, ["source:" + TPEX_DERIVED_DAILY_SOURCE])
         if resolve_taiwan_instrument(self._db, "TPEX") != observation.instrument:
             raise ValueError("TPEX daily instrument identity mismatch")
         raw_rows = (

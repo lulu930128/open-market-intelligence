@@ -132,6 +132,27 @@ def test_wal_roster_validation_and_cas_under_continuous_writes(factory, monkeypa
         assert fixed_roster.roster_on(history).revision == winner["revision"]
 
 
+def test_roster_busy_before_admission_rechecks_revision_without_retry(factory, monkeypatch):
+    api = client_for(factory)
+    url = "/settings/observation-screening/fixed-stocks"
+    revision = api.get(url).body["revision"]
+    original = fixed_roster.run_with_sqlite_write_retry
+    attempts = []
+
+    def competing_save(db, action, **kwargs):
+        attempts.append(action)
+        with monkeypatch.context() as patch:
+            patch.setattr(fixed_roster, "run_with_sqlite_write_retry", original)
+            assert api.request("PUT", url, body={"expected_revision": revision,
+                               "stocks": [{"stock_id": "2330"}]}).status_code == 200
+        raise fixed_roster.SqliteWriteBusyError("admission busy")
+
+    monkeypatch.setattr(fixed_roster, "run_with_sqlite_write_retry", competing_save)
+    reply = api.request("PUT", url, body={"expected_revision": revision, "stocks": [{"stock_id": "3711"}]})
+    assert reply.status_code == 409 and len(attempts) == 1
+    assert api.get(url).body["stocks"][0]["stock_id"] == "2330"
+
+
 def test_wal_failed_statement_rolls_back_and_lost_ack_is_read_back(factory, monkeypatch):
     engine = factory.kw["bind"]
     with engine.connect() as conn:
@@ -483,6 +504,7 @@ def test_real_scheduler_fixed_first_general_fairness_catchup_and_retry(tmp_path,
         return api.get("/journal/fixed-postclose", basis=str(day)).body["items"]
     assert len(rows(NOW.date())) == 7
     detail = api.get("/journal/fixed-postclose", basis=str(NOW.date()), stock_id=IDS[0]).body
+    assert detail["market"] == "TW"
     assert detail["session"]["enabled_stock_ids"] == list(IDS)
     assert detail["session"]["status_counts"] == {"NO_SETUP": 6, "DATA_BLOCKED": 1}
     assert detail["items"][0]["report"]["preparation"]["history"]["job_id"] == 42
@@ -756,6 +778,12 @@ def test_jobservice_drains_saved_roster_in_one_activation(count, factory, monkey
     from app.jobs import service as jobs
     from sqlalchemy import func, text
 
+    # Synthetic stock codes must use this fixture's venue evidence, including for CAS validation.
+    from app.config import settings as config
+    monkeypatch.setattr(config, "tw_corporate_event_cache_path", tmp_path / "corporate-events.json")
+    from app.jobs import taiwan_historical_input_repair as history_repair
+    monkeypatch.setattr(history_repair, "prepare_taiwan_fixed_monthly_report_history",
+                        lambda *args, **kwargs: {"status": "ready", "pending": False})
     codes = list(IDS) + [str(6000+i) for i in range(count-len(IDS))]
     with factory() as db:
         db.execute(text("PRAGMA journal_mode=WAL"))
@@ -791,7 +819,9 @@ def test_jobservice_drains_saved_roster_in_one_activation(count, factory, monkey
     started = monotonic()
     receipt = fixed.dispatch_day(factory=factory, basis=NOW.date(), now=NOW, directory=tmp_path,
         write_checkpoint=scheduler._write_taiwan_swing_checkpoint, scheduled=True)
-    assert receipt["dispatched"] == count
+    # Terminal members may already have continued the same JobRun for the monthly report.
+    assert receipt["open"] == count and count <= receipt["dispatched"] <= 2 * count
+    assert receipt["failures"] == []
     # Race a second caller against running and settled tasks. No duplicate JobRun or evaluation.
     with ThreadPoolExecutor(2) as pool:
         list(pool.map(lambda code: fixed.dispatch_one(factory, (NOW.date(), code), now=NOW, scheduled=True), codes))

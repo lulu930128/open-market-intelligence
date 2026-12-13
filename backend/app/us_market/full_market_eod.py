@@ -16,6 +16,8 @@ from sqlalchemy.orm import Session
 
 from app.db.models import FetchLog, RawFetchResult, SourceRegistry, USCompanyProfile, USDailyPrice, USStockMaster
 from app.db.write_coordination import run_with_sqlite_write_retry
+from app.db.postgres_coordination import eod_write_key, reserve_market_writes
+from app.db.query_expressions import row_revision_columns
 from app.market.exchange_calendar_cache import exchange_calendar_read_scope
 from app.market_data.contracts import InstrumentType
 from app.market_data.eod_coverage import (
@@ -27,10 +29,45 @@ from app.market_data.eod_coverage import (
     _universe_hash,
 )
 from app.us_market.daily_market_state import expected_us_completed_daily_state
-from app.us_market.catalog_store import directory_receipts, eod_listing_universe, read_eod_halts, us_common_stock_universe_filters
+from app.us_market.catalog_store import (DIRECTORY_WRITE_KEY, HALT_WRITE_KEY, directory_receipts,
+    eod_listing_universe, read_eod_halts, us_common_stock_universe_filters)
 from app.us_market.daily_ohlcv_platform import USDailyOhlcvPlatform
-from app.us_market.daily_price_eligibility import us_daily_sql_eligibility_filters, us_daily_expected_receipt_filter
+from app.us_market.daily_price_eligibility import (
+    us_daily_sql_eligibility_filters, us_daily_expected_receipt_filter, us_daily_visible_receipt_filter,
+)
 from app.utils.owner_checkpoint import OwnerOutcomeUnknown
+
+
+def _latest_visible_history(canonical, symbols, before: date) -> dict[str, date]:
+    """Resolve missing members in bulk, checking the last candidate's own receipt.
+
+    A same-session Yahoo response cannot become historical by waiting. If all
+    providers for a date fail, seek only those symbols strictly before that day.
+    """
+    from collections import defaultdict
+    from app.us_market.trading_calendar import is_us_historical_daily_receipt
+
+    pending = {before: symbols} if symbols else {}
+    result = {}
+    while pending:
+        boundary, wanted = pending.popitem()
+        days = (canonical.with_entities(USDailyPrice.symbol, func.max(USDailyPrice.trade_date).label("latest"))
+                .filter(USDailyPrice.symbol.in_(wanted), USDailyPrice.trade_date < boundary)
+                .group_by(USDailyPrice.symbol).subquery())
+        rows = (canonical.with_entities(USDailyPrice.symbol, USDailyPrice.trade_date,
+                                       USDailyPrice.provider, RawFetchResult.fetched_at)
+                .join(days, and_(days.c.symbol == USDailyPrice.symbol,
+                                 days.c.latest == USDailyPrice.trade_date)))
+        rejected = defaultdict(set)
+        for symbol, day, provider, fetched_at in rows:
+            if provider != "yahoo_chart" or is_us_historical_daily_receipt(trade_date=day, fetched_at=fetched_at):
+                result[symbol] = day
+            else:
+                rejected[day].add(symbol)
+        for day, excluded in rejected.items():
+            if retry := excluded - result.keys():
+                pending.setdefault(day, set()).update(retry)
+    return result
 
 
 class USFullMarketEodLifecycle:
@@ -125,7 +162,7 @@ class USFullMarketEodLifecycle:
                     writing = monotonic()
                     persisted = run_with_sqlite_write_retry(db,
                         lambda: USDailyPriceTransaction(db).persist_bar_acquisition(requirement, page.acquisition),
-                        reset_session_before_attempt=True, reserve_writer=True)
+                        reset_session_before_attempt=True, reserve_writer=db.get_bind().dialect.name == "sqlite")
                     write_seconds += monotonic() - writing
                     raw_ids.extend(persisted.raw_result_ids)
                     calls += page.acquisition.summary.external_calls
@@ -164,6 +201,7 @@ class USFullMarketEodLifecycle:
         instruments = {row.symbol: InstrumentKey(market=Market.US, symbol=row.symbol,
                        venue=row.exchange, instrument_type=InstrumentType.STOCK)
                        for row in members if row.exchange}
+        db.rollback()  # Release the listing snapshot before external IO.
         if not instruments:
             return {"status": "blocked", "reason": "EMPTY_ADMITTED_UNIVERSE", "external_call_count": 0}
         requirement = RefreshRequirementV1(dataset_id=US_DATASET_ID,
@@ -260,7 +298,8 @@ class USFullMarketEodLifecycle:
     @exchange_calendar_read_scope()
     def publish_distribution(self, db: Session, *, now: datetime | None = None, trade_date: date | None = None) -> dict:
         """Reuse the EOD checkpoint writer; reads never build this projection."""
-        from app.market_data.eod_coverage import persist_eod_coverage
+        from app.db.eod_checkpoint import persist_eod_coverage
+        from app.us_market.fundamentals_store import PROFILE_WRITE_KEY
         from app.us_market.sector_distribution import build_us_sector_distribution
 
         now = now or datetime.now(timezone.utc)
@@ -280,17 +319,28 @@ class USFullMarketEodLifecycle:
             receipts = tuple(directory_receipts(db, basis, now))
             membership = receipts if dated else (receipts, tuple(db.query(USStockMaster.symbol, USStockMaster.exchange)
                     .filter(*us_common_stock_universe_filters()).order_by(USStockMaster.symbol)))
-            profiles = (db.query(func.count(USCompanyProfile.id), func.max(USCompanyProfile.updated_at))
-                        .filter(USCompanyProfile.symbol.in_(symbols)).one())
-            prices = (db.query(func.count(USDailyPrice.id), func.max(USDailyPrice.updated_at))
-                      .filter(USDailyPrice.symbol.in_(symbols), USDailyPrice.trade_date.in_((basis, reference))).one())
-            actions = db.query(func.max(MarketDatasetCoverageCheckpoint.id)).filter(
-                MarketDatasetCoverageCheckpoint.dataset_id == US_CORPORATE_ACTION_DATASET,
-                MarketDatasetCoverageCheckpoint.checked_at <= now).scalar()
-            return membership, profiles, prices, actions
+            profile, price, proof = USCompanyProfile, USDailyPrice, MarketDatasetCoverageCheckpoint
+            profiles = tuple(db.query(*row_revision_columns(db, profile, profile.symbol, profile.provider,
+                profile.sector, profile.industry, profile.fetched_at, profile.source_url, profile.raw_payload_hash))
+                .filter(profile.symbol.in_(symbols)).order_by(profile.id))
+            prices = tuple(db.query(*row_revision_columns(db, price, *price.__table__.columns),
+                    *row_revision_columns(db, RawFetchResult, RawFetchResult.content_hash, RawFetchResult.parser_version,
+                                          RawFetchResult.status_code, RawFetchResult.fetched_at),
+                    *row_revision_columns(db, SourceRegistry, SourceRegistry.source_name))
+                .outerjoin(RawFetchResult, RawFetchResult.id == price.raw_result_id)
+                .outerjoin(SourceRegistry, SourceRegistry.id == price.source_id)
+                .filter(price.symbol.in_(symbols), price.trade_date.in_((basis, reference))).order_by(price.id))
+            actions = tuple(db.query(*row_revision_columns(db, proof, proof.checked_at, proof.scope_key,
+                                                            proof.status, proof.detail_json))
+                .filter(proof.dataset_id == US_CORPORATE_ACTION_DATASET, proof.checked_at <= now).order_by(proof.id))
+            return membership, profiles, prices, actions, read_eod_halts(db, basis, now)
 
+        db.rollback()
         connection = db.connection()
-        if connection.dialect.name == "sqlite" and not connection.connection.driver_connection.in_transaction:
+        sqlite = connection.dialect.name == "sqlite"
+        if connection.dialect.name == "postgresql":
+            connection.exec_driver_sql("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        elif sqlite and not connection.connection.driver_connection.in_transaction:
             connection.exec_driver_sql("BEGIN")
         coverage = self.compute_coverage(db, expected_trade_date=basis, available_at=now)
         symbols = [member.symbol for member in coverage.members]
@@ -298,6 +348,8 @@ class USFullMarketEodLifecycle:
         revision = input_revision()
         snapshot = build_us_sector_distribution(db, now=now, coverage=coverage)
         def publish():
+            reserve_market_writes(db, [eod_write_key("US", basis), PROFILE_WRITE_KEY, DIRECTORY_WRITE_KEY,
+                                       HALT_WRITE_KEY, "source:alpaca.corporate_actions"])
             if input_revision() != revision:
                 raise RuntimeError("US_EOD_INPUT_REVISED_DURING_PUBLICATION")
             # Keep the strict v2 distribution readable by already-loaded consumers.
@@ -305,7 +357,7 @@ class USFullMarketEodLifecycle:
                 "us_sector_distribution": snapshot.model_dump(mode="json", exclude={"screening", "volume_state"}),
                 "us_eod_screening": snapshot.screening, "us_eod_volume_state": snapshot.volume_state,
             })
-        row = run_with_sqlite_write_retry(db, publish, reset_session_before_attempt=True, reserve_writer=True)
+        row = run_with_sqlite_write_retry(db, publish, reset_session_before_attempt=True, reserve_writer=sqlite)
         return {"checkpoint_id": row.id, "status": snapshot.status, "coverage": snapshot.coverage}
 
     def expected_trade_date(self, *, now: datetime | None = None) -> date:
@@ -338,7 +390,7 @@ class USFullMarketEodLifecycle:
                 db.query(USDailyPrice)
                 .join(RawFetchResult, RawFetchResult.id == USDailyPrice.raw_result_id)
                 .join(SourceRegistry, SourceRegistry.id == USDailyPrice.source_id)
-                .filter(*eligibility_filters)
+                .filter(*eligibility_filters, us_daily_visible_receipt_filter(available_at))
             )
             # Keep rejected/missing lineage rows visible without a second scan
             # of the entire expected session.
@@ -347,31 +399,14 @@ class USFullMarketEodLifecycle:
                 .outerjoin(RawFetchResult, RawFetchResult.id == USDailyPrice.raw_result_id)
                 .outerjoin(SourceRegistry, SourceRegistry.id == USDailyPrice.source_id)
                 .filter(USDailyPrice.symbol.in_(symbols), USDailyPrice.trade_date == expected_trade_date)
+                .filter(us_daily_visible_receipt_filter(available_at, include_unlinked=True))
                 .group_by(USDailyPrice.symbol).all())
             usable_expected_symbols = {symbol for symbol, valid in expected_rows.items() if valid}
-            # A canonical row on the requested date already proves its maximum
-            # eligible date <= requested date. Avoid joining its entire history.
-            # Uncovered symbols retain the exact same canonical eligibility scan.
-            # No-current dates use the original scope/predicate once, not an
-            # additional full-universe IN filter on an already scoped query.
-            remaining_symbols = sorted(set(symbols) - usable_expected_symbols) if usable_expected_symbols else symbols
-            historical_latest = {
-                str(symbol): latest
-                for symbol, latest in (
-                    canonical_rows.filter(USDailyPrice.symbol.in_(remaining_symbols)).with_entities(
-                        USDailyPrice.symbol,
-                        func.max(USDailyPrice.trade_date),
-                    )
-                    .filter(USDailyPrice.trade_date <= expected_trade_date)
-                    .group_by(USDailyPrice.symbol)
-                    .all()
-                )
-                if latest is not None
-            } if remaining_symbols else {}
-            latest_by_symbol = {symbol: expected_trade_date for symbol in usable_expected_symbols}
-            latest_by_symbol.update(historical_latest)
-            for symbol in expected_rows.keys() - usable_expected_symbols:
-                latest_by_symbol[symbol] = expected_trade_date
+            # Only missing members need a historical lookup. Retain visible
+            # rejected observations as partial, never expose a post-cutoff day.
+            latest_by_symbol = dict.fromkeys(expected_rows, expected_trade_date)
+            latest_by_symbol.update(_latest_visible_history(
+                canonical_rows, set(symbols) - expected_rows.keys(), expected_trade_date))
         current, partial, stale, missing = _classify_symbols(
             members=members,
             latest_by_symbol=latest_by_symbol,

@@ -12,6 +12,7 @@ from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from app.config import settings
+from app.market.exchange_calendar_cache import exchange_calendar_read_scope
 from app.db.models import (
     JPCompanyFundamental,
     JPDailyPrice,
@@ -140,8 +141,6 @@ YAHOO_CHART_COMPACT_RANGE = "1y"
 YAHOO_CHART_FULL_RANGE = "10y"
 JP_INTRADAY_CACHE_SECONDS = 60
 _jp_intraday_cache: dict[str, tuple[float, dict]] = {}
-JP_DAILY_REFRESH_ATTEMPT_COOLDOWN_SECONDS = 300
-_jp_daily_refresh_attempts: dict[str, float] = {}
 ProgressCallback = Callable[[int | None, int | None, str | None], None]
 
 
@@ -740,10 +739,11 @@ def _latest_distinct_jp_daily_rows(
     *,
     symbol: str,
     limit: int = 2,
+    requested_at: datetime | None = None,
 ) -> list[JPDailyPrice]:
     if settings.jp_canonical_daily_mode == "on":
         from app.jp_market.daily_projection import read_daily_rows
-        return read_daily_rows(db, symbol=symbol, limit=limit)
+        return read_daily_rows(db, symbol=symbol, limit=limit, requested_at=requested_at)
     rows = (
         db.query(JPDailyPrice)
         .filter(JPDailyPrice.symbol == symbol)
@@ -809,6 +809,7 @@ def _jp_ranking_freshness(
     }
 
 
+@exchange_calendar_read_scope()
 def get_jp_watchlist_ranking(
     db: Session,
     *,
@@ -819,6 +820,7 @@ def get_jp_watchlist_ranking(
     sort_order: str = "asc",
     expected_trade_date: date | None = None,
     now: datetime | None = None,
+    _recent_by_symbol: dict[str, list[dict]] | None = None,
 ) -> dict:
     if rank_by not in {"none", "change_pct", "volume", "close"}:
         raise ValueError("rank_by must be one of: none, change_pct, volume, close.")
@@ -867,18 +869,26 @@ def get_jp_watchlist_ranking(
         .all()
     } if symbols else {}
     rows: list[dict] = []
+    # The overview already resolves the same active stocks at the same cutoff.
+    # Non-stock identities retain the ordinary per-instrument reader.
+    if symbols and settings.jp_canonical_daily_mode == "on" and _recent_by_symbol is None:
+        from app.jp_market.daily_projection import read_overview_rows
+        _recent_by_symbol = read_overview_rows(
+            db, expected_trade_date=resolved_expected_trade_date, requested_at=now, symbols=set(symbols),
+        )
 
     for item in unique_items:
         symbol = normalize_jp_symbol(item.symbol)
         stock = stocks_by_symbol.get(symbol)
-        price_rows = _latest_distinct_jp_daily_rows(
-            db=db,
-            symbol=symbol,
-            limit=2,
-        )
+        if _recent_by_symbol is not None and settings.jp_canonical_daily_mode == "on" and symbol in _recent_by_symbol:
+            price_rows = [SimpleNamespace(**row) for row in _recent_by_symbol[symbol]]
+        else:
+            price_rows = _latest_distinct_jp_daily_rows(db=db, symbol=symbol, limit=2, requested_at=now)
         latest = price_rows[0] if price_rows else None
         previous = price_rows[1] if len(price_rows) > 1 else None
         close = _jp_close_value(latest)
+        if previous is not None and previous.trade_date != previous_jp_trading_day(latest.trade_date, include_value=False):
+            previous = None
         previous_close = _jp_close_value(previous)
         change = (
             close - previous_close
@@ -979,10 +989,11 @@ def _jp_market_overview_recent_rows(
     db: Session,
     *,
     expected_trade_date: date,
+    requested_at: datetime | None = None,
 ) -> dict[str, list[dict]]:
     if settings.jp_canonical_daily_mode == "on":
         from app.jp_market.daily_projection import read_overview_rows
-        return read_overview_rows(db, expected_trade_date=expected_trade_date)
+        return read_overview_rows(db, expected_trade_date=expected_trade_date, requested_at=requested_at)
     provider_ranked = (
         db.query(
             JPDailyPrice.id.label("price_id"),
@@ -1052,16 +1063,19 @@ def _jp_market_index_snapshots(
     db: Session,
     *,
     expected_trade_date: date,
+    requested_at: datetime | None = None,
 ) -> list[dict]:
     snapshots: list[dict] = []
     for symbol, label, role in (
         ("^N225", "Nikkei 225", "primary_benchmark"),
         ("1306.T", "TOPIX ETF", "topix_proxy"),
     ):
-        rows = _latest_distinct_jp_daily_rows(db=db, symbol=symbol, limit=60)
+        rows = _latest_distinct_jp_daily_rows(db=db, symbol=symbol, limit=60, requested_at=requested_at)
         latest = rows[0] if rows else None
         previous = rows[1] if len(rows) > 1 else None
         close = _jp_close_value(latest)
+        if previous is not None and previous.trade_date != previous_jp_trading_day(latest.trade_date, include_value=False):
+            previous = None
         previous_close = _jp_close_value(previous)
         change = (
             close - previous_close
@@ -1104,17 +1118,10 @@ def _jp_market_index_snapshots(
     return snapshots
 
 
-def get_jp_market_overview(
-    db: Session,
-    *,
-    now: datetime | None = None,
-    sector_limit: int = 10,
-    mover_limit: int = 5,
+def _jp_market_statistics(
+    db: Session, *, expected_trade_date: date, recent_by_symbol: dict[str, list[dict]],
+    resolved_sector_limit: int, resolved_mover_limit: int,
 ) -> dict:
-    resolved_sector_limit = max(1, min(sector_limit, 33))
-    resolved_mover_limit = max(1, min(mover_limit, 20))
-    expected_trade_date = expected_jp_daily_price_date(now=now)
-    calendar_status = build_jp_calendar_status(now=now)
     active_stock_count = (
         db.query(JPStockMaster)
         .filter(
@@ -1122,10 +1129,6 @@ def get_jp_market_overview(
             JPStockMaster.asset_type == "stock",
         )
         .count()
-    )
-    recent_by_symbol = _jp_market_overview_recent_rows(
-        db,
-        expected_trade_date=expected_trade_date,
     )
     observed_symbol_count = len(recent_by_symbol)
     current_rows: list[dict] = []
@@ -1150,7 +1153,7 @@ def get_jp_market_overview(
         if close is None:
             close = latest["adjusted_close"]
         previous_close = None
-        if previous is not None:
+        if previous is not None and previous["trade_date"] == previous_jp_trading_day(expected_trade_date, include_value=False):
             previous_close = previous["close_price"]
             if previous_close is None:
                 previous_close = previous["adjusted_close"]
@@ -1227,67 +1230,8 @@ def get_jp_market_overview(
         )
     sectors.sort(key=lambda item: (-item["covered_count"], item["sector"]))
 
-    watchlist_ranking = get_jp_watchlist_ranking(
-        db=db,
-        group_id=None,
-        include_children=True,
-        enabled_only=True,
-        rank_by="none",
-        sort_order="asc",
-        expected_trade_date=expected_trade_date,
-        now=now,
-    )
-    watchlist_coverage = {
-        key: watchlist_ranking.get(key)
-        for key in (
-            "requested_symbol_count",
-            "ranked_count",
-            "no_data_count",
-            "target_trade_date",
-            "is_current",
-            "current_symbol_count",
-            "stale_symbol_count",
-            "missing_symbol_count",
-            "future_symbol_count",
-            "coverage_status",
-            "refresh_recommended",
-        )
-    }
-    indices = _jp_market_index_snapshots(
-        db,
-        expected_trade_date=expected_trade_date,
-    )
-    source_health = build_jp_source_health(
-        db,
-        expected_daily_price_date=expected_trade_date,
-        use_expected_date=True,
-    )
-    warnings = [
-        "JP breadth is computed from active stock-master symbols with local daily-price coverage; it is not full-exchange breadth."
-    ]
-    if missing_symbol_count or stale_symbol_count:
-        warnings.append(
-            "JP active-master coverage is partial: "
-            f"current={current_symbol_count}, stale={stale_symbol_count}, "
-            f"missing={missing_symbol_count}, active={active_stock_count}."
-        )
-    stale_indices = [
-        item["symbol"] for item in indices if not item["is_current"]
-    ]
-    if stale_indices:
-        warnings.append(
-            "JP benchmark data is not current: " + ", ".join(stale_indices)
-        )
-
     mover_rows.sort(key=lambda item: item["change_pct"], reverse=True)
-    refresh_recommended = bool(
-        watchlist_coverage.get("refresh_recommended") or stale_indices
-    )
     return {
-        "kind": "jp_market_overview",
-        "generated_at": utc_now(),
-        "expected_trade_date": expected_trade_date,
-        "calendar_status": calendar_status,
         "coverage": {
             "scope": "active_jp_stock_master_with_local_daily_prices",
             "universe_type": "active_local_stock_master",
@@ -1314,7 +1258,6 @@ def get_jp_market_overview(
             "status": coverage_status,
             "is_partial": coverage_status != "current",
         },
-        "watchlist_coverage": watchlist_coverage,
         "breadth": {
             "trade_date": expected_trade_date if current_symbol_count else None,
             **breadth,
@@ -1369,9 +1312,113 @@ def get_jp_market_overview(
             ),
         },
         "sectors": sectors[:resolved_sector_limit],
-        "indices": indices,
         "top_gainers": mover_rows[:resolved_mover_limit],
-        "top_losers": list(reversed(mover_rows[-resolved_mover_limit:])),
+        "top_losers": list(reversed(mover_rows[-resolved_mover_limit:])) if resolved_mover_limit else [],
+    }
+
+
+@exchange_calendar_read_scope()
+def get_jp_market_breadth(db: Session, *, now: datetime | None = None) -> dict:
+    """The index consumer needs local breadth without ranking the user's watchlist."""
+    now = now or utc_now()
+    expected = expected_jp_daily_price_date(now=now)
+    rows = _jp_market_overview_recent_rows(db, expected_trade_date=expected, requested_at=now)
+    return _jp_market_statistics(
+        db, expected_trade_date=expected, recent_by_symbol=rows,
+        resolved_sector_limit=0, resolved_mover_limit=0,
+    )["breadth"]
+
+
+@exchange_calendar_read_scope()
+def get_jp_market_overview(
+    db: Session,
+    *,
+    now: datetime | None = None,
+    sector_limit: int = 10,
+    mover_limit: int = 5,
+) -> dict:
+    now = now or utc_now()
+    resolved_sector_limit = max(1, min(sector_limit, 33))
+    resolved_mover_limit = max(1, min(mover_limit, 20))
+    expected_trade_date = expected_jp_daily_price_date(now=now)
+    calendar_status = build_jp_calendar_status(now=now)
+    recent_by_symbol = _jp_market_overview_recent_rows(
+        db,
+        expected_trade_date=expected_trade_date, requested_at=now,
+    )
+    stats = _jp_market_statistics(
+        db, expected_trade_date=expected_trade_date, recent_by_symbol=recent_by_symbol,
+        resolved_sector_limit=resolved_sector_limit, resolved_mover_limit=resolved_mover_limit,
+    )
+    coverage = stats["coverage"]
+    active_stock_count = coverage["active_stock_count"]
+    current_symbol_count = coverage["current_symbol_count"]
+    stale_symbol_count = coverage["stale_symbol_count"]
+    missing_symbol_count = coverage["missing_symbol_count"]
+    watchlist_ranking = get_jp_watchlist_ranking(
+        db=db,
+        group_id=None,
+        include_children=True,
+        enabled_only=True,
+        rank_by="none",
+        sort_order="asc",
+        expected_trade_date=expected_trade_date,
+        now=now,
+        _recent_by_symbol=recent_by_symbol,
+    )
+    watchlist_coverage = {
+        key: watchlist_ranking.get(key)
+        for key in (
+            "requested_symbol_count",
+            "ranked_count",
+            "no_data_count",
+            "target_trade_date",
+            "is_current",
+            "current_symbol_count",
+            "stale_symbol_count",
+            "missing_symbol_count",
+            "future_symbol_count",
+            "coverage_status",
+            "refresh_recommended",
+        )
+    }
+    indices = _jp_market_index_snapshots(
+        db,
+        expected_trade_date=expected_trade_date, requested_at=now,
+    )
+    source_health = build_jp_source_health(
+        db,
+        expected_daily_price_date=expected_trade_date,
+        use_expected_date=True,
+    )
+    warnings = [
+        "JP breadth is computed from active stock-master symbols with local daily-price coverage; it is not full-exchange breadth."
+    ]
+    if missing_symbol_count or stale_symbol_count:
+        warnings.append(
+            "JP active-master coverage is partial: "
+            f"current={current_symbol_count}, stale={stale_symbol_count}, "
+            f"missing={missing_symbol_count}, active={active_stock_count}."
+        )
+    stale_indices = [
+        item["symbol"] for item in indices if not item["is_current"]
+    ]
+    if stale_indices:
+        warnings.append(
+            "JP benchmark data is not current: " + ", ".join(stale_indices)
+        )
+
+    refresh_recommended = bool(
+        watchlist_coverage.get("refresh_recommended") or stale_indices
+    )
+    return {
+        "kind": "jp_market_overview",
+        "generated_at": utc_now(),
+        "expected_trade_date": expected_trade_date,
+        "calendar_status": calendar_status,
+        **stats,
+        "watchlist_coverage": watchlist_coverage,
+        "indices": indices,
         "source_health": source_health,
         "refresh_recommended": refresh_recommended,
         "refresh_scope": "configured_watchlists_and_index_proxies",
@@ -1562,33 +1609,24 @@ def refresh_jp_daily_prices(
     symbol: str,
     outputsize: str = "compact",
     provider: str = "auto",
+    required_bars: int | None = None,
+    timeframe: str = "daily",
+    through_date: date | None = None,
+    refresh_requested: bool = True,
 ) -> dict:
     if settings.jp_canonical_daily_mode == "on":
         if provider not in ("auto", ""):
             raise ValueError("Canonical JP refresh uses backend provider policy")
         if outputsize not in ("compact", "full"):
             raise ValueError("outputsize must be one of: compact, full.")
-        from app.jp_market.daily_platform import JPDailyPlatform
-        from app.jp_market.identity import read_jp_instrument
-        now = utc_now()
-        expected = expected_jp_daily_price_date(now=now)
-        result = JPDailyPlatform(db).refresh_daily_ohlcv(
-            instrument=read_jp_instrument(db, symbol), requested_at=now,
-            start_date=expected - timedelta(days=365 if outputsize == "compact" else 3649),
-            end_date=expected, max_bars=500 if outputsize == "compact" else 2500,
+        from app.jp_market.daily_projection import refresh_daily_window
+        result = refresh_daily_window(
+            db, symbol=symbol, now=utc_now(), outputsize=outputsize, required_bars=required_bars,
+            timeframe=timeframe, through_date=through_date, refresh_requested=refresh_requested,
         )
-        health = result.resolved.health
         publish_jp_source_health(db, symbol=normalize_jp_symbol(symbol),
                                  is_index=symbol.startswith("^"), now=utc_now())
-        return {
-            "status": "success" if health.research_usable else "partial_success" if health.facts_usable else "error",
-            "provider": health.selected_provider or "unavailable", "symbol": normalize_jp_symbol(symbol),
-            "fetched_count": (result.persistence.observations_written + result.persistence.observations_unchanged),
-            "inserted_count": result.persistence.observations_inserted,
-            "updated_count": result.persistence.observations_updated,
-            "message": health.selection_reason,
-            "limitations": list(dict.fromkeys((*result.limitations, *health.limitations, *result.acquisition.limitations))),
-        }
+        return result
     normalized_provider = provider.strip().lower()
     if normalized_provider not in {"auto", "yahoo_chart"}:
         raise ValueError("provider must be one of: auto, yahoo_chart.")
@@ -3033,12 +3071,13 @@ def _refresh_jp_ohlc_history_if_needed(
     provider: str,
     latest_data_date: date | None,
     expected_data_date: date | None,
+    gaps: set[date],
 ) -> dict | None:
     if not ensure_history:
         return None
 
     refresh_reasons: list[str] = []
-    if len(points) < bars:
+    if len(points) < bars or gaps:
         refresh_reasons.append("insufficient_history")
     if expected_data_date is not None and (
         latest_data_date is None or latest_data_date < expected_data_date
@@ -3047,31 +3086,13 @@ def _refresh_jp_ohlc_history_if_needed(
     if not refresh_reasons:
         return None
 
-    attempted_at = _jp_daily_refresh_attempts.get(symbol)
-    now_monotonic = time.time()
-    if (
-        attempted_at is not None
-        and now_monotonic - attempted_at < JP_DAILY_REFRESH_ATTEMPT_COOLDOWN_SECONDS
-    ):
-        return {
-            "status": "skipped",
-            "provider": provider,
-            "symbol": symbol,
-            "fetched_count": 0,
-            "inserted_count": 0,
-            "updated_count": 0,
-            "refresh_reasons": refresh_reasons,
-            "message": "JP daily refresh skipped during the per-symbol cooldown window.",
-        }
-    _jp_daily_refresh_attempts[symbol] = now_monotonic
-
     refresh_outputsize = "full" if timeframe in {"weekly", "monthly"} else outputsize
     try:
         result = refresh_jp_daily_prices(
             db=db,
             symbol=symbol,
-            outputsize=refresh_outputsize,
-            provider=provider,
+            outputsize=refresh_outputsize, provider=provider, required_bars=bars, timeframe=timeframe,
+            through_date=expected_data_date, refresh_requested=False,
         )
         return {**result, "refresh_reasons": refresh_reasons}
     except (JPMarketDataFetchError, requests.RequestException, ValueError) as exc:
@@ -3125,8 +3146,16 @@ def list_jp_ohlc_chart_data(
         )
     lookback_days = bars * JP_CHART_LOOKBACK_MULTIPLIER[timeframe]
     start_date = end_date - timedelta(days=lookback_days)
+    from app.jp_market.daily_projection import chart_sessions
+    expected_sessions = chart_sessions(
+        target=min(resolved_expected_data_date, expected_jp_daily_price_date(now=evaluation_at)),
+        timeframe=timeframe, bars=bars,
+    )
     if settings.jp_canonical_daily_mode == "on":
-        start_date = max(start_date, end_date - timedelta(days=3649))
+        start_date = expected_sessions[-1]
+        end_date = expected_sessions[0]
+        resolved_expected_data_date = end_date
+        lookback_days = (end_date - start_date).days + 1
 
     rows = _list_jp_ohlc_source_rows(
         db=db,
@@ -3137,6 +3166,7 @@ def list_jp_ohlc_chart_data(
     )
     points = _aggregate_jp_daily_rows(rows=rows, timeframe=timeframe)[-bars:]
     latest_data_date = max((row.trade_date for row in rows), default=None)
+    gaps = set(expected_sessions).difference(row.trade_date for row in rows)
     backfill_result = _refresh_jp_ohlc_history_if_needed(
         db=db,
         symbol=normalized_symbol,
@@ -3148,6 +3178,7 @@ def list_jp_ohlc_chart_data(
         provider=provider,
         latest_data_date=latest_data_date,
         expected_data_date=resolved_expected_data_date,
+        gaps=gaps,
     )
 
     if backfill_result is not None:
@@ -3160,6 +3191,7 @@ def list_jp_ohlc_chart_data(
         )
         points = _aggregate_jp_daily_rows(rows=rows, timeframe=timeframe)[-bars:]
         latest_data_date = max((row.trade_date for row in rows), default=None)
+        gaps = set(expected_sessions).difference(row.trade_date for row in rows)
 
     freshness_status = (
         "missing"
@@ -3215,7 +3247,9 @@ def list_jp_ohlc_chart_data(
         "expected_data_date": resolved_expected_data_date,
         "freshness_status": freshness_status,
         "is_current": freshness_status == "current",
-        "refresh_recommended": freshness_status in {"missing", "stale"},
+        "coverage_status": "complete" if not gaps else "partial" if points else "missing",
+        "missing_session_count": len(gaps),
+        "refresh_recommended": freshness_status != "current" or bool(gaps),
     }
 
 
@@ -3320,6 +3354,9 @@ def _apply_jp_intraday_previous_close_reference(
     result.setdefault("previous_close_provider", None)
 
     latest_trade_date = _jp_intraday_latest_trade_date(result)
+    if latest_trade_date is None and not result.get("points"):
+        # A pure cache miss has no event against which to resolve a previous close.
+        return result
     if settings.jp_canonical_daily_mode == "on" and db is not None and latest_trade_date:
         reference = _latest_jp_daily_close_reference(db, symbol=symbol, before_date=latest_trade_date)
         expected_reference_date = previous_jp_trading_day(latest_trade_date, include_value=False).isoformat()
@@ -3463,7 +3500,7 @@ def _project_jp_intraday_payload(
         if previous_reference is not None:
             result.update(previous_reference)
 
-    if db is not None and not symbol.startswith("^"):
+    if regular_points and db is not None and not symbol.startswith("^"):
         result["volume_pace"] = build_stock_volume_pace(
             db,
             stock_id=symbol,
@@ -3471,7 +3508,7 @@ def _project_jp_intraday_payload(
             current_points=regular_points,
             market_timezone=JP_MARKET_TIMEZONE,
             daily_totals=_jp_daily_volume_totals(db, symbol=symbol),
-            daily_source_name="jp_daily_price",
+            daily_source_name="jp.daily.ohlcv" if settings.jp_canonical_daily_mode == "on" else "jp_daily_price",
             history_market="JP",
             complete_day_min_ratio=0.55,
             minimum_history_points_per_day=300,

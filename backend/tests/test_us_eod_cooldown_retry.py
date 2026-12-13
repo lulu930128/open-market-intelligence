@@ -38,7 +38,7 @@ def test_two_incomplete_providers_then_bounded_cooldown_reuse(sessions, third_co
                 fetchers={TWELVE_INTRADAY_RESOURCE_ID: fetch, YAHOO_INTRADAY_RESOURCE_ID: fetch}, clock=lambda: at),
                 bar_descriptors=(YAHOO_INTRADAY_DESCRIPTOR, TWELVE_INTRADAY_DESCRIPTOR))
         return owner.reconcile_us_intraday_session(configured_symbols="AAPL", trade_date=BOUNDARY.date(),
-            now=at, max_external_calls=1, session_factory=sessions, platform_factory=factory)
+            now=at, clock=lambda: at, max_external_calls=1, session_factory=sessions, platform_factory=factory)
     a = run(first)
     assert a["results"][0]["reason"] == "canonical_reread_incomplete"
     assert run(first + timedelta(minutes=1))["results"][0]["reason"] == "cooldown" and len(calls) == 1

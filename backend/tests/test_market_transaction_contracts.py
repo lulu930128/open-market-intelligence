@@ -35,6 +35,7 @@ def _taiwan_futures_upsert(db: Session):
 
 
 def _taiwan_futures_daily_upsert(db: Session):
+    db.in_transaction.return_value = False
     with patch("app.market.tw_futures.fetch_taiwan_futures_daily_bars", return_value=[]):
         return refresh_taiwan_futures_daily_bars(
             db,
@@ -65,7 +66,7 @@ class MarketTransactionContractTests(unittest.TestCase):
                 owner(db)
 
                 db.commit.assert_called_once_with()
-                db.rollback.assert_not_called()
+                self.assertEqual(db.rollback.call_count, int(market == "tw_futures_daily"))
 
     def test_representative_market_upserts_rollback_failed_commit(self) -> None:
         for market, owner in TRANSACTION_OWNERS:
@@ -77,7 +78,7 @@ class MarketTransactionContractTests(unittest.TestCase):
                     owner(db)
 
                 db.commit.assert_called_once_with()
-                db.rollback.assert_called_once_with()
+                self.assertEqual(db.rollback.call_count, 1 + int(market == "tw_futures_daily"))
 
     def test_taiwan_index_coverage_query_does_not_commit(self) -> None:
         db = MagicMock(spec=Session)

@@ -13,13 +13,22 @@ def test_three_category_forwarding_preserves_quality_and_journal(desk, rows):
     result = desk.client.get("/desk/inventory").body
     assert calls == ["B"]
     assert result["contract"] == "omi.execution-desk.v1"
+    assert result["holding_monitor"]["market"] == "TW"
+    assert not result["holding_monitor"]["inventory_complete"]
+    assert not any(quote["qualified"] for quote in result["holding_monitor"]["quotes"])
     for key, field in (("cash", "NETQTY0"), ("margin", "NETQTY3"), ("short_selling", "NETQTY4")):
         part = result["inventory"][key]
         assert part["quality"] == "PARTIAL"
         assert part["complete"] is False and part["empty_confirmed"] is None
-        assert part["source_as_of"] is None and part["quantity_unit"] == "SHARES"
+        assert part["source_as_of"] is None
+        assert part["quantity_unit"] == ("SHARES" if key == "cash" else "UNVERIFIED")
         assert len(part["items"]) == len(rows)
         if rows:
-            assert part["items"][0]["reported_total_shares"] == int(rows[0][field])
+            item = part["items"][0]
+            if key == "cash":
+                assert item["reported_total_shares"] == int(rows[0][field])
+            else:
+                assert item["reported_quantity"] == int(rows[0][field])
+                assert item["reported_total_shares"] == (0 if item["quantity_verified"] else None)
     assert journal_rows(desk.runtime) == before
     assert desk.sdk.broker.attempts == [] and desk.sdk.broker.cancels == []

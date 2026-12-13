@@ -15,7 +15,7 @@ from app.db.models import (
     RawFetchResult,
     SourceRegistry,
 )
-from app.market import broker_branch
+from app.market import broker_branch, broker_branch_market_refresh as market_refresh
 from app.market.broker_branch_quality import (
     BROKER_BRANCH_ABSENCE_UNKNOWN_NOT_RANKED,
     BROKER_BRANCH_COVERAGE_CENSORED,
@@ -158,6 +158,60 @@ class BrokerBranchSnapshotQualityTests(unittest.TestCase):
             quality.fetch_status,
             BROKER_BRANCH_FETCH_PROVIDER_DATE_MISMATCH,
         )
+
+    def test_schedule_revalidates_prior_date_and_nontrading_proofs_without_claiming_rows(self):
+        payloads = [
+            self._fetch_result(stock_id=s, trade_date=date(2026, 8, 20), buy_rows=[self._buy_row()])
+            for s in ("2330", "6488")
+        ] + [self._fetch_result(stock_id="0056")]
+        with patch.object(broker_branch, "_fetch_nstock_branch_top15", side_effect=payloads):
+            for symbol in ("2330", "6488", "0056"):
+                broker_branch.fetch_and_store_broker_branch_daily(
+                    self.db, stock_id=symbol, requested_trade_date=self.trade_date)
+        no_trade = dict(symbol="2330", trade_date=self.trade_date.isoformat(), reason="VERIFIED_NO_TRADE",
+                        full_share_activity=(0, 0, 0), consolidated_receipts=[{"id": 41}])
+        suspended = dict(symbol="6488", trade_date=self.trade_date.isoformat(), reason="OFFICIAL_SUSPENSION",
+                         receipt_id="notice:42", sha256="a" * 64)
+        proofs = {"2330": no_trade, "6488": suspended}
+
+        def plan():
+            return market_refresh.get_taiwan_broker_branch_market_coverage(
+                self.db, trade_date=self.trade_date, plan_acquisition=True)
+
+        with (
+            patch.object(market_refresh, "list_taiwan_broker_branch_stock_ids",
+                         return_value=["2330", "6488", "0056"]),
+            patch("app.market.daily_ohlcv_platform.qualify_taiwan_eod_universe",
+                  return_value={"collection_dispositions": proofs}) as qualify,
+            patch.object(market_refresh, "probe_broker_branch_release") as probe,
+        ):
+            market_refresh.get_taiwan_broker_branch_market_coverage(self.db, trade_date=self.trade_date)
+            qualify.assert_not_called()
+            state = plan()
+            self.assertFalse(state["complete"])
+            self.assertTrue(state["acquisition_complete"])
+            self.assertEqual(state["missing_count"], 3)
+            self.assertEqual(state["acquired_without_rows_count"], 1)
+            self.assertEqual(state["suspended_count"], 1)
+            self.assertEqual(state["no_trade_count"], 1)
+            self.assertEqual(set(state["unavailable_receipts"]), {"2330", "6488"})
+            report = market_refresh.refresh_taiwan_broker_branch_market(self.db, trade_date=self.trade_date)
+            self.assertEqual(report["status"], "partial")
+            self.assertEqual(report["request_count"], 0)
+            self.assertEqual(report["remaining_count"], 3)
+            self.assertEqual(report["acquisition_remaining_count"], 0)
+            probe.assert_not_called()
+            for change in ({"full_share_activity": (1, 1, 1)}, {"symbol": "6488"},
+                           {"trade_date": "2026-08-20"}, {"reason": "VERIFIED_ODD_LOT_ONLY"},
+                           {"consolidated_receipts": []}):
+                proofs["2330"] = {**no_trade, **change}
+                self.assertEqual(plan()["acquisition_remaining_count"], 1)
+            proofs["2330"] = no_trade
+            self.db.get(RawFetchResult, state["unavailable_receipts"]["2330"]["provider"]["raw_result_id"]).raw_text = "{}"
+            self.db.commit()
+            self.assertFalse(plan()["acquisition_complete"])
+            proofs.clear()
+            self.assertEqual(plan()["acquisition_remaining_count"], 2)
 
     def test_provider_failure_persists_quality_without_raw_payload(self) -> None:
         with patch.object(

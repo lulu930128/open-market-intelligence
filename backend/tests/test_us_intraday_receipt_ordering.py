@@ -148,13 +148,23 @@ def test_same_time_different_payload_conflicts_and_rolls_back(db_engine, same_pr
         assert db.query(RawFetchResult).count() == 1
 
 
-def test_duplicate_storage_key_rejected_atomically(db_engine):
+def test_duplicate_storage_key_rejected_before_writer_admission(db_engine):
     requirement, acquisition = _batch(1, "100")
     other = acquisition.observations[0].model_copy(update={
         key: Decimal("99") for key in ("open_price", "high_price", "low_price", "close_price")
     })
-    with pytest.raises(ValueError, match="duplicate canonical observation identity"):
-        _persist(db_engine, (requirement, replace(acquisition, observations=(*acquisition.observations, other))))
+    statements = []
+
+    def record(_connection, _cursor, sql, *_args):
+        statements.append(sql)
+
+    event.listen(db_engine, "before_cursor_execute", record)
+    try:
+        with pytest.raises(ValueError, match="duplicate canonical observation identity"):
+            _persist(db_engine, (requirement, replace(acquisition, observations=(*acquisition.observations, other))))
+    finally:
+        event.remove(db_engine, "before_cursor_execute", record)
+    assert statements == []
     with SessionLocal(bind=db_engine) as db:
         assert db.query(MarketIntradayBar).count() == db.query(MarketIntradayBarLineage).count() == 0
         assert db.query(RawFetchResult).count() == 0

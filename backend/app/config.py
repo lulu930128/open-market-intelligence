@@ -1,9 +1,11 @@
 ﻿from pathlib import Path
 
 from decimal import Decimal
+import os
 from typing import Annotated, Literal
+from uuid import UUID
 
-from pydantic import BeforeValidator, Field
+from pydantic import BeforeValidator, Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -53,7 +55,11 @@ class Settings(BaseSettings):
     app_host: str = "127.0.0.1"
     app_port: int = 8400
 
-    database_url: str = f"sqlite:///{DEFAULT_DB_PATH.as_posix()}"
+    database_url: str = Field(default=f"sqlite:///{DEFAULT_DB_PATH.as_posix()}", repr=False)
+    postgres_publication_id: UUID | None = None
+    postgres_journal_maintenance_url: SecretStr | None = None
+    tw_screen_reclamation_enabled: bool = True
+    tw_screen_transaction_mib: int = Field(default=64, ge=1)
     runtime_lock_dir: Path = DEFAULT_DB_PATH.parent / ".runtime"
     us_intraday_minute_repair_audit_dir: Path = (
         DEFAULT_DB_PATH.parent / "maintenance" / "us-yahoo-intraday"
@@ -217,14 +223,17 @@ class Settings(BaseSettings):
     scheduler_taiwan_quote_contract_max_symbols: int = 3
     enable_taiwan_intraday_bar_scheduler: bool = True
     taiwan_completed_materialization_concurrency: int = Field(default=3, ge=1, le=4)
+    # Two snapshot readers measured ~498 completed-session projections/minute.
+    # A value of one uses the synchronous canonical read in the audit owner.
+    taiwan_completed_coverage_read_workers: int = Field(default=2, ge=1)
     scheduler_taiwan_completed_materialization_batch_size: int = Field(default=16, ge=1, le=64)
-    scheduler_taiwan_completed_materialization_interval_seconds: int = Field(default=15, ge=15)
-    scheduler_taiwan_intraday_repair_max_symbols_per_window: int = Field(
-        default=10, ge=0, le=100,
-        description="Maximum residual repair admissions per time window, across target dates and restarts.",
+    scheduler_taiwan_completed_materialization_interval_seconds: int = Field(default=2, ge=1)
+    scheduler_taiwan_intraday_repair_max_symbols_per_window: int | None = Field(
+        default=None, ge=0,
+        description="Optional operator limit across target dates and restarts. Default follows worker and provider capacity.",
     )
     scheduler_taiwan_intraday_repair_window_seconds: int = Field(default=300, ge=60)
-    scheduler_taiwan_intraday_repair_interval_seconds: int = Field(default=60, ge=60)
+    scheduler_taiwan_intraday_repair_interval_seconds: int = Field(default=2, ge=1)
     scheduler_taiwan_intraday_bar_interval_seconds: int = 300
     scheduler_taiwan_intraday_bar_max_symbols: int = Field(
         default=32,
@@ -251,6 +260,8 @@ class Settings(BaseSettings):
     taiwan_mid_swing_research_max_notional_twd: Decimal | None = Field(default=None, gt=0, allow_inf_nan=False)
     taiwan_mid_swing_research_entry_validity_sessions: int = Field(default=5, ge=1, le=20)
     enable_us_watchlist_research_scheduler: bool = True
+    # CPU-only read-ahead. One keeps the same in-process evaluation path.
+    taiwan_swing_research_score_workers: int = Field(default=4, ge=1)
     taiwan_swing_research_batch_size: Annotated[Literal[50, 100], BeforeValidator(
         lambda value: int(value) if isinstance(value, str) else value)] = 50
     taiwan_swing_research_interval_minutes: Annotated[Literal[5, 10], BeforeValidator(
@@ -277,7 +288,6 @@ class Settings(BaseSettings):
     enable_taiwan_derivatives_scheduler: bool = True
     scheduler_taiwan_derivatives_refresh_time: str = "16:20"
     scheduler_taiwan_derivatives_refresh_day_of_week: str = "mon-fri"
-    scheduler_taiwan_derivatives_success_cooldown_seconds: int = 43200
     enable_us_market_scheduler: bool = False
     us_equity_relative_strength_benchmark: str = "SPY"
     scheduler_us_market_refresh_time: str = "06:30"
@@ -424,8 +434,7 @@ class Settings(BaseSettings):
     scheduler_watchlist_radar_intraday_limit: int = 30
     scheduler_watchlist_radar_evaluate_lookback_days: int = 10
     scheduler_watchlist_radar_require_daily_release: bool = True
-    scheduler_watchlist_radar_reconcile_interval_minutes: int = 30
-    scheduler_watchlist_radar_reconcile_until: str = "18:15"
+    scheduler_watchlist_radar_reconcile_interval_minutes: int = Field(default=30, ge=1)
     cross_market_radar_display_enabled: bool = True
     cross_market_radar_materialize_enabled: bool = True
 
@@ -554,6 +563,7 @@ class Settings(BaseSettings):
     omi_atlas_news_enabled: bool = False
     omi_atlas_api_base_url: str = "http://127.0.0.1:8790"
     omi_atlas_timeout_seconds: float = Field(default=1.5, ge=0.2, le=10.0)
+    omi_atlas_stock_timeout_seconds: float = Field(default=5.0, ge=0.2, le=10.0)
     omi_us_atlas_timeout_seconds: float = Field(default=5.0, ge=0.2, le=10.0)
     omi_atlas_endpoint_mode: Literal["static", "discovery"] = "static"
     omi_atlas_endpoint_state_path: str = ""
@@ -577,7 +587,47 @@ class Settings(BaseSettings):
         env_file=(PROJECT_ROOT / ".env", PROJECT_ROOT / ".env.runtime"),
         env_file_encoding="utf-8",
         extra="ignore",
+        hide_input_in_errors=True,
     )
+
+    @model_validator(mode="after")
+    def _bind_main_database(self):
+        from sqlalchemy.engine import make_url
+        from sqlalchemy.exc import ArgumentError
+        try:
+            url = make_url(self.database_url)
+        except (ArgumentError, ValueError):
+            raise ValueError("INVALID_MAIN_DATABASE_URL") from None
+        # The local primary has a fail-closed release marker. Isolated fixtures
+        # using their own DATABASE_URL must never inherit a live writer login.
+        if (url.get_backend_name() == "sqlite" and url.database
+                and Path(url.database).resolve() == DEFAULT_DB_PATH.resolve()):
+            marker = DEFAULT_DB_PATH.parent / ".omi-primary-publication"
+            freeze = marker.with_name(".omi-pg-freeze")
+            if freeze.is_file() and not marker.is_file():
+                raise RuntimeError("MAIN_DATABASE_CUTOVER_IN_PROGRESS")
+            if marker.exists():
+                from app.db.postgres_profile import load_profile
+                expected = UUID(marker.read_text(encoding="ascii").strip())
+                if freeze.is_file() and freeze.read_text(encoding="ascii").strip() != str(expected):
+                    raise RuntimeError("MAIN_DATABASE_CUTOVER_ID_MISMATCH")
+                publication, writer, maintenance = load_profile(marker.with_name(f".omi-{expected}.dpapi"))
+                if publication != expected or self.postgres_publication_id not in (None, expected):
+                    raise ValueError("POSTGRESQL_PROFILE_IDENTITY_MISMATCH")
+                self.database_url = writer
+                self.postgres_journal_maintenance_url = SecretStr(maintenance)
+                self.postgres_publication_id = publication
+                url = make_url(writer)
+        if url.get_backend_name() == "postgresql" or self.postgres_publication_id is not None:
+            if url.drivername != "postgresql+psycopg" or self.postgres_publication_id is None:
+                raise ValueError("POSTGRESQL_PUBLICATION_CONFIGURATION_MISMATCH")
+        elif packaged := os.environ.get("OMI_PACKAGED_SQLITE_PATH"):
+            # Packaged SQLite lives under the launcher's per-user data root.
+            # The explicit published PG path is read only by backend settings.
+            if not Path(packaged).is_absolute():
+                raise ValueError("PACKAGED_SQLITE_ABSOLUTE_PATH_REQUIRED")
+            self.database_url = f"sqlite:///{Path(packaged).as_posix()}"
+        return self
 
     @property
     def effective_openai_api_key(self) -> str | None:

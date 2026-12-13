@@ -13,7 +13,8 @@ from app.db.models import JobRun, RawFetchResult, MarketDatasetCoverageCheckpoin
 from app.jobs import service, backfill_tasks, eod_coverage as eod_job, taiwan_bar_bootstrap as bootstrap
 from app.jobs import taiwan_intraday_demand as demand
 from app.jobs.owner_continuation import LEDGER_KEY
-from app.market_data import eod_coverage as eod
+from app.pipelines import eod_coverage as eod
+from app.market_data import eod_coverage as coverage
 from app.us_market import ohlc_priority as priority
 from app.utils.owner_checkpoint import validate_owner_state
 from r1d_test_support import isolated_job_lifecycle  # noqa: F401
@@ -39,10 +40,10 @@ class EodPort:
 
     def compute_coverage(self, db, *, expected_trade_date):
         current = frozenset(row.url[4:] for row in db.query(RawFetchResult).all() if row.url.startswith("eod:"))
-        members = tuple(eod.UniverseMember(s, "NYSE") for s in self.symbols)
-        return eod.CoverageComputation(market="US", dataset_id=eod.US_DATASET_ID,
-            scope_key=eod.US_SCOPE_KEY, universe_source="fixture", expected_trade_date=expected_trade_date,
-            latest_data_date=expected_trade_date if current else None, universe_hash=eod._universe_hash(members),
+        members = tuple(coverage.UniverseMember(s, "NYSE") for s in self.symbols)
+        return coverage.CoverageComputation(market="US", dataset_id=coverage.US_DATASET_ID,
+            scope_key=coverage.US_SCOPE_KEY, universe_source="fixture", expected_trade_date=expected_trade_date,
+            latest_data_date=expected_trade_date if current else None, universe_hash=coverage._universe_hash(members),
             members=members, current_symbols=current, partial_symbols=frozenset(),
             stale_symbols=frozenset(), missing_symbols=frozenset(self.symbols) - current)
 

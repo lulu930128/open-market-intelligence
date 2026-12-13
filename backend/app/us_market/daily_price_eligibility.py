@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, timezone
+from datetime import date, datetime, timezone
 
-from sqlalchemy import or_, func, cast, Numeric
+import re
+from sqlalchemy import and_, or_, func
 from decimal import Decimal, InvalidOperation
 
 from app.db.models import RawFetchResult, SourceRegistry, USDailyPrice
@@ -17,6 +18,7 @@ from app.us_market.trading_calendar import is_us_historical_daily_receipt, us_hi
 US_DAILY_REGISTERED_PROVIDERS = tuple(
     descriptor.provider_key for descriptor in US_DAILY_CANDIDATE_DESCRIPTORS
 )
+_VOLUME_PATTERN = r"^[0-9]+([.][0-9]+)?$"
 
 
 @dataclass(frozen=True, slots=True)
@@ -26,6 +28,8 @@ class USDailyEligibilityIssue:
 
 
 def us_daily_exact_volume(row):
+    if row.trade_volume_decimal is not None and not re.fullmatch(_VOLUME_PATTERN, row.trade_volume_decimal):
+        return None
     value = row.trade_volume_decimal if row.trade_volume_decimal is not None else row.trade_volume
     try:
         parsed = Decimal(str(value))
@@ -133,9 +137,8 @@ def us_daily_sql_eligibility_filters(
         RawFetchResult.parser_version.isnot(None),
         or_(
             USDailyPrice.raw_contract_version == RawFetchResult.parser_version,
-            USDailyPrice.raw_contract_version.like(
-                RawFetchResult.parser_version + "+%"
-            ),
+            func.substr(USDailyPrice.raw_contract_version, 1, func.length(RawFetchResult.parser_version) + 1)
+            == RawFetchResult.parser_version + "+",
         ),
         RawFetchResult.content_hash == USDailyPrice.raw_payload_hash,
         or_(
@@ -152,6 +155,7 @@ def us_daily_sql_eligibility_filters(
         USDailyPrice.high_price > 0,
         USDailyPrice.low_price > 0,
         USDailyPrice.close_price > 0,
+        USDailyPrice.high_price < float("inf"),
         USDailyPrice.high_price >= USDailyPrice.open_price,
         USDailyPrice.high_price >= USDailyPrice.close_price,
         USDailyPrice.high_price >= USDailyPrice.low_price,
@@ -162,14 +166,27 @@ def us_daily_sql_eligibility_filters(
         return filters + (
             USDailyPrice.volume_status == "not_applicable",
             USDailyPrice.trade_volume.is_(None),
+            USDailyPrice.trade_volume_decimal.is_(None),
             USDailyPrice.volume_unit.is_(None),
         )
     return filters + (
         USDailyPrice.volume_status == "observed",
-        func.coalesce(USDailyPrice.trade_volume_decimal, USDailyPrice.trade_volume).isnot(None),
-        cast(func.coalesce(USDailyPrice.trade_volume_decimal, USDailyPrice.trade_volume), Numeric) >= 0,
+        # The canonical writer uses fixed-point decimal text, including
+        # fractional shares. Only a missing exact value admits legacy bigint.
+        or_(USDailyPrice.trade_volume_decimal.regexp_match(_VOLUME_PATTERN),
+            and_(USDailyPrice.trade_volume_decimal.is_(None), USDailyPrice.trade_volume >= 0)),
         USDailyPrice.volume_unit == "shares",
     )
+
+
+def us_daily_visible_receipt_filter(available_at: datetime | None, *, include_unlinked: bool = False):
+    """Use the original receipt clock, including in coverage and pair projections."""
+    if available_at is None:
+        return True
+    at = (available_at.replace(tzinfo=timezone.utc) if available_at.utcoffset() is None
+          else available_at.astimezone(timezone.utc))
+    visible = RawFetchResult.fetched_at <= at
+    return or_(RawFetchResult.id.is_(None), visible) if include_unlinked else visible
 
 
 def us_daily_expected_receipt_filter(trade_date: date):
@@ -186,4 +203,5 @@ __all__ = [
     "us_daily_candidate_issue",
     "us_daily_sql_eligibility_filters",
     "us_daily_expected_receipt_filter",
+    "us_daily_visible_receipt_filter",
 ]

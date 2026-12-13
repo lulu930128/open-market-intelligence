@@ -41,7 +41,6 @@ from app.market.taiwan_fundamental_snapshot_refresh import (
     refresh_taiwan_fundamental_snapshot,
 )
 from app.market.tw_derivatives import (
-    TaiwanDerivativesFetchError,
     refresh_taiwan_derivatives,
 )
 from app.us_market import service as us_market_service
@@ -675,13 +674,33 @@ def _admit_volume_obligation(db: Session, *, external_budget: int, replay: dict 
             "requested_dates": [], "admission_external_call_count": 0, "reserved_external_fetches": int(created)}
 
 
+def run_taiwan_futures_daily_job(job_id: int, expected: date, symbols: list[str]) -> None:
+    from app.market.tw_futures import (
+        TAIWAN_FUTURES_DAILY_CHART_BARS, taiwan_futures_daily_dates, taiwan_futures_daily_coverage,
+        refresh_taiwan_futures_daily_bars,
+    )
+
+    def worker(db: Session, progress: ProgressCallback):
+        dates = taiwan_futures_daily_dates(expected, TAIWAN_FUTURES_DAILY_CHART_BARS)
+        failures, attempts = [], []
+        rows = refresh_taiwan_futures_daily_bars(
+            db, symbols=symbols, start_date=dates[0], end_date=expected, failures=failures, attempts=attempts)
+        coverage = taiwan_futures_daily_coverage(db, symbols=symbols, start=dates[0], end=expected)
+        complete = coverage["postcondition_met"] and not failures
+        progress(coverage["covered_count"], coverage["expected_count"], "Checked released TAIFEX active contracts.")
+        return {"status": "success" if complete else "partial", "postcondition_met": complete,
+                "symbols": symbols, "expected_trade_date": expected.isoformat(), "coverage": coverage,
+                "refreshed_count": len(rows), "external_call_count": len(attempts), "failures": failures}
+    run_tracked_job(job_id, worker)
+
+
 def run_taiwan_derivatives_refresh_job(
     job_id: int,
     expected_trade_date: date,
 ) -> None:
     def worker(db: Session, progress: ProgressCallback):
         progress(0, 5, "Refreshing TAIFEX post-close derivatives datasets.")
-        result = refresh_taiwan_derivatives(db)
+        result = refresh_taiwan_derivatives(db, trade_date=expected_trade_date)
         result["expected_trade_date"] = expected_trade_date
         result["is_stale"] = (
             bool(result.get("is_stale"))
@@ -694,17 +713,17 @@ def run_taiwan_derivatives_refresh_job(
         )
 
         if result["is_stale"]:
-            raise TaiwanDerivativesFetchError(
+            raise JobExecutionError(
                 "TAIFEX derivatives refresh did not reach the expected trade date: "
                 f"expected={expected_trade_date.isoformat()} "
-                f"actual={result.get('as_of') or 'missing'}."
+                f"actual={result.get('as_of') or 'missing'}.", result=result
             )
         if result.get("status") != "ready":
             errors = result.get("errors") or {}
             detail = "; ".join(f"{key}: {value}" for key, value in errors.items())
-            raise TaiwanDerivativesFetchError(
+            raise JobExecutionError(
                 "TAIFEX derivatives refresh was incomplete"
-                + (f": {detail}" if detail else ".")
+                + (f": {detail}" if detail else "."), result=result
             )
 
         progress(5, 5, "TAIFEX post-close derivatives data is ready.")
@@ -1078,6 +1097,7 @@ def run_watchlist_radar_auto_snapshot_job(
 ) -> None:
     def worker(db: Session, progress: ProgressCallback):
         checkpoint_args = period_checkpoint_arguments(db, "radar_snapshot_scope", yield_after_period=True)
+        request = json.loads(db.get(JobRun, job_id).request_json or "{}")
         if checkpoint_args.get("resume_state") is None:
             progress(0, 1, "Running watchlist radar snapshot automation.")
         result = run_watchlist_radar_automation(
@@ -1093,6 +1113,7 @@ def run_watchlist_radar_auto_snapshot_job(
             evaluate_before_date=evaluate_before_date,
             evaluate_lookback_days=evaluate_lookback_days,
             save_snapshots=save_snapshots,
+            scheduled=request.get("schedule") == "watchlist_radar_auto_snapshot",
             progress_callback=progress,
             **checkpoint_args,
         )
@@ -1124,7 +1145,11 @@ def run_watchlist_radar_outcome_reconcile_job(
     from app.watchlists.radar_outcome_v2_service import RadarOutcomeWorkSlice
 
     def worker(db: Session, progress: ProgressCallback):
-        work_slice = RadarOutcomeWorkSlice()
+        job = db.get(JobRun, job_id)
+        request = json.loads(job.request_json or "{}")
+        work_slice = RadarOutcomeWorkSlice(
+            drain_due=request.get("schedule") == "watchlist_radar_v2_outcome_reconcile",
+        )
         progress(0, 1, "Reconciling Radar v2 outcomes.")
         result = reconcile_watchlist_radar_v2_outcomes(
             db=db,
@@ -1139,7 +1164,8 @@ def run_watchlist_radar_outcome_reconcile_job(
         )
         if result["status"] == "error":
             raise JobExecutionError("Radar v2 outcome reconciliation failed.", result=result)
-        if result["status"] == "partial_success":
+        if (result["status"] == "partial_success" or result.get("remaining_due_count")
+                or result.get("initialization_pending_count") or result.get("yielded")):
             # Preserve the existing JobRun status enum; public_status carries
             # the incomplete data outcome through both summary and detail APIs.
             result["status"] = "partial"
@@ -1382,16 +1408,24 @@ def run_us_priority_ohlc_reconcile_job(
 
         import json
         job = _db.get(JobRun, job_id)
-        previous_pass = None
+        previous_pass = reference = None
+        scheduled = isinstance(job, JobRun) and job.target == "priority-research"
         if isinstance(job, JobRun):
-            prior_id = json.loads(job.request_json or "{}").get("prior_pass_job_id")
+            request = json.loads(job.request_json or "{}")
+            prior_id = request.get("prior_pass_job_id") or request.get("reference_pass_job_id")
             prior = _db.get(JobRun, prior_id) if prior_id else None
             if prior and prior.job_type == job.job_type and prior.target == job.target and prior.status == "success":
-                previous_pass = json.loads(prior.result_json or "{}").get("pass_audit")
+                result = json.loads(prior.result_json or "{}")
+                if request.get("prior_pass_job_id"):
+                    previous_pass = result.get("pass_audit")
+                elif scheduled:
+                    reference = result
             _db.rollback()
         return reconcile_us_priority_ohlc(
             batch_research_history=True,
             previous_pass=previous_pass,
+            scheduled_validation=scheduled,
+            reference_result=reference,
             max_runtime_seconds=max_runtime_seconds,
             cursor_symbol=cursor_symbol,
             max_symbols=max_symbols,

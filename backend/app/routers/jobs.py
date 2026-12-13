@@ -27,6 +27,7 @@ from app.jobs.job_types import (
     TAIWAN_BROKER_BRANCH_BEHAVIOR_SHADOW_JOB_TYPE,
     TAIWAN_BROKER_BRANCH_MARKET_REFRESH_JOB_TYPE,
     TAIWAN_DERIVATIVES_SCHEDULED_REFRESH_JOB_TYPE,
+    TAIWAN_FUTURES_DAILY_REFRESH_JOB_TYPE,
     TAIWAN_INTRADAY_BAR_BOOTSTRAP_JOB_TYPE,
     TAIWAN_INDEX_DAILY_BOOTSTRAP_JOB_TYPE,
     WATCHLIST_RADAR_AUTO_SNAPSHOT_JOB_TYPE,
@@ -199,6 +200,13 @@ def _retry_config(job: Any) -> tuple[Any, tuple[Any, ...], dict[str, Any]]:
             (_parse_date(request["trade_date"]),) if request.get("trade_date") else (),
             request,
         )
+
+    if job_type == TAIWAN_FUTURES_DAILY_REFRESH_JOB_TYPE:
+        expected = _parse_date(request.get("expected_trade_date"))
+        symbols = request.get("symbols")
+        if expected is None or not isinstance(symbols, list) or not symbols:
+            raise ValueError("TAIFEX daily retry requires its original date and symbols.")
+        return backfill_tasks.run_taiwan_futures_daily_job, (expected, symbols), request
 
     if job_type == TAIWAN_DERIVATIVES_SCHEDULED_REFRESH_JOB_TYPE:
         expected_trade_date = _parse_date(request.get("expected_trade_date"))

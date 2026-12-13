@@ -15,6 +15,7 @@ from app.kr_market.trading_calendar import (
     KR_MARKET_TIMEZONE, expected_kr_daily_price_date, previous_kr_trading_day,
     is_kr_trading_day, kr_calendar_limit,
 )
+from app.market.exchange_calendar_cache import exchange_calendar_read_scope
 from app.market_data.gateway import MarketDataGateway
 from app.market_data.integration_contracts import (
     BarCapabilityRequest, BarCoverageRequirement, DataRequirementV2,
@@ -43,11 +44,14 @@ class KRDailyOhlcvPlatform:
         return self._run(symbol=symbol, bars=bars, now=now, to_date=to_date,
                          acquire=False, require_history_coverage=require_history_coverage)
 
-    def refresh(self, *, symbol: str, bars: int = 90, now=None, to_date=None, require_history_coverage=False):
+    def refresh(self, *, symbol: str, bars: int = 90, now=None, to_date=None,
+                require_history_coverage=False, refresh_requested=False):
         return self._run(symbol=symbol, bars=bars, now=now, to_date=to_date,
-                         acquire=True, require_history_coverage=require_history_coverage)
+                         acquire=True, require_history_coverage=require_history_coverage,
+                         refresh_requested=refresh_requested)
 
-    def _run(self, *, symbol, bars, now, to_date, acquire, require_history_coverage):
+    @exchange_calendar_read_scope()
+    def _run(self, *, symbol, bars, now, to_date, acquire, require_history_coverage, refresh_requested=False):
         now = now or datetime.now(timezone.utc)
         if now.tzinfo is None or now.utcoffset() is None:
             raise ValueError("KR daily requested_at must be timezone-aware")
@@ -78,7 +82,8 @@ class KRDailyOhlcvPlatform:
         result = self.gateway.resolve_bars(requirement, reader=self.reader,
             descriptors=KR_DAILY_DESCRIPTORS if acquire else (),
             acquisition_port=(self.acquisition or KRDailyAcquisition(identity)) if acquire else None,
-            transaction_port=self.transaction if acquire else None, route_resolution_gate=acquire)
+            transaction_port=self.transaction if acquire else None, route_resolution_gate=acquire,
+            refresh_requested=refresh_requested)
         selected = result.resolved.bars
         latest = selected[-1].end_at.astimezone(KR_MARKET_TIMEZONE).date() if selected else None
         dates = {bar.end_at.astimezone(KR_MARKET_TIMEZONE).date() for bar in selected}
@@ -111,7 +116,7 @@ class KRDailyOhlcvPlatform:
             "fallback_used": result.resolved.health.fallback_used,
             "health": result.resolved.health.model_dump(mode="json"),
             "limitations": list(dict.fromkeys((*result.limitations, *result.resolved.health.limitations,
-                *result.acquisition.limitations, *( () if calendar_known else ("KR_CALENDAR_COVERAGE_UNVERIFIED",))))),
+                *result.acquisition.data_limitations, *( () if calendar_known else ("KR_CALENDAR_COVERAGE_UNVERIFIED",))))),
             "points": [{"time": bar.end_at.astimezone(KR_MARKET_TIMEZONE).date(),
                 "open": float(bar.open_price), "high": float(bar.high_price), "low": float(bar.low_price),
                 "close": float(bar.close_price), "volume": float(bar.volume.value) if bar.volume else None,

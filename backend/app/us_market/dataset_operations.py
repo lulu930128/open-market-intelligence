@@ -13,7 +13,7 @@ from app.market_data.dataset_lifecycle import (
     DatasetOperationResult,
     DatasetOperationStatus,
 )
-from app.market_data.eod_coverage import reconcile_eod_coverage
+from app.pipelines.eod_coverage import reconcile_eod_coverage
 from app.market_data.integration_contracts import InstrumentTarget, RefreshRequirementV1
 from app.us_market.daily_ohlcv_platform import USDailyOhlcvPlatform
 from app.us_market.full_market_eod import US_FULL_MARKET_EOD_LIFECYCLE

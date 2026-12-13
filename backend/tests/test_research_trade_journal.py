@@ -44,6 +44,7 @@ def current_journal_schema(connection):
     if not inspect(connection).has_table("research_candidate_revision"):
         migration(MIGRATION_PATH.with_name("20261030_0095_conditional_candidates.py")).upgrade()
     migration(MIGRATION_PATH.with_name("20261121_0107_research_list_projection.py")).upgrade()
+    migration(MIGRATION_PATH.with_name("20261211_0112_tw_screen_retention.py")).upgrade_journal(connection)
 
 
 @pytest.fixture

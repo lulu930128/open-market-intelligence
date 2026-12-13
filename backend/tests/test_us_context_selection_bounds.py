@@ -222,7 +222,7 @@ def test_intraday_gap_scan_does_not_query_unselected_datasets() -> None:
         patch.object(agentic_tools, "USDailyOhlcvPlatform") as daily_platform,
         patch.object(agentic_tools, "_latest_profile") as latest_profile,
         patch.object(agentic_tools, "_sec_metric_count") as sec_count,
-        patch.object(agentic_tools, "_corporate_action_summary") as actions,
+        patch("app.us_market.corporate_action_history.read_research_action_interval") as actions,
     ):
         result = agentic_tools.scan_us_stock_gaps(
             db,

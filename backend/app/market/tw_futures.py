@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import csv
 from dataclasses import dataclass
+from io import StringIO
+from math import isfinite
 from datetime import date, datetime, time, timedelta
 from html import unescape
 import json
@@ -13,12 +16,16 @@ import requests
 from sqlalchemy.orm import Session
 
 from app.config import settings
+from app.db.postgres_coordination import reserve_market_writes
 from app.db.models import (
     TaiwanFuturesDailyBar,
     TaiwanFuturesIntradayBar,
     TaiwanFuturesQuoteSnapshot,
 )
 from app.http_client import new_session
+from app.market.providers import taifex
+from app.observability.provider_health import list_provider_events, record_provider_event
+from app.observability.provider_http import provider_http_failure, translate_provider_http_errors
 from app.market.trading_calendar import (
     is_taiwan_trading_day,
     latest_released_trading_day,
@@ -63,6 +70,7 @@ TAIWAN_FUTURES_CLOSED_QUOTE_TOLERANCE_SECONDS = 15 * 60
 # TAIFEX regular trading closes at 13:45.  Keep a conservative publication
 # buffer before treating the current trade date's daily report as final.
 TAIWAN_FUTURES_DAILY_RELEASE_TIME = time(14, 30)
+TAIWAN_FUTURES_DAILY_CHART_BARS = 180
 TAIFEX_MARKET_TYPE_BY_SESSION = {
     "regular": "0",
     "after_hours": "1",
@@ -175,25 +183,36 @@ def normalize_taiwan_futures_quote_provider(provider: str | None = None) -> str:
     return normalized
 
 
+def taiwan_futures_daily_dates(end: date, bars: int) -> tuple[date, ...]:
+    """Requested observations count trading sessions, not calendar days."""
+    if type(bars) is not int or bars < 1:
+        raise ValueError("A positive futures daily bar count is required.")
+    dates = [previous_taiwan_trading_day(end)]
+    for _ in range(bars - 1):
+        dates.append(previous_taiwan_trading_day(dates[-1], include_value=False))
+    return tuple(reversed(dates))
+
+
 def resolve_taiwan_futures_daily_refresh_window(
     *,
     start_date: date | None = None,
     end_date: date | None = None,
-    lookback_days: int = 45,
+    lookback_days: int | None = 45,
+    bars: int = TAIWAN_FUTURES_DAILY_CHART_BARS,
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Resolve a daily refresh range that contains released trade dates only."""
 
     local_now = taiwan_now(now)
-    requested_end_date = end_date or local_now.date()
     latest_released_trade_date = latest_released_trading_day(
         release_time=TAIWAN_FUTURES_DAILY_RELEASE_TIME,
         now=local_now,
     )
+    requested_end_date = end_date or latest_released_trade_date
     effective_end_date = min(requested_end_date, latest_released_trade_date)
     effective_start_date = start_date or (
-        effective_end_date - timedelta(days=max(lookback_days, 1))
-    )
+        taiwan_futures_daily_dates(effective_end_date, bars)[0] if lookback_days is None
+        else effective_end_date - timedelta(days=max(lookback_days, 1)))
 
     if effective_start_date > effective_end_date:
         raise ValueError(
@@ -568,7 +587,8 @@ def _parse_float(value: Any) -> float | None:
     if not text:
         return None
     try:
-        return float(text)
+        value = float(text)
+        return value if isfinite(value) else None
     except ValueError:
         return None
 
@@ -590,7 +610,8 @@ def _parse_signed_float(value: Any) -> float | None:
         text = text[1:].strip()
 
     try:
-        return sign * float(text)
+        parsed = sign * float(text)
+        return parsed if isfinite(parsed) else None
     except ValueError:
         return None
 
@@ -766,6 +787,47 @@ def parse_taifex_mis_quote_payload(
     return quotes
 
 
+def _daily_contract_row(
+    *, normalized_symbol: str, trade_date: date, cells: list[str],
+    source_url: str | None, fetched_time: datetime, raw: list | dict,
+    source: str = "TAIFEX futures daily market report",
+) -> dict[str, Any]:
+    product = TAIWAN_FUTURES_PRODUCTS[normalized_symbol]
+    contract_month = cells[1].strip()
+    return {
+        "provider": TAIFEX_DAILY_PROVIDER,
+        "market": "TAIFEX",
+        "symbol": normalized_symbol,
+        "product_code": product.product_code,
+        "product_name": product.product_name,
+        "contract_symbol": f"{product.official_code}{contract_month}",
+        "contract_month": contract_month,
+        "trade_date": trade_date,
+        "open_price": _parse_float(cells[2]),
+        "high_price": _parse_float(cells[3]),
+        "low_price": _parse_float(cells[4]),
+        "close_price": _parse_float(cells[5]),
+        "change": _parse_signed_float(cells[6]),
+        "change_pct": _parse_signed_float(cells[7]),
+        "after_hours_volume": _parse_int(cells[8]),
+        "regular_volume": _parse_int(cells[9]),
+        "total_volume": _parse_int(cells[10]),
+        "settlement_price": _parse_float(cells[11]),
+        "open_interest": _parse_int(cells[12]),
+        "bid_price": _parse_float(cells[13]),
+        "ask_price": _parse_float(cells[14]),
+        "historical_high_price": _parse_float(cells[15]),
+        "historical_low_price": _parse_float(cells[16]),
+        "source": source,
+        "source_url": source_url or _build_taifex_daily_report_url(
+            product=product,
+            trade_date=trade_date,
+        ),
+        "raw_payload_json": json.dumps(raw, ensure_ascii=False),
+        "fetched_at": fetched_time,
+    }
+
+
 def parse_taifex_daily_market_html(
     *,
     symbol: str,
@@ -779,6 +841,15 @@ def parse_taifex_daily_market_html(
     fetched_time = fetched_at or datetime.now(TAIWAN_TZ)
     rows: list[dict[str, Any]] = []
 
+    # The form input echoes the requested date even on fallback/error pages.
+    # Accept the regular-session report heading, never infer it from the URL.
+    reported_dates = set(re.findall(
+        r"(\d{4}/\d{2}/\d{2})\s+\d{2}:\d{2}\s*[~～]\s*\d{2}:\d{2}\s*一般交易時段行情表",
+        unescape(html_text),
+    ))
+    if reported_dates != {trade_date.strftime("%Y/%m/%d")}:
+        raise TaiwanFuturesFetchError("TAIFEX_DAILY_REPORT_DATE_OR_SESSION_UNVERIFIED")
+
     for match in re.finditer(r"<tr[\s\S]*?</tr>", html_text, flags=re.IGNORECASE):
         cells = _extract_html_cells(match.group(0))
         if len(cells) < 17:
@@ -790,44 +861,87 @@ def parse_taifex_daily_market_html(
         if not re.fullmatch(r"\d{6}", contract_month):
             continue
 
-        row = {
-            "provider": TAIFEX_DAILY_PROVIDER,
-            "market": "TAIFEX",
-            "symbol": normalized_symbol,
-            "product_code": product.product_code,
-            "product_name": product.product_name,
-            "contract_symbol": f"{product.official_code}{contract_month}",
-            "contract_month": contract_month,
-            "trade_date": trade_date,
-            "open_price": _parse_float(cells[2]),
-            "high_price": _parse_float(cells[3]),
-            "low_price": _parse_float(cells[4]),
-            "close_price": _parse_float(cells[5]),
-            "change": _parse_signed_float(cells[6]),
-            "change_pct": _parse_signed_float(cells[7]),
-            "after_hours_volume": _parse_int(cells[8]),
-            "regular_volume": _parse_int(cells[9]),
-            "total_volume": _parse_int(cells[10]),
-            "settlement_price": _parse_float(cells[11]),
-            "open_interest": _parse_int(cells[12]),
-            "bid_price": _parse_float(cells[13]),
-            "ask_price": _parse_float(cells[14]),
-            "historical_high_price": _parse_float(cells[15]),
-            "historical_low_price": _parse_float(cells[16]),
-            "source": "TAIFEX futures daily market report",
-            "source_url": source_url or _build_taifex_daily_report_url(
-                product=product,
-                trade_date=trade_date,
-            ),
-            "raw_payload_json": json.dumps(cells[:17], ensure_ascii=False),
-            "fetched_at": fetched_time,
-        }
-
+        row = _daily_contract_row(
+            normalized_symbol=normalized_symbol, trade_date=trade_date,
+            cells=cells, source_url=source_url, fetched_time=fetched_time, raw=cells[:17],
+        )
         if row["open_price"] is None and row["close_price"] is None and row["settlement_price"] is None:
             continue
         rows.append(row)
 
     return rows
+
+
+_DAILY_CSV_HEADER = (
+    "交易日期", "契約", "到期月份(週別)", "開盤價", "最高價", "最低價", "收盤價", "漲跌價",
+    "漲跌%", "成交量", "結算價", "未沖銷契約數", "最後最佳買價", "最後最佳賣價", "歷史最高價",
+    "歷史最低價", "是否因訊息面暫停交易", "交易時段",
+)
+
+
+def parse_taifex_daily_market_download(
+    *, symbol: str, days: list[date], content: bytes,
+) -> list[dict[str, Any]]:
+    """TAIFEX assigns overnight trades to their own reported trading day."""
+    code = TAIWAN_FUTURES_PRODUCTS[symbol].official_code
+    try:
+        try:
+            text = content.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            text = content.decode("cp950")
+        reader = csv.reader(StringIO(text), strict=True)
+        header = tuple(cell.strip() for cell in next(reader, []))
+        if header[:18] != _DAILY_CSV_HEADER:
+            raise TaiwanFuturesFetchError("TAIFEX_DAILY_CSV_HEADER_UNVERIFIED")
+        groups = {}
+        requested = set(days)
+        first, last = min(days), max(days)
+        for values in reader:
+            if not values or not any(value.strip() for value in values):
+                continue
+            cells = [value.strip() for value in values]
+            if len(cells) < 18 or cells[1] != code:
+                raise TaiwanFuturesFetchError("TAIFEX_DAILY_CSV_PRODUCT_MISMATCH")
+            day = datetime.strptime(cells[0], "%Y/%m/%d").date()
+            if not first <= day <= last:
+                raise TaiwanFuturesFetchError("TAIFEX_DAILY_CSV_DATE_MISMATCH")
+            if day not in requested or not re.fullmatch(r"\d{4}(?:0[1-9]|1[0-2])", cells[2]):
+                continue  # weekly contracts and inter-month spreads
+            sessions = groups.setdefault((day, cells[2]), {})
+            if cells[17] not in {"一般", "盤後"} or cells[17] in sessions:
+                raise TaiwanFuturesFetchError("TAIFEX_DAILY_CSV_SESSION_UNVERIFIED")
+            sessions[cells[17]] = values
+    except (csv.Error, ValueError) as exc:
+        raise TaiwanFuturesFetchError("TAIFEX_DAILY_CSV_MALFORMED") from exc
+
+    acquired_at = datetime.now(TAIWAN_TZ)
+    rows = []
+    for (day, month), sessions in sorted(groups.items()):
+        if "一般" not in sessions:
+            continue  # a night quote cannot replace a regular session close
+        regular = [value.strip() for value in sessions["一般"]]
+        after = sessions["盤後"][9].strip() if "盤後" in sessions else ""
+        volumes = (_parse_int(after), _parse_int(regular[9]))
+        total = "" if None in volumes else str(sum(volumes))
+        cells = [code, month, *regular[3:9], after, regular[9], total, *regular[10:16]]
+        row = _daily_contract_row(
+            normalized_symbol=symbol, trade_date=day, cells=cells, fetched_time=acquired_at,
+            source_url=taifex.FUTURES_DOWNLOAD_URL, source="TAIFEX futures daily market download",
+            raw={"start": first.isoformat(), "end": last.isoformat(), "header": header, "sessions": sessions},
+        )
+        if any(row[key] is not None for key in ("open_price", "close_price", "settlement_price")):
+            rows.append(row)
+    return rows
+
+
+@translate_provider_http_errors(TaiwanFuturesFetchError)
+def _fetch_daily_window(symbol: str, days: list[date]) -> list[dict[str, Any]]:
+    if len(days) == 1:
+        return fetch_taiwan_futures_daily_bars(symbol=symbol, trade_date=days[0])
+    response = taifex.download_daily_market(
+        code=TAIWAN_FUTURES_PRODUCTS[symbol].official_code, start=days[0], end=days[-1],
+    )
+    return parse_taifex_daily_market_download(symbol=symbol, days=days, content=response.content)
 
 
 def fetch_taifex_daily_market_html(
@@ -847,9 +961,9 @@ def fetch_taifex_daily_market_html(
     }
 
     try:
-        with new_session() as session_client:
-            response = session_client.get(url, headers=headers, timeout=timeout)
-            response.raise_for_status()
+        response = taifex.daily_market_response(
+            url, code=product.official_code, timeout_seconds=timeout, headers=headers,
+        )
     except requests.RequestException as exc:
         raise TaiwanFuturesFetchError(f"TAIFEX daily market request failed: {exc}") from exc
 
@@ -1389,6 +1503,7 @@ def _upsert_daily_bar(
         .filter(TaiwanFuturesDailyBar.symbol == bar["symbol"])
         .filter(TaiwanFuturesDailyBar.contract_month == bar["contract_month"])
         .filter(TaiwanFuturesDailyBar.trade_date == bar["trade_date"])
+        .populate_existing()
         .first()
     )
 
@@ -1433,6 +1548,11 @@ def _upsert_daily_bar(
         )
         db.add(existing)
     else:
+        # The symbol lock serializes the commit, not the provider responses.
+        # A tardy page or settlement-only revision cannot evict a valid OHLC.
+        if (taiwan_now(existing.fetched_at) > taiwan_now(bar["fetched_at"])
+                or (has_taiwan_futures_daily_ohlc(existing) and not has_taiwan_futures_daily_ohlc(bar))):
+            return existing
         for key, value in values.items():
             setattr(existing, key, value)
 
@@ -1455,6 +1575,7 @@ def refresh_taiwan_futures_quotes(
             provider=provider,
         )
 
+        reserve_market_writes(db, (f"tw-future:{q['provider']}:{q['symbol']}:{q['contract_month']}" for q in quotes))
         rows: list[TaiwanFuturesQuoteSnapshot] = []
         for quote in quotes:
             row = _upsert_quote_snapshot(db=db, quote=quote)
@@ -1541,6 +1662,7 @@ def refresh_taiwan_futures_intraday_bars(
             connection = db.connection()
             if not connection.connection.driver_connection.in_transaction:
                 connection.exec_driver_sql("BEGIN IMMEDIATE")
+        reserve_market_writes(db, [f"tw-future:{first['provider']}:{first['symbol']}:{first['contract_month']}"])
         known = {time_key(row.bar_time): row for row in series.populate_existing()}
         rows = []
         for bar in bars:
@@ -1565,7 +1687,10 @@ def refresh_taiwan_futures_daily_bars(
     end_date: date | None = None,
     lookback_days: int = 45,
     force: bool = False,
+    refresh_latest: bool = False,
+    attempts: list[tuple[str, date, date]] | None = None,
     now: datetime | None = None,
+    failures: list[dict[str, str]] | None = None,
 ) -> list[TaiwanFuturesDailyBar]:
     normalized_symbols = normalize_taiwan_futures_symbols(symbols)
     refresh_window = resolve_taiwan_futures_daily_refresh_window(
@@ -1579,49 +1704,87 @@ def refresh_taiwan_futures_daily_bars(
 
     acquired: list[dict[str, Any]] = []
     errors: list[str] = []
-    current_date = resolved_start_date
-    while current_date <= resolved_end_date:
-        if current_date.weekday() >= 5:
-            current_date += timedelta(days=1)
+    if db.in_transaction():
+        raise RuntimeError("TAIFEX_DAILY_REQUIRES_CLEAN_SESSION")
+    existing = set()
+    try:
+        if not force:
+            # A settlement alone or a non-active contract is insufficient.
+            existing = {(bar.symbol, bar.trade_date) for bar in _active_daily_range(
+                db, normalized_symbols, resolved_start_date, resolved_end_date)
+                if has_taiwan_futures_daily_ohlc(bar)}
+        last_event = list_provider_events(
+            db, market="tw", provider=taifex.PROVIDER, resource=taifex.FUTURES_DAILY_RESOURCE, limit=1)
+    finally:
+        db.rollback()  # This operation owns the session. No transaction spans HTTP.
+
+    windows: dict[tuple[int, int, str], list[date]] = {}
+    current_date = resolved_end_date
+    while current_date >= resolved_start_date:
+        if is_taiwan_trading_day(current_date):
+            for symbol in normalized_symbols:
+                if ((symbol, current_date) not in existing
+                        or (refresh_latest and current_date == refresh_window["latest_released_trade_date"])):
+                    windows.setdefault((current_date.year, current_date.month, symbol), []).append(current_date)
+        current_date -= timedelta(days=1)
+
+    if windows and last_event and last_event[0].get("retry_after_seconds"):
+        until = datetime.fromisoformat(last_event[0]["event_time"]) + timedelta(
+            seconds=last_event[0]["retry_after_seconds"])
+        if until > datetime.now(TAIWAN_TZ):
+            raise TaiwanFuturesFetchError(f"TAIFEX_DAILY_RETRY_AFTER {until.isoformat()}")
+
+    transport_failures = []
+    last_error = None
+    for (_, _, symbol), dates in windows.items():
+        days = sorted(dates)
+        if attempts is not None:
+            attempts.append((symbol, days[0], days[-1]))
+        try:
+            parsed_bars = _fetch_daily_window(symbol, days)
+        except TaiwanFuturesFetchError as exc:
+            last_error = exc
+            failure = provider_http_failure(exc)
+            if failure:
+                transport_failures.append(failure)
+            errors.append(f"{symbol} {days[0]}–{days[-1]}: {exc}")
+            if failures is not None:
+                failures.extend({"symbol": symbol, "trade_date": day.isoformat(), "reason": str(exc)[:300]}
+                                for day in days)
+            if failure and (failure.http_status_code in {401, 403, 429} or failure.retry_after_seconds):
+                break
             continue
 
-        for symbol in normalized_symbols:
-            if not force:
-                existing = (
-                    db.query(TaiwanFuturesDailyBar)
-                    .filter(TaiwanFuturesDailyBar.provider == TAIFEX_DAILY_PROVIDER)
-                    .filter(TaiwanFuturesDailyBar.symbol == symbol)
-                    .filter(TaiwanFuturesDailyBar.trade_date == current_date)
-                    .first()
-                )
-                if existing is not None:
-                    continue
+        if failures is not None:
+            reported = {bar["trade_date"] for bar in parsed_bars}
+            failures.extend({"symbol": symbol, "trade_date": day.isoformat(),
+                             "reason": "TAIFEX_DAILY_PRODUCT_MISSING"} for day in days if day not in reported)
+        acquired.extend(parsed_bars)
 
-            try:
-                parsed_bars = fetch_taiwan_futures_daily_bars(
-                    symbol=symbol,
-                    trade_date=current_date,
-                )
-            except TaiwanFuturesFetchError as exc:
-                errors.append(f"{symbol} {current_date.isoformat()}: {exc}")
-                continue
-
-            acquired.extend(parsed_bars)
-
-        current_date += timedelta(days=1)
-
-    if not acquired and errors:
-        raise TaiwanFuturesFetchError("; ".join(errors))
-
+    acquired.sort(key=lambda bar: (bar["trade_date"], bar["symbol"], bar["contract_month"]))
+    if not acquired and errors and not transport_failures:
+        raise TaiwanFuturesFetchError("; ".join(errors)) from last_error
     try:
+        for failure in transport_failures:
+            record_provider_event(db, **failure.provider_event_fields(), commit=False)
+        reserve_market_writes(db, (f"tw-future-day:{b['provider']}:{b['symbol']}" for b in acquired))
         rows = [_upsert_daily_bar(db=db, bar=bar) for bar in acquired]
         db.commit()
     except Exception:
         db.rollback()
         raise
 
-    for row in rows:
-        db.refresh(row)
+    if not acquired and errors:
+        raise TaiwanFuturesFetchError("; ".join(errors)) from last_error
+
+    # SQLAlchemy expires on commit. Return the rows in request order with
+    # one read, not a separate round trip per contract.
+    if rows:
+        from sqlalchemy import inspect
+        keys = [inspect(row).identity[0] for row in rows]
+        by_id = {row.id: row for row in db.query(TaiwanFuturesDailyBar).filter(
+            TaiwanFuturesDailyBar.id.in_(keys)).populate_existing()}
+        return [by_id[key] for key in keys]
     return rows
 
 
@@ -1674,27 +1837,107 @@ def get_latest_taiwan_futures_quotes(
     return rows
 
 
+def has_taiwan_futures_daily_ohlc(row: TaiwanFuturesDailyBar | dict) -> bool:
+    value = row.get if isinstance(row, dict) else lambda key: getattr(row, key)
+    return all(value(field) is not None and isfinite(value(field))
+               for field in ("open_price", "high_price", "low_price", "close_price"))
+
+
+def _active_daily_range(db, symbols, start, end):
+    bar = TaiwanFuturesDailyBar
+    groups = {}
+    for row in db.query(bar).filter(bar.symbol.in_(symbols), bar.provider == TAIFEX_DAILY_PROVIDER,
+                                   bar.trade_date.between(start, end)).populate_existing():
+        groups.setdefault((row.symbol, row.trade_date), []).append(row)
+    return [select_active_taiwan_futures_daily_bar(group) for group in groups.values()]
+
+
+def taiwan_futures_daily_coverage(db, *, symbols, start: date, end: date):
+    """Calendar and active-contract readback shared by JobRun and manual refresh."""
+    symbols = normalize_taiwan_futures_symbols(symbols)
+    days = [start + timedelta(days=offset) for offset in range((end - start).days + 1)
+            if is_taiwan_trading_day(start + timedelta(days=offset))]
+    available = {(row.symbol, row.trade_date) for row in _active_daily_range(db, symbols, start, end)
+                 if has_taiwan_futures_daily_ohlc(row)}
+    missing = {symbol: [day.isoformat() for day in days if (symbol, day) not in available] for symbol in symbols}
+    required = len(days) * len(symbols)
+    return {"expected_count": required, "covered_count": required - sum(map(len, missing.values())),
+            "missing_dates": missing, "postcondition_met": not any(missing.values())}
+
+
+def taiwan_futures_daily_pages(db, *, symbol: str, bars: int, refresh_latest: bool, now=None):
+    """One TAIFEX month per call. Newest receipt first, then older gaps."""
+    if not symbol or not str(symbol).strip():
+        raise ValueError("Taiwan futures symbol required.")
+    symbol = normalize_taiwan_futures_symbols([symbol])[0]
+    window = resolve_taiwan_futures_daily_refresh_window(lookback_days=None, bars=bars, now=now)
+    start, end = window["effective_start_date"], window["latest_released_trade_date"]
+    coverage = taiwan_futures_daily_coverage(db, symbols=[symbol], start=start, end=end)
+    missing = set(coverage["missing_dates"][symbol])
+    if refresh_latest:
+        missing.add(end.isoformat())
+    months = {}
+    for day in sorted(missing, reverse=True):
+        months.setdefault(day[:7], []).append(day)
+    return [dict(symbol=symbol, start_date=days[-1], end_date=days[0],
+                 refresh_latest=refresh_latest and days[0] == end.isoformat()) for days in months.values()]
+
+
+def refresh_taiwan_futures_daily_page(
+    db: Session, *, symbol: str, start_date: str, end_date: str, refresh_latest: bool = False,
+) -> dict[str, Any]:
+    start, end = date.fromisoformat(start_date), date.fromisoformat(end_date)
+    if (not symbol.strip() or start > end or (start.year, start.month) != (end.year, end.month)
+            or not is_taiwan_trading_day(start) or not is_taiwan_trading_day(end)
+            or end > resolve_taiwan_futures_daily_refresh_window()["latest_released_trade_date"]):
+        raise ValueError("A released TAIFEX monthly page is required.")
+    symbol = normalize_taiwan_futures_symbols([symbol])[0]
+    failures, attempts = [], []
+    rows = refresh_taiwan_futures_daily_bars(
+        db, symbols=[symbol], start_date=start, end_date=end,
+        refresh_latest=refresh_latest, failures=failures, attempts=attempts)
+    coverage = taiwan_futures_daily_coverage(db, symbols=[symbol], start=start, end=end)
+    complete = coverage["postcondition_met"] and not failures
+    return {"status": "success" if complete else "partial", "postcondition_met": complete,
+            "provider": TAIFEX_DAILY_PROVIDER, "symbol": symbol, "coverage": coverage,
+            "requested_count": coverage["expected_count"], "fetched_count": len(rows),
+            "refreshed_count": coverage["covered_count"], "external_call_count": len(attempts),
+            "start_date": start_date, "end_date": end_date, "failures": failures}
+
+
 def list_taiwan_futures_daily_bars(
     db: Session,
     *,
     symbol: str,
     limit: int = 180,
     active_only: bool = True,
+    start_date: date | None = None,
+    end_date: date | None = None,
 ) -> list[TaiwanFuturesDailyBar]:
     normalized_symbol = normalize_taiwan_futures_symbols([symbol])[0]
-    query_limit = limit * 8 if active_only else limit
-    rows = list(
-        reversed(
-            db.query(TaiwanFuturesDailyBar)
-            .filter(TaiwanFuturesDailyBar.symbol == normalized_symbol)
-            .order_by(TaiwanFuturesDailyBar.trade_date.desc(), TaiwanFuturesDailyBar.total_volume.desc())
-            .limit(query_limit)
-            .all()
-        )
-    )
-
+    bar = TaiwanFuturesDailyBar
+    latest = resolve_taiwan_futures_daily_refresh_window(end_date=end_date)["effective_end_date"]
+    query = db.query(bar).filter(bar.symbol == normalized_symbol, bar.provider == TAIFEX_DAILY_PROVIDER,
+                                 bar.trade_date <= latest)
+    if start_date:
+        query = query.filter(bar.trade_date >= start_date)
+    # An older adapter sometimes attributed a fallback report to a holiday.
+    # Preserve those receipts for audit, but never let them replace a session.
+    dates = query.with_entities(bar.trade_date).distinct().order_by(bar.trade_date.desc())
+    valid = []
+    while len(valid) < limit:
+        page = dates.limit(limit).all()
+        valid.extend(day for day, in page if is_taiwan_trading_day(day))
+        if len(page) < limit:
+            break
+        dates = dates.filter(bar.trade_date < page[-1][0])
+    if not valid:
+        return []
+    query = query.filter(bar.trade_date.in_(valid[:limit]))
     if not active_only:
-        return rows
+        return list(reversed(query.order_by(bar.trade_date.desc(), bar.total_volume.desc().nulls_last(),
+                                            bar.contract_month, bar.id).limit(limit).all()))
+    rows = query.all()
 
     rows_by_date: dict[date, list[TaiwanFuturesDailyBar]] = {}
     for row in rows:
@@ -1872,7 +2115,7 @@ def taiwan_futures_intraday_bar_to_dict(row: TaiwanFuturesIntradayBar) -> dict[s
         "contract_month": row.contract_month,
         "session": row.session,
         "interval": row.interval,
-        "bar_time": row.bar_time,
+        "bar_time": _ensure_taiwan_datetime(row.bar_time),
         "open_price": row.open_price,
         "high_price": row.high_price,
         "low_price": row.low_price,

@@ -20,7 +20,7 @@ from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 ROOT = Path(__file__).resolve().parents[1]
-if sys.argv[1:2] in (["ApplyStopped"], ["CheckStart"]):
+if sys.argv[1:2] in (["ApplyStopped"], ["CompactStopped"], ["CheckStart"]):
     # Fixed base interpreter, -I -S; only this checkout's dependency environment.
     sys.path.insert(0, str(ROOT / ".venv/Lib/site-packages"))
 sys.path.insert(0, str(ROOT / "backend"))
@@ -40,9 +40,12 @@ LIMITATIONS = [
 
 
 def maintenance_source_id():
-    paths = [ROOT / "scripts/omi-schema-maintenance.py", ROOT / "scripts/backup-omi-sqlite.py"]
+    paths = [ROOT / "scripts/omi-schema-maintenance.py", ROOT / "scripts/backup-omi-sqlite.py",
+             ROOT / "scripts/omi_sqlite_compaction.py"]
     paths += list((ROOT / "backend/app").rglob("*.py"))
     paths += list((ROOT / "backend/alembic").rglob("*.py"))
+    for pattern in ("*.py", "*.sql"):
+        paths += list((ROOT / "backend/postgres").rglob(pattern))
     digest = hashlib.sha256()
     for path in sorted(paths, key=lambda value: value.as_posix()):
         digest.update(path.relative_to(ROOT).as_posix().encode() + b"\0" + hashlib.sha256(path.read_bytes()).digest())
@@ -286,7 +289,7 @@ def owner_worker() -> int:
     return 0 if result["status"] == "SUCCEEDED" else 2
 
 
-def _attest_launcher_parent(expected_script: Path, mutex_name: str):
+def _attest_launcher_parent(expected_script: Path, mutex_name: str, *, operator_tail=None):
     """Read OS process image/command line and actual mutant owner, not JSON claims.
 
     Windows only. Unknown access/native evidence fails closed. The fixed caller
@@ -368,7 +371,10 @@ def _attest_launcher_parent(expected_script: Path, mutex_name: str):
             else:
                 raise RuntimeError("FIXED_LAUNCHER_INVOCATION_REQUIRED")
         tail = lower[offset + 2:]
-        if len(tail) == 2 and tail[0] == "-updaterequestid":
+        if operator_tail is not None:
+            if tail != operator_tail:
+                raise RuntimeError("FIXED_LAUNCHER_INVOCATION_REQUIRED")
+        elif len(tail) == 2 and tail[0] == "-updaterequestid":
             try:
                 if str(UUID(tail[1])) != tail[1]:
                     raise ValueError()
@@ -429,7 +435,7 @@ def read_runtime(base_url: str) -> dict:
     return results
 
 
-def runtime_summary(observed: dict, database: Path | None) -> dict:
+def runtime_summary(observed: dict, database: Path | None, *, publication=None) -> dict:
     """Whitelist diagnostic fields; never serialize a whole health response."""
     health = observed.get("health", {}).get("runtime", {})
     control = observed.get("control", {})
@@ -439,10 +445,13 @@ def runtime_summary(observed: dict, database: Path | None) -> dict:
     target_hash = None if database is None else hashlib.sha256(
         os.path.normcase(os.path.normpath(str(database))).encode("utf-8")
     ).hexdigest()
+    target = binding.get("target", {})
+    same_target = target_hash and target.get("kind") == "sqlite_absolute_path" and target.get("path_sha256") == target_hash
+    if publication is not None:
+        same_target = (binding.get("database_handle_binding") == "VERIFIED_AT_CONNECTION_OPEN"
+                       and all(target.get(key) == value for key, value in publication.items()))
     target_matches = bool(
-        target_hash and binding.get("diagnostic_contract") == "omi.engine-binding.v1"
-        and binding.get("target", {}).get("kind") == "sqlite_absolute_path"
-        and binding.get("target", {}).get("path_sha256") == target_hash
+        same_target and binding.get("diagnostic_contract") == "omi.engine-binding.v1"
         and all(binding.get(key) is True for key in
                 ("engine_object_unchanged", "engine_url_unchanged", "settings_match_engine_url"))
         and isinstance(binding.get("pid"), int) and binding["pid"] > 0
@@ -496,7 +505,7 @@ def plan(database: Path | None = None, *, base_url: str | None = None,
 
 def start_compatibility(*, database_url: str, lock_path: Path, database: Path | None = None,
                         schema_lock: Path | None = None, upgrade: bool = False,
-                        base_url: str | None = None) -> dict:
+                        base_url: str | None = None, publication_id=None) -> dict:
     """Read-only pre-stop gate; paths are locally configured, never pipe inputs.
 
     A head match is not all-writer exclusion or permission to migrate. The worker
@@ -506,6 +515,24 @@ def start_compatibility(*, database_url: str, lock_path: Path, database: Path | 
     target = make_url(database_url)
     result = dict(contract="omi.start-compatibility.v1", compatible=False,
                   reason="CONFIGURED_TARGET_MISMATCH", backend_pid=None, owner_id=None)
+    if target.get_backend_name() == "postgresql":
+        if (database is not None or schema_lock is not None or upgrade or publication_id is None
+                or not lock_path.is_absolute() or lock_path.name != "schema.lock"
+                or lock_path.resolve() != lock_path):
+            return result
+        from app.db.migrations import inspect_postgres_publication
+        from sqlalchemy.exc import SQLAlchemyError
+        from psycopg import Error as PostgresError
+        try:
+            publication = inspect_postgres_publication(database_url, publication_id)
+        except (SQLAlchemyError, PostgresError, RuntimeError):
+            return dict(result, reason="POSTGRESQL_PUBLICATION_NOT_ATTESTED")
+        summary = runtime_summary(read_runtime(base_url) if base_url else {}, None, publication=publication)
+        compatible = (publication["revision"] == get_head_revision(database_url)
+                      and (not base_url or summary["database_configuration_match"]))
+        return dict(result, compatible=bool(compatible), configured_target=None,
+                    reason="COMPATIBLE" if compatible else "SCHEMA_OR_BINDING_INCOMPATIBLE",
+                    backend_pid=summary["backend_pid"], owner_id=summary["owner_id"])
     if (target.drivername not in {"sqlite", "sqlite+pysqlite"} or target.query or
             target.username or target.password or target.host or not target.database):
         return result
@@ -590,7 +617,71 @@ def record_gate(path: Path) -> dict:
     return receipt
 
 
+def compact_worker():
+    """The exact local ApplyUpdate process must own both mutexes for this action."""
+    from app.config import settings
+    from app.runtime_lock import ProcessFileLock
+    from sqlalchemy.engine import make_url
+    from app.owned_uvicorn import creation
+
+    sys.path.insert(0, str(ROOT / "scripts"))
+    from omi_sqlite_compaction import CompactOperation, normal_path
+    message = json.loads(sys.stdin.readline(16385))
+    request = str(UUID(message["request_id"]))
+    volume = Path(message["volume"])
+    if (str(volume) != volume.anchor or not volume.drive or volume.drive.startswith("\\\\")
+            or "\n" in str(volume) or message["parent_created"] != creation(os.getppid())):
+        raise ValueError("COMPACT_OWNER_OR_VOLUME_INVALID")
+    tail = ["-compactrequestid", request, "-compactvolume", str(volume).lower()]
+    if message.get("resume") is True:
+        tail.append("-resumecompact")
+    repair_digest = message.get("repair_digest")
+    if repair_digest:
+        if (message.get("resume") is not True or len(repair_digest) != 64
+                or any(c not in "0123456789abcdef" for c in repair_digest)):
+            raise ValueError("UPDATE_INVALID_LINEAGE_REPAIR")
+        tail.extend(["-repairdailylineagedigest", repair_digest])
+    for mutex in ("OpenMarketIntelligenceLauncher", "OpenMarketIntelligenceLauncher.ApplyUpdate"):
+        _attest_launcher_parent(ROOT / "scripts/apply-omi-update.ps1", mutex, operator_tail=tail)
+    if maintenance_source_id() != message["source_release"]:
+        raise RuntimeError("MAINTENANCE_SOURCE_OR_LEASE_CHANGED")
+    url = make_url(settings.database_url)
+    db = Path(message["database"])
+    if (url.drivername not in {"sqlite","sqlite+pysqlite"} or url.query or url.host
+            or Path(url.database or "") != db or db.name != "open_market_intelligence.db"
+            or db.drive.lower() == volume.drive.lower()):
+        raise ValueError("CONFIGURED_TARGET_MISMATCH")
+    normal_path(db)
+    base = db.parent.parent
+    directory = base / "logs/launcher/updates"
+    normal_path(directory)
+    update = json.loads((directory / (request + ".json")).read_text(encoding="utf-8-sig"))
+    if (update.get("request_id") != request or update.get("compact_volume", "").lower() != str(volume).lower()
+            or update.get("phase") != "OFFLINE_COMPACTION" or update["old_owner_stop"] not in ("CONFIRMED","FORCED_EXIT_CONFIRMED")
+            or update.get("schema_recovery", {}).get("active_schema_workers") != 0):
+        raise ValueError("COMPACT_STOP_NOT_ATTESTED")
+    lock = ProcessFileLock(settings.runtime_lock_dir / "schema.lock")
+    if not lock.acquire():
+        raise RuntimeError("SCHEMA_LOCK_BUSY")
+    try:
+        spec = importlib.util.spec_from_file_location("omi_sqlite_backup", ROOT / "scripts/backup-omi-sqlite.py")
+        helper = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(helper)
+        operation = CompactOperation(db, directory, volume, request)
+        if repair_digest:
+            operation.repair_daily_lineage(repair_digest)
+        if message.get("resume") and operation.state["phase"] == "C_VERIFIED" and not operation.fence.exists():
+            operation.confirm_returned()
+        else:
+            operation.run(helper)
+    finally:
+        lock.release()
+    return 0
+
+
 def main(argv=None) -> int:
+    if (sys.argv[1:] if argv is None else argv) == ["CompactStopped"]:
+        return compact_worker()
     if (sys.argv[1:] if argv is None else argv) == ["ApplyStopped"]:
         return owner_worker()
     parser = argparse.ArgumentParser(description=__doc__)
@@ -616,6 +707,7 @@ def main(argv=None) -> int:
                 parser.error("CheckStart does not accept receipts or integrity work")
             from app.config import settings
             result = start_compatibility(database_url=settings.database_url,
+                                         publication_id=settings.postgres_publication_id,
                                          lock_path=settings.runtime_lock_dir / "schema.lock",
                                          database=args.database_path, schema_lock=args.schema_lock_path,
                                          upgrade=args.upgrade, base_url=args.base_url)

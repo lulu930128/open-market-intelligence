@@ -1880,6 +1880,7 @@ def list_crypto_ohlcv_coverage(
     symbols: str | list[str] | tuple[str, ...] | None = None,
     instrument_type: str | None = None,
     interval: str | None = None,
+    daily_limit: int | None = None,
 ) -> list[dict[str, Any]]:
     query = db.query(
         CryptoOhlcvBar.provider.label("provider"),
@@ -1916,7 +1917,20 @@ def list_crypto_ohlcv_coverage(
         )
         .all()
     )
-    return [dict(row._mapping) for row in rows]
+    coverage = [dict(row._mapping) for row in rows]
+    if daily_limit is not None:
+        if not provider or not isinstance(symbols, str) or "," in symbols or interval != "1d" or not instrument_type:
+            raise CryptoMarketError("Daily coverage requires a single registered pair.")
+        now = _now()
+        history = list_latest_crypto_ohlcv_bars(
+            db, provider=provider, symbols=symbols, instrument_type=instrument_type,
+            interval=interval, limit=daily_limit, closed_only=True, as_of=now,
+        )
+        if not coverage:
+            coverage.append(dict(provider=provider, symbol=symbols, instrument_type=instrument_type,
+                                 interval=interval, row_count=0))
+        coverage[0]["daily_coverage"] = daily_coverage(provider, history, limit=daily_limit, as_of=now)
+    return coverage
 
 
 def list_latest_crypto_derivatives(

@@ -5,14 +5,17 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
+from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
+from app.db.postgres_coordination import reserve_market_writes
 from app.db.models import (
     MarketIntradayBar,
     MarketIntradayBarLineage,
     RawFetchResult,
     SourceRegistry,
-    utc_now,
 )
 from app.market.tw_instrument import resolve_taiwan_instrument
 from app.market.tw_intraday_capabilities import (
@@ -63,6 +66,7 @@ class TaiwanIntradayBarTransaction:
         source = (
             self._db.query(SourceRegistry)
             .filter(SourceRegistry.source_name == receipt.source)
+            .populate_existing()
             .first()
         )
         if source is None:
@@ -101,6 +105,10 @@ class TaiwanIntradayBarTransaction:
         )
         self._db.add(raw)
         self._db.flush()
+        clocks = [v.replace(tzinfo=timezone.utc) if v.tzinfo is None else v
+                  for v in (source.last_success_at, source.last_error_at) if v is not None]
+        if clocks and max(clocks) > fetched_at:
+            return raw
         if receipt.error_message is None:
             source.last_success_at = fetched_at
             source.last_error_at = None
@@ -151,103 +159,115 @@ class TaiwanIntradayBarTransaction:
         # SQLite stores the supplied local wall time, PostgreSQL stores the instant.
         return value.replace(tzinfo=None) if self._db.get_bind().dialect.name == "sqlite" else value
 
-    def _load_existing(self, instrument, observations, stored):
-        times_by_source = {}
+    def _load_existing(self, instrument, observations):
+        # Stream, current and historical HTTP share a provider and uniqueness
+        # key. Reserve it before reading. One typed projection avoids loading
+        # two ORM graphs and issuing one UPDATE per existing minute.
+        parent, lineage = MarketIntradayBar.__table__, MarketIntradayBarLineage.__table__
+        times_by_provider = {}
         for bar in observations:
-            source, _, _ = stored[(bar.lineage.provider, bar.lineage.source)]
-            times_by_source.setdefault(source.id, set()).add(bar.start_at)
+            times_by_provider.setdefault(bar.lineage.provider, set()).add(bar.start_at)
         existing = {}
-        for source_id, times in times_by_source.items():
+        for provider, times in times_by_provider.items():
             ordered = sorted(times)
-            for offset in range(0, len(ordered), 400):
-                rows = self._db.query(MarketIntradayBar, MarketIntradayBarLineage).outerjoin(
-                    MarketIntradayBarLineage, MarketIntradayBarLineage.bar_id == MarketIntradayBar.id
-                ).filter(
-                    MarketIntradayBar.source_id == source_id,
-                    MarketIntradayBar.canonical_market == Market.TW.value,
-                    MarketIntradayBar.venue == instrument.venue,
-                    MarketIntradayBar.instrument_type == instrument.instrument_type.value,
-                    MarketIntradayBar.stock_id == instrument.symbol,
-                    MarketIntradayBar.interval == "1m",
-                    MarketIntradayBar.bar_time.in_(ordered[offset:offset + 400]),
-                ).populate_existing().all()
-                for row, lineage in rows:
-                    existing[(source_id, self._time_key(row.bar_time))] = row, lineage
+            page_size = len(ordered) if self._db.get_bind().dialect.name == "postgresql" else 400
+            for offset in range(0, len(ordered), page_size):
+                query = select(parent, lineage.c.fetched_at).outerjoin(
+                    lineage, lineage.c.bar_id == parent.c.id
+                ).where(
+                    parent.c.provider == provider, parent.c.stock_id == instrument.symbol,
+                    parent.c.interval == "1m", parent.c.bar_time.in_(ordered[offset:offset + page_size]),
+                )
+                for row in self._db.connection().execute(query).mappings():
+                    if (row.canonical_market != Market.TW.value or row.venue != instrument.venue
+                            or row.instrument_type != instrument.instrument_type.value):
+                        raise ValueError("INTRADAY_BAR_IDENTITY_CONFLICT")
+                    existing[(provider, self._time_key(row.bar_time))] = row
         return existing
 
-    def _upsert(
-        self,
-        observation: BarObservation,
-        *,
-        existing_rows: dict,
-        source: SourceRegistry,
-        raw: RawFetchResult,
-        receipt: RawFetchReceiptV1,
-    ) -> bool:
-        key = (source.id, self._time_key(observation.start_at))
-        existing, lineage = existing_rows.get(key, (None, None))
-        incoming = {
-            "source_id": source.id,
-            "provider": receipt.provider,
-            "stock_id": observation.instrument.symbol,
-            "market": observation.instrument.venue,
-            "canonical_market": Market.TW.value,
-            "venue": observation.instrument.venue,
-            "instrument_type": observation.instrument.instrument_type.value,
-            "symbol": observation.instrument.symbol,
-            "interval": observation.interval,
-            "bar_time": observation.start_at,
-            "open_price": _number(observation.open_price),
-            "high_price": _number(observation.high_price),
-            "low_price": _number(observation.low_price),
-            "close_price": _number(observation.close_price),
+    @staticmethod
+    def _values(observation, source, raw, receipt):
+        parent = {
+            "source_id": source.id, "provider": receipt.provider, "stock_id": observation.instrument.symbol,
+            "market": observation.instrument.venue, "canonical_market": Market.TW.value,
+            "venue": observation.instrument.venue, "instrument_type": observation.instrument.instrument_type.value,
+            "symbol": observation.instrument.symbol, "interval": observation.interval, "bar_time": observation.start_at,
+            "open_price": _number(observation.open_price), "high_price": _number(observation.high_price),
+            "low_price": _number(observation.low_price), "close_price": _number(observation.close_price),
             "trade_volume": _integer(observation.volume),
-            "trade_value": (
-                int(observation.turnover_value)
-                if observation.turnover_value is not None
-                else None
-            ),
-            "source": receipt.source,
-            "source_url": receipt.url,
+            "trade_value": int(observation.turnover_value) if observation.turnover_value is not None else None,
+            "source": receipt.source, "source_url": receipt.url,
         }
-        unchanged = False
-        if existing is None:
-            existing = MarketIntradayBar(**incoming)
-            self._db.add(existing)
-            self._db.flush([existing])
-        else:
-            comparable = {
-                key: value
-                for key, value in incoming.items()
-                if key != "bar_time"
-            }
-            unchanged = all(
-                getattr(existing, key) == value for key, value in comparable.items()
-            )
-            for key, value in incoming.items():
-                setattr(existing, key, value)
-            existing.updated_at = utc_now()
-        if lineage is None:
-            lineage = MarketIntradayBarLineage(bar_id=existing.id)
-            self._db.add(lineage)
-        lineage.source_id = source.id
-        lineage.raw_result_id = raw.id
-        lineage.provider = receipt.provider
-        lineage.source = receipt.source
-        lineage.authority = observation.lineage.authority.value
-        lineage.raw_contract_version = observation.lineage.raw_contract_version
-        lineage.event_at = observation.lineage.event_at
-        lineage.received_at = _as_utc(
-            observation.lineage.received_at or receipt.fetched_at
-        )
-        lineage.fetched_at = _as_utc(receipt.fetched_at)
-        lineage.finalization = observation.finalization.value
-        lineage.source_interval = "1m"
-        lineage.calculation_version = None
-        lineage.component_raw_result_ids_json = None
-        lineage.updated_at = utc_now()
-        existing_rows[key] = existing, lineage
-        return unchanged
+        lineage = {
+            "source_id": source.id, "raw_result_id": raw.id, "provider": receipt.provider, "source": receipt.source,
+            "authority": observation.lineage.authority.value,
+            "raw_contract_version": observation.lineage.raw_contract_version,
+            "event_at": observation.lineage.event_at,
+            "received_at": _as_utc(observation.lineage.received_at or receipt.fetched_at),
+            "fetched_at": _as_utc(receipt.fetched_at), "finalization": observation.finalization.value,
+            "source_interval": "1m", "calculation_version": None, "component_raw_result_ids_json": None,
+        }
+        return parent, lineage
+
+    def _write_observations(self, instrument, observations, stored):
+        existing = self._load_existing(instrument, observations)
+        new, changed, unchanged = 0, 0, 0
+        parents, evidence = {}, {}
+        for bar in observations:
+            source, raw, receipt = stored[(bar.lineage.provider, bar.lineage.source)]
+            key = receipt.provider, self._time_key(bar.start_at)
+            previous = existing.get(key)
+            if previous is not None and previous.fetched_at is not None:
+                before = previous.fetched_at
+                if before.tzinfo is None:
+                    before = before.replace(tzinfo=timezone.utc)
+                if before > receipt.fetched_at:
+                    unchanged += 1
+                    continue
+            values, lineage = self._values(bar, source, raw, receipt)
+            if key in parents:
+                if parents[key] != values or evidence[key] != lineage:
+                    raise ValueError("INTRADAY_DUPLICATE_MINUTE_CONFLICT")
+                unchanged += 1
+                continue
+            if previous is None:
+                new += 1
+            elif all(previous[k] == v for k, v in values.items() if k != "bar_time"):
+                unchanged += 1
+            else:
+                changed += 1
+            parents[key] = values
+            evidence[key] = lineage
+        if not parents:
+            return new, changed, unchanged
+
+        connection = self._db.connection()
+        insert = pg_insert if connection.dialect.name == "postgresql" else sqlite_insert
+        table = MarketIntradayBar.__table__
+        stmt = insert(table)
+        keys = ("provider", "stock_id", "interval", "bar_time")
+        stmt = stmt.on_conflict_do_update(
+            index_elements=keys,
+            set_={k: stmt.excluded[k] for k in (*next(iter(parents.values())), "updated_at") if k not in keys},
+            where=(table.c.canonical_market == Market.TW.value) & (table.c.venue == instrument.venue)
+                  & (table.c.instrument_type == instrument.instrument_type.value),
+        ).returning(table.c.provider, table.c.bar_time, table.c.id)
+        # RETURNING order is not a contract. Bind children by natural key.
+        links = [dict(evidence[(provider, self._time_key(stamp))], bar_id=row_id)
+                 for provider, stamp, row_id in connection.execute(stmt, list(parents.values()))]
+        if len(links) != len(parents):
+            raise ValueError("INTRADAY_BAR_IDENTITY_CONFLICT")
+        link = MarketIntradayBarLineage.__table__
+        stmt = insert(link)
+        stmt = stmt.on_conflict_do_update(
+            index_elements=["bar_id"],
+            set_={k: stmt.excluded[k] for k in (*links[0], "updated_at") if k != "bar_id"},
+            where=link.c.fetched_at <= stmt.excluded.fetched_at,
+        ).returning(link.c.bar_id)
+        if len(connection.execute(stmt, links).all()) != len(links):
+            # Never commit a newer lineage paired with an older parent.
+            raise ValueError("INTRADAY_LINEAGE_REVISION_CHANGED")
+        return new, changed, unchanged
 
     def persist_bar_acquisition(
         self,
@@ -260,10 +280,12 @@ class TaiwanIntradayBarTransaction:
             raise ValueError("intraday transaction capability mismatch")
         if not acquisition.summary.attempted:
             raise ValueError("transaction cannot persist non-attempted acquisition")
-        written = unchanged = 0
+        inserted = updated = unchanged = 0
         raw_ids: list[int] = []
         stored: dict[tuple[str, str], tuple[SourceRegistry, RawFetchResult, RawFetchReceiptV1]] = {}
         try:
+            reserve_market_writes(self._db, {"source:" + r.source for r in acquisition.receipts} |
+                {f"tw-bar:{b.lineage.provider}:{b.instrument.symbol}" for b in acquisition.observations})
             for receipt in acquisition.receipts:
                 key = (receipt.provider, receipt.source)
                 if key in stored:
@@ -283,13 +305,7 @@ class TaiwanIntradayBarTransaction:
                     self._validate_observation(requirement, bar, matched[2])
                     if instrument != bar.instrument:
                         raise ValueError("intraday observation instrument identity mismatch")
-                existing = self._load_existing(instrument, acquisition.observations, stored)
-                for bar in acquisition.observations:
-                    source, raw, receipt = stored[(bar.lineage.provider, bar.lineage.source)]
-                    if self._upsert(bar, existing_rows=existing, source=source, raw=raw, receipt=receipt):
-                        unchanged += 1
-                    else:
-                        written += 1
+                inserted, updated, unchanged = self._write_observations(instrument, acquisition.observations, stored)
             self._db.commit()
         except Exception:
             self._db.rollback()
@@ -298,7 +314,9 @@ class TaiwanIntradayBarTransaction:
             attempted=True,
             committed=True,
             receipts_written=len(acquisition.receipts),
-            observations_written=written,
+            observations_written=inserted + updated,
+            observations_inserted=inserted,
+            observations_updated=updated,
             observations_unchanged=unchanged,
             raw_result_ids=tuple(raw_ids),
             limitations=acquisition.summary.limitations,

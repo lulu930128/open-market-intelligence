@@ -26,6 +26,50 @@ from test_taiwan_mid_swing_scheduler import harness, valid_result
 from test_mid_swing import inputs, install_nomination, nomination_body
 
 
+def assert_nomination_recovery_json_contract(db):
+    basis = DECISION.date()
+    prefix = "typed-recovery-case-"
+    statuses = [
+        ("success", "broken", "{bad"),
+        ("success", "blocked", r'{"status":"data\u005fblocked"}'),
+        ("error", "superseded", None),
+        ("success", "superseded", '{"status": "nominated"}'),
+        ("success", "nested", '{"meta":{"status":"data_blocked"}}'),
+        ("success", "watch", json.dumps({"status": "watching", "price_research": {"status": "data_unknown"},
+                                        "screening": {"basis_date": str(basis)}})),
+        ("success", "not_string", '{"status": ["data_blocked"]}'),
+        ("error", "failed", None),
+    ]
+    jobs = [JobRun(job_type=program.JOB_TYPE, target=prefix + key, status=status,
+                   request_json="{}", result_json=result) for status, key, result in statuses]
+    db.add_all(jobs)
+    db.flush()
+    def ids(day, cursor, limit):
+        return [j.id for j in program._recovery_jobs(db, basis=day, after_id=cursor, limit=limit)]
+    assert ids(basis, jobs[0].id - 1, 3) == [jobs[i].id for i in (1, 5, 7)]
+    assert ids(basis, jobs[1].id, 1) == [jobs[5].id]
+    assert ids(basis - timedelta(days=1), jobs[1].id, 1) == [jobs[7].id]
+
+
+def test_nomination_recovery_json_contract(engine):
+    JobRun.__table__.create(engine)
+    with Session(engine) as db:
+        assert_nomination_recovery_json_contract(db)
+
+
+def test_malformed_failure_never_consumes_next_recovery(engine, monkeypatch, caplog):
+    JobRun.__table__.create(engine)
+    with Session(engine) as db:
+        db.add_all([JobRun(job_type=program.JOB_TYPE, target=key, status="error",
+                           request_json="{}", result_json=raw) for key, raw in (("bad", "{"), ("next", None))])
+        db.commit()
+        head = Mock(return_value=None)
+        monkeypatch.setattr(journal, "read_journal_head", head)
+        program.resume_ready_analyses(db, basis=DECISION.date())
+        assert "Invalid recovery JSON" in caplog.text
+        assert head.call_count == 1 and head.call_args.kwargs["creation_id"] == "next"
+
+
 def test_recovery_page_yields_before_next_row_and_resumes_without_losing_cursor(engine, monkeypatch):
     JobRun.__table__.create(engine)
     with Session(engine) as db:
@@ -195,6 +239,37 @@ def test_unsupported_frozen_settings_stay_readable_and_verified_once_per_contrac
         assert decode.call_count == 2 and program.current_screening_observation.call_count == 2
         assert json.loads(db.query(JobRun).one().result_json)["retained"]
         assert journal.list_versions(db, creation_id=source.creation_id, as_of=DECISION) == (source,)
+
+
+def test_pg_read_error_recovers_only_matching_observation_once(engine, monkeypatch):
+    JobRun.__table__.create(engine)
+    monkeypatch.setattr(program, "utc_now", lambda: DECISION)
+    monkeypatch.setattr(program, "_recovery_probe_hint", lambda *args: "stable")
+    monkeypatch.setattr(program, "_recovery_readiness", Mock(return_value="stable-input"))
+    error = ("(psycopg.errors.UndefinedFunction) operator does not exist: text = integer\n"
+             "LINE 5: ...earch_proposal_list_revision.fields, $7::VARCHAR) = $8::INTE...")
+    def enqueue(db, **kwargs):
+        row = JobRun(job_type=kwargs["job_type"], target=kwargs["target"], status="error",
+            error_message=error, request_json=json.dumps(kwargs["request"]))
+        db.add(row)
+        db.commit()
+        return row, True
+    monkeypatch.setattr(program.jobs, "enqueue_job", enqueue)
+    with Session(engine) as db:
+        source = seed_observation(db, "pg-read")
+        row = JobRun(job_type=program.JOB_TYPE, target=source.creation_id, status="error", error_message=error)
+        payload = {"readiness_token": "stable-input", "revision_id": source.revision_id, "evidence_hash": "different"}
+        row.request_json = json.dumps(payload)
+        db.add(row)
+        db.commit()
+        assert not program.resume_ready_analyses(db, basis=DECISION.date())["job_ids"]
+        row.request_json = json.dumps({**payload, "evidence_hash": source.evidence_hash})
+        db.commit()
+        ids = program.resume_ready_analyses(db, basis=DECISION.date())["job_ids"]
+        assert len(ids) == 1
+        receipt = json.loads(db.get(JobRun, ids[0]).request_json)
+        assert receipt["recovery_of_job_id"] == row.id and receipt["recovery_reason"] == "DIRECTION_PROJECTION_REPAIRED"
+        assert not program.resume_ready_analyses(db, basis=DECISION.date())["job_ids"]
 
 
 def test_warm_verified_token_still_recovers_interrupted_journal_append(engine, monkeypatch):

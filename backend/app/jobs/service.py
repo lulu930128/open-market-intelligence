@@ -171,12 +171,40 @@ _task_failures = 0
 # Keep it after execution ends; Session/SQLite owners separately prove closure.
 _enqueue_failures = 0
 _materialization_executors: dict[str, ThreadPoolExecutor] = {}
-MARKET_BACKGROUND_MAX_IN_FLIGHT = 2
+_US_BACKGROUND_TASKS = frozenset({
+    ("app.jobs.us_watchlist_research", "run_scan"),
+    ("app.jobs.backfill_tasks", "run_us_watchlist_resource_refresh_job"),
+    ("app.jobs.backfill_tasks", "run_us_priority_ohlc_reconcile_job"),
+})
+
+
+def _background_capacity(*, postgres: bool, taiwan: int) -> tuple[int, int]:
+    # The SQLite single writer still serializes these stages. In production
+    # two US operations (priority history and EOD) held both slots past the
+    # entire TW episode. Size the same pool for one concurrent invocation per
+    # US owner (including grouped EOD) plus the TW materialization allocation.
+    return (taiwan, taiwan + len(_US_BACKGROUND_TASKS) + 1) if postgres else (2, 2)
+
+
+MARKET_BACKGROUND_MAX_IN_FLIGHT, _BACKGROUND_WORKERS = _background_capacity(
+    postgres=settings.postgres_publication_id is not None,
+    taiwan=settings.taiwan_completed_materialization_concurrency,
+)
+
+
+def available_background_slots() -> int:
+    """Advisory only. The semaphore is authoritative at submit."""
+    with _executor_lock:
+        used = sum(task.lane == "market_background" for task in _pending_tasks.values())
+        return max(0, _BACKGROUND_WORKERS - used)
+
+
+_RESEARCH_IN_FLIGHT = 2
 _materialization_slots = {
     "market_interactive": BoundedSemaphore(8),
-    "market_background": BoundedSemaphore(MARKET_BACKGROUND_MAX_IN_FLIGHT),
+    "market_background": BoundedSemaphore(_BACKGROUND_WORKERS),
     "market_completed": BoundedSemaphore(settings.taiwan_completed_materialization_concurrency),
-    "research": BoundedSemaphore(2),  # One worker plus one waiting cache-only analysis.
+    "research": BoundedSemaphore(_RESEARCH_IN_FLIGHT),
 }
 _enqueue_lock = RLock()
 
@@ -207,10 +235,15 @@ class JobDrainResult:
         return self.admission_closed and not self.pending_by_lane and not self.active_enqueues
 
 
-def require_job_admission() -> None:
+def job_admission_closed() -> bool:
+    """Cooperative stop signal between work items. Enqueue still checks its own admission."""
     with _executor_lock:
-        if _admission_closed or _admission_pause is not None:
-            raise JobAdmissionClosed("JOB_ADMISSION_CLOSED: new process lifecycle required")
+        return _admission_closed or _admission_pause is not None
+
+
+def require_job_admission() -> None:
+    if job_admission_closed():
+        raise JobAdmissionClosed("JOB_ADMISSION_CLOSED: new process lifecycle required")
 
 
 def pause_jobs_if_idle():
@@ -520,6 +553,9 @@ def _summarize_result(value: Any) -> Any:
         summary["status"] = status_value
     if message_value:
         summary["message"] = message_value
+    for key in ("postcondition_met", "continuation_required"):
+        if isinstance(value.get(key), bool):
+            summary[key] = value[key]
 
     for key in SUMMARY_COUNT_KEYS:
         if (number_value := _summary_number(value.get(key))) is not None:
@@ -549,6 +585,39 @@ def _to_result_summary_json(result: Any) -> str | None:
     return _to_json(_summarize_result(result))
 
 
+def _public_job_status(lifecycle: str, result: Any) -> str:
+    """Keep execution receipts separate from fulfillment of the requested work."""
+    data = result if isinstance(result, dict) else {}
+    domain = str(data.get("status") or "").strip().lower()
+    if lifecycle in {"queued", "running"}:
+        return lifecycle
+    if domain in {"cancelled", "expired"}:
+        return domain
+    if domain in {"failed", "error", "blocked", "unavailable"}:
+        return "failed"
+    if domain in {"partial", "partial_success", "source_exhausted", "data_blocked"}:
+        return "partial"
+    if lifecycle == "error":
+        return "failed"
+    if lifecycle != "success":
+        return lifecycle
+    if data.get("postcondition_met") is False or data.get("continuation_required") is True:
+        return "partial"
+    if data.get("postcondition_met") is not True and any(
+        (_summary_number(data.get(key)) or 0) > 0 for key in ("error_count", "failed_count")
+    ):
+        return "partial"
+    return "completed"
+
+
+def _completion_message(result: Any, public_status: str) -> str:
+    if isinstance(result, dict) and (message := _summary_string(result.get("message"))):
+        return message
+    if public_status == "completed":
+        return "Job completed."
+    return f"Execution ended with business status {public_status}."
+
+
 def serialize_job(job: JobRun, *, include_payload: bool = True) -> dict[str, Any]:
     if include_payload:
         request = _from_json(getattr(job, "request_json", None))
@@ -565,21 +634,10 @@ def serialize_job(job: JobRun, *, include_payload: bool = True) -> dict[str, Any
     if isinstance(result, dict) and RESUME_KEY in result:
         # Continuation code/arguments are private persistence, not API payload.
         result = {key: value for key, value in result.items() if key != RESUME_KEY}
-    result_dict = result if isinstance(result, dict) else {}
-    result_status = str(result_dict.get("status") or "").strip().lower()
-    public_status = (
-        result_status
-        if result_status in {"completed", "partial", "failed", "cancelled", "expired"}
-        else {
-            "queued": "queued",
-            "running": "running",
-            "success": "completed",
-            "error": "failed",
-        }.get(str(job.status), str(job.status))
-    )
-    if job.job_type in {"market.twse_daily_price_backfill", "market.tpex_daily_price_backfill"} and job.status == "success":
-        if result_status in {"partial_success", "error"}:
-            public_status = "partial" if result_status == "partial_success" else "failed"
+    public_status = _public_job_status(str(job.status), result)
+    message = job.message
+    if job.status == "success" and public_status != "completed" and message == "Job completed.":
+        message = _completion_message(result, public_status)
 
     return {
         "id": job.id,
@@ -589,7 +647,7 @@ def serialize_job(job: JobRun, *, include_payload: bool = True) -> dict[str, Any
         "target": job.target,
         "progress_current": job.progress_current,
         "progress_total": job.progress_total,
-        "message": job.message,
+        "message": message,
         "error_message": job.error_message,
         "request": request,
         "result": result,
@@ -873,11 +931,7 @@ def _persist_job_pause(job_id, task, task_args, lane, checkpoint, *, reason="res
 
 
 def _us_market_background(identity, args):
-    return (identity in {
-        ("app.jobs.us_watchlist_research", "run_scan"),
-        ("app.jobs.backfill_tasks", "run_us_watchlist_resource_refresh_job"),
-        ("app.jobs.backfill_tasks", "run_us_priority_ohlc_reconcile_job"),
-    } or (identity == ("app.jobs.eod_coverage", "run_eod_coverage_reconcile_job")
+    return (identity in _US_BACKGROUND_TASKS or (identity == ("app.jobs.eod_coverage", "run_eod_coverage_reconcile_job")
           and bool(args) and args[0] == "US"))
 
 
@@ -1119,6 +1173,12 @@ def _resume_ready_tasks():
                     or any(t.job_id == job_id for t in _pending_tasks.values())):
                 continue
             candidate = _paused_tasks[job_id]
+            if candidate["lane"] == "research" and sum(
+                    t.lane == "research" for t in _pending_tasks.values()) >= _RESEARCH_IN_FLIGHT:
+                # Other lanes can complete repeatedly while both slots are in
+                # use. Do not rotate the oldest waiting analysis on each wake.
+                saturated_lanes.add("research")
+                continue
             if _paused_history(candidate) and _history_slot_busy():
                 continue  # Known full: no validate/submit/capacity-exception replay.
             if (candidate["lane"] == "default" and _tw_eod_waiting()
@@ -1133,7 +1193,8 @@ def _resume_ready_tasks():
                 continue
             # Keep its FIFO position until a Future actually owns execution.
             # EOD arriving during validation cannot demote it behind fresh work.
-            descriptor = candidate if _paused_history(candidate) else _paused_tasks.pop(job_id)
+            descriptor = (candidate if _paused_history(candidate) or candidate["lane"] == "research"
+                          else _paused_tasks.pop(job_id))
             _resuming_jobs.add(job_id)
             if _paused_history(descriptor):
                 _history_reservation = job_id
@@ -1167,6 +1228,11 @@ def _resume_ready_tasks():
                     _history_reservation = None
                 _active_enqueues -= 1
                 if not _admission_closed and _admission_pause is None:
+                    if (lane_full and descriptor["lane"] == "research"
+                            and sum(t.lane == "research" for t in _pending_tasks.values()) < _RESEARCH_IN_FLIGHT):
+                        # Completion raced validation and skipped our reserved ID.
+                        saturated_lanes.discard("research")
+                        lane_full = False
                     # This also runs on capacity-rejection exits: EOD may have
                     # finished while our reservation suppressed its callback.
                     # Append only when capacity is now available, never recurse
@@ -1285,10 +1351,13 @@ def submit_job_task(task: JobTask, job_id: int, *task_args: Any,
             else:
                 executor = _materialization_executors.get(execution_lane)
                 if executor is None:
+                    # The PG Journal reserves only the final write. Compute
+                    # both admitted analyses without increasing in-flight IO.
                     workers = (settings.taiwan_completed_materialization_concurrency
                                if execution_lane == "market_completed"
                                else settings.taiwan_fixed_research_concurrency if execution_lane == "fixed_research"
-                               else MARKET_BACKGROUND_MAX_IN_FLIGHT
+                               else _RESEARCH_IN_FLIGHT if execution_lane == "research" and settings.postgres_publication_id
+                               else _BACKGROUND_WORKERS
                                if execution_lane == "market_background" else 1)
                     executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix=f"omi-{execution_lane}")
                     _materialization_executors[execution_lane] = executor
@@ -1415,6 +1484,7 @@ def enqueue_job(
     task: JobTask,
     task_args: tuple[Any, ...] = (),
     dedupe_active: bool | None = None,
+    dedupe_by_target: bool = False,
     reuse_success_within_seconds: float = 0,
 ) -> tuple[JobRun, bool]:
     global _enqueue_failures
@@ -1423,7 +1493,7 @@ def enqueue_job(
             return _enqueue_job(
                 db, job_type=job_type, target=target, request=request,
                 progress_total=progress_total, message=message, task=task,
-                task_args=task_args, dedupe_active=dedupe_active,
+                task_args=task_args, dedupe_active=dedupe_active, dedupe_by_target=dedupe_by_target,
                 reuse_success_within_seconds=reuse_success_within_seconds,
             )
         except BaseException:
@@ -1438,7 +1508,7 @@ def enqueue_job(
 def _enqueue_job(
     db: Session, *, job_type: str, target: str | None, request: Any,
     progress_total: int, message: str | None, task: JobTask,
-    task_args: tuple[Any, ...], dedupe_active: bool | None,
+    task_args: tuple[Any, ...], dedupe_active: bool | None, dedupe_by_target: bool,
     reuse_success_within_seconds: float,
 ) -> tuple[JobRun, bool]:
     should_dedupe = settings.job_dedupe_active if dedupe_active is None else dedupe_active
@@ -1446,14 +1516,12 @@ def _enqueue_job(
     # Keep the read-then-create decision atomic inside one application process.
     # This closes the common duplicate-submit race caused by concurrent React
     # effects or multiple UI panels requesting the exact same refresh.
-    with _enqueue_lock:
-        if should_dedupe:
-            existing = find_active_job(
-                db=db,
-                job_type=job_type,
-                target=target,
-                request=request,
-            )
+    # A scheduled reconciliation owns a target across polls. Timestamps
+    # and remaining work describe that poll, not a distinct execution.
+    with (job_target_transaction(db) if dedupe_by_target else _enqueue_lock):
+        if dedupe_by_target or should_dedupe:
+            existing = (find_active_job_by_target(db, job_type, target) if dedupe_by_target else
+                        find_active_job(db=db, job_type=job_type, target=target, request=request))
             if existing is None:
                 existing = find_recent_successful_job(
                     db=db,
@@ -1522,7 +1590,11 @@ def job_target_transaction(db: Session, *, max_wait_seconds: float | None = None
                 raise RuntimeError("JOB_TARGET_UNEXPECTED_WRITES")
             try:
                 db.rollback()
-                if deadline is None:
+                if db.get_bind().dialect.name == "postgresql":
+                    from app.db.postgres_coordination import reserve_jobs
+                    if not reserve_jobs(db.connection(), deadline=deadline):
+                        raise JobExecutionCapacityFull("JOB_TARGET_ADMISSION_BUSY")
+                elif deadline is None:
                     db.connection().exec_driver_sql("BEGIN IMMEDIATE")
                 else:
                     remaining = deadline - time.monotonic()
@@ -1716,10 +1788,10 @@ def complete_job(
     job = get_job(db, job_id)
     now = utc_now()
     job.status = "success"
-    partial = isinstance(result, dict) and result.get("status") == "partial"
-    if not partial:
+    public_status = _public_job_status(job.status, result)
+    if public_status == "completed":
         job.progress_current = max(job.progress_current, job.progress_total)
-    job.message = message or (result.get("message") if partial else None) or "Job completed."
+    job.message = message or _completion_message(result, public_status)
     job.error_message = None
     job.result_json = _to_json(result)
     job.result_summary_json = _to_result_summary_json(result)
@@ -1806,7 +1878,7 @@ def _publish_job_transition(db: Session, action):
         # Preserve the existing atomic commit if the worker already flushed or
         # staged domain writes. Never roll them back to retry a journal update.
         return action()
-    return run_with_sqlite_write_retry(db, action, reset_session_before_attempt=True, reserve_writer=True)
+    return run_with_sqlite_write_retry(db, action, reset_session_before_attempt=True, reserve_writer=True, reserve_job_target=True)
 
 
 def run_tracked_job(job_id: int, worker: JobWorker, *, expected_job_type: str | None = None) -> None:

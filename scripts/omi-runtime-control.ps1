@@ -558,6 +558,25 @@ function Test-OmiRemoteRestartGeneration {
         [object]::ReferenceEquals($owned, $script:RestartReadyBackendSession)))
 }
 
+function Get-OmiFrontendObservation {
+    $status = @{ status='unknown'; identity='UNATTESTED'; readiness='UNATTESTED'; pid=$null; created_at=$null
+        selected_host=$script:FrontendHost; selected_port=$script:FrontendPort }
+    $sample = $script:FrontendObservation
+    if ($null -eq $sample -or $script:FrontendStopUnconfirmed -or
+        $sample.HostName -cne $script:FrontendHost -or $sample.Port -ne $script:FrontendPort -or
+        -not [object]::ReferenceEquals($sample.Runner,$script:FrontendRunnerIdentity)) { return $status }
+    try {
+        Assert-FrontendRunnerIdentity -Identity $sample.Runner
+        if (-not $sample.Process.HasExited) {
+            return @{ status='observed'; identity='OWNED_LISTENER'; readiness='HEALTH_MATCHED'
+                pid=$sample.Process.Id; created_at=$sample.Process.StartTime.ToUniversalTime().ToString('o')
+                selected_host=$sample.HostName; selected_port=$sample.Port; runner_pid=$sample.Runner.Pid
+                observed_at=$sample.Observed; next_version=$sample.NextVersion }
+        }
+    } catch { }
+    return $status
+}
+
 function Publish-OmiRuntimeControlStatus {
     if ($null -eq $script:RuntimeController) { return }
     $identity = Get-OmiOwnedBackendIdentity
@@ -631,8 +650,7 @@ function Publish-OmiRuntimeControlStatus {
         application_release_id = $(if ($null -ne $owned) { $owned.ReleaseId } else { $null })
         launcher = @{ status = 'observed'; identity = 'PIPE_SERVER_PID_AND_CREATION'; pid = $PID; created_at = $owner.StartTime.ToUniversalTime().ToString('o') }
         backend = $backend
-        frontend = @{ status = 'unknown'; identity = 'UNATTESTED'; pid = $null; created_at = $null
-            selected_host = $script:FrontendHost; selected_port = $script:FrontendPort; readiness = 'UNATTESTED' }
+        frontend = Get-OmiFrontendObservation
         mcp_dependency = @{ status = 'unknown'; identity = 'UNATTESTED'; reason = 'EXTERNAL_ADAPTER_NOT_ATTESTED' }
         restart = @{ available = ($blockers.Count -eq 0); reason = $(if ($blockers.Count) { $blockers[0] } else { 'AUTHENTICATED_REMOTE_INTENT_REQUIRED' })
             blockers = $blockers; update_action = $updateAction

@@ -99,6 +99,38 @@ def harness(tmp_path, monkeypatch):
     job_engine.dispose()
 
 
+def test_restart_fence_completes_current_stock_then_resumes_saved_batch(harness):
+    from app.jobs import service as jobs
+
+    harness.symbols = ["2317", "2330", "2454"]
+    leases = []
+    def finish_current(*args, **kwargs):
+        leases.append(jobs.request_job_pause())
+        return {"decision_usable": True, "qualified_directions": [], "missing": []}
+    harness.score.side_effect = finish_current
+    try:
+        tick = harness.run()
+        assert tick["reason"] == "JOB_ADMISSION_CLOSED"
+        assert not tick["continue_accepted_work"]
+        partial = harness.read()["deferred"]
+        assert len(leases) == 1
+        assert sum(bool(value.get("research_evaluated")) for value in partial.values()) == 1
+        assert harness.run()["status"] == "DEFER"
+        assert harness.read()["deferred"] == partial
+    finally:
+        if leases:
+            jobs.resume_jobs(leases[0])
+    harness.score.side_effect = None
+    harness.score.return_value = {"decision_usable": True, "qualified_directions": [], "missing": []}
+    # A fresh owner observes the persisted next-check time at the next ordinary tick.
+    harness.now += timedelta(minutes=scheduler.settings.taiwan_swing_research_interval_minutes)
+    harness.run()
+    complete = harness.read()["deferred"]
+    assert len(complete) == 3
+    assert all(value.get("detail_outcome") == "valid_no_setup" and value["research_attempts"] == 1
+               for value in complete.values())
+
+
 @pytest.fixture
 def repaired_handoff(harness):
     from app.jobs import service as jobs
@@ -222,8 +254,13 @@ def test_startup_registers_only_current_research_owner(monkeypatch):
             monkeypatch.setattr(scheduler, name, Mock(return_value=False))
     monkeypatch.setattr(BackgroundScheduler, "start", lambda self: None)
     jobs = scheduler.start_scheduler()
-    assert [j.id for j in jobs.get_jobs()] == ["taiwan_mid_swing_research"]
-    job = jobs.get_jobs()[0]
+    # Resource subscriptions follow their own per-asset mode on a running
+    # scheduler even when the general TW refresh switch is off.
+    assert {j.id for j in jobs.get_jobs()} == {"resource_subscriptions", "taiwan_mid_swing_research"}
+    resources = jobs.get_job("resource_subscriptions")
+    assert resources.func is scheduler.refresh_scheduled_resource_data
+    assert resources.coalesce and resources.max_instances == 1
+    job = jobs.get_job("taiwan_mid_swing_research")
     assert job.func is scheduler.run_taiwan_mid_swing_research and job.max_instances == 1 and job.coalesce
     assert job.kwargs == {"scheduled": True}
     assert not hasattr(scheduler, "_add_taiwan_swing_research_job")
@@ -516,10 +553,22 @@ def test_daily_checkpoint_is_never_read_or_mutated_and_mid_resumes(harness, tmp_
     assert harness.read()["cursor"] == 50
     harness.now += timedelta(minutes=5)
     assert harness.run()["status"] == "WAIT_DATA"
-    assert harness.read()["cursor"] == 90  # ten rechecks + forty fresh
+    after = harness.read()
+    assert after["cursor"] == 75
+    assert len(after["last_batch"]["due_stock_ids"]) == len(after["last_batch"]["new_stock_ids"]) == 25
     assert daily.read_text(encoding="utf-8") == original
     assert not harness.requests and not harness.publications
     assert harness.run()["reason"] == "NEXT_SCHEDULER_WINDOW"
+
+
+def test_one_slot_alternates_waiting_and_unvisited_symbols(harness, monkeypatch):
+    monkeypatch.setattr(scheduler.settings, "taiwan_swing_research_batch_size", 1)
+    harness.symbols = ["2330", "3028", "2303"]
+    monkeypatch.setattr(scheduler, "_read_taiwan_swing_released", lambda *a: (set(), {}))
+    for cursor in (1, 1, 2, 2, 3):
+        harness.run()
+        assert harness.read()["cursor"] == cursor
+        harness.now += timedelta(minutes=5)
 
 
 @pytest.mark.parametrize("change", ["profile", "basis", "risk", "horizon"])
@@ -857,6 +906,80 @@ def valid_result(symbol, *, no_setup=False):
             "stock_outcomes": {symbol: "valid_no_setup" if no_setup else "valid_completed"}}}
 
 
+@pytest.mark.parametrize("old_receipt", [None, {"pending": True, "status": "budget_deferred"},
+                                         {"pending": True, "status": "queued", "job_id": 123}])
+def test_unread_direction_precedes_a_stable_result_recheck_but_does_not_discard_it(harness, monkeypatch, old_receipt):
+    harness.symbols = ["2330", "3028"]
+    harness.discover.side_effect = lambda db, request: valid_result(request.stock_ids[0], no_setup=True)
+    harness.run()
+    state = harness.read()
+    state["deferred"]["3028"]["reason"] = (
+        "ProgrammingError:(psycopg.errors.UndefinedFunction) operator does not exist: text = integer\n"
+        "LINE 5: ...earch_proposal_list_revision.fields, $7::VARCHAR) = $8::INTE...")
+    if old_receipt:
+        state["deferred"]["3028"]["repair"] = old_receipt
+    state["deferred"]["2330"].update(source_change_pending=True, next_check_at=None)
+    harness.path().write_text(json.dumps(state), encoding="utf-8")
+    monkeypatch.setattr(scheduler.settings, "taiwan_swing_research_batch_size", 1)
+    harness.now += timedelta(minutes=5)
+    assert harness.run()["selected"] == ["3028"]
+    harness.now += timedelta(minutes=5)
+    assert harness.run()["selected"] == ["2330"]
+
+
+@pytest.mark.parametrize("prior_evaluated", [True, False])
+def test_pg_direction_read_failure_reopens_only_its_own_symbol_and_preserves_receipts(harness, prior_evaluated):
+    from hashlib import sha256
+    harness.symbols = ["2330", "3028", "0050"]
+    harness.discover.side_effect = lambda db, request: valid_result(request.stock_ids[0], no_setup=True)
+    harness.run()
+    state = harness.read()
+    failure = ("ProgrammingError:(psycopg.errors.UndefinedFunction) operator does not exist: text = integer\n"
+               "LINE 5: ...earch_proposal_list_revision.fields, $7::VARCHAR) = $8::INTE...")
+    item = state["deferred"]["3028"]
+    item.update(reason=failure, detail_outcome="data_blocked", research_evaluated=prior_evaluated,
+                retryable=False, detail_pending=False, source_change_pending=False, next_check_at=None,
+                observation_refs=[{"creation_id": "untouched", "revision_id": "frozen"}], program_analysis_jobs=[123])
+    state["deferred"]["0050"]["reason"] = failure.replace("proposal_list_revision", "unrelated")
+    if not prior_evaluated:
+        state["completed_symbols"].remove("3028")
+    original = json.dumps(state).encode()
+    harness.path().write_bytes(original)
+    harness.now += timedelta(minutes=5)
+    harness.discover.reset_mock()
+    result = harness.run()
+    assert result["selected"] == ["3028"]
+    assert harness.discover.call_count == 1
+    after = harness.read()
+    ledger, = after["direction_read_recovery"]
+    assert ledger["symbols"] == ["3028"] and ledger["previous_completed_count"] == int(prior_evaluated)
+    assert (harness.path().parent / ledger["original"]).read_bytes() == original
+    assert ledger["sha256"] == sha256(original).hexdigest()
+    assert after["deferred"]["3028"]["detail_outcome"] == "valid_no_setup"
+    assert after["deferred"]["3028"]["observation_refs"] == item["observation_refs"]
+    assert after["deferred"]["3028"]["program_analysis_jobs"] == [123]
+    assert after["deferred"]["3028"]["research_attempts"] == item["research_attempts"] + 1
+    assert after["completed_symbols"].count("3028") == 1
+    harness.now += timedelta(minutes=5)
+    harness.run()
+    assert harness.discover.call_count == 1 and len(harness.read()["direction_read_recovery"]) == 1
+
+
+def test_pg_aborted_read_is_retried_without_input_change_and_not_completed(harness):
+    from sqlalchemy.exc import ProgrammingError
+    harness.discover.side_effect = ProgrammingError("SELECT ...", {}, ValueError("broken type"))
+    harness.run()
+    state = harness.read()
+    item = state["deferred"]["2330"]
+    assert not item["research_evaluated"] and "2330" not in state["completed_symbols"]
+    assert item["retryable"] and item["detail_outcome"] == "technical_failure"
+    assert state["progress"]["data_blocked"] == state["progress"]["valid_completed"] == 0
+    harness.now += timedelta(minutes=5)
+    harness.discover.side_effect = lambda db, request: valid_result("2330")
+    harness.run()
+    assert harness.read()["deferred"]["2330"]["detail_outcome"] == "valid_completed"
+
+
 def test_multiple_pending_neighbours_do_not_cap_or_starve_ready_stocks(harness, monkeypatch):
     usable = harness.score.return_value
     harness.score.side_effect = lambda *a, **kw: ({**usable, "decision_usable": False} if kw["stock_id"] == "1309" else usable)
@@ -1182,3 +1305,111 @@ def test_mixed_family_no_match_reopens_prior_terminal_general_checkpoint(harness
     assert row["detail_outcome"]=="data_blocked" and row["quality_status"]=="partial"
     assert "TW_ANALYSIS_PRICE_BASIS_UNRESOLVED" in row["reason_codes"]
     assert repair.historical_repair_candidate({"missing": row["reason_codes"]})
+
+
+def test_checkpoint_bytes_reject_nonfinite_and_keep_prior_state(tmp_path):
+    path = tmp_path / "swing.json"
+    original = {"caution": "NaN 與 Infinity 是文字", "items": [True, None, 1, 0.125]}
+    scheduler._write_taiwan_swing_checkpoint(path, original)
+    for value in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError):
+            scheduler._write_taiwan_swing_checkpoint(path, {"bad": [value]})
+        assert json.loads(path.read_text(encoding="utf8")) == original
+
+
+def test_checkpoint_reuses_only_unchanged_rows_and_remains_a_full_atomic_file(tmp_path):
+    path = tmp_path / "page.json"
+    saved = {"day_states": [{"receipt": '台股 "NaN" 及 Infinity'}, {"v": 3.25}]}
+    state = {"before": 1, "deferred": {"1309": saved, "2330": {"stage": 1}, "0050": {}}, "after": []}
+    unchanged = dict.fromkeys(["1309", "0050"])
+    scheduler._write_taiwan_swing_checkpoint(path, state, unchanged=unchanged)
+    cached = unchanged["1309"]
+    assert cached and path.read_bytes() == scheduler._checkpoint_json(state)
+    state["deferred"]["2330"]["stage"] = 2
+    state["after"].append("admitted")
+    scheduler._write_taiwan_swing_checkpoint(path, state, unchanged=unchanged)
+    assert unchanged["1309"] is cached and "2330" not in unchanged
+    prior = path.read_bytes()
+    assert json.loads(prior) == state
+    state["deferred"]["2330"]["stage"] = float("nan")
+    with pytest.raises(ValueError):
+        scheduler._write_taiwan_swing_checkpoint(path, state, unchanged=unchanged)
+    assert path.read_bytes() == prior and not path.with_suffix(".tmp").exists()
+    state["deferred"]["2330"]["stage"] = 3
+    saved["program_analysis_jobs"] = [71]
+    scheduler._write_taiwan_swing_checkpoint(path, state)
+    assert json.loads(path.read_bytes()) == state
+
+
+def test_interrupted_append_rotates_with_failed_reads_and_still_revalidates(harness, monkeypatch):
+    harness.symbols = ["2330", "3028", "1309", "0050"]
+    harness.discover.side_effect = lambda db, request: valid_result(request.stock_ids[0], no_setup=True)
+    harness.run()
+    state = harness.read()
+    state["direction_read_recovery"] = [{"symbols": ["2330", "3028"]}]
+    state.update(recheck_cursor=0, detail_cursor=0, completed_symbols=[])
+    for symbol, item in state["deferred"].items():
+        item.update(research_evaluated=False, detail_pending=True, reason="DETAIL_PENDING",
+                    next_check_at=None, operation_pending=False)
+        if symbol in {"1309", "0050"}:
+            item.update(reason="RESEARCH_JOURNAL_WRITE_BUSY", retryable=True,
+                        observation_assessment={**harness.score.return_value, "stock_id": symbol,
+                            "settings_revision": state["observation_settings_revision"],
+                            "basis_date": state["basis_trade_date"]})
+    state["deferred"]["0050"]["next_check_at"] = (harness.now + timedelta(hours=1)).isoformat()
+    harness.path().write_text(json.dumps(state), encoding="utf-8")
+    monkeypatch.setattr(scheduler.settings, "taiwan_swing_research_batch_size", 2)
+    verify = Mock(return_value=None)
+    monkeypatch.setattr(observation, "reusable_observation_assessment", verify)
+    harness.score.reset_mock()
+    harness.now += timedelta(minutes=5)
+    assert harness.run()["selected"] == ["2330", "1309"]
+    assert verify.call_count == 1 and verify.call_args.kwargs["stock_id"] == "1309"
+    assert {call.kwargs["stock_id"] for call in harness.score.call_args_list} == {"2330", "1309"}
+    harness.now += timedelta(minutes=5)
+    assert harness.run()["selected"] == ["3028"]
+
+
+def test_priority_turns_keep_handoff_unique_and_rotate_through_real_starts():
+    turns = scheduler._taiwan_detail_turns(
+        ["2330", "3028"], ["2330", "1101", "1102"], ["1101", "0050", "3008"], after="handoff")
+    assert list(turns) == ["1101", "0050", "2330", "1102", "3008", "3028"]
+    assert turns["2330"] == (2, "handoff")
+    assert turns["1101"] == (0, "repair")
+
+
+@pytest.mark.parametrize("size", [1, 4])
+def test_due_repair_cannot_consume_every_slice_before_a_failed_read(harness, monkeypatch, size):
+    import time
+
+    harness.symbols = ["2330", "3028", "1309", "0050"]
+    harness.discover.side_effect = lambda db, request: valid_result(request.stock_ids[0], no_setup=True)
+    harness.run()
+    checkpoint = harness.read()
+    checkpoint["direction_read_recovery"] = [{"symbols": ["1309", "0050"]}]
+    checkpoint.update(recheck_cursor=0, detail_cursor=0, completed_symbols=["2330", "3028"])
+    for symbol in ("1309", "0050"):
+        checkpoint["deferred"][symbol].update(research_evaluated=False, detail_pending=True,
+            reason="DETAIL_PENDING", next_check_at=None, operation_pending=False)
+    harness.path().write_text(json.dumps(checkpoint), encoding="utf-8")
+    monkeypatch.setattr(scheduler.settings, "taiwan_swing_research_batch_size", size)
+    monkeypatch.setattr(history_repair, "read_due_mid_swing_history_repairs",
+                        lambda *a, **kw: {"stock_ids": ["2330", "3028"][:size], "after_stock": "3028"})
+    elapsed = [0]
+    monkeypatch.setattr(time, "monotonic", lambda: elapsed[0])
+
+    def slow_repair(*args, **kwargs):
+        elapsed[0] += 61
+        return {"status": "ready", "pending": False}
+
+    harness.repair.side_effect = slow_repair
+    harness.score.reset_mock()
+    harness.now += timedelta(minutes=5)
+    assert harness.run()["selected"][0] == "2330"
+    assert harness.read()["last_detail_turn"] == "repair"
+    assert [c.kwargs["stock_id"] for c in harness.score.call_args_list] == ["2330"]
+    harness.now += timedelta(minutes=5)
+    assert harness.run()["selected"][0] == "1309"
+    assert harness.score.call_args_list[1].kwargs["stock_id"] == "1309"
+    assert harness.read()["deferred"]["1309"]["research_evaluated"]
+    assert harness.read()["direction_read_recovery"] == checkpoint["direction_read_recovery"]

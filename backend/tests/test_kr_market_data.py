@@ -754,6 +754,87 @@ class KRMarketDataTests(unittest.TestCase):
         self.assertFalse(second["is_partial"])
         self.assertEqual(intraday_fetch.call_count, 3)
 
+    def test_kr_index_history_observes_seoul_2025_extra_closures(self) -> None:
+        for target, previous in (
+            (date(2025, 5, 7), date(2025, 5, 2)),
+            (date(2025, 5, 2), date(2025, 4, 30)),
+            (date(2025, 6, 4), date(2025, 6, 2)),
+            (date(2025, 10, 10), date(2025, 10, 2)),
+        ):
+            self.assertEqual(
+                kr_market_service.index_chart_sessions(target=target, timeframe="daily", bars=2),
+                [target, previous],
+            )
+
+    def test_kr_index_ensure_repairs_inside_gap_without_global_cooldown(self) -> None:
+        rows = parse_naver_index_daily_prices(NAVER_KR_INDEX_SAMPLE, index_id="KOSPI")
+        upsert_kr_index_daily_price_records(self.db, [rows[2], rows[0]])
+        target = date(2026, 7, 3)
+        chart = list_kr_index_ohlc_chart_data(self.db, index_id="KOSPI", bars=3, to_date=target)
+        self.assertTrue(chart["is_current"])
+        self.assertTrue(chart["refresh_recommended"])
+        self.assertEqual(chart["missing_session_count"], 1)
+        self.assertEqual(chart["coverage_status"], "partial")
+        summary = get_kr_index_summary(self.db, expected_daily_date=target)
+        self.assertIsNone(summary["indices"][0]["change_pct"])
+        with patch.object(kr_market_service, "fetch_naver_index_chart_payload", side_effect=[
+            ("[]", "https://example.invalid/kr"), (NAVER_KR_INDEX_SAMPLE, "https://example.invalid/kr"),
+        ]) as fetch:
+            for status in ("error", "success"):
+                chart = kr_market_service.ensure_kr_index_history(self.db, index_id="KOSPI", bars=3, to_date=target)
+                self.assertEqual(chart["backfill"]["status"], status)
+                self.assertEqual(fetch.call_args.kwargs["start_date"], date(2026, 7, 2))
+                self.assertEqual(fetch.call_args.kwargs["end_date"], date(2026, 7, 2))
+            chart = kr_market_service.ensure_kr_index_history(self.db, index_id="KOSPI", bars=3, to_date=target)
+            self.assertEqual(fetch.call_count, 2)
+        self.assertFalse(chart["refresh_recommended"])
+        self.assertEqual(chart["coverage_status"], "complete")
+        self.assertEqual(chart["point_count"], 3)
+        summary = get_kr_index_summary(self.db, expected_daily_date=target)
+        self.assertAlmostEqual(summary["indices"][0]["change"], 3355.2 - 3333.4)
+        prior, _, day, _ = kr_market_service._previous_close_from_realtime_or_daily(
+            self.db, index_id="KOSPI", realtime_price=None, realtime_change=None,
+            point_time=datetime(2026, 7, 3, 15, 30, tzinfo=kr_market_service.KR_MARKET_TIMEZONE),
+        )
+        self.assertEqual((prior, day), (3333.4, "2026-07-02"))
+
+    def test_kr_index_release_qualified_for_summary_chart_health_and_rollback(self) -> None:
+        from dataclasses import replace
+        from app.kr_market.sources import KRMarketDataFetchError
+
+        rows = parse_naver_index_daily_prices(NAVER_KR_INDEX_SAMPLE, index_id="KOSPI")
+        clock = datetime(2026, 7, 3, 6, tzinfo=timezone.utc)
+        self.assertEqual(upsert_kr_index_daily_price_records(
+            self.db, rows, fetched_at=clock,
+        )["inserted_count"], 2)
+        self.db.add(KRIndexDailyPrice(
+            index_id="KOSPI", provider="naver_sise_index", currency="KRW",
+            trade_date=clock.date(), fetched_at=clock, open_value=110, low_value=80,
+            high_value=120, close_value=111,
+        ))
+        self.db.commit()
+        with self.assertRaises(KRMarketDataFetchError):
+            upsert_kr_index_daily_price_records(
+                self.db, rows + [replace(rows[-1], close_value=3340)],
+                fetched_at=clock + timedelta(hours=3),
+            )
+        health = build_kr_source_health(self.db, index_id="KOSPI", now=clock + timedelta(hours=3))
+        self.assertEqual(health["entries"][0]["status"], "stale")
+        self.assertEqual(health["entries"][0]["row_count"], 2)
+        summary = get_kr_index_summary(self.db, expected_daily_date=clock.date())
+        self.assertEqual(summary["indices"][0]["close"], 3333.4)
+        chart = list_kr_index_ohlc_chart_data(self.db, index_id="KOSPI", bars=3, to_date=clock.date())
+        self.assertEqual(chart["latest_data_date"], date(2026, 7, 2))
+        self.assertEqual(chart["freshness_status"], "stale")
+        with patch.object(kr_market_service, "fetch_naver_index_chart_payload",
+                          return_value=(NAVER_KR_INDEX_SAMPLE, "https://example.invalid/kr")):
+            result = kr_market_service.refresh_kr_index_daily_prices(
+                self.db, index_id="KOSPI", start_date=date(2026, 7, 1), end_date=date(2026, 7, 6),
+            )
+            self.assertEqual(result["status"], "partial_success")
+            self.assertFalse(result["target_received"])
+            self.assertEqual(result["missing_session_count"], 1)
+
     def test_upsert_index_prices_summary_and_ohlc(self) -> None:
         sync_kr_index_master(self.db)
         records = parse_naver_index_daily_prices(NAVER_KR_INDEX_SAMPLE, index_id="KPI200")
@@ -781,6 +862,13 @@ class KRMarketDataTests(unittest.TestCase):
         self.assertEqual(chart["name"], "KOSPI 200")
         self.assertEqual(chart["point_count"], 3)
         self.assertEqual(chart["points"][-1]["close"], 3355.2)
+        self.assertTrue(chart["facts_usable"])
+        self.assertFalse(chart["research_usable"])
+        self.assertFalse(chart["decision_usable"])
+        self.assertEqual(chart["coverage_status"], "partial")
+        filled = list_kr_index_ohlc_chart_data(self.db, index_id="KPI200", bars=3, to_date=date(2026, 7, 3))
+        self.assertTrue(filled["research_usable"])
+        self.assertFalse(filled["decision_usable"])
         self.assertEqual(KRIndexSummaryRead.model_validate(summary).summary.index_count, 3)
         self.assertEqual(KRIndexOhlcChartRead.model_validate(chart).point_count, 3)
 

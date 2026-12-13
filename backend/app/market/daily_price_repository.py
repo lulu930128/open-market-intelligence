@@ -14,13 +14,14 @@ from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 import hashlib
 from urllib.parse import urlencode
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 import json
 
 from pydantic import ValidationError
 from sqlalchemy import and_, case, func, or_, select, union_all
 from sqlalchemy.orm import Session, aliased, load_only
 
+from app.db.query_expressions import time_text
 from app.db.models import (
     MarketDailyPrice,
     MarketDailyPriceRevision,
@@ -251,6 +252,15 @@ def _receipt_is_release_qualified(
     )
 
 
+def taiwan_final_daily_candidate_filter(price):
+    """Necessary row conditions only. Never sufficient without a visible receipt."""
+    return and_(
+        price.official.is_(True), price.authority == "exchange",
+        price.release_status == "released", price.finalization.in_(("final", "corrected")),
+        price.trade_volume.isnot(None), price.derivation_kind.is_(None),
+    )
+
+
 def taiwan_official_daily_release_qualified_filter(price=MarketDailyPrice, *, allow_early_regular: bool = False):
     """Return the persisted-receipt equivalent of the per-row release gate.
 
@@ -261,11 +271,9 @@ def taiwan_official_daily_release_qualified_filter(price=MarketDailyPrice, *, al
 
     fetched_date = func.date(RawFetchResult.fetched_at)
     trade_date = func.date(price.trade_date)
-    fetched_time = func.time(RawFetchResult.fetched_at)
+    fetched_time = time_text(RawFetchResult.fetched_at)
     final_receipt = and_(
-        price.official.is_(True), price.authority == "exchange",
-        price.release_status == "released", price.finalization.in_(("final", "corrected")),
-        price.trade_volume.isnot(None), price.derivation_kind.is_(None),
+        taiwan_final_daily_candidate_filter(price),
         RawFetchResult.source_id == price.source_id, RawFetchResult.status_code == 200,
         RawFetchResult.error_message.is_(None), RawFetchResult.content_hash != "",
         or_(*(and_(SourceRegistry.source_name == source, RawFetchResult.parser_version.in_(versions))
@@ -397,6 +405,20 @@ def _replay_daily_receipt(raw, source_name, symbol, day):
         return by_day if len(by_day) == len(records) else {}
     except (ValueError, TypeError, KeyError, IndexError, AttributeError):
         return {}
+
+
+def verified_odd_lot_only(symbol, totals, reports):
+    """A positive consolidated total must reconcile on all three measures."""
+    if not all(v is not None and v > 0 for v in totals):
+        return None
+    lanes = ("intraday", "after")
+    if any(not reports.get(lane) or reports[lane][2].get(symbol) is None for lane in lanes):
+        return None
+    summed = tuple(map(sum, zip(*(reports[lane][2][symbol] for lane in lanes), strict=True)))
+    if summed != tuple(totals):
+        return None
+    return {lane: {"raw_result_id": reports[lane][0], "sha256": reports[lane][1],
+                   "activity": reports[lane][2][symbol]} for lane in lanes}
 
 
 class TaiwanOfficialDailyBarRepository:
@@ -1238,8 +1260,8 @@ class TaiwanOfficialDailyBarRepository:
                     observation_id=f"market_daily_price:{row.id}", cache_hit=True)))
         return activity
 
-    def _event_day_activity(self, instrument, day, available):
-        """Replay an exact official full-share report for a known event day."""
+    def replay_unpriced_day_activity(self, instrument, day, available):
+        """Replay unpriced activity from the exact official full-share report."""
         from app.market.providers.tw_official_daily import (
             FULL_SHARE_ACTIVITY_DESCRIPTORS, TPEX_DATED_DAILY_RESOURCE_ID, TWSE_RWD_DAILY_RESOURCE_ID,
             parse_tpex_dated_daily_payload, parse_twse_rwd_official_daily_payload, source_name_for_resource,
@@ -1276,7 +1298,31 @@ class TaiwanOfficialDailyBarRepository:
                 observation_id=f"official_daily_activity:{raw.id}:{instrument.symbol}:{day}", cache_hit=True)),)
 
 
-    def resolve_daily_days(self, *, instrument, start_date, end_date, resolved_bars, max_rows: int = 5000):
+    def unpriced_regular_session(self, state, *, available_at):
+        """Dated regular-board evidence only. Do not change all-share day semantics."""
+        from app.market.tw_daily_day_state import TaiwanDailyState
+        if state.state not in {TaiwanDailyState.VERIFIED_NO_TRADE, TaiwanDailyState.TRADE_ACTIVITY_WITHOUT_PRICE}:
+            return None
+        instrument, day = state.instrument, state.trade_date
+        rows = self.replay_unpriced_day_activity(instrument, day, available_at)
+        if len(rows) != 1 or not rows[0].all_prices_missing:
+            return None
+        row = rows[0]
+        proof = {"symbol": instrument.symbol, "venue": instrument.venue, "trade_date": day.isoformat(),
+                 "scope": "regular_board_lot_ohlc", "receipt_id": row.lineage.raw_receipt_id,
+                 "sha256": row.lineage.content_hash}
+        if state.state == TaiwanDailyState.VERIFIED_NO_TRADE:
+            return {**proof, "reason": "VERIFIED_NO_TRADE"} if row.zero_activity else None
+        reports = {lane: self.odd_lot_activity(instrument.venue, day, lane, as_of=available_at)
+                   for lane in ("intraday", "after")}
+        totals = (row.volume, row.trade_value, row.transaction_count)
+        lanes = verified_odd_lot_only(instrument.symbol, totals, reports)
+        if lanes:
+            return {**proof, "reason": "VERIFIED_ODD_LOT_ONLY", "lanes": lanes}
+        return None
+
+    def resolve_daily_days(self, *, instrument, start_date, end_date, resolved_bars, max_rows: int = 5000,
+                           replay_missing_activity: bool = False):
         """Read official activity and event evidence; resolve one state per date."""
         from datetime import timedelta
         from app.market.trading_calendar import has_taiwan_calendar_year, is_taiwan_trading_day
@@ -1338,8 +1384,9 @@ class TaiwanOfficialDailyBarRepository:
                 prior -= timedelta(days=1)
             basis = resolve_taiwan_price_basis(events, prior_date=prior, trade_date=day)
             market_open = is_taiwan_trading_day(day) if has_taiwan_calendar_year(day.year) else None
-            if market_open and basis.status == "changed" and not day_prices and not day_activity:
-                day_activity = self._event_day_activity(instrument, day, available)
+            if (market_open and not day_prices and not day_activity
+                    and (basis.status == "changed" or replay_missing_activity)):
+                day_activity = self.replay_unpriced_day_activity(instrument, day, available)
             states.append(resolve_taiwan_daily_day_state(
                 instrument=instrument, trade_date=day,
                 market_open=market_open,
@@ -1791,16 +1838,44 @@ class TaiwanOfficialDailyBarRepository:
             limitations=tuple(limitations),
         )
 
-    def odd_lot_activity(self, venue, day, lane):
-        from app.market.providers.tw_official_daily import odd_lot_source, odd_lot_url, parse_odd_lot_activity
+    def _dated_activity_receipt(self, day, *, source, url, parser, as_of):
         query = self._db.query(RawFetchResult).join(SourceRegistry).filter(
-            SourceRegistry.source_name == odd_lot_source(venue, lane), RawFetchResult.url == odd_lot_url(venue, lane, day),
+            SourceRegistry.source_name == source, RawFetchResult.url == url,
             RawFetchResult.fetched_at >= taiwan_daily_price_release_at(day).astimezone(timezone.utc),
-            RawFetchResult.parser_version == "tw_odd_lot_activity.v1", RawFetchResult.status_code == 200)
+            RawFetchResult.parser_version == parser, RawFetchResult.status_code == 200)
+        if as_of is not None:
+            query = query.filter(RawFetchResult.fetched_at <= _as_aware_utc(as_of))
         if self._available_at is not None:
             query = query.filter(RawFetchResult.fetched_at <= self._available_at)
         raw = query.order_by(RawFetchResult.fetched_at.desc(), RawFetchResult.id.desc()).first()
         if raw is None or raw.error_message or not verified_daily_receipt_content(raw):
+            return None
+        return raw
+
+    def tpex_regular_activity(self, day, *, as_of, symbol=None):
+        from app.market.providers.tw_official_daily import (
+            TPEX_REGULAR_ACTIVITY_PARSER, TPEX_REGULAR_ACTIVITY_SOURCE,
+            parse_tpex_regular_activity, tpex_regular_activity_url,
+        )
+        raw = self._dated_activity_receipt(
+            day, source=TPEX_REGULAR_ACTIVITY_SOURCE, url=tpex_regular_activity_url(day),
+            parser=TPEX_REGULAR_ACTIVITY_PARSER, as_of=as_of,
+        )
+        if raw is None or raw.method != "GET" or hashlib.sha256(raw.raw_text.encode()).hexdigest() != raw.content_hash:
+            return None
+        try:
+            activity = parse_tpex_regular_activity(raw.raw_text, day, symbol=symbol)
+        except (ValueError, KeyError, IndexError, TypeError, InvalidOperation):
+            return None
+        return (raw.id, raw.content_hash, activity) if activity else None
+
+    def odd_lot_activity(self, venue, day, lane, *, as_of=None):
+        from app.market.providers.tw_official_daily import odd_lot_source, odd_lot_url, parse_odd_lot_activity
+        raw = self._dated_activity_receipt(
+            day, source=odd_lot_source(venue, lane), url=odd_lot_url(venue, lane, day),
+            parser="tw_odd_lot_activity.v1", as_of=as_of,
+        )
+        if raw is None:
             return None
         try:
             return raw.id, raw.content_hash, parse_odd_lot_activity(raw.raw_text, venue, lane, day)

@@ -25,9 +25,23 @@ def known_calendar(monkeypatch):
     monkeypatch.setattr(calendar, "is_taiwan_trading_day", lambda day: day.weekday() < 5)
 
 
+def install_reference_owners(engine):
+    from app.db.models import Base
+    from app.research.retention_references import SOURCES
+    from app.research.screen_reclamation import JOB_FOREIGN_KEYS
+    names = set(SOURCES) | {table for table, _ in JOB_FOREIGN_KEYS}
+    tables = {t for t in Base.metadata.sorted_tables if t.name in names}
+    while dependencies := {fk.column.table for t in tables for fk in t.foreign_keys} - tables:
+        tables.update(dependencies)
+    Base.metadata.create_all(engine, tables=list(tables))
+
+
 @pytest.fixture
 def database(engine):
-    JobRun.__table__.create(engine)
+    from test_research_trade_journal import migration, MIGRATION_PATH
+    install_reference_owners(engine)
+    with engine.begin() as conn:
+        migration(MIGRATION_PATH.with_name("20261211_0112_tw_screen_retention.py")).install_references(conn)
     return engine
 
 
@@ -132,33 +146,34 @@ def test_stale_cleanup_intent_cannot_delete_moved_head(database):
         assert journal.list_versions(db, creation_id=head.creation_id, as_of=local(16))[-1] == moved
 
 
-def test_expiry_is_idempotent_historical_evidence_survives_and_lists_hide_it(database):
+def test_expiry_is_idempotent_and_removes_private_history(database):
     with Session(database) as db:
         head = proposal(db)
         rejection(db, head)
+        db.add(JobRun(job_type="unrelated", status="success"))
         db.commit()
-    before = maintenance.run_cycle(lambda: Session(database), now=local(16, 8, 59))
-    assert before["deleted"] == 0
+    before = maintenance.run_cycle(lambda: Session(database), now=local(16,13,29))
+    assert before["purged"] == 0
     result = maintenance.run_cycle(lambda: Session(database), now=local(16,13,30))
-    assert result["retired"] == 1 and result["deleted"] == 0
-    assert maintenance.run_cycle(lambda: Session(database), now=local(17))["retired"] == 0
+    assert result["purged"] == result["purged_jobs"] == 1 and result["errors"] == 0
+    assert maintenance.run_cycle(lambda: Session(database), now=local(17))["purged"] == 0
     with Session(database) as db:
-        versions = journal.list_versions(db, creation_id=head.creation_id, as_of=local(17))
-        assert versions == (head,)
-        assert journal.proposal_at(db, creation_id=head.creation_id, decision_at=local(17)) == head
+        with pytest.raises(journal.ScreenExpiredError):
+            journal.list_versions(db, creation_id=head.creation_id, as_of=local(16,13,29))
         assert journal.list_proposal_heads(db, as_of=local(17), limit=20, offset=0) == ()
-        assert journal.list_proposal_heads(db, as_of=local(16,13,29), limit=20, offset=0) == (head,)
+        assert db.query(JobRun).one().job_type == "unrelated"
 
 
 def test_bounded_keyset_cleanup_does_not_skip_after_deleting(database):
     with Session(database) as db:
         for identifier in ("a", "b", "c"):
             rejection(db, proposal(db, identifier=identifier))
+        db.add(JobRun(job_type="unrelated", status="success"))
         proposal(db, "legacy", identifier="legacy")
         proposal(db, "us", identifier="us")
         db.commit()
-    results = [maintenance.run_cycle(lambda: Session(database), now=local(16,14), limit=1) for _ in range(5)]
-    assert sum(row["retired"] for row in results) == 3
+    results = [maintenance.run_cycle(lambda: Session(database), now=local(16,14), limit=1) for _ in range(12)]
+    assert sum(row["purged"] for row in results) == 3
     with Session(database) as db:
         assert {head.creation_id for head in journal.list_proposal_heads(db, as_of=local(16,14), limit=10, offset=0)} == {"legacy", "us"}
 
@@ -202,7 +217,9 @@ def test_retention_status_http_is_pure_and_does_not_open_database(monkeypatch):
     assert result.status_code == 200 and result.body == snapshot
 
 
-def test_disjoint_history_and_later_adoption(database):
+def test_old_receipt_and_later_adoption(database, monkeypatch):
+    from app.config import settings
+    monkeypatch.setattr(settings, "tw_screen_reclamation_enabled", False)
     from app.research.candidate_store import candidates
     with Session(database) as db, db.begin():
         head = proposal(db)
@@ -212,6 +229,8 @@ def test_disjoint_history_and_later_adoption(database):
         db.execute(candidates.insert().values(id="adopted", candidate_id="adopted", revision=1,
             payload=json.dumps({"raw":{"reference_notes":{"research_proposal":{"proposal_id":head.creation_id}}}}),
             digest="fixture", recorded_at=local(16, 15).isoformat()))
+    monkeypatch.setattr(settings, "tw_screen_reclamation_enabled", True)
+    assert maintenance.run_cycle(factory, now=local(17))["purged"] == 0
     with Session(database) as db:
         assert journal.list_proposal_heads(db, as_of=local(16, 14), limit=20, offset=0) == ()
         assert journal.list_proposal_heads(db, as_of=local(16, 15), limit=20, offset=0) == (head,)

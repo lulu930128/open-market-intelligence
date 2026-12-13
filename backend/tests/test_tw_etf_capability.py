@@ -13,7 +13,6 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.db.models import (
     Base,
-    MarketDailyPrice,
     RawFetchResult,
     SourceRegistry,
     StockMaster,
@@ -101,7 +100,6 @@ import app.market.tw_etf as tw_etf_service
 from app.market.tw_etf import get_taiwan_etf_overview, refresh_taiwan_etf
 from app.market.tw_etf_schemas import TaiwanEtfOverviewRead
 from app.watchlists.service import _item_to_dict
-from app.sources.defaults import TWSE_DAILY_TRADING_SOURCE_NAME
 
 
 TAIWAN_TZ = ZoneInfo("Asia/Taipei")
@@ -1036,40 +1034,9 @@ class TaiwanEtfServiceTests(unittest.TestCase):
         trade_date: date,
         close_price: float,
     ) -> None:
-        source = SourceRegistry(
-            source_name=TWSE_DAILY_TRADING_SOURCE_NAME,
-            source_type="official",
-            category="daily_price",
-            endpoint_url="https://openapi.twse.com.tw/",
-            enabled=True,
-            priority=10,
-            auth_type="none",
-            reliability_level="official",
-        )
-        db.add(source)
-        db.flush()
-        raw = RawFetchResult(
-            source_id=source.id,
-            fetched_at=datetime(2026, 8, 7, 15, 30, tzinfo=TAIWAN_TZ),
-            method="GET",
-            content_hash=f"etf-daily-close-{stock_id}-{trade_date.isoformat()}",
-            parser_version="etf-valuation-test-v1",
-        )
-        db.add(raw)
-        db.flush()
-        db.add(
-            MarketDailyPrice(
-                source_id=source.id,
-                raw_result_id=raw.id,
-                trade_date=trade_date,
-                stock_id=stock_id,
-                open_price=close_price,
-                high_price=close_price,
-                low_price=close_price,
-                close_price=close_price,
-            )
-        )
-        db.flush()
+        from test_tw_public_quote_platform import _publish_official_close
+        at = datetime.combine(trade_date, datetime.min.time(), tzinfo=TAIWAN_TZ).replace(hour=16)
+        _publish_official_close(db, stock_id, close_price, at)
 
     @staticmethod
     def _profile(_: str) -> TaiwanEtfProfileRecord:

@@ -38,6 +38,7 @@ from app.market.tw_futures import (
     refresh_taiwan_futures_intraday_bars,
     refresh_taiwan_futures_quotes,
     taiwan_futures_daily_bar_to_dict,
+    taiwan_futures_daily_coverage,
     taiwan_futures_intraday_bar_to_dict,
     taiwan_futures_quote_to_dict,
     resolve_taiwan_futures_daily_refresh_window,
@@ -317,11 +318,12 @@ def list_taiwan_futures_daily_bars_api(
 def refresh_taiwan_futures_daily_bars_api(
     symbol: str,
     limit: int = Query(default=180, ge=1, le=1000),
-    lookback_days: int = Query(default=45, ge=1, le=730),
+    lookback_days: int | None = Query(default=None, ge=1, le=730),
     start_date: date | None = None,
     end_date: date | None = None,
     active_only: bool = True,
     force: bool = False,
+    refresh_latest: bool = False,
     db: Session = Depends(get_db),
 ):
     try:
@@ -329,20 +331,27 @@ def refresh_taiwan_futures_daily_bars_api(
             start_date=start_date,
             end_date=end_date,
             lookback_days=lookback_days,
+            bars=limit,
         )
+        failures = []
         refreshed_rows = refresh_taiwan_futures_daily_bars(
             db=db,
             symbols=[symbol],
             start_date=refresh_window["effective_start_date"],
             end_date=refresh_window["effective_end_date"],
-            lookback_days=lookback_days,
             force=force,
+            refresh_latest=refresh_latest,
+            failures=failures,
         )
+        coverage = taiwan_futures_daily_coverage(db, symbols=[symbol],
+            start=refresh_window["effective_start_date"], end=refresh_window["effective_end_date"])
         rows = list_taiwan_futures_daily_bars(
             db=db,
             symbol=symbol,
             limit=limit,
             active_only=active_only,
+            start_date=start_date,
+            end_date=end_date,
         )
     except ValueError as exc:
         raise HTTPException(
@@ -363,8 +372,15 @@ def refresh_taiwan_futures_daily_bars_api(
             f"{refresh_window['effective_end_date'].isoformat()}."
         )
 
+    if not coverage["postcondition_met"] or failures:
+        warning = " ".join(filter(None, (warning,
+            f"TAIFEX daily coverage {coverage['covered_count']}/{coverage['expected_count']}, "
+            f"{len(failures)} source failures.")))
     return {
-        "status": "partial" if skipped_unreleased else "success",
+        "status": "partial" if warning else "success",
+        "postcondition_met": coverage["postcondition_met"] and not failures,
+        "coverage": coverage,
+        "failures": failures,
         "symbol": symbol.strip().upper(),
         "requested_end_date": refresh_window["requested_end_date"],
         "effective_end_date": refresh_window["effective_end_date"],

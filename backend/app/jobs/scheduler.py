@@ -24,6 +24,7 @@ from app.jobs.job_types import (
     TAIWAN_BROKER_BRANCH_BEHAVIOR_SHADOW_JOB_TYPE,
     TAIWAN_BROKER_BRANCH_MARKET_REFRESH_JOB_TYPE,
     TAIWAN_DERIVATIVES_SCHEDULED_REFRESH_JOB_TYPE,
+    TAIWAN_FUTURES_DAILY_REFRESH_JOB_TYPE,
     US_PRIORITY_OHLC_RECONCILE_JOB_TYPE,
     WATCHLIST_RADAR_AUTO_SNAPSHOT_JOB_TYPE,
     WATCHLIST_RADAR_OUTCOME_RECONCILE_JOB_TYPE,
@@ -117,11 +118,8 @@ from app.market.official_index_platform import (
     refresh_taiwan_official_index,
 )
 from app.market.source_health import build_taiwan_source_health
-from app.market_data.eod_coverage import (
-    eod_reconcile_bounds,
-    expected_eod_trade_date,
-    should_enqueue_eod_reconcile,
-)
+from app.market_data.eod_coverage import eod_reconcile_bounds
+from app.pipelines.eod_coverage import expected_eod_trade_date, should_enqueue_eod_reconcile
 from app.us_market.full_market_eod import US_FULL_MARKET_EOD_LIFECYCLE
 from app.market.tw_intraday_state import (
     attach_current_market_lineage_to_stock_rows,
@@ -141,15 +139,23 @@ from app.market.trading_calendar import (
     taiwan_presentation_session,
 )
 from app.market.official_index_contract import expected_taiwan_index_close_date
+from app.market.tw_daily_freshness import latest_taiwan_daily_date
 from app.market.tw_derivatives import (
     DERIVATIVES_RELEASE_TIME,
+    DELTA_ARCHIVE_SESSIONS,
+    dated_derivatives_sessions,
     DERIVATIVES_MAX_REFRESH_ATTEMPTS,
     DERIVATIVES_PROVIDER_REQUESTS_PER_ATTEMPT,
     DERIVATIVES_RETRY_TIMES,
     expected_taiwan_derivatives_date,
 )
 from app.market.tw_futures import (
+    TAIWAN_FUTURES_DAILY_CHART_BARS,
+    TAIWAN_FUTURES_DAILY_RELEASE_TIME,
     TaiwanFuturesFetchError,
+    normalize_taiwan_futures_symbols,
+    resolve_taiwan_futures_daily_refresh_window,
+    taiwan_futures_daily_coverage,
     refresh_taiwan_futures_quotes,
     resolve_taiwan_futures_quote_provider,
 )
@@ -902,11 +908,42 @@ def collect_taiwan_futures_quotes() -> None:
         db.close()
 
 
+def enqueue_taiwan_futures_daily_refresh() -> int | None:
+    """Catch up the existing daily chart scope independently of the quote session."""
+    now = datetime.now(_timezone())
+    symbols = normalize_taiwan_futures_symbols(settings.scheduler_taiwan_futures_symbols)
+    target = "/".join(sorted(symbols))
+    window = resolve_taiwan_futures_daily_refresh_window(lookback_days=None, now=now)
+    expected = window["latest_released_trade_date"]
+    with SessionLocal() as db:
+        if job_service.find_active_job_by_target(db, TAIWAN_FUTURES_DAILY_REFRESH_JOB_TYPE, target):
+            return None
+        coverage = taiwan_futures_daily_coverage(
+            db, symbols=symbols, start=window["effective_start_date"], end=expected)
+        if coverage["postcondition_met"] or job_service.job_admission_closed():
+            return None
+        job, _ = job_service.enqueue_job(
+            db=db, job_type=TAIWAN_FUTURES_DAILY_REFRESH_JOB_TYPE, target=target, dedupe_by_target=True,
+            request={"schedule": "taiwan_futures_daily", "symbols": symbols, "expected_trade_date": str(expected),
+                     "bars": TAIWAN_FUTURES_DAILY_CHART_BARS, "provider": "taifex"},
+            progress_total=coverage["expected_count"], task=backfill_tasks.run_taiwan_futures_daily_job,
+            task_args=(expected, symbols), reuse_success_within_seconds=0,
+            message="Reconcile missing released TAIFEX daily contracts.")
+        return job.id
+
+
 def _add_taiwan_futures_collector_job(scheduler: Any) -> bool:
     if not settings.enable_taiwan_futures_scheduler:
         return False
 
     interval_seconds = max(int(settings.scheduler_taiwan_futures_interval_seconds), 10)
+    daily = TAIWAN_FUTURES_DAILY_RELEASE_TIME
+    scheduler.add_job(enqueue_taiwan_futures_daily_refresh, trigger="cron",
+                      hour=daily.hour, minute=daily.minute, id="taiwan_futures_daily_release",
+                      replace_existing=True, coalesce=True, max_instances=1)
+    scheduler.add_job(enqueue_taiwan_futures_daily_refresh, trigger="interval",
+                      minutes=_taifex_reconcile_minutes(), next_run_time=datetime.now(_timezone()),
+                      id="taiwan_futures_daily_reconcile", replace_existing=True, coalesce=True, max_instances=1)
     scheduler.add_job(
         collect_taiwan_futures_quotes,
         trigger="interval",
@@ -920,9 +957,31 @@ def _add_taiwan_futures_collector_job(scheduler: Any) -> bool:
     return True
 
 
-def enqueue_taiwan_derivatives_refresh(*, scheduled_attempt: int = 1) -> None:
+def _pending_derivatives_day(db, latest: date, *, reconcile: bool) -> date | None:
+    from app.market.trading_calendar import previous_taiwan_trading_day
+    days = [latest]
+    if reconcile:
+        for _ in range(DELTA_ARCHIVE_SESSIONS - 1):
+            days.append(previous_taiwan_trading_day(days[-1], include_value=False))
+    covered = dated_derivatives_sessions(db, days)
+    pending = [day for day in days if day not in covered]
+    if not reconcile or not pending:
+        return pending[0] if pending else None
+    # A delayed latest file must not starve another date about to leave
+    # the archive. Prefer unattempted, then rotate by actual JobRun id.
+    attempts = {}
+    for job_id, raw in db.query(JobRun.id, JobRun.request_json).filter(
+            JobRun.job_type == TAIWAN_DERIVATIVES_SCHEDULED_REFRESH_JOB_TYPE,
+            JobRun.created_at >= datetime.combine(days[-1], time.min, tzinfo=_timezone())).order_by(JobRun.id.desc()):
+        request = json.loads(raw or "{}")
+        if request.get("transport") == "dated_files":
+            attempts.setdefault(request.get("expected_trade_date"), job_id)
+    return min(pending, key=lambda d: (attempts.get(str(d), 0), d != latest, d))
+
+
+def enqueue_taiwan_derivatives_refresh(*, scheduled_attempt: int = 1, reconcile: bool = False) -> int | None:
     now = datetime.now(_timezone())
-    if not _is_taiwan_derivatives_refresh_ready(now):
+    if not reconcile and not _is_taiwan_derivatives_refresh_ready(now):
         logger.info(
             "Skipped scheduled TAIFEX derivatives refresh before the official "
             "release window or on a non-trading day now=%s release_time=%s.",
@@ -931,7 +990,20 @@ def enqueue_taiwan_derivatives_refresh(*, scheduled_attempt: int = 1) -> None:
         )
         return
 
-    expected_trade_date = expected_taiwan_derivatives_date(now=now)
+    latest = expected_taiwan_derivatives_date(now=now)
+    db = SessionLocal()
+    try:
+        if job_service.find_active_job_by_target(db, TAIWAN_DERIVATIVES_SCHEDULED_REFRESH_JOB_TYPE, "TXF/TXO"):
+            return None
+        expected_trade_date = _pending_derivatives_day(db, latest, reconcile=reconcile)
+        if expected_trade_date is None or job_service.job_admission_closed():
+            return None
+        return _enqueue_derivatives_day(db, expected_trade_date, now, scheduled_attempt)
+    finally:
+        db.close()
+
+
+def _enqueue_derivatives_day(db, expected_trade_date, now, scheduled_attempt=1):
     bounded_attempt = min(
         max(int(scheduled_attempt), 1),
         DERIVATIVES_MAX_REFRESH_ATTEMPTS,
@@ -941,7 +1013,8 @@ def enqueue_taiwan_derivatives_refresh(*, scheduled_attempt: int = 1) -> None:
         "run_date": now.date().isoformat(),
         "expected_trade_date": expected_trade_date.isoformat(),
         "release_time": DERIVATIVES_RELEASE_TIME.strftime("%H:%M"),
-        "provider": "taifex_openapi",
+        "provider": "taifex",
+        "transport": "dated_files",
         "retry_policy": {
             "attempt_schedule": [
                 DERIVATIVES_RELEASE_TIME.strftime("%H:%M"),
@@ -954,41 +1027,41 @@ def enqueue_taiwan_derivatives_refresh(*, scheduled_attempt: int = 1) -> None:
                 DERIVATIVES_MAX_REFRESH_ATTEMPTS
                 * DERIVATIVES_PROVIDER_REQUESTS_PER_ATTEMPT
             ),
-            "final_failure_state": "retry_exhausted",
+            "budget_scope": "scheduled_release_attempts",
+            "next_action": "reconcile_dated_files",
         },
         "provider_request_limit": DERIVATIVES_PROVIDER_REQUESTS_PER_ATTEMPT,
     }
-    db = SessionLocal()
-    try:
-        job, created = job_service.enqueue_job(
-            db=db,
-            job_type=TAIWAN_DERIVATIVES_SCHEDULED_REFRESH_JOB_TYPE,
-            target="TXF/TXO",
-            request=request,
-            progress_total=5,
-            message=(
-                "Queued by scheduler after the TAIFEX post-close release guard "
-                f"(bounded attempt {bounded_attempt}/"
-                f"{DERIVATIVES_MAX_REFRESH_ATTEMPTS})."
-            ),
-            task=backfill_tasks.run_taiwan_derivatives_refresh_job,
-            task_args=(expected_trade_date,),
-            reuse_success_within_seconds=max(
-                int(settings.scheduler_taiwan_derivatives_success_cooldown_seconds),
-                0,
-            ),
-        )
-        logger.info(
-            "Scheduled TAIFEX derivatives refresh created=%s job_id=%s "
-            "expected_trade_date=%s scheduled_attempt=%s/%s.",
-            created,
-            job.id,
-            expected_trade_date.isoformat(),
-            bounded_attempt,
-            DERIVATIVES_MAX_REFRESH_ATTEMPTS,
-        )
-    finally:
-        db.close()
+    job, created = job_service.enqueue_job(
+        db=db,
+        job_type=TAIWAN_DERIVATIVES_SCHEDULED_REFRESH_JOB_TYPE, dedupe_by_target=True,
+        target="TXF/TXO",
+        request=request,
+        progress_total=5,
+        message=(
+            "Queued by scheduler after the TAIFEX post-close release guard "
+            f"(bounded attempt {bounded_attempt}/"
+            f"{DERIVATIVES_MAX_REFRESH_ATTEMPTS})."
+        ),
+        task=backfill_tasks.run_taiwan_derivatives_refresh_job,
+        task_args=(expected_trade_date,),
+        reuse_success_within_seconds=0,
+    )
+    logger.info(
+        "Scheduled TAIFEX derivatives refresh created=%s job_id=%s "
+        "expected_trade_date=%s scheduled_attempt=%s/%s.",
+        created,
+        job.id,
+        expected_trade_date.isoformat(),
+        bounded_attempt,
+        DERIVATIVES_MAX_REFRESH_ATTEMPTS,
+    )
+    return job.id
+
+
+def _taifex_reconcile_minutes() -> int:
+    return (DERIVATIVES_RETRY_TIMES[0].hour * 60 + DERIVATIVES_RETRY_TIMES[0].minute
+            - DERIVATIVES_RELEASE_TIME.hour * 60 - DERIVATIVES_RELEASE_TIME.minute)
 
 
 def _add_taiwan_derivatives_refresh_job(scheduler: Any) -> bool:
@@ -999,9 +1072,7 @@ def _add_taiwan_derivatives_refresh_job(scheduler: Any) -> bool:
     retry_times = tuple(
         value for value in DERIVATIVES_RETRY_TIMES if value > schedule_time
     )
-    schedule_times = (schedule_time, *retry_times)[
-        :DERIVATIVES_MAX_REFRESH_ATTEMPTS
-    ]
+    schedule_times = (schedule_time, *retry_times)
     for attempt, attempt_time in enumerate(schedule_times, start=1):
         scheduler.add_job(
             enqueue_taiwan_derivatives_refresh,
@@ -1019,6 +1090,14 @@ def _add_taiwan_derivatives_refresh_job(scheduler: Any) -> bool:
             coalesce=True,
             max_instances=1,
         )
+    # Startup plus the existing publication-check cadence. Only missing
+    # dated scopes consume provider calls, including weekends after downtime.
+    scheduler.add_job(
+        enqueue_taiwan_derivatives_refresh, trigger="interval",
+        minutes=_taifex_reconcile_minutes(),
+        next_run_time=datetime.now(_timezone()), id="taiwan_derivatives_reconcile",
+        kwargs={"reconcile": True}, replace_existing=True, coalesce=True, max_instances=1,
+    )
     return True
 
 
@@ -1086,14 +1165,18 @@ def enqueue_taiwan_broker_branch_market_refresh() -> None:
         coverage = get_taiwan_broker_branch_market_coverage(
             db,
             trade_date=expected_trade_date,
+            plan_acquisition=True,
         )
-        if coverage["complete"]:
+        if coverage["complete"] or coverage.get("acquisition_complete"):
             logger.info(
-                "Skipped Taiwan all-market broker-branch refresh because daily "
-                "coverage is complete date=%s covered=%s expected=%s.",
+                "No broker-branch acquisition due date=%s covered=%s expected=%s "
+                "acquired_without_rows=%s no_trade=%s suspended=%s.",
                 expected_trade_date,
                 coverage["covered_count"],
                 coverage["expected_count"],
+                coverage.get("acquired_without_rows_count", 0),
+                coverage.get("no_trade_count", 0),
+                coverage.get("suspended_count", 0),
             )
             return
 
@@ -1117,7 +1200,7 @@ def enqueue_taiwan_broker_branch_market_refresh() -> None:
             "calendar_release_window": release_window,
         }
         progress_total = max(
-            min(int(coverage["missing_count"]), max_stocks),
+            min(int(coverage.get("acquisition_remaining_count", coverage["missing_count"])), max_stocks),
             1,
         )
         job, created = job_service.enqueue_job(
@@ -2259,12 +2342,12 @@ def _add_kr_market_refresh_job(scheduler: Any) -> bool:
     return True
 
 
-def enqueue_watchlist_radar_auto_snapshot() -> None:
+def enqueue_watchlist_radar_auto_snapshot(*, reconcile_for: date | None = None) -> None:
     now = datetime.now(_timezone())
     calendar_status = build_taiwan_calendar_status(now=now)
     release_window = calendar_status.get("release_windows", {}).get(TAIWAN_DATASET_DAILY_PRICE)
 
-    if not calendar_status.get("is_trading_day"):
+    if reconcile_for is None and not calendar_status.get("is_trading_day"):
         logger.info(
             "Skipped scheduled watchlist radar snapshot because %s is not a trading day phase=%s reason=%s.",
             calendar_status.get("date"),
@@ -2278,7 +2361,12 @@ def enqueue_watchlist_radar_auto_snapshot() -> None:
         market="tw",
         key=TAIWAN_DATASET_DAILY_PRICE,
     )
-    if settings.scheduler_watchlist_radar_require_daily_release and not daily_price_released:
+    if reconcile_for is not None:
+        from app.market.taiwan_rules import taiwan_daily_price_release_at
+        if (taiwan_presentation_session(now)["trade_date"] != reconcile_for
+                or now < taiwan_daily_price_release_at(reconcile_for)):
+            return
+    elif settings.scheduler_watchlist_radar_require_daily_release and not daily_price_released:
         logger.info(
             "Skipped scheduled watchlist radar snapshot because daily price release is not ready date=%s window=%s.",
             calendar_status.get("date"),
@@ -2295,8 +2383,11 @@ def enqueue_watchlist_radar_auto_snapshot() -> None:
         )
         or now.date()
     )
+    if reconcile_for is not None and evaluate_before_date != reconcile_for:
+        return
     request = {
         "schedule": "watchlist_radar_auto_snapshot",
+        "reconciled_at": now.isoformat() if reconcile_for is not None else None,
         "run_date": now.date().isoformat(),
         "group_ids": group_ids or None,
         "modes": settings.scheduler_watchlist_radar_modes,
@@ -2315,6 +2406,9 @@ def enqueue_watchlist_radar_auto_snapshot() -> None:
     db = SessionLocal()
 
     try:
+        if reconcile_for is not None and latest_taiwan_daily_date(
+                db, checked_at=now) != reconcile_for:
+            return
         coverage = radar_automation.get_watchlist_radar_daily_coverage(
             db=db,
             snapshot_date=evaluate_before_date,
@@ -2337,7 +2431,7 @@ def enqueue_watchlist_radar_auto_snapshot() -> None:
 
         job, created = job_service.enqueue_job(
             db=db,
-            job_type=WATCHLIST_RADAR_AUTO_SNAPSHOT_JOB_TYPE,
+            job_type=WATCHLIST_RADAR_AUTO_SNAPSHOT_JOB_TYPE, dedupe_by_target=True,
             target=",".join(group_ids) if group_ids else "all-active",
             request=request,
             progress_total=max(int(coverage["expected_count"]), 1),
@@ -2368,26 +2462,13 @@ def enqueue_watchlist_radar_auto_snapshot() -> None:
 
 def reconcile_watchlist_radar_auto_snapshot() -> None:
     now = datetime.now(_timezone())
+    # Weekend downtime can consume every cron attempt. The current ranking
+    # still describes the prior trading session up to presentation rollover.
+    target = taiwan_presentation_session(now)["trade_date"]
     hour, minute = _parse_hour_minute(settings.scheduler_watchlist_radar_time)
-    end_hour, end_minute = _parse_hour_minute(
-        settings.scheduler_watchlist_radar_reconcile_until
-    )
-    if (now.hour, now.minute) < (hour, minute):
-        logger.info(
-            "Skipped watchlist radar reconciliation before configured time now=%s configured=%s.",
-            now.strftime("%H:%M"),
-            settings.scheduler_watchlist_radar_time,
-        )
+    if target == now.date() and (now.hour, now.minute) < (hour, minute):
         return
-    if (now.hour, now.minute) > (end_hour, end_minute):
-        logger.info(
-            "Skipped watchlist radar reconciliation after retry window now=%s until=%s.",
-            now.strftime("%H:%M"),
-            settings.scheduler_watchlist_radar_reconcile_until,
-        )
-        return
-
-    enqueue_watchlist_radar_auto_snapshot()
+    enqueue_watchlist_radar_auto_snapshot(reconcile_for=target)
 
 
 def enqueue_watchlist_radar_outcome_reconcile() -> None:
@@ -2423,7 +2504,7 @@ def enqueue_watchlist_radar_outcome_reconcile() -> None:
         }
         job, created = job_service.enqueue_job(
             db=db,
-            job_type=WATCHLIST_RADAR_OUTCOME_RECONCILE_JOB_TYPE,
+            job_type=WATCHLIST_RADAR_OUTCOME_RECONCILE_JOB_TYPE, dedupe_by_target=True,
             target=(
                 ",".join(group_ids) if group_ids else "all-active"
             ),
@@ -2472,10 +2553,7 @@ def _add_watchlist_radar_auto_snapshot_job(scheduler: Any) -> bool:
     scheduler.add_job(
         reconcile_watchlist_radar_auto_snapshot,
         trigger="interval",
-        minutes=max(
-            int(settings.scheduler_watchlist_radar_reconcile_interval_minutes),
-            5,
-        ),
+        minutes=settings.scheduler_watchlist_radar_reconcile_interval_minutes,
         id="watchlist_radar_auto_snapshot_reconcile",
         replace_existing=True,
         coalesce=True,
@@ -2485,10 +2563,7 @@ def _add_watchlist_radar_auto_snapshot_job(scheduler: Any) -> bool:
     scheduler.add_job(
         enqueue_watchlist_radar_outcome_reconcile,
         trigger="interval",
-        minutes=max(
-            int(settings.scheduler_watchlist_radar_reconcile_interval_minutes),
-            5,
-        ),
+        minutes=settings.scheduler_watchlist_radar_reconcile_interval_minutes,
         id="watchlist_radar_v2_outcome_reconcile",
         replace_existing=True,
         coalesce=True,
@@ -3090,6 +3165,11 @@ def enqueue_us_priority_ohlc_reconcile(*, now: datetime | None = None) -> None:
             "expected_trade_date": expected_date,
             "prior_pass_job_id": latest_completed.id if continuation else None,
         }
+        if (same_session and not continuation and remaining is None and latest_completed is not None
+                and latest_completed.status == "success" and latest_completed.target == "priority-research"
+                and isinstance(previous_result.get("pass_audit"), dict)
+                and previous_result["pass_audit"].get("input_revision")):
+            request["reference_pass_job_id"] = latest_completed.id
         if interrupted:
             request["interrupted_job_ids"] = [job_id for job_id, in db.query(JobRun.id).filter(
                 JobRun.job_type == US_PRIORITY_OHLC_RECONCILE_JOB_TYPE,
@@ -3276,10 +3356,52 @@ def _taiwan_swing_source_versions(basis, stock_ids, *, timeframes=("daily",), in
         default=str).encode()).hexdigest() for symbol in stock_ids}
 
 
-def _write_taiwan_swing_checkpoint(path, value):
+def _checkpoint_json(value):
+    from pydantic_core import to_json
+
+    encoded = to_json(value, inf_nan_mode="constants")
+    if b"NaN" in encoded or b"Infinity" in encoded:
+        encoded = json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
+    return encoded
+
+
+def _checkpoint_row_parts(state, unchanged):
+    """Stream a full snapshot in the original key order, reusing unselected JSON rows."""
+    yield b"{"
+    for index, (name, value) in enumerate(state.items()):
+        if index:
+            yield b","
+        if name != "deferred":
+            yield _checkpoint_json({name: value})[1:-1]
+            continue
+        yield b'"deferred":{'
+        for pos, (symbol, row) in enumerate(value.items()):
+            if pos:
+                yield b","
+            encoded = unchanged.get(symbol)
+            if encoded is None:
+                encoded = _checkpoint_json({symbol: row})[1:-1]
+                if symbol in unchanged:
+                    unchanged[symbol] = encoded
+            yield encoded
+        yield b"}"
+    yield b"}"
+
+
+def _write_taiwan_swing_checkpoint(path, value, *, unchanged=None):
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps(value, ensure_ascii=False, allow_nan=False), encoding="utf-8")
+    # Validate every new value before opening the temporary file. This is
+    # always a self-contained snapshot, including full unfinished assessments.
+    if unchanged:
+        parts = tuple(_checkpoint_row_parts(value, unchanged))
+        # Thousands of small writes release and reacquire the GIL while the
+        # same process is ingesting bars. Buffer the identical byte sequence
+        # without allocating a second full copy of the largest checkpoints.
+        with temporary.open("wb", buffering=8 * 1024 * 1024) as stream:
+            stream.writelines(parts)
+    else:
+        temporary.write_bytes(_checkpoint_json(value))
     # Windows readers/scanners may briefly deny replacement. Retry only this
     # atomic persistence step, never research/provider IO or the whole tick.
     for attempt, delay in enumerate((0.02, 0.05, 0.1, None)):
@@ -3322,6 +3444,70 @@ def _taiwan_swing_retryable(error):
     return (isinstance(error, (TimeoutError, ConnectionError, HttpConnectionError, HttpTimeout, PoolTimeout))
             or isinstance(error, OperationalError) and any(
                 value in str(error.orig).lower() for value in ("database is locked", "database is busy")))
+
+
+def _screening_database_failure(item, error):
+    """An aborted query is unfinished work, not a negative market assessment."""
+    from sqlalchemy.exc import DBAPIError
+    if not isinstance(error, DBAPIError):
+        return False
+    # Do not repeat an uncertain transaction on loss of the connection.
+    uncertain = error.connection_invalidated
+    item.update(reason="RESEARCH_DB_OUTCOME_UNKNOWN" if uncertain else "RESEARCH_DATABASE_ERROR",
+                research_evaluated=False, detail_outcome="technical_failure", detail_data_unknown=True,
+                quality_status="partial", retryable=not uncertain, detail_pending=not uncertain,
+                operation_pending=False, source_change_pending=False,
+                database_error={"type": type(error).__name__, "sqlstate": getattr(error.orig, "sqlstate", None)},
+                database_failures=item.get("database_failures", 0) + 1)
+    return True
+
+
+def _direction_projection_failures(state):
+    from app.research.trade_journal import failed_direction_projection
+    return [symbol for symbol in state.get("universe_stock_ids", ())
+            if failed_direction_projection(state.get("deferred", {}).get(symbol, {}).get("reason"))]
+
+
+def _recover_direction_projection(directory, path, state, now):
+    """Migrate only failed reads in this validated basis/settings checkpoint.
+
+    Preserve the original bytes before the usual atomic claim. Crash before
+    claim can only rediscover the same evidence under the same digest.
+    """
+    from hashlib import sha256
+    affected = _direction_projection_failures(state)
+    if not affected:
+        return
+    original = path.read_bytes()
+    digest = sha256(original).hexdigest()
+    archive = directory / "recovery" / f"{path.stem}-{digest}.json"
+    archive.parent.mkdir(parents=True, exist_ok=True)
+    if not archive.exists():
+        temporary = archive.with_suffix(".tmp")
+        temporary.write_bytes(original)
+        temporary.replace(archive)
+    if sha256(archive.read_bytes()).hexdigest() != digest:
+        raise RuntimeError("RESEARCH_CHECKPOINT_ARCHIVE_MISMATCH")
+    completed = set(state.get("completed_symbols", ()))
+    state.setdefault("direction_read_recovery", []).append({
+        "original": archive.relative_to(directory).as_posix(), "sha256": digest,
+        "observed_at": now.isoformat(), "symbols": affected,
+        "previous_completed_count": len(completed.intersection(affected)),
+        "settings_revision": state.get("observation_settings_revision")})
+    targets = set(affected)
+    state["completed_symbols"] = [symbol for symbol in state["completed_symbols"] if symbol not in targets]
+    state["status"] = "in_progress"
+    for symbol in affected:
+        item = state["deferred"][symbol]
+        # Keep receipt/job references, previous assessments, counters and
+        # frozen policy. Only this owner may validate them against current data.
+        item.update(reason="DETAIL_PENDING", retryable=False, detail_pending=True,
+                    research_evaluated=False, quality_status="partial", eod_qualified=None,
+                    detail_outcome="technical_failure", detail_data_unknown=True,
+                    source_change_pending=True, operation_pending=False, next_check_at=None,
+                    version_recheck_reason="DIRECTION_PROJECTION_REPAIRED",
+                    next_action="REEVALUATE_CHANGED_SOURCE")
+    logger.info("Recovered failed proposal reads checkpoint=%s count=%s sha256=%s", path.name, len(affected), digest)
 
 
 def _taiwan_swing_pending(item):
@@ -3431,7 +3617,11 @@ def _checkpoint_observation_assessment(assessment):
     from app.research.trade_proposal import content_hash
     quality = {}
     for period, value in assessment.get("input_quality", {}).items():
-        if isinstance(value, dict) and isinstance(value.get("day_states"), list):
+        if (period == "canonical_series" and isinstance(value, dict) and value.get("series_revision")
+                and isinstance(value.get("receipts"), list) and isinstance(value.get("days"), list)):
+            quality[period] = {"series_revision": value["series_revision"],
+                               "receipt_count": len(value["receipts"]), "day_count": len(value["days"])}
+        elif isinstance(value, dict) and isinstance(value.get("day_states"), list):
             quality[period] = {key: item for key, item in value.items() if key != "day_states"}
             quality[period].update(day_states_count=len(value["day_states"]), day_states_included=False)
         else:
@@ -3661,12 +3851,17 @@ def _reopen_incomplete_screening(state):
     state["family_completion_checked"] = True
 
 
+# Negative hints expire on file replacement or a new reader process. A new
+# release may know how to interpret an older frozen algorithm.
+_checkpoint_reader_generation = uuid4().hex
+
+
 def _select_taiwan_research_checkpoint(directory, current_basis, now):
     """Alternate current work and one durable historical checkpoint, under the owner lock.
 
     The small cursor stores scheduling hints only. The selected checkpoint is
-    re-read and remains the sole work/evidence authority. At most one old large
-    checkpoint is loaded per slot; a failed/blocked day cannot starve other days.
+    re-read and remains the sole work/evidence authority. Inspect one historical
+    file at a time, stopping at the first actionable checkpoint in cursor order.
     """
     cursor_path = directory / "basis-rotation.json"
     rotation = json.loads(cursor_path.read_text(encoding="utf-8")) if cursor_path.exists() else {}
@@ -3685,19 +3880,32 @@ def _select_taiwan_research_checkpoint(directory, current_basis, now):
     resume_path = next((p for p in candidates if p.relative_to(directory).as_posix() == resume), None)
     if resume_path or (not resume and rotation.get("next_historical") and (directory / f"{current_basis}.json").exists()):
         after = rotation.get("after_path", "")
-        eligible = [p for p in candidates if p.relative_to(directory).as_posix() > after]
-        path = resume_path or (eligible[0] if eligible else candidates[0])
-        key = path.relative_to(directory).as_posix()
-        if not resume_path:
-            rotation["after_path"] = key
-        try:
-            state = json.loads(path.read_text(encoding="utf-8"))
-            if not isinstance(state, dict):
-                raise ValueError("CHECKPOINT_FORMAT_INVALID")
-            basis = date.fromisoformat(state["basis_trade_date"])
-            _reopen_incomplete_screening(state)
-            if (basis <= current_basis and state.get("version") == "tw.observation.rotation.v1"
-                    and state.get("status") != "completed"):
+        paths = {p.relative_to(directory).as_posix(): p for p in candidates}
+        skipped = {key: reason for key, reason in (rotation.get("unavailable") or {}).items() if key in paths}
+        keys = ([resume] if resume_path else
+                [key for key in paths if key > after] + [key for key in paths if key <= after])
+        for key in keys:
+            if job_service.job_admission_closed():
+                break
+            path = paths[key]
+            if not resume_path:
+                rotation["after_path"] = key
+            state = None  # Release a skipped document before opening the next one.
+            stamp = None
+            try:
+                info = path.stat()
+                stamp = [_checkpoint_reader_generation, info.st_ino, info.st_mtime_ns, info.st_size]
+                if not resume_path and (skipped.get(key) or {}).get("stamp") == stamp:
+                    continue
+                skipped.pop(key, None)
+                state = json.loads(path.read_bytes())
+                if not isinstance(state, dict):
+                    raise ValueError("CHECKPOINT_FORMAT_INVALID")
+                basis = date.fromisoformat(state["basis_trade_date"])
+                _reopen_incomplete_screening(state)
+                if (basis > current_basis or state.get("version") != "tw.observation.rotation.v1"
+                        or (state.get("status") == "completed" and not _direction_projection_failures(state))):
+                    continue
                 policy = _checkpoint_screening_policy(state)
                 contract = state["research_contract"]
                 if not isinstance(contract, dict):
@@ -3706,9 +3914,18 @@ def _select_taiwan_research_checkpoint(directory, current_basis, now):
                 SwingDiscoveryRequest(as_of_trade_date=basis, requested_at=now,
                     **{k: v for k, v in contract.items() if k != "strategy_version"})
                 selected = (path, state, policy)
-                rotation.pop("blocked", None)
-        except (OSError, ValueError, KeyError, TypeError) as error:
-            rotation["blocked"] = {"checkpoint": key, "reason": str(error), "observed_at": now.isoformat()}
+                break
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                failure = {"checkpoint": key, "reason": str(error), "observed_at": now.isoformat()}
+                if str(error) in {"CHECKPOINT_FROZEN_SETTINGS_UNAVAILABLE", "FROZEN_SCREENING_ALGORITHM_UNSUPPORTED"}:
+                    failure["stamp"] = stamp
+                skipped[key] = failure
+        if skipped:
+            rotation["unavailable"] = skipped
+            rotation["blocked"] = list(skipped.values())[-1]
+        else:
+            rotation.pop("unavailable", None)
+            rotation.pop("blocked", None)
     if resume and resume != f"{current_basis}.json" and not selected:
         rotation.pop("accepted_path", None)
     if resume_path and selected:
@@ -3754,9 +3971,13 @@ def _run_taiwan_swing_research(*, now, scheduled=False):
         fixed = dispatch_day(factory=SessionLocal, basis=basis, now=now, directory=directory,
             write_checkpoint=_write_taiwan_swing_checkpoint, scheduled=scheduled)
         logger.info("Fixed post-close dispatch scheduled=%s result=%s", scheduled, fixed)
+    except JobAdmissionClosed:
+        return {"status": "DEFER", "reason": "JOB_ADMISSION_CLOSED", "basis_trade_date": str(basis)}
     except Exception as exc:
         fixed_error = type(exc).__name__ + ":" + str(exc)[:240]
         logger.exception("Fixed post-close slot unavailable; continuing scheduled market rotation")
+    if job_service.job_admission_closed():
+        return {"status": "DEFER", "reason": "JOB_ADMISSION_CLOSED", "basis_trade_date": str(basis)}
     historical = _select_taiwan_research_checkpoint(directory, current_basis, now)
     result = _run_taiwan_research_checkpoint(directory, current_basis, historical, now, scheduled, fixed_error)
     if scheduled:
@@ -3768,7 +3989,7 @@ def _run_taiwan_swing_research(*, now, scheduled=False):
             if accepted != selected:
                 rotation["accepted_path"] = selected
                 _write_taiwan_swing_checkpoint(cursor_path, rotation)
-        elif accepted:
+        elif accepted and not job_service.job_admission_closed():
             if accepted != selected:
                 # The fair turn polled a different basis. Return once to the
                 # participant that made progress; it rereads its own checkpoint.
@@ -3780,6 +4001,30 @@ def _run_taiwan_swing_research(*, now, scheduled=False):
     return result
 
 
+def _taiwan_detail_turns(handoffs, repairs, first_reads, *, after):
+    """Preserve each owner's cursor order through both selection and scoring.
+
+    A due provider job can take the entire slice. Rotate from the last actual
+    start, never from the tail of a batch that may only have been claimed.
+    """
+    from itertools import zip_longest
+
+    lanes = ("handoff", "repair", "first_read")
+    start = (lanes.index(after) + 1) % len(lanes) if after in lanes else 0
+    claimed = set()
+    groups = {}
+    for lane, symbols in zip(lanes, (handoffs, repairs, first_reads)):
+        groups[lane] = [s for s in dict.fromkeys(symbols) if s not in claimed]
+        claimed.update(groups[lane])
+    order = lanes[start:] + lanes[:start]
+    turns = {}
+    for group in zip_longest(*(groups[lane] for lane in order)):
+        for lane, symbol in zip(order, group):
+            if symbol is not None:
+                turns[symbol] = (len(turns), lane)
+    return turns
+
+
 def _run_taiwan_research_checkpoint(directory, current_basis, historical, now, scheduled, fixed_error):
     from bisect import bisect_right
     from time import monotonic
@@ -3789,6 +4034,7 @@ def _run_taiwan_research_checkpoint(directory, current_basis, historical, now, s
     from app.research import observation_screening
     from app.jobs.taiwan_historical_input_repair import (
         prepare_taiwan_mid_swing_history, read_due_mid_swing_history_repairs, read_mid_swing_repaired_handoffs)
+    from app.jobs.taiwan_swing_scoring import consume_score, ordered_scores
     from app.market.price_map_snapshot_repository import read_input_revisions
     basis = current_basis
     request_inputs = _taiwan_mid_swing_request_inputs()
@@ -3873,6 +4119,7 @@ def _run_taiwan_research_checkpoint(directory, current_basis, historical, now, s
         state.update(readiness_policy=MID_SWING_READINESS_POLICY, version_probe_cursor=0)
     size = settings.taiwan_swing_research_batch_size
     ids, deferred = state["universe_stock_ids"], state["deferred"]
+    _recover_direction_projection(directory, path, state, now)
     _reopen_incomplete_screening(state)
     observation_revision = observation_policy.revision
     if state.get("observation_settings_revision") != observation_revision:
@@ -3941,6 +4188,8 @@ def _run_taiwan_research_checkpoint(directory, current_basis, historical, now, s
             row["elapsed_seconds"] = round(row["elapsed_seconds"] + perf_counter() - started, 6)
 
     deadline = monotonic() + settings.taiwan_swing_research_time_budget_seconds
+    if job_service.job_admission_closed():
+        return {"status": "DEFER", "reason": "JOB_ADMISSION_CLOSED", "basis_trade_date": str(basis)}
     measured("version_probe", _probe_taiwan_swing_versions, state, basis, now,
              source_versions=source_versions)
     offset = state["recheck_cursor"] % len(ids) if ids else 0
@@ -3969,20 +4218,54 @@ def _run_taiwan_research_checkpoint(directory, current_basis, historical, now, s
             if token:
                 typed_handoffs.add(symbol)
     repair_priority = []
-    if deferred and settings.taiwan_swing_research_external_calls > 0:
+    obligations = {}
+    if deferred and settings.taiwan_swing_research_external_calls > 0 and not job_service.job_admission_closed():
         with SessionLocal() as db:
             probe = measured("job_selection", read_due_mid_swing_history_repairs, db, stock_ids=[s for s in ids if s in deferred],
-                now=now, basis=basis, repair_scope="screening_daily", after_stock=state.get("repair_cursor_stock", ""))
+                now=now, basis=basis, repair_scope="screening_daily", after_stock=state.get("repair_cursor_stock", ""),
+                limit=size)
         state["last_repair_probe"] = probe
         repair_priority = probe["stock_ids"]
-        if not repair_priority:
-            # A full cooldown page must yield its cursor too; otherwise its
-            # first 50 rows could hide an executable 51st obligation forever.
-            state["repair_cursor_stock"] = probe["after_stock"]
+        obligations = probe.get("obligations", {})
+        # Advance even if the first due symbol is no longer in the universe's
+        # liquidity selection. Otherwise it can consume every later IO turn.
+        state["repair_cursor_stock"] = repair_priority[0] if repair_priority else probe["after_stock"]
+    due_capacity = size // 2 if primary else size
+    if size == 1 and primary:
+        # A one-stock window cannot split. Alternate when both have work.
+        due_capacity = int(bool((state.get("last_batch") or {}).get("new_stock_ids")))
+    window = set(ids[state["cursor"]:state["cursor"] + size]) if primary else set()
     due = [s for s in ids[offset:] + ids[:offset] if s in deferred and (
            _taiwan_swing_due(deferred[s], now) or continuing and _taiwan_accepted_detail_ready(deferred[s], now))
-           and (not primary or s not in ids[state["cursor"]:state["cursor"] + size])][:(min(10, size) if primary else size)]
-    due = list(dict.fromkeys([*handoff_priority, *repair_priority, *due]))[:min(10, size) if primary else size]
+           and s not in window]
+    # A failed projection never completed its first decision. Return it to
+    # that turn alongside repair IO, ahead of optional version rechecks.
+    # A prior tick's "pending" receipt is not an active-job assertion.
+    # The due time above, actual JobRun and canonical reader govern a retry.
+    # Later version probes can change the immediate reason, but never erase
+    # the original recovery obligation.
+    recovered = {s for batch in state.get("direction_read_recovery", ()) for s in batch["symbols"]}
+    failed_reads = {s for s in due if s in recovered and not deferred[s].get("research_evaluated")
+                    and deferred[s].get("detail_pending") and _taiwan_swing_due(deferred[s], now)}
+    # A ready assessment interrupted before append is an unfinished first
+    # result too. Give it the same rotation as a failed read, ahead of optional
+    # rescoring. The original retry time, liquidity and dependency checks apply.
+    interrupted = {s for s in due if not deferred[s].get("research_evaluated")
+                   and deferred[s].get("detail_pending") and _taiwan_swing_due(deferred[s], now)
+                   and (saved := deferred[s].get("observation_assessment"))
+                   and not saved.get("checkpoint_projection") and saved.get("decision_usable")
+                   and saved.get("settings_revision") == observation_revision
+                   and saved.get("stock_id") == s and saved.get("basis_date") == str(basis)}
+    # Interleave both kinds of unfinished work in cursor order. A backlog of
+    # hundreds of new reads must not strand full assessments on disk for days.
+    first_rank = {}
+    for group in (interrupted, failed_reads - interrupted):
+        first_rank.update({s: i for i, s in enumerate(s for s in due if s in group)})
+    due.sort(key=lambda s: first_rank.get(s, len(ids)))
+    priority = _taiwan_detail_turns(
+        sorted(handoff_priority, key=lambda s: s not in typed_handoffs),
+        repair_priority, (s for s in due if s in first_rank), after=state.get("last_detail_turn"))
+    due = list(dict.fromkeys([*priority, *due]))[:due_capacity]
     detail_due = {s for s in due if deferred[s].get("retryable") or deferred[s].get("operation_pending")
                   or deferred[s].get("source_change_pending")
                   or deferred[s].get("detail_pending")
@@ -4010,13 +4293,18 @@ def _run_taiwan_research_checkpoint(directory, current_basis, historical, now, s
         deferred[symbol].update(operation_pending=True, next_check_at=next_check)
         if symbol in handoff_priority:
             deferred[symbol]["repair_handoff"]["dispatched"] = True
-    save = lambda: _write_taiwan_swing_checkpoint(path, state)
+    # Only selected records can change in the scoring loop. Never carry this
+    # cache into program admission (which can change any row) or another tick.
+    unchanged = dict.fromkeys(deferred.keys() - set(selected))
+
+    def save():
+        measured("checkpoint_write", _write_taiwan_swing_checkpoint, path, state, unchanged=unchanged)
     _project_taiwan_swing_progress(state, now)
     # Complete one stock's required history in the existing serialized lane.
     # The research tick only admits work; its short deadline does not truncate
     # the worker after one or two months. Zero external calls still disables IO.
     batch_steps = settings.taiwan_mid_swing_history_external_calls
-    save()
+    measured("checkpoint_write", _write_taiwan_swing_checkpoint, path, state)
     budget = {"remaining_calls": (batch_steps if settings.taiwan_swing_research_external_calls > 0
                                   else settings.taiwan_swing_research_external_calls),
               "batch_steps": batch_steps,
@@ -4039,14 +4327,14 @@ def _run_taiwan_research_checkpoint(directory, current_basis, historical, now, s
 
     def recover_observations(*, competing):
         nonlocal recovery_remaining
-        if not recovery_remaining or monotonic() >= deadline:
+        if not recovery_remaining or job_service.job_admission_closed() or monotonic() >= deadline:
             return
         spent = performance["stages"].get("program_recovery", {}).get("elapsed_seconds", 0)
         turn_start = perf_counter()
         other_work = turn_start - shared_start - spent
 
         def should_yield(inspected):
-            if monotonic() >= deadline:
+            if job_service.job_admission_closed() or monotonic() >= deadline:
                 return True
             return bool(competing and (spent or inspected)
                         and spent + perf_counter() - turn_start >= other_work)
@@ -4072,17 +4360,21 @@ def _run_taiwan_research_checkpoint(directory, current_basis, historical, now, s
             state["program_analysis_recovery_error"] = type(error).__name__ + ":" + str(error)[:300]
             logger.exception("Program analysis recovery failed")
 
+    scores = None
     try:
         # After a slow historical probe overran the previous tick, start with an
         # eligible current obligation. Both producers resume at durable cursors.
         if not selected or not detail_was_starved:
             recover_observations(competing=bool(selected))
+        if job_service.job_admission_closed():
+            tick.update(status="DEFER", reason="JOB_ADMISSION_CLOSED")
+            state["next_action"] = "WAIT_JOB_ADMISSION_OPEN"
+            return tick
         if not selected:
             tick.update(status="DEFER", reason="NO_DUE_RESEARCH_ITEMS")
             state["next_action"] = "WAIT_DEPENDENCY_OR_NEXT_SCHEDULER_WINDOW"
             return tick
         versions = measured("source_versions", source_versions, basis, selected) if selected else {}
-        repair_results = {}
         # A due existing Job owns one of the SAME tick IO reservations before
         # fresh preparation can consume them. Ready/new neighbours retain the
         # remaining slots and all local research time. No worker is chained.
@@ -4105,11 +4397,6 @@ def _run_taiwan_research_checkpoint(directory, current_basis, historical, now, s
                 reason_codes=reasons.get(symbol, []))
             if symbol not in qualified:
                 deferred[symbol].pop("lifecycle_pending", None)  # Normal EOD wait now owns the obligation.
-            if repair_results.get(symbol, {}).get("pending"):
-                stage_counts["history_pending"] += 1
-                deferred[symbol].update(reason="MID_SWING_HISTORY_REPAIR_PENDING", operation_pending=True,
-                    quality_status="partial", repair_next_check_at=repair_results[symbol].get("next_retry_at"))
-                continue
             if symbol in qualified:
                 ready.append(symbol)
         if not ready:
@@ -4143,43 +4430,44 @@ def _run_taiwan_research_checkpoint(directory, current_basis, historical, now, s
             deferred[symbol]["detail_pending"] = needs_detail and not deferred[symbol].get("research_evaluated", False)
             if deferred[symbol]["detail_pending"]:
                 deferred[symbol]["reason"] = "DETAIL_PENDING"
-            elif not needs_detail and (deferred[symbol].get("source_change_pending")
-                                      or deferred[symbol].get("lifecycle_pending")):
-                deferred[symbol].pop("lifecycle_pending", None)
-                deferred[symbol].update(reason="MID_SWING_INPUT_BLOCKED", source_change_pending=False,
-                    retryable=False, input_revision=versions[symbol], version_recheck_reason="SOURCE_VERSION_REEVALUATED",
-                    reason_codes=[reason.value for reason in row.reason_codes] if row is not None else ["PREFILTER_ROW_MISSING"])
-        # Genuine eligible inputs take the bounded detail slots first. Gaps still
-        # use the same repair/checkpoint path when slots remain or inputs change.
+        # The selected due job keeps its turn after the current liquidity check.
         detail_offset = state.get("detail_cursor", 0) % len(ids) if ids else 0
         detail_candidates = [s for s in ids[detail_offset:] + ids[:detail_offset]
             if s in cheap_rows and observation_preparation_candidate(cheap_rows[s], request.minimum_turnover_twd)
             and (not deferred[s].get("research_evaluated") or s in detail_due)]
         shortlist = sorted(detail_candidates, key=lambda s: (
-            s not in typed_handoffs,
-            s not in handoff_priority,
+            priority[s][0] if s in priority else len(priority),
             getattr(cheap_rows[s], "status", "eligible") != "eligible",
             not getattr(cheap_rows[s], "daily_usable", True),
         ))[:size]
         stage_counts.update(preparation_candidates=len(detail_candidates), shortlisted=len(shortlist))
         markets = {row.stock_id: row.market for row in cheap.checkpoint.rows}
         tick["status"] = "partial"
-        for index, symbol in enumerate(shortlist):
+        scores = ordered_scores(shortlist, basis=basis, records=deferred, stats=performance,
+            frozen_policy=observation_policy if historical else None, enabled=scheduled and screening_policy is not None,
+            can_submit=lambda: not job_service.job_admission_closed() and monotonic() < budget["deadline"])
+        for index, (symbol, score_task) in enumerate(scores):
             if index:
                 recover_observations(competing=True)
+            # Finish one in-flight stock at its normal transaction/checkpoint
+            # boundary. Do not start a new score after the restart fence.
+            if job_service.job_admission_closed():
+                tick["reason"] = "JOB_ADMISSION_CLOSED"
+                break
             if monotonic() >= budget["deadline"]:
                 deferred[symbol]["reason"] = "TICK_TIME_BUDGET"
                 break
             state["detail_cursor"] = (ids.index(symbol) + 1) % len(ids)
+            if symbol in priority:
+                state["last_detail_turn"] = priority[symbol][1]
             deferred[symbol].update(reason="UNFINISHED_BATCH", operation_pending=True, retryable=False)
-            save()
+            # The batch claim already includes this symbol. The following
+            # scoring is read-only. Persist before external IO or Journal write,
+            # on interruption, and after each result, not before a second read.
             try:
                 if _taiwan_mid_swing_trade_basis(datetime.now(TAIWAN_TZ)) != current_basis:
                     deferred[symbol].update(reason="BASIS_ROLLED_OVER", operation_pending=False)
                     break
-                if symbol not in repair_results:
-                    with SessionLocal() as db:
-                        input_revision = read_input_revisions(db, [symbol]).get(symbol, 0)
                 screening_assessment = None
                 if screening_policy is not None:
                     with SessionLocal() as db:
@@ -4188,20 +4476,26 @@ def _run_taiwan_research_checkpoint(directory, current_basis, historical, now, s
                             screening_assessment = measured("resume_inputs", observation_screening.reusable_observation_assessment, db,
                                 assessment=saved_assessment, stock_id=symbol, basis=basis, cutoff=datetime.now(TAIWAN_TZ),
                                 **({"frozen_policy": observation_policy} if historical else {}))
+                        if screening_assessment is None and score_task is not None:
+                            screening_assessment = measured("technical_score", consume_score, db, score_task,
+                                stock_id=symbol, basis=basis, frozen_policy=observation_policy if historical else None,
+                                stats=performance)
                         if screening_assessment is None:
                             screening_assessment = measured("technical_score", observation_screening.evaluate_observation, db,
                                 stock_id=symbol, basis=basis, cutoff=datetime.now(TAIWAN_TZ),
                                 **({"frozen_policy": observation_policy} if historical else {}))
                 with SessionLocal() as db:
-                    if (screening_assessment is not None and screening_assessment["decision_usable"]
+                    if (symbol not in repair_priority and screening_assessment is not None and screening_assessment["decision_usable"]
                             and not observation_screening.incomplete_families(screening_assessment)):
                         # Daily screens do not wait for unrelated weekly preparation.
                         repair = {"status": "ready", "canonical_read_observed": True, "repair_scope": "screening_daily"}
                     else:
-                        repair = repair_results.get(symbol) or measured("history_prepare", prepare_taiwan_mid_swing_history, db, stock_id=symbol, basis=basis,
+                        input_revision = read_input_revisions(db, [symbol]).get(symbol, 0)
+                        repair = measured("history_prepare", prepare_taiwan_mid_swing_history, db, stock_id=symbol, basis=basis,
                             input_revision=input_revision, now=datetime.now(TAIWAN_TZ),
                             budget={"remaining_calls": 0, "deadline": budget["deadline"]} if symbol in handoff_priority else budget,
                             persist=save, repair_scope="screening_daily",
+                            due_job_id=obligations.get(symbol, {}).get("job_id"),
                             research_mode="historical_reconstruction" if historical else "current_basis",
                             frozen_policy=observation_policy.model_dump(mode="json"))
                 deferred[symbol]["repair"] = repair
@@ -4368,8 +4662,13 @@ def _run_taiwan_research_checkpoint(directory, current_basis, historical, now, s
                     deferred[symbol].update(reason="RESEARCH_JOURNAL_WRITE_BUSY", retryable=True,
                         detail_pending=True, operation_pending=False, quality_status="partial",
                         write_failures=deferred[symbol].get("write_failures", 0) + 1,
-                        last_write_error=str(error.orig), research_attempts=deferred[symbol]["research_attempts"])
+                        last_write_error=str(getattr(error, "orig", error)), research_attempts=deferred[symbol]["research_attempts"])
                     state["errors"].append({"stock_id": symbol, "reason": "RESEARCH_JOURNAL_WRITE_BUSY"})
+                    save()
+                    continue
+                if _screening_database_failure(deferred[symbol], error):
+                    state["errors"].append({"stock_id": symbol, "reason": deferred[symbol]["reason"]})
+                    logger.exception("Taiwan research query failed symbol=%s", symbol)
                     save()
                     continue
                 deferred[symbol]["reason"] = type(error).__name__ + ":" + str(error)[:300]
@@ -4388,6 +4687,8 @@ def _run_taiwan_research_checkpoint(directory, current_basis, historical, now, s
         # arrives after evaluation and must remain visible to the next probe.
         for symbol in ready:
             revision = versions[symbol]
+            if deferred[symbol]["reason"] in {"RESEARCH_DATABASE_ERROR", "RESEARCH_DB_OUTCOME_UNKNOWN"}:
+                continue
             if deferred[symbol]["reason"] == "TICK_TIME_BUDGET" and not deferred[symbol].get("source_change_pending"):
                 deferred[symbol].pop("input_revision", None)
             elif not deferred[symbol].get("source_change_pending"):
@@ -4398,6 +4699,8 @@ def _run_taiwan_research_checkpoint(directory, current_basis, historical, now, s
         reason = type(error).__name__ + ":" + str(error)[:300]
         state["errors"].append({"stock_ids": selected, "reason": reason})
         for symbol in selected:
+            if _screening_database_failure(deferred[symbol], error):
+                continue
             deferred[symbol]["reason"] = reason
             if not _taiwan_swing_admission_interrupted(deferred[symbol], error):
                 deferred[symbol].update(operation_pending=False, retryable=_taiwan_swing_retryable(error),
@@ -4406,10 +4709,14 @@ def _run_taiwan_research_checkpoint(directory, current_basis, historical, now, s
         state["next_action"] = "SKIP_FAILED_BATCH_CONTINUE_CURSOR"
         logger.exception("Taiwan rolling research batch failed basis=%s", basis)
     finally:
+        unchanged.clear()
+        if scores is not None:
+            scores.close()
         recover_observations(competing=False)
         state["checked_symbols"] = list(dict.fromkeys([*state.get("checked_symbols", []), *selected]))
         completed = [symbol for symbol in selected if deferred[symbol].get("research_evaluated")]
-        state["completed_symbols"] = list(dict.fromkeys([*state["completed_symbols"], *completed]))
+        state["completed_symbols"] = [symbol for symbol in dict.fromkeys([*state["completed_symbols"], *completed])
+                                      if deferred.get(symbol, {}).get("research_evaluated")]
         state["errors"] = state["errors"][-200:]
         state["last_batch"].update(status=tick["status"], created=tick["created"], deduplicated=tick["deduplicated"])
         for symbol in selected:
@@ -4429,22 +4736,27 @@ def _run_taiwan_research_checkpoint(directory, current_basis, historical, now, s
                 item["next_action"] = "REVIEW_CANONICAL_BLOCKERS_OR_CHANGED_SOURCE"
             if item.get("version_recheck_reason") == "SOURCE_CHANGED_DAILY_LIMIT":
                 item["next_action"] = "DAILY_RESEARCH_LIMIT_WAIT_NEXT_BASIS"
-        from app.jobs.tw_program_nomination import enqueue_analysis
-        with SessionLocal() as db:
-            automatic_analysis = observation_policy.automatic_analysis
+        from app.jobs.tw_program_nomination import enqueue_checkpoint_analysis
+        automatic_analysis = observation_policy.automatic_analysis
         pending_analyses = [item for item in deferred.values() if item.get("program_analysis_pending")]
         # Queue the qualified batch durably. JobService owns the two-slot
         # capacity; a timer-side two-item cap would waste completed capacity
         # and leave observations behind at the next session rollover.
         for item in pending_analyses[:settings.taiwan_swing_research_batch_size] if automatic_analysis else ():
+            if job_service.job_admission_closed():
+                break
             try:
                 receipts = []
                 for ref in item["observation_refs"]:
                     with SessionLocal() as db:
-                        receipt = measured("program_admission", enqueue_analysis, db, ref["creation_id"], ref["revision_id"])
-                        receipts.append(receipt["id"])
+                        receipt = measured("program_admission", enqueue_checkpoint_analysis, db, ref["creation_id"], ref["revision_id"])
+                        if receipt is not None:
+                            receipts.append(receipt["id"])
                 item.update(program_analysis_pending=False, program_analysis_jobs=receipts)
                 item.pop("program_analysis_error", None)
+            except job_service.JobAdmissionClosed:
+                # The same observation remains eligible on the next turn.
+                break
             except Exception as error:
                 item["program_analysis_error"] = type(error).__name__ + ":" + str(error)[:300]
                 logger.exception("Program analysis admission failed; observation remains saved")
@@ -4464,7 +4776,7 @@ def _run_taiwan_research_checkpoint(directory, current_basis, historical, now, s
         advanced = (fresh or state["last_version_probe"]["changed"] or
                     recovery_report["inspected"] or performance["stages"].get("technical_score")
                     or performance["stages"].get("resume_inputs") or performance["stages"].get("history_prepare"))
-        tick["continue_accepted_work"] = bool(advanced and (state["cursor"] < len(ids)
+        tick["continue_accepted_work"] = bool(not job_service.job_admission_closed() and advanced and (state["cursor"] < len(ids)
             or any(_taiwan_accepted_detail_ready(item, now) for item in deferred.values())))
         state["last_result"] = tick
         save()
@@ -4478,9 +4790,6 @@ def _add_taiwan_mid_swing_research_job(scheduler: Any) -> bool:
         return False
     from apscheduler.triggers.combining import OrTrigger
     from apscheduler.triggers.cron import CronTrigger
-    from apscheduler.events import EVENT_JOB_EXECUTED, EVENT_JOB_SUBMITTED
-    from apscheduler.schedulers.base import STATE_RUNNING
-    from threading import Lock
     interval = settings.taiwan_swing_research_interval_minutes
     triggers = [
         CronTrigger(day_of_week="mon-fri", hour=15, minute=f"45-59/{interval}", timezone="Asia/Taipei"),
@@ -4499,29 +4808,8 @@ def _add_taiwan_mid_swing_research_job(scheduler: Any) -> bool:
     scheduler.add_job(run_taiwan_mid_swing_research, trigger=trigger,
         kwargs={"scheduled": True},
         id="taiwan_mid_swing_research", replace_existing=True, coalesce=True, max_instances=1)
-    # A fast executor can finish before APScheduler persists the next cron
-    # fire time. Rearm only once both events for that exact firing arrive.
-    submitted = completed_early = None
-    event_lock = Lock()
-
-    def continue_completed_slice(event):
-        nonlocal submitted, completed_early
-        if event.job_id != "taiwan_mid_swing_research":
-            return
-        with event_lock:
-            if event.code == EVENT_JOB_SUBMITTED:
-                submitted = event.scheduled_run_times[-1]
-                rearm = submitted == completed_early
-                completed_early = None
-            else:
-                if not isinstance(event.retval, dict) or not event.retval.get("continue_accepted_work"):
-                    return
-                rearm = event.scheduled_run_time == submitted
-                if not rearm:
-                    completed_early = event.scheduled_run_time
-        if rearm and scheduler.state == STATE_RUNNING:
-            scheduler.modify_job(event.job_id, next_run_time=datetime.now(_timezone()))
-    scheduler.add_listener(continue_completed_slice, EVENT_JOB_EXECUTED | EVENT_JOB_SUBMITTED)
+    from app.jobs.scheduler_continuation import continue_completed_slices
+    continue_completed_slices(scheduler, "taiwan_mid_swing_research")
     return True
 
 
@@ -4537,6 +4825,17 @@ def _add_us_watchlist_research_job(scheduler: Any) -> bool:
         trigger=CronTrigger(minute=CRON_MINUTES, timezone=US_MARKET_TIMEZONE),
         id="us_watchlist_research", replace_existing=True, coalesce=True, max_instances=1)
     return True
+
+
+def refresh_scheduled_resource_data() -> None:
+    from app.resource_market.service import refresh_due_resource_subscriptions
+
+    with SessionLocal() as db:
+        results = refresh_due_resource_subscriptions(db)
+    for result in results:
+        if result["status"] != "success":
+            logger.warning("Resource subscription %s errors=%s warnings=%s",
+                           result["status"], result["error_count"], result["warnings"])
 
 
 def start_scheduler() -> Any | None:
@@ -4589,6 +4888,37 @@ def start_scheduler() -> Any | None:
             self._omi_was_running = False
             super().__init__(**kwargs)
 
+        _coverage_pool = None
+
+        def submit_coverage_read(self, operation, *args):
+            # The audit is max_instances=1. Its in-flight callback joins all
+            # submitted reads before APScheduler may attest quiescence.
+            import os
+            from concurrent.futures.process import BrokenProcessPool
+            from app.jobs.postgres_readers import admitted_release, reader_pool
+
+            width = min(settings.taiwan_completed_coverage_read_workers, os.cpu_count() or 1)
+            release = admitted_release()
+            if (not release or width < 2 or self.restart_pause_requested()
+                    or getattr(self, "_omi_drain", None) is not None):
+                return None
+            if self._coverage_pool is None:
+                self._coverage_pool = reader_pool(release, width)
+            try:
+                return self._coverage_pool.submit(operation, *args)
+            except BrokenProcessPool:
+                self._coverage_pool.shutdown(wait=True, cancel_futures=True)
+                self._coverage_pool = None
+                raise
+
+        def shutdown(self, wait=True):
+            try:
+                super().shutdown(wait=wait)
+            finally:
+                if self._coverage_pool is not None:
+                    self._coverage_pool.shutdown(wait=True, cancel_futures=True)
+                    self._coverage_pool = None
+
         def _process_jobs(self):
             with self._omi_admission_lock:
                 if self._omi_pause is not None:
@@ -4633,6 +4963,15 @@ def start_scheduler() -> Any | None:
                     self.resume()
 
     scheduler = OwnedScheduler(timezone=_timezone())
+
+    # Subscription mode is the opt-in. The legacy market refresh switch
+    # controls the TW batch, not the user's cross-market subscriptions.
+    from app.settings.market_data_subscription import RESOURCE_QUOTE_INTERVALS
+    scheduler.add_job(
+        refresh_scheduled_resource_data, trigger="interval",
+        seconds=RESOURCE_QUOTE_INTERVALS["quote_seconds"],
+        id="resource_subscriptions", replace_existing=True, coalesce=True, max_instances=1,
+    )
 
     if settings.enable_scheduler:
         hour, minute = _parse_hour_minute(settings.scheduler_market_refresh_time)
@@ -4919,7 +5258,7 @@ def start_scheduler() -> Any | None:
         settings.scheduler_us_intraday_materializer_max_symbols,
     )
     logger.info(
-        "Job scheduler started. core_scheduler_enabled=%s; market_daily_refresh=%s %s weekdays; market_margin_daily_refresh=%s %s weekdays; market_chip_daily_refresh=%s %s weekdays; market_chip_margin_daily_refresh=%s %s weekdays enabled=%s; us_market_daily_refresh=%s %s %s enabled=%s; jp_market_watchlist_resource_refresh=%s %s %s enabled=%s; kr_market_watchlist_resource_refresh=%s %s %s enabled=%s; watchlist_radar_auto_snapshot=%s %s %s reconcile_interval=%sm reconcile_until=%s enabled=%s; taiwan_futures_quote_collector interval=%ss enabled=%s; taiwan_derivatives_refresh=%s %s %s enabled=%s; dispatch_schedule_tick interval=%ss enabled=%s.",
+        "Job scheduler started. core_scheduler_enabled=%s; market_daily_refresh=%s %s weekdays; market_margin_daily_refresh=%s %s weekdays; market_chip_daily_refresh=%s %s weekdays; market_chip_margin_daily_refresh=%s %s weekdays enabled=%s; us_market_daily_refresh=%s %s %s enabled=%s; jp_market_watchlist_resource_refresh=%s %s %s enabled=%s; kr_market_watchlist_resource_refresh=%s %s %s enabled=%s; watchlist_radar_auto_snapshot=%s %s %s reconcile_interval=%sm enabled=%s; taiwan_futures_quote_collector interval=%ss enabled=%s; taiwan_derivatives_refresh=%s %s %s enabled=%s; dispatch_schedule_tick interval=%ss enabled=%s.",
         settings.enable_scheduler,
         settings.scheduler_market_refresh_time,
         settings.timezone,
@@ -4945,8 +5284,7 @@ def start_scheduler() -> Any | None:
         settings.scheduler_watchlist_radar_time,
         settings.scheduler_watchlist_radar_day_of_week,
         settings.timezone,
-        max(int(settings.scheduler_watchlist_radar_reconcile_interval_minutes), 5),
-        settings.scheduler_watchlist_radar_reconcile_until,
+        settings.scheduler_watchlist_radar_reconcile_interval_minutes,
         watchlist_radar_snapshot_enabled,
         max(int(settings.scheduler_taiwan_futures_interval_seconds), 10),
         taiwan_futures_collector_enabled,

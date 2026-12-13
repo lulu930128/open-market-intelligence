@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session, aliased
 from sqlalchemy import func
 from sqlalchemy.exc import SQLAlchemyError
 
+from app.db.query_expressions import json_integer
 from app.db.models import JobRun, MarketDatasetCoverageCheckpoint
 from app.db.write_coordination import run_with_sqlite_write_retry
 from app.config import settings
@@ -22,13 +23,12 @@ from app.market.daily_price_transaction import TaiwanOfficialDailyTransaction
 from app.market.daily_ohlcv_platform import refresh_taiwan_official_daily_venue, qualify_taiwan_eod_universe
 from app.market_data.eod_coverage import (
     eod_reconcile_bounds,
-    expected_eod_trade_date,
     TW_DATASET_ID,
     TW_SCOPE_KEY,
     normalize_coverage_market,
-    persist_eod_coverage,
-    reconcile_eod_coverage,
 )
+from app.pipelines.eod_coverage import expected_eod_trade_date, reconcile_eod_coverage
+from app.db.eod_checkpoint import persist_eod_coverage
 from app.us_market.full_market_eod import US_FULL_MARKET_EOD_LIFECYCLE
 
 
@@ -42,7 +42,7 @@ def enqueue_pending_tw_eod_continuation(db: Session, *, current_date: date):
                 row.expected_trade_date < current_date, row.repair_status == "partial",
                 (row.next_retry_at.is_(None) | (row.next_retry_at <= datetime.now(timezone.utc))),
                 JobRun.job_type == MARKET_EOD_COVERAGE_RECONCILE_JOB_TYPE, JobRun.status == "success",
-                func.json_extract(JobRun.result_json, "$.continuation_required") == 1,
+                json_integer(JobRun.result_json, "$.continuation_required") == 1,
                 ~db.query(newer.id).filter(newer.dataset_id == row.dataset_id, newer.scope_key == row.scope_key,
                     newer.expected_trade_date == row.expected_trade_date, newer.id > row.id).exists())
         .order_by(row.updated_at, row.id).first())
@@ -159,7 +159,7 @@ def _run_us_grouped(db, job_id, day, progress):
         prior = (db.query(JobRun).filter(
             JobRun.job_type == MARKET_EOD_COVERAGE_RECONCILE_JOB_TYPE,
             JobRun.target == "US:full_market_stock_universe", JobRun.id != job_id,
-            JobRun.started_at.isnot(None), func.json_extract(JobRun.request_json, "$.grouped_daily") == 1
+            JobRun.started_at.isnot(None), json_integer(JobRun.request_json, "$.grouped_daily") == 1
         ).order_by(JobRun.id.desc()))
         for job in prior:
             request = json.loads(job.request_json or "{}")

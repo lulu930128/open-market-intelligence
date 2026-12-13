@@ -5,9 +5,10 @@ import json
 import logging
 from time import monotonic
 
-from sqlalchemy import LargeBinary, cast, func, or_, select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.orm import defer
 
+from app.db.query_expressions import json_integer, utf8_length
 from app.db.models import FixedResearchResult as Result, FixedResearchSession as Day, JobRun
 from app.config import settings
 from app.jobs import service as jobs
@@ -155,7 +156,7 @@ def attach_plan_successors(db, *, key, parent, evidence_hash, refs, settled_job=
         _compact_head_field(p, "$.deleted_at").is_(None),
         func.json_extract(p.summary_json, "$.as_of_trade_date") == str(key[0]))
     evidence = func.json_extract(p.summary_json, "$.evidence_hash")
-    rows = db.execute(select(p.creation_id, p.revision_id, evidence, func.json_extract(p.summary_json, "$.screening.plan_ready"))
+    rows = db.execute(select(p.creation_id, p.revision_id, evidence, json_integer(p.summary_json, "$.screening.plan_ready"))
         .where(*scope, p.revision_id.in_([rev for _, rev in requested])))
     verified = {(identity, rev):(digest, ready) for identity, rev, digest, ready in rows
                 if (identity, rev) in requested and digest and ready in (0, 1)}
@@ -302,7 +303,7 @@ def _handoff_analysis(factory, key):
             db.execute(update(Result).where(Result.basis == key[0], Result.stock_id == key[1],
                 Result.status == "WAIT_ANALYSIS",
                 func.json_extract(Result.result_json, "$.observations") == raw_refs).values(result_json=document,
-                    summary_json=func.json_set(Result.summary_json, "$.result_bytes", func.length(cast(document, LargeBinary)))))
+                    summary_json=func.json_set(Result.summary_json, "$.result_bytes", utf8_length(document))))
     return reconciled
 
 
@@ -458,7 +459,7 @@ def _resume_blocked_cycle(factory, key, raw_summary):
                                           func.json(canonical_json(reasons))))
         summary_text = canonical_json(summary)
         if recovered:
-            summary_text = func.json_set(summary_text, "$.result_bytes", func.length(cast(values["result_json"], LargeBinary)))
+            summary_text = func.json_set(summary_text, "$.result_bytes", utf8_length(values["result_json"]))
         changed = db.execute(update(Result).where(Result.basis == key[0], Result.stock_id == key[1],
             Result.status == "DATA_BLOCKED", Result.summary_json == raw_summary).values(
                 summary_json=summary_text, **values)).rowcount
@@ -481,6 +482,7 @@ def dispatch_day(*, factory, basis, now, directory, write_checkpoint, scheduled=
             first = db.scalar(select(func.min(Day.basis))) or basis
             through = min(first, date.fromisoformat(adopted["day"]) if adopted else first) - timedelta(days=1)
         while through < basis:
+            jobs.require_job_admission()
             candidate = through + timedelta(days=1)
             if not has_taiwan_calendar_year(candidate.year):
                 break
@@ -489,6 +491,7 @@ def dispatch_day(*, factory, basis, now, directory, write_checkpoint, scheduled=
                     fixed_roster.policy_on(db, candidate, policy), due_now)
                 db.commit()  # Release SQLite between recovered sessions; the date/symbol keys deduplicate replay.
             through = candidate
+        jobs.require_job_admission()
         _ensure_day(db, basis, fixed_roster.roster_on(changes, basis), fixed_roster.policy_on(db, basis, policy), due_now)
         db.commit()
         rows = db.execute(select(Result.basis, Result.stock_id, Result.status, Result.summary_json)
@@ -513,6 +516,7 @@ def dispatch_day(*, factory, basis, now, directory, write_checkpoint, scheduled=
     if source_versions is None:
         source_versions = _fixed_source_versions
     for day, group in blocked.items():
+        jobs.require_job_admission()
         # The canonical revision reader accepts 5000 IDs per query; this is a read page, not a roster limit.
         symbols = list(group)
         for start in range(0, len(symbols), 5000):
@@ -526,6 +530,7 @@ def dispatch_day(*, factory, basis, now, directory, write_checkpoint, scheduled=
     due_keys = set(keys)
     for key in dict.fromkeys([*keys, *cycles]):
         try:
+            jobs.require_job_admission()
             if key in cycles and not _resume_blocked_cycle(factory, key, cycles[key]) and key not in due_keys:
                 continue
             dispatched += dispatch_one(factory, key, now=now, scheduled=scheduled)
@@ -535,8 +540,12 @@ def dispatch_day(*, factory, basis, now, directory, write_checkpoint, scheduled=
             failures.append({"basis": str(key[0]), "stock_id": key[1], "error": type(exc).__name__})
             logger.exception("Fixed research admission failed for %s", key)
     try:
+        jobs.require_job_admission()
         dispatched += _resume_finished(factory, now=now, review_plans=True)
+        jobs.require_job_admission()
         dispatched += _dispatch_monthly_reports(factory, basis, now, scheduled)
+    except jobs.JobAdmissionClosed:
+        pass
     except Exception as exc:
         failures.append({"scope": "fixed_terminal_context", "error": type(exc).__name__})
         logger.exception("Fixed terminal context recovery remains pending")
@@ -564,6 +573,8 @@ def _dispatch_monthly_reports(factory, basis, now, scheduled):
         external = read_price_map_external_revision()
     dispatched = 0
     for symbol, previous in receipts.items():
+        if jobs.job_admission_closed():
+            break
         if previous.get("job_id") in active:
             continue
         changed = (previous.get("input_revision") != revisions.get(symbol, 0)
@@ -656,9 +667,9 @@ def _resume_finished(factory, *, now, stock_ids=None, trade_dates=None, review_p
         flow = func.json_extract(Result.summary_json, "$.institutional_context.status")
         pending = or_(flow.is_(None), flow.in_(("unknown", "partial")))
         if review_plans:
-            plan = func.json_extract(Result.summary_json, "$.legacy_plan_review")
+            plan = json_integer(Result.summary_json, "$.legacy_plan_review")
             pending = or_(pending, plan.is_(None), plan == 1,
-                func.coalesce(func.json_extract(Result.summary_json, "$.quarter_receipt_checked"), 0) != QUARTER_PROJECTION_VERSION,
+                func.coalesce(json_integer(Result.summary_json, "$.quarter_receipt_checked"), 0) != QUARTER_PROJECTION_VERSION,
                 (Result.status == "NO_SETUP") & func.json_extract(Result.summary_json, "$.fixed_plan_bindings").is_(None)
                 & or_(*(func.instr(func.json_extract(Result.summary_json, "$.reason_codes"), code) > 0
                         for code in FIXED_SELECTION_LIMITS)))
@@ -670,12 +681,13 @@ def _resume_finished(factory, *, now, stock_ids=None, trade_dates=None, review_p
     dispatched = 0
     for row in rows:
         try:
+            jobs.require_job_admission()
             dispatched += _resume_finished_row(factory, row, now, trade_dates, review_plans)
         except jobs.JobAdmissionClosed:
             break
         except Exception:
             logger.exception("Fixed terminal report recovery remains pending for %s on %s", row.stock_id, row.basis)
-    if review_plans:
+    if review_plans and not jobs.job_admission_closed():
         _enrich_arrived_quarters(factory, enabled, now)
     return dispatched
 
@@ -687,7 +699,7 @@ def _commit_context(db, key, status, raw_summary, summary, document=None, *, nex
         values.update(status=next_status, next_check=None)
     if document is not None:
         values.update(result_json=document, summary_json=func.json_set(values["summary_json"], "$.result_bytes",
-            func.length(cast(document, LargeBinary))))
+            utf8_length(document)))
     db.rollback()
     reserve_write(db)
     if not _context_currently_enabled(db, key):
@@ -720,6 +732,8 @@ def _enrich_arrived_quarters(factory, enabled, now):
             Result.basis == basis, Result.stock_id.in_(enabled), Result.status.in_(FINISHED_STATUSES),
             func.json_extract(Result.summary_json, "$.quarter_research_mode") == "current_basis", newer)).all()
     for symbol, status, raw_summary in rows:
+        if jobs.job_admission_closed():
+            break
         try:
             with factory() as db:
                 summary = json.loads(raw_summary)
@@ -930,7 +944,7 @@ def wake_after_history(db, job_id):
     symbol = history_job.target.split(":", 1)[0]
     rows = db.execute(select(Result.basis, Result.stock_id, Result.summary_json).where(
         Result.stock_id == symbol, Result.status == "DATA_BLOCKED",
-        func.json_extract(Result.summary_json, "$.repair_job_id") == job_id)).all()
+        json_integer(Result.summary_json, "$.repair_job_id") == job_id)).all()
     db.rollback()
     for basis, stock_id, summary in rows:
         dispatch_one(SessionLocal, (basis, stock_id), now=datetime.now(TAIWAN_TZ),

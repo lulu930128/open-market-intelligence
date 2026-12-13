@@ -23,6 +23,9 @@ def build_tw_workspace_header(db: Session, *, now: datetime | None = None) -> di
     presentation = taiwan_presentation_session(checked_at)
     trade_date = presentation["trade_date"]
     assert isinstance(trade_date, date)
+    # Compare instants on the evidence date. SQLite stores TW wall time here,
+    # whereas PostgreSQL renders the same timestamptz in the session zone (UTC).
+    close_at = datetime.combine(trade_date, TAIWAN_SESSION_CLOSE_TIME, tzinfo=TAIWAN_TZ)
     with db.no_autoflush:
         state = TaiwanIntradayStockState
         observed = func.coalesce(state.snapshot_as_of, state.event_time)
@@ -39,7 +42,7 @@ def build_tw_workspace_header(db: Session, *, now: datetime | None = None) -> di
         ).subquery()
         oldest, newest, completed = db.query(
             func.min(ranked.c.observed), func.max(ranked.c.observed),
-            func.max(case((func.time(ranked.c.event_time) >= TAIWAN_SESSION_CLOSE_TIME.isoformat(), 1), else_=0)),
+            func.max(case((ranked.c.event_time >= close_at, 1), else_=0)),
         ).filter(ranked.c.ordinal == 1).one()
         oldest, newest = _aware_taipei(oldest), _aware_taipei(newest)
         freshness, age = _freshness_status(

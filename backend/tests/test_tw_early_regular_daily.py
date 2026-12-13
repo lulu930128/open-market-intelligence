@@ -14,7 +14,7 @@ from app.market.providers.tw_official_daily import TWSE_RWD_DAILY_RESOURCE_ID, p
 from app.market.taiwan_rules import expected_daily_price_date, expected_daily_research_date
 from app.market.tw_daily_freshness import read_taiwan_daily_freshness, read_taiwan_daily_freshness_batch
 from app.market.tw_price_map_screening import _read_completed_daily_observations
-from app.market_data import eod_coverage as owner
+from app.pipelines import eod_coverage as owner
 from app.sources.defaults import TWSE_RWD_DAILY_TRADING_SOURCE_NAME
 from test_tw_official_daily_platform import db, FakeResponse, FIXTURE_ROOT  # noqa: F401
 from test_tw_daily_candidate_repository import _query
@@ -276,7 +276,7 @@ def test_final_tpex_secondary_remains_readable_in_canonical_and_freshness(db):
 def test_foreign_etf_keeps_ohlcv_until_receipt_can_supply_qualified_turnover(db):
     from app.market.providers.tw_etf import ETF_PRODUCT_URLS, EtfReferenceReceipt
     from app.market.tw_etf import _persist_etf_reference
-    from app.market_data.eod_coverage import compute_eod_coverage
+    from app.pipelines.eod_coverage import compute_eod_coverage
 
     db.add(StockMaster(stock_id="00636K", market="TWSE", instrument_type="etf", is_active=True))
     db.commit()

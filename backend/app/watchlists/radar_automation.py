@@ -23,6 +23,7 @@ from app.db.models import (
     WatchlistRadarSnapshotRun,
 )
 from app.market.tw_daily_freshness import latest_taiwan_daily_date
+from app.market.trading_calendar import taiwan_presentation_session
 from app.watchlists.radar_rule_contract import (
     RADAR_V1_FROZEN_AT,
     RADAR_V1_LIFECYCLE_STATUS,
@@ -132,6 +133,8 @@ def get_watchlist_radar_v2_outcome_due_coverage(
             == RADAR_V2_ACTIVE_RULE_CONFIG_HASH
         )
         .filter(RadarOutcomePath.status == "pending")
+        .filter(RadarOutcomePath.outcome_contract_version == RADAR_V2_ACTIVE_CONTRACT["outcome_contract_version"],
+                RadarOutcomePath.outcome_config_hash == RADAR_V2_ACTIVE_CONTRACT["outcome_config_hash"])
     )
     if latest_available_trade_date is not None:
         query = query.filter(
@@ -140,19 +143,10 @@ def get_watchlist_radar_v2_outcome_due_coverage(
         )
     else:
         query = query.filter(False)
-    due_count = int(
-        query.with_entities(
-            func.count(func.distinct(RadarOutcomePath.id))
-        ).scalar()
-        or 0
-    )
-    oldest_due_trade_date = (
-        query.with_entities(
-            func.min(RadarOutcomePath.horizon_end_trade_date)
-        ).scalar()
-        if due_count
-        else None
-    )
+    due_count, oldest_due_trade_date = query.with_entities(
+        func.count(func.distinct(RadarOutcomePath.id)),
+        func.min(RadarOutcomePath.horizon_end_trade_date),
+    ).one()
     initialization_query = radar_shadow_v2_service.radar_v2_initialization_query(
         db, rule_version=RADAR_V2_ACTIVE_RULE_VERSION,
     ).filter(
@@ -212,7 +206,8 @@ def reconcile_watchlist_radar_v2_outcomes(
                         RadarOutcomePath.horizon_end_trade_date <= due_before if due_before is not None else False)
                 .group_by(RadarUniverseObservation.group_id, RadarUniverseObservation.mode).all()
             ))
-            scopes.sort(key=lambda scope: ((attempted.get(scope) or datetime.min).replace(tzinfo=None), scope))
+            scopes.sort(key=lambda scope: (
+                scope not in attempted, (attempted.get(scope) or datetime.min).replace(tzinfo=None), scope))
     results: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
     aggregate_keys = (
@@ -235,14 +230,22 @@ def reconcile_watchlist_radar_v2_outcomes(
     due_count_before_slice = None
     if work_slice is not None:
         with measure_outcome_phase(timing, "coverage_query"):
-            due_count_before_slice = get_watchlist_radar_v2_outcome_due_coverage(
+            initial_coverage = get_watchlist_radar_v2_outcome_due_coverage(
                 db=db, group_ids=resolved_group_ids, modes=resolved_modes,
-                as_of_trade_date=as_of_trade_date,
-            )["due_count"]
+                as_of_trade_date=due_before,
+            )
+            due_count_before_slice = initial_coverage["due_count"]
+            as_of_trade_date = due_before
 
     for index, (group_id, mode) in enumerate(scopes, start=1):
         if work_slice is not None and work_slice.exhausted():
             break
+        if (work_slice is not None and not initial_coverage["initialization_pending_count"]
+                and (group_id, mode) not in attempted):
+            # This scope has neither a due horizon nor an initialization.
+            # Recount the entire ledger below to include any concurrent work.
+            completed_scope_count += 1
+            continue
         if progress_callback is not None:
             progress_callback(
                 index - 1,
@@ -431,6 +434,8 @@ def get_watchlist_radar_daily_coverage(
                 >= earliest_date
             )
             .filter(RadarOutcomePath.status == "pending")
+            .filter(RadarOutcomePath.outcome_contract_version == RADAR_V2_ACTIVE_CONTRACT["outcome_contract_version"],
+                    RadarOutcomePath.outcome_config_hash == RADAR_V2_ACTIVE_CONTRACT["outcome_config_hash"])
             .filter(
                 RadarOutcomePath.horizon_end_trade_date
                 <= snapshot_date
@@ -632,6 +637,7 @@ def run_watchlist_radar_automation(
     evaluate_before_date: date | None = None,
     evaluate_lookback_days: int = 10,
     save_snapshots: bool = True,
+    scheduled: bool = False,
     radar_rule_version: str = radar_outcome_service.RADAR_RULE_VERSION,
     progress_callback: ProgressCallback | None = None,
     checkpoint=None, resume_state: dict | None = None,
@@ -748,6 +754,22 @@ def run_watchlist_radar_automation(
                 continue
 
             try:
+                if scheduled:
+                    # A recovery job can revisit an already committed scope.
+                    # Preserve its actual decision and membership as observed.
+                    saved = db.query(WatchlistRadarSnapshotRun.id).filter_by(
+                        group_id=group_id, mode=mode, include_children=include_children,
+                        enabled_only=enabled_only, snapshot_date=before_date,
+                        radar_rule_version=RADAR_V2_ACTIVE_RULE_VERSION,
+                    ).scalar()
+                    if saved is not None:
+                        state.totals["radar_existing_count"] += 1
+                        results.append({**row, "snapshot_id": saved, "snapshot_status": "existing",
+                                        "snapshot_date": before_date.isoformat()})
+                        scope_finished()
+                        continue
+                    if taiwan_presentation_session()["trade_date"] != before_date:
+                        raise ValueError("RADAR_OBSERVATION_WINDOW_CLOSED")
                 radar, v2_universe = (
                     radar_service.get_watchlist_group_radar_bundle(
                         db=db,
@@ -793,7 +815,10 @@ def run_watchlist_radar_automation(
                     db=db, radar=radar, universe_items=v2_universe,
                     materialize_cross_market_snapshots=True,
                 )
+                active_radar["enabled_only"] = enabled_only
                 def persist_active_scope():
+                    if scheduled and taiwan_presentation_session()["trade_date"] != before_date:
+                        raise ValueError("RADAR_OBSERVATION_WINDOW_CLOSED")
                     return radar_active_v2_service.persist_radar_v2_active(
                         db=db, radar=active_radar, group_id=group_id, mode=mode,
                     )
@@ -801,7 +826,8 @@ def run_watchlist_radar_automation(
                 active_result = run_with_sqlite_write_retry(
                     db, persist_active_scope, reset_session_before_attempt=True, reserve_writer=True)
                 active_outcomes = radar_shadow_v2_service.evaluate_pending_radar_v2_outcomes(
-                    db=db, evaluation_ids=active_result["evaluation_ids"],
+                    db=db, evaluation_ids=active_result["evaluation_ids"], initialize_only=True,
+                    initialize_limit=len(active_result["evaluation_ids"]),
                     group_id=group_id, mode=mode, rule_version=str(active_result["rule_version"]),
                     propagate_contention=True,
                 )

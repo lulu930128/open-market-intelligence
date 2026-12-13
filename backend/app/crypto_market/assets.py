@@ -26,10 +26,13 @@ class CryptoAssetDefinition:
     okx_perpetual: bool = True
     market_cap: bool = True
     taiwan_spread: bool = False
+    # Keep subscription, watchlist and observation keys stable through rebrands.
+    current_ticker: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "asset": self.asset,
+            "current_ticker": self.current_ticker or self.asset,
             "name": self.name,
             "coin_id": self.coin_id,
             "priority": self.priority,
@@ -108,7 +111,8 @@ CRYPTO_ASSET_REGISTRY: tuple[CryptoAssetDefinition, ...] = (
     ),
     CryptoAssetDefinition(
         asset="TON",
-        name="Toncoin",
+        current_ticker="GRAM",
+        name="Gram (Toncoin)",
         coin_id="the-open-network",
         priority=CRYPTO_PRIORITY_MAJOR,
         default_subscription_mode=SUBSCRIPTION_ON_SELECT,
@@ -132,13 +136,13 @@ def list_crypto_assets() -> list[CryptoAssetDefinition]:
 def get_crypto_asset(asset: str) -> CryptoAssetDefinition | None:
     normalized = str(asset or "").strip().upper()
     return next(
-        (definition for definition in CRYPTO_ASSET_REGISTRY if definition.asset == normalized),
+        (definition for definition in CRYPTO_ASSET_REGISTRY if normalized in (definition.asset, definition.current_ticker)),
         None,
     )
 
 
 def crypto_asset_codes() -> tuple[str, ...]:
-    return tuple(definition.asset for definition in CRYPTO_ASSET_REGISTRY)
+    return tuple(code for item in CRYPTO_ASSET_REGISTRY for code in (item.asset, item.current_ticker) if code)
 
 
 def coin_ids_by_asset() -> dict[str, str]:

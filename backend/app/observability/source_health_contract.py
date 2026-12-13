@@ -31,7 +31,15 @@ def daily_row_status(
     if row_count <= 0:
         return "empty", False, "empty", empty_reason
 
-    if freshness_required and expected_data_date is not None and latest_data_date is not None:
+    if freshness_required and expected_data_date is not None:
+        if latest_data_date is None:
+            return "unknown", False, "unknown", "Local rows have no verifiable data date."
+        if latest_data_date > expected_data_date:
+            return (
+                "future", False, "future",
+                f"Latest data date {latest_data_date.isoformat()} is ahead of expected "
+                f"{expected_data_date.isoformat()}.",
+            )
         if latest_data_date < expected_data_date:
             return (
                 "stale",

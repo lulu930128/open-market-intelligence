@@ -7,7 +7,8 @@ from uuid import uuid4
 from typing import Any
 
 from app.portfolio.receipts import PortfolioError, RevisionConflict, encode, iso, scope_revision, utc, write_once
-from sqlalchemy.orm import Session
+from sqlalchemy import func, select, true
+from sqlalchemy.orm import Session, aliased
 
 from app.db.models import JPStockMaster, KRStockMaster, PortfolioHolding, PortfolioReceipt, StockMaster, USStockMaster
 from app.jp_market.sources import normalize_jp_symbol
@@ -198,22 +199,33 @@ def list_holdings(db: Session, *, limit=500, offset=0, **filters) -> list[dict[s
 
 def holdings_summary(db: Session, *, market=None, account_ref=None, position_type=None, limit=None):
     market = normalize_market(market) if market else None
-    # Keep the revision, observation and positions on one SQLite read snapshot.
-    conn = db.connection()
-    if conn.dialect.name == "sqlite" and not conn.connection.driver_connection.in_transaction:
-        conn.exec_driver_sql("BEGIN")
-    holdings = list_holdings(db, market=market, account_ref=account_ref, position_type=position_type, limit=None)
-    observations = db.query(PortfolioReceipt).filter_by(kind="inventory")
+    receipts = select(PortfolioReceipt)
     if market:
-        observations = observations.filter_by(market=market)
+        receipts = receipts.filter_by(market=market)
     if account_ref:
-        observations = observations.filter_by(account_ref=account_ref)
-    latest = observations.order_by(PortfolioReceipt.revision.desc()).first()
+        receipts = receipts.filter_by(account_ref=account_ref)
+    latest = (receipts.filter_by(kind="inventory").order_by(PortfolioReceipt.revision.desc())
+              .with_only_columns(PortfolioReceipt.result_json).limit(1).scalar_subquery())
+    summary = select(
+        receipts.with_only_columns(func.max(PortfolioReceipt.revision)).scalar_subquery().label("revision"),
+        latest.label("observation"),
+    ).subquery()
+    positions = effective_holdings(db, market=market, account_ref=account_ref,
+                                   position_type=position_type).order_by(None).subquery()
+    holding = aliased(PortfolioHolding, positions)
+    # A single statement pins receipt and holding reads to the same snapshot,
+    # including when this session has already performed other reads.
+    rows = db.execute(select(summary.c.revision, summary.c.observation, holding)
+                      .select_from(summary.outerjoin(positions, true()))
+                      .order_by(holding.market, holding.symbol, holding.id)
+                      .execution_options(populate_existing=True)).all()
+    revision, observation, _ = rows[0]
+    holdings = [holding_to_dict(item) for _, _, item in rows if item is not None]
     costs = [h["cost_amount"] for h in holdings if h["cost_amount"] is not None]
     currencies = sorted({h["currency"] for h in holdings})
     return {
-        "market": market, "revision": scope_revision(db, market, account_ref),
-        "latest_observation": json.loads(latest.result_json) if latest else None,
+        "market": market, "revision": revision or 0,
+        "latest_observation": json.loads(observation) if observation is not None else None,
         "unconfirmed_positions": [h["id"] for h in holdings
                                   if h["reconciliation_status"] not in ("user_confirmed", "observed")],
         "holding_count": len(holdings), "cost_basis_count": len(costs),

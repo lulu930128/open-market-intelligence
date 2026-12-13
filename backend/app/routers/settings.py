@@ -1,3 +1,4 @@
+from datetime import date
 import logging
 from typing import Literal
 
@@ -42,14 +43,26 @@ from app.research import fixed_roster
 
 
 @router.get("/observation-screening/fixed-stocks")
-def get_fixed_stocks(db: Session = Depends(get_db)):
-    return fixed_roster.project(db, fixed_roster.roster_on(fixed_roster.read_timeline(db)))
+def get_fixed_stocks(db: Session = Depends(get_db), market: Literal["TW", "US"] = "TW", basis: date | None = None):
+    if market == "US":
+        _require_us_fixed_roster(db)
+    return fixed_roster.read_roster(db, market, basis)
+
+
+def _require_us_fixed_roster(db):
+    from app.research.us_fixed_postclose import adoption
+    if adoption(db) is None:
+        raise HTTPException(503, detail="US_FIXED_RESEARCH_MIGRATION_0111_REQUIRED")
 
 
 @router.put("/observation-screening/fixed-stocks")
-def put_fixed_stocks(payload: fixed_roster.RosterUpdate, db: Session = Depends(get_db)):
+def put_fixed_stocks(payload: fixed_roster.RosterUpdate | fixed_roster.USRosterUpdate, db: Session = Depends(get_db),
+                     market: Literal["TW", "US"] = "TW"):
+    if market == "US":
+        _require_us_fixed_roster(db)
     try:
-        return fixed_roster.save_roster(db, payload)
+        model = fixed_roster.USRosterUpdate if market == "US" else fixed_roster.RosterUpdate
+        return fixed_roster.save_roster(db, model.model_validate(payload.model_dump()))
     except ValueError as exc:
         raise HTTPException(409 if str(exc) == "FIXED_ROSTER_REVISION_CONFLICT" else 422, detail=str(exc)) from exc
     except SqliteWriteBusyError as exc:

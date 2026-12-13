@@ -267,6 +267,58 @@ def test_eod_reverse_split_preserves_price_and_compares_on_same_share_basis(db):
     assert [r.close_price for r in db.query(USDailyPrice).order_by(USDailyPrice.trade_date)] == [10, 51]
 
 
+def test_action_freshness_and_research_use_same_interval_including_empty(db):
+    check_action_interval_freshness(db)
+
+
+def check_action_interval_freshness(db):
+    import hashlib
+    from dataclasses import replace
+    from datetime import timedelta
+    from app.ai.agentic_tools import scan_us_stock_gaps
+    from app.ai.market_context.regional_freshness import read_regional_data_freshness
+    from app.db.models import USCorporateAction
+    from app.market_data.integration_contracts import RawFetchReceiptV1
+    from app.us_market.corporate_action_history import persist_coverage, read_market_action_interval
+    from app.us_market.history_platform import required_dates
+
+    stock(db, "A")
+    stock(db, "B")
+    db.add(USCorporateAction(provider="legacy", symbol="A", action_type="split", event_date=DAY,
+                             split_from=1, split_to=2, fetched_at=NOW))
+    db.commit()
+    def gaps():
+        return scan_us_stock_gaps(db, "A", now=NOW, requested_capabilities=("corporate.actions",))
+    def table(at):
+        return read_regional_data_freshness(db, market="US", symbol="A",
+                   now=lambda: at)["data"]["tables"]["us_corporate_action"]
+    assert "us_corporate_action" in gaps()["missing"]
+    assert table(NOW)["availability"] == "missing"
+    body = '{"corporate_actions": {}, "next_page_token": null}'
+    receipt = RawFetchReceiptV1(provider="alpaca", source="alpaca.corporate_actions",
+        resource_id="alpaca.corporate_actions.history", url="https://data.alpaca.markets/v1/corporate-actions?symbols=A",
+        fetched_at=NOW, status_code=200, method="GET", raw_text=body, content_hash=hashlib.sha256(body.encode()).hexdigest(),
+        parser_version="alpaca.corporate_actions.v1")
+    def persist(symbols, start, receipts):
+        return persist_coverage(db, symbols=symbols, start=start, end=DAY, receipts=receipts, events=[])
+    persist(["A"], PREVIOUS, [receipt])
+    assert table(NOW)["freshness"] == "missing"  # two sessions do not cover a research horizon
+    ids = persist(["A"], min(required_dates(DAY, 90)), [receipt])
+    assert table(NOW - timedelta(seconds=1))["availability"] == "missing"
+    info = table(NOW)
+    assert info["availability"] == "available" and info["freshness"] == "current"
+    assert info["empty_result_is_valid"] and info["row_count"] == 0 and info["raw_result_ids"] == ids
+    assert "us_corporate_action" not in gaps()["missing"]
+    coverage = owner.compute_coverage(db, expected_trade_date=DAY)
+    assert not read_market_action_interval(db, coverage=coverage, cutoff=NOW)["facts_usable"]
+    coverage = replace(coverage, provider_diagnostics=({"resource": "nasdaq_listing_directory", "status": "source_dated"},))
+    assert read_market_action_interval(db, coverage=coverage, cutoff=NOW)["coverage_status"] == "partial"
+    persist(["B"], PREVIOUS, [receipt.model_copy(update={"url": receipt.url[:-1] + "B"})])
+    result = read_market_action_interval(db, coverage=coverage, cutoff=NOW)
+    assert result["facts_usable"] and result["expected_symbols"] == result["covered_symbols"] == 2
+    assert result["empty_result_is_valid"]
+
+
 def test_nasdaq_halt_xml_without_http_charset_preserves_utf8_receipt(monkeypatch):
     from app.us_market.providers import nasdaq
     from requests import Response
@@ -449,7 +501,7 @@ def test_0092_to_0093_isolated_sqlite_preserves_legacy_rows(tmp_path):
 @pytest.mark.parametrize("change", [None, "universe", "date", "qualification"])
 def test_materialized_snapshot_lifecycle_on_normal_coverage_reconcile(db, change):
     from dataclasses import replace
-    from app.market_data.eod_coverage import persist_eod_coverage
+    from app.db.eod_checkpoint import persist_eod_coverage
     stock(db, "A"); profile(db, "A"); db.commit()
     for day in (PREVIOUS, DAY):
         acquisition, _ = executor(payload(day))

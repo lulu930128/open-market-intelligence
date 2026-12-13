@@ -1,5 +1,6 @@
 ﻿param([ValidateSet(180)][int]$TimeoutSeconds = 180, [switch]$InspectRecovery,
-    [string]$RecoveryRequestId)
+    [string]$RecoveryRequestId, [string]$CompactRequestId, [string]$CompactVolume, [switch]$ResumeCompact,
+    [string]$RepairDailyLineageDigest)
 
 $ErrorActionPreference = 'Stop'
 
@@ -154,7 +155,12 @@ function Write-OmiUpdateReceipt {
     $directory = Join-Path $LogRoot 'updates'
     $null = New-Item -ItemType Directory -Path $directory -Force
     $path = Join-Path $directory ($Receipt.request_id + '.json')
-    $Receipt | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $path -Encoding UTF8
+    $temp = $path + '.' + [Guid]::NewGuid().ToString('N') + '.new'
+    $bytes = [Text.Encoding]::UTF8.GetBytes(($Receipt | ConvertTo-Json -Depth 8))
+    $stream = [IO.File]::Open($temp,'CreateNew','Write','None')
+    try { $stream.Write($bytes,0,$bytes.Length); $stream.Flush($true) } finally { $stream.Dispose() }
+    if ([IO.File]::Exists($path)) { [IO.File]::Replace($temp,$path,[NullString]::Value) }
+    else { [IO.File]::Move($temp,$path) }
 }
 
 function Get-OmiUpdateFailureCode {
@@ -304,7 +310,8 @@ function Invoke-OmiApplyUpdate {
     param([string]$LogRoot, [scriptblock]$Launch, [int]$TimeoutSeconds = 180,
         [string]$MutexName = 'OpenMarketIntelligenceLauncher',
         [string]$ExitEventName = 'OpenMarketIntelligenceLauncherExit',
-        [scriptblock]$CaptureOwner, [scriptblock]$VerifySuccessor, [string]$RecoveryRequestId)
+        [scriptblock]$CaptureOwner, [scriptblock]$VerifySuccessor, [string]$RecoveryRequestId,
+        [string]$CompactId, [string]$Volume, [switch]$Resume, [scriptblock]$StoppedMaintenance)
     $clock = [Diagnostics.Stopwatch]::StartNew()
     $receipt = [ordered]@{ request_id=[guid]::NewGuid().ToString('D'); action='ApplyUpdate';
         accepted_at=[DateTime]::UtcNow.ToString('o'); status='UNKNOWN'; old_owner_stop='UNCONFIRMED';
@@ -315,11 +322,43 @@ function Invoke-OmiApplyUpdate {
         recovery_state='UNVERIFIED'; vbs_invocations=0; update_applied='UNVERIFIED'; services_ready='UNAVAILABLE';
         backend_readiness='UNVERIFIED'; frontend_readiness='UNVERIFIED'; error=$null }
     $update=$null; $owner=$null; $exitEvent=$null; $identity=$null
-    $ownsUpdate=$false; $ownsOwner=$false; $abandoned=$false
+    $ownsUpdate=$false; $ownsOwner=$false; $abandoned=$false; $canWriteReceipt=-not $CompactId
     try {
         $update = [Threading.Mutex]::new($false, "$MutexName.ApplyUpdate")
         try { $ownsUpdate = $update.WaitOne(0) } catch [Threading.AbandonedMutexException] { $ownsUpdate=$true }
         if (-not $ownsUpdate) { throw 'UPDATE_ALREADY_IN_PROGRESS' }
+        if ($CompactId) {
+            $receipt.request_id=$CompactId
+            $receipt.compact_volume=$Volume
+            $priorPath=Join-Path $LogRoot ('updates\'+$CompactId+'.json')
+            if ((Test-Path -LiteralPath $priorPath) -ne [bool]$Resume) { throw 'UPDATE_COMPACT_REQUEST_CONFLICT' }
+            if ($Resume) {
+                $prior=Get-Content -LiteralPath $priorPath -Raw -Encoding UTF8 | ConvertFrom-Json
+                if ($prior.request_id -cne $CompactId -or $prior.compact_volume -ine $Volume -or
+                    $prior.old_owner_stop -notin @('CONFIRMED','FORCED_EXIT_CONFIRMED') -or
+                    $prior.vbs_invocations -ne 0 -or $prior.phase -notin @('OFFLINE_COMPACTION','FAILED','LOADING_LATEST_SOURCE') -or
+                    $null -eq $prior.schema_recovery -or $prior.schema_recovery.active_schema_workers -ne 0) {
+                    throw 'UPDATE_COMPACT_RECEIPT_MISMATCH'
+                }
+                $owner=[Threading.Mutex]::new($false,$MutexName)
+                try { $ownsOwner=$owner.WaitOne(0) } catch [Threading.AbandonedMutexException] { $ownsOwner=$true }
+                if (-not $ownsOwner -or -not [Omi.RuntimeControl.Controller]::ExecutionLeasesFree($script:RepoRoot)) {
+                    throw 'UPDATE_COMPACT_OWNERS_ACTIVE'
+                }
+                foreach ($node in $prior.nodes) {
+                    $live=Get-Process -Id $node.pid -ErrorAction SilentlyContinue
+                    if ($live -and $live.StartTime.ToUniversalTime().Ticks -eq ([DateTimeOffset]::Parse($node.created_at)).UtcDateTime.Ticks) {
+                        throw 'UPDATE_TREE_EXIT_UNCONFIRMED'
+                    }
+                }
+                $identity=[pscustomobject]@{Pid=$prior.owner_pid; Created=([DateTimeOffset]::Parse($prior.owner_created)).UtcDateTime; Nodes=@()}
+                foreach ($field in @('old_owner_stop','stop_kind','accepted_at','nodes','owner_pid','owner_created','owner_commandline','schema_recovery')) {
+                    $receipt[$field]=$prior.$field
+                }
+            }
+            $canWriteReceipt=$true
+        }
+        if (-not $Resume) {
         try { $owner = [Threading.Mutex]::OpenExisting($MutexName) }
         catch [Threading.WaitHandleCannotBeOpenedException] { throw 'UPDATE_NO_OWNER' }
         try { $ownsOwner = $owner.WaitOne(0) }
@@ -332,6 +371,7 @@ function Invoke-OmiApplyUpdate {
         $receipt.owner_commandline=$identity.CommandLine
         $receipt.nodes=@($identity.Nodes|ForEach-Object{@{pid=$_.Pid;created_at=$_.Created.ToString('o');parent=$_.Parent;role=$_.Role}})
         $receipt.schema_recovery=Get-OmiUpdateRecovery -Repo $identity.Repo -Identity $identity -RequestId $RecoveryRequestId
+        if ($CompactId -and $receipt.schema_recovery.active_schema_workers -ne 0) { throw 'UPDATE_SCHEMA_WORKER_ACTIVE' }
         $receipt.phase='STOPPING_OLD_OWNER'
         Write-OmiUpdateReceipt -LogRoot $LogRoot -Receipt $receipt
         $exitEvent = [Threading.EventWaitHandle]::OpenExisting($ExitEventName)
@@ -373,6 +413,12 @@ function Invoke-OmiApplyUpdate {
         }
         $receipt.status='OLD_OWNER_STOPPED'
         Assert-OmiUpdateChildrenExited -Identity $identity
+        }
+        if ($CompactId) {
+            $receipt.phase='OFFLINE_COMPACTION'
+            Write-OmiUpdateReceipt -LogRoot $LogRoot -Receipt $receipt
+            & $StoppedMaintenance $CompactId $Volume ([bool]$Resume)
+        }
         $receipt.phase='LOADING_LATEST_SOURCE'
         Write-OmiUpdateReceipt -LogRoot $LogRoot -Receipt $receipt
         $owner.ReleaseMutex(); $ownsOwner=$false
@@ -423,7 +469,7 @@ function Invoke-OmiApplyUpdate {
         $receipt.error_type=$_.Exception.GetType().Name
         $receipt.next_action=if ($receipt.old_owner_stop -eq 'UNCONFIRMED') {'Resolve_original_owner_exit_then_ApplyUpdate'} else {'Read_new_Launcher_Status_and_update_phase'}
         $receipt.status=if($receipt.old_owner_stop -in @('CONFIRMED','FORCED_EXIT_CONFIRMED')){'UPDATE_START_UNAVAILABLE'}else{'UPDATE_STOP_UNCONFIRMED'}
-        try { Write-OmiUpdateReceipt -LogRoot $LogRoot -Receipt $receipt } catch { }
+        if ($canWriteReceipt) { try { Write-OmiUpdateReceipt -LogRoot $LogRoot -Receipt $receipt } catch { } }
         throw
     }
     finally {
@@ -450,6 +496,16 @@ if ($MyInvocation.InvocationName -ne '.') {
         Add-Type -Path @((Join-Path $PSScriptRoot 'OmiRuntimeControl.cs'), (Join-Path $PSScriptRoot 'OmiOwnedShutdown.cs')) -ReferencedAssemblies @('System.Web.Extensions','System.Core','System.Windows.Forms')
         . (Join-Path $PSScriptRoot 'omi-runtime-control.ps1')
         $script:RepoRoot=$repo
+        if ($RepairDailyLineageDigest -and (-not $ResumeCompact -or $RepairDailyLineageDigest -cnotmatch '^[0-9a-f]{64}$')) {
+            throw 'UPDATE_INVALID_LINEAGE_REPAIR'
+        }
+        if ($CompactRequestId -or $CompactVolume -or $ResumeCompact) {
+            if ($InspectRecovery -or $RecoveryRequestId -or $CompactVolume -notmatch '^[A-Za-z]:\\$' -or
+                [guid]::ParseExact($CompactRequestId,'D').ToString('D') -cne $CompactRequestId -or
+                [IO.Path]::GetPathRoot($appData) -ieq $CompactVolume -or -not [IO.Directory]::Exists($CompactVolume)) {
+                throw 'UPDATE_INVALID_COMPACT_TARGET'
+            }
+        }
         if ($InspectRecovery) {
             $identity=Get-OmiUpdateOwner -Repo $repo
             try {$result=Get-OmiUpdateRecovery -Repo $repo -Identity $identity -RequestId $RecoveryRequestId}
@@ -460,7 +516,21 @@ if ($MyInvocation.InvocationName -ne '.') {
         $expectedLifecycle=Get-OmiLifecycleSourceId
         $expectedApplication=[Omi.OwnedShutdown.ProductionSession]::ApplicationRelease($repo)
         $result = Invoke-OmiApplyUpdate -LogRoot (Join-Path $appData 'logs\launcher') `
-            -RecoveryRequestId $RecoveryRequestId `
+            -RecoveryRequestId $RecoveryRequestId -CompactId $CompactRequestId -Volume $CompactVolume -Resume:$ResumeCompact `
+            -StoppedMaintenance {
+                param($compactId,$volume,$resume)
+                $db=Join-Path $appData 'data\open_market_intelligence.db'
+                $entry=Join-Path $PSScriptRoot 'omi-schema-maintenance.py'
+                $python=[Omi.OwnedShutdown.ProductionSession]::FixedPython($repo)
+                $boot=@{request_id=$compactId; volume=$volume; resume=$resume; database=$db; repair_digest=$RepairDailyLineageDigest;
+                    parent_created=[string]([Diagnostics.Process]::GetCurrentProcess().StartTime.ToUniversalTime().ToFileTimeUtc());
+                    source_release=[Omi.OwnedShutdown.ProductionSession]::SchemaSourceRelease($repo)}
+                ($boot | ConvertTo-Json -Compress) | & $python -I -S -B $entry CompactStopped
+                if ($LASTEXITCODE -ne 0) { throw 'UPDATE_COMPACT_WORKER_FAILED' }
+                $state=Get-Content -LiteralPath (Join-Path $appData ('logs\launcher\updates\'+$compactId+'.compact.json')) -Raw -Encoding UTF8 | ConvertFrom-Json
+                if ($state.request_id -cne $compactId -or $state.phase -cne 'C_VERIFIED' -or
+                    (Test-Path -LiteralPath (Join-Path $appData 'data\.omi-compact-fence.json'))) { throw 'UPDATE_COMPACT_RETURN_UNVERIFIED' }
+            } `
             -TimeoutSeconds 180 -CaptureOwner {
                 $captured = Get-OmiUpdateOwner -Repo $repo
                 try { Assert-OmiExecutionUpdateOffline -Repo $repo -Identity $captured; return $captured }

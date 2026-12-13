@@ -46,6 +46,7 @@ def get_resource_source_health(
     intervals: str | None = None,
     include_events: bool = Query(default=True),
     max_entries: int | None = Query(default=None, ge=1, le=500),
+    daily_limit: int | None = Query(default=None, ge=1, le=5000),
     db: Session = Depends(get_db),
 ):
     try:
@@ -57,6 +58,7 @@ def get_resource_source_health(
             intervals=intervals,
             include_events=include_events,
             max_entries=max_entries,
+            daily_limit=daily_limit,
         )
     except ValueError as exc:
         raise _bad_request(exc) from exc

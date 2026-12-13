@@ -16,16 +16,25 @@ TAIWAN_STOCK_INSTRUMENT_TYPE = "stock"
 
 
 def effective_venue_departures(db, stocks, *, trade_date=None, available_at=None):
-    from app.market.tw_corporate_events import taiwan_delisting_dates
     cutoff = available_at or datetime.now(timezone.utc)
-    day = trade_date or cutoff.astimezone(TAIWAN_TZ).date()
-    dates = taiwan_delisting_dates(trade_date=day, available_at=cutoff)
-    departed = {stock.stock_id: dates[(stock.market.upper(), stock.stock_id)] for stock in stocks
-                if (str(stock.market or "").upper(), stock.stock_id) in dates}
+    events = effective_venue_departure_evidence(
+        db, {s.stock_id: str(s.market or "").upper() for s in stocks},
+        trade_date=trade_date or cutoff.astimezone(TAIWAN_TZ).date(), available_at=cutoff,
+    )
+    return {code: date.fromisoformat(proof["start_date"]) for code, proof in events.items()}
+
+
+def effective_venue_departure_evidence(db, symbol_venues, *, trade_date, available_at):
+    """Apply the same venue and subsequent-listing test to frozen and live scopes."""
+    from app.market.tw_corporate_events import taiwan_delisting_evidence
+    cutoff, day = available_at, trade_date
+    events = taiwan_delisting_evidence(trade_date=day, available_at=cutoff)
+    departed = {code: events[(venue, code)]["start_date"] for code, venue in symbol_venues.items()
+                if (venue, code) in events}
     if not departed:
         return departed
     # A later, venue-matched official listing supersedes a previous departure.
-    venues = {s.stock_id: str(s.market).upper() for s in stocks if s.stock_id in departed}
+    venues = symbol_venues
     profiles = (db.query(StockProfile.stock_id, StockProfile.market, StockProfile.listed_date,
                          StockProfile.report_date, RawFetchResult.parser_version, StockProfile.short_name)
         .join(RawFetchResult, RawFetchResult.id == StockProfile.raw_result_id)
@@ -48,7 +57,16 @@ def effective_venue_departures(db, stocks, *, trade_date=None, available_at=None
         for venue, names in ambiguous.items():
             for code in reader.traded_listing_identities(venue, names, day, as_of=cutoff):
                 departed.pop(code)
-    return departed
+    result = {}
+    for code, start in departed.items():
+        venue = venues[code]
+        lineage = events[(venue, code)]["lineage"]
+        result[code] = {
+            "reason": "OFFICIAL_VENUE_DELISTING", "symbol": code, "venue": venue,
+            "trade_date": day.isoformat(), "start_date": start.isoformat(),
+            "receipt_id": lineage.raw_receipt_id, "sha256": lineage.content_hash,
+        }
+    return result
 
 
 def normalize_taiwan_markets(markets: Iterable[str] | None) -> tuple[str, ...]:

@@ -3,15 +3,16 @@ from __future__ import annotations
 import json
 import math
 import time
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from threading import RLock
 from typing import Any
 
+from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, load_only
 
-from app.db.models import ResourceOhlcvBar, ResourceQuoteSnapshot, utc_now
+from app.db.models import ProviderEvent, ResourceOhlcvBar, ResourceQuoteSnapshot, utc_now
 from app.observability.provider_health import record_provider_event
 from app.resource_market.contract import (
     YAHOO_CHART_PROVIDER,
@@ -27,7 +28,13 @@ from app.resource_market.sources import (
     parse_yahoo_ohlcv_records,
     parse_yahoo_quote_record,
 )
-from app.settings.market_data_subscription import market_data_subscription_skip_reason
+from app.settings.market_data_subscription import (
+    ALWAYS_ON_SUBSCRIPTION_MODES,
+    MANUAL_REFRESH_SUBSCRIPTION_MODES,
+    RESOURCE_QUOTE_INTERVALS,
+    get_market_data_subscription_settings,
+    market_data_subscription_skip_reason,
+)
 
 
 RESOURCE_DB_LOCK_RETRY_DELAYS_SECONDS = (0.15, 0.35, 0.75)
@@ -190,7 +197,12 @@ def resource_quote_to_public_dict(row: ResourceQuoteSnapshot) -> dict[str, Any]:
 
 
 def resource_ohlcv_bar_to_public_dict(row: ResourceOhlcvBar) -> dict[str, Any]:
-    return {column.key: getattr(row, column.key) for column in RESOURCE_OHLCV_READ_COLUMNS}
+    result = {column.key: getattr(row, column.key) for column in RESOURCE_OHLCV_READ_COLUMNS}
+    if row.interval == "1d":
+        from .source_health import daily_bar_data_date
+        label = daily_bar_data_date(row)
+        result["data_date"] = label.isoformat() if label else None
+    return result
 
 
 def _refresh_status(
@@ -256,24 +268,21 @@ def _matching_resource_instruments(symbols: str | None) -> list:
     return instruments
 
 
-def _upsert_resource_quote(
-    db: Session,
-    record: ResourceQuoteRecord,
-    *,
-    reject_older: bool = False,
-) -> ResourceQuoteSnapshot:
-    query = (
-        db.query(ResourceQuoteSnapshot)
-        .filter(ResourceQuoteSnapshot.provider == record.provider)
-        .filter(ResourceQuoteSnapshot.symbol == record.symbol)
-        .filter(ResourceQuoteSnapshot.instrument_type == record.instrument_type)
-        .filter(ResourceQuoteSnapshot.contract_key == record.contract_key)
-    )
-    row = (query.populate_existing() if reject_older else query).one_or_none()
-    if reject_older and row and row.event_time and record.event_time:
-        from app.resource_market.source_health import _as_utc
-        if _as_utc(record.event_time) < _as_utc(row.event_time):
-            raise ValueError("resource_quote_event_time_regressed")
+def _resource_insert(db: Session, table):
+    dialect = db.get_bind().dialect.name
+    if dialect == "postgresql":
+        return postgresql_insert(table)
+    if dialect == "sqlite":
+        return sqlite_insert(table)
+    raise ValueError(f"Unsupported resource store {dialect}")
+
+
+def _upsert_resource_quote(db: Session, record: ResourceQuoteRecord) -> None:
+    from .source_health import _as_utc
+    if record.last_price is None or not math.isfinite(record.last_price) or not record.event_time:
+        raise ValueError("resource_quote_price_or_event_time_missing")
+    if _as_utc(record.event_time) > _as_utc(utc_now()) + timedelta(minutes=5):
+        raise ValueError("resource_quote_event_time_in_future")
     values = {
         "exchange": record.exchange,
         "provider_symbol": record.provider_symbol,
@@ -300,19 +309,21 @@ def _upsert_resource_quote(
         "fetched_at": record.fetched_at,
         "updated_at": utc_now(),
     }
-    if row is None:
-        row = ResourceQuoteSnapshot(
-            provider=record.provider,
-            symbol=record.symbol,
-            instrument_type=record.instrument_type,
-            contract_key=record.contract_key,
-            **values,
-        )
-        db.add(row)
-    else:
-        for key, value in values.items():
-            setattr(row, key, value)
-    return row
+    table = ResourceQuoteSnapshot.__table__
+    stmt = _resource_insert(db, table).values(
+        provider=record.provider, symbol=record.symbol, instrument_type=record.instrument_type,
+        contract_key=record.contract_key, **values,
+    )
+    # Compare at conflict time, including concurrent writers in other processes.
+    old, new = table.c, stmt.excluded
+    stmt = stmt.on_conflict_do_update(
+        index_elements=["provider", "symbol", "instrument_type", "contract_key"],
+        set_={key: new[key] for key in values},
+        where=(old.event_time.is_(None) | (new.event_time > old.event_time)
+               | ((new.event_time == old.event_time) & (new.fetched_at >= old.fetched_at))),
+    ).returning(old.id)
+    if db.connection().execute(stmt).scalar_one_or_none() is None:
+        raise ValueError("resource_quote_event_time_regressed")
 
 
 def _resource_ohlcv_values(record: ResourceOhlcvRecord) -> dict[str, Any]:
@@ -344,104 +355,27 @@ def _resource_ohlcv_values(record: ResourceOhlcvRecord) -> dict[str, Any]:
     }
 
 
-def _upsert_resource_ohlcv(
-    db: Session,
-    record: ResourceOhlcvRecord,
-) -> ResourceOhlcvBar:
-    row = (
-        db.query(ResourceOhlcvBar)
-        .filter(ResourceOhlcvBar.provider == record.provider)
-        .filter(ResourceOhlcvBar.symbol == record.symbol)
-        .filter(ResourceOhlcvBar.instrument_type == record.instrument_type)
-        .filter(ResourceOhlcvBar.contract_key == record.contract_key)
-        .filter(ResourceOhlcvBar.interval == record.interval)
-        .filter(ResourceOhlcvBar.bar_time == record.bar_time)
-        .one_or_none()
-    )
-    values = {
-        "exchange": record.exchange,
-        "provider_symbol": record.provider_symbol,
-        "name": record.name,
-        "root_folder": record.root_folder,
-        "group": record.group,
-        "asset_class": record.asset_class,
-        "base_asset": record.base_asset,
-        "quote_asset": record.quote_asset,
-        "open_price": record.open_price,
-        "high_price": record.high_price,
-        "low_price": record.low_price,
-        "close_price": record.close_price,
-        "volume": record.volume,
-        "open_interest": record.open_interest,
-        "source_url": record.source_url,
-        "raw_payload_json": _json_dumps(record.raw_payload),
-        "fetched_at": record.fetched_at,
-        "updated_at": utc_now(),
-    }
-    if row is None:
-        row = ResourceOhlcvBar(
-            provider=record.provider,
-            symbol=record.symbol,
-            instrument_type=record.instrument_type,
-            contract_key=record.contract_key,
-            interval=record.interval,
-            bar_time=record.bar_time,
-            **values,
-        )
-        db.add(row)
-    else:
-        for key, value in values.items():
-            setattr(row, key, value)
-    return row
-
-
-def _upsert_resource_ohlcv_many(
-    db: Session,
-    records: list[ResourceOhlcvRecord],
-) -> None:
+def _upsert_resource_ohlcv_many(db: Session, records: list[ResourceOhlcvRecord]) -> int:
     if not records:
-        return
-
-    bind = db.get_bind()
-    if bind.dialect.name != "sqlite":
-        for record in records:
-            _upsert_resource_ohlcv(db, record)
-        return
-
-    insert_values = [_resource_ohlcv_values(record) for record in records]
-    stmt = sqlite_insert(ResourceOhlcvBar).values(insert_values)
-    update_columns = [
-        "exchange",
-        "provider_symbol",
-        "name",
-        "root_folder",
-        "group",
-        "asset_class",
-        "base_asset",
-        "quote_asset",
-        "open_price",
-        "high_price",
-        "low_price",
-        "close_price",
-        "volume",
-        "open_interest",
-        "source_url",
-        "raw_payload_json",
-        "fetched_at",
-        "updated_at",
-    ]
+        return 0
+    # Deduplicate before PostgreSQL multi-row INSERT and lock in key order.
+    identity = ("provider", "symbol", "instrument_type", "contract_key", "interval", "bar_time")
+    unique = {}
+    for record in records:
+        values = _resource_ohlcv_values(record)
+        key = tuple(values[name] for name in identity)
+        if key not in unique or values["fetched_at"] >= unique[key]["fetched_at"]:
+            unique[key] = values
+    rows = [unique[key] for key in sorted(unique)]
+    table = ResourceOhlcvBar.__table__
+    stmt = _resource_insert(db, table)
     stmt = stmt.on_conflict_do_update(
-        index_elements=[
-            "provider",
-            "symbol",
-            "instrument_type",
-            "contract_key",
-            "interval",
-            "bar_time",
-        ],
-        set_={column: getattr(stmt.excluded, column) for column in update_columns},
-    )
-    db.execute(stmt)
+        index_elements=identity,
+        set_={key: stmt.excluded[key] for key in rows[0] if key not in identity},
+        where=stmt.excluded.fetched_at >= table.c.fetched_at,
+    ).returning(table.c.id)
+    # SQLAlchemy pages executemany RETURNING within the driver's bind limit.
+    return len(db.connection().execute(stmt, rows).all())
 
 
 def list_latest_resource_quotes(
@@ -477,6 +411,7 @@ def list_resource_ohlcv_bars(
     group: str | None = None,
     interval: str | None = None,
     limit: int = 500,
+    coverage: dict | None = None,
 ) -> list[ResourceOhlcvBar]:
     query = db.query(ResourceOhlcvBar).options(load_only(*RESOURCE_OHLCV_READ_COLUMNS))
     if provider:
@@ -490,6 +425,18 @@ def list_resource_ohlcv_bars(
         query = query.filter(ResourceOhlcvBar.group == group.strip().lower())
     if interval:
         query = query.filter(ResourceOhlcvBar.interval == interval.strip())
+        if interval.strip() == "1d":
+            from . import source_health
+            # Only FX needs the provider's session timezone. Historical metal
+            # payloads may repeat a whole chart on every bar.
+            if not symbol_values or any(
+                not (item := _supported_instrument_for_symbol(symbol)) or item.exchange == "FX"
+                for symbol in symbol_values
+            ):
+                query = query.options(load_only(ResourceOhlcvBar.raw_payload_json))
+            return source_health.completed_daily_bars(
+                query, limit=limit, now=source_health._now(), coverage=coverage,
+            )
     return (
         query.order_by(ResourceOhlcvBar.bar_time.desc(), ResourceOhlcvBar.symbol.asc())
         .limit(limit)
@@ -497,127 +444,251 @@ def list_resource_ohlcv_bars(
     )
 
 
-def refresh_resource_quotes(
-    db: Session,
-    *,
-    symbols: str | None = None,
-    answer_refresh: bool = False,
-    include_daily: bool = False,
-    timeout_seconds: int | None = None,
+def _daily_range(limit: int) -> str:
+    # The provider silently switches daily requests with range=max to monthly.
+    # Reserve history for nulls and rejected prices, then count the actual rows.
+    if limit <= 120:
+        return "2y"
+    if limit <= 500:
+        return "5y"
+    return "10y" if limit <= 1000 else "30y"
+
+
+def _daily_window_records(records: list[ResourceOhlcvRecord], limit: int):
+    from .source_health import daily_price_valid, released_daily_date
+    dates = set()
+    for index in range(len(records) - 1, -1, -1):
+        row = records[index]
+        label = released_daily_date(row)
+        if label and daily_price_valid(row):
+            dates.add(label)
+            if len(dates) >= limit:
+                return records[index:]
+    return records
+
+
+def _persist_resource_bars(db: Session, records: list[ResourceOhlcvRecord]) -> int:
+    """Retain the original availability of unchanged, already released daily facts."""
+    if not records or records[0].interval != "1d":
+        return _upsert_resource_ohlcv_many(db, records)
+    from .source_health import _as_utc, released_daily_date
+    first = records[0]
+    previous = db.query(ResourceOhlcvBar).populate_existing().filter_by(
+        provider=first.provider, symbol=first.symbol, instrument_type=first.instrument_type,
+        contract_key=first.contract_key, interval="1d",
+    ).filter(ResourceOhlcvBar.bar_time.between(first.bar_time, records[-1].bar_time))
+    if first.exchange != "FX":
+        previous = previous.options(load_only(*RESOURCE_OHLCV_READ_COLUMNS))
+    facts = ("open_price", "high_price", "low_price", "close_price", "volume", "open_interest")
+    existing = {_as_utc(row.bar_time): row for row in previous}
+    changes = []
+    for row in records:
+        prior = existing.get(row.bar_time)
+        if prior is not None and all(getattr(prior, name) == getattr(row, name) for name in facts):
+            label = released_daily_date(prior)
+            if label and label == released_daily_date(row):
+                continue
+        changes.append(row)
+    return _upsert_resource_ohlcv_many(db, changes)
+
+
+def _refresh_resource_series(
+    db: Session, *, symbols: str | None, interval: str, limit: int,
+    quote: bool, bars: bool, timeout_seconds: int | None = None,
+    allowed_modes: frozenset[str] = MANUAL_REFRESH_SUBSCRIPTION_MODES,
 ) -> dict[str, Any]:
+    """One provider request per instrument, independent subscribed outputs."""
+    interval = normalize_resource_interval(interval)
     instruments = _matching_resource_instruments(symbols)
-    requested_count = len(instruments)
-    refreshed_count = 0
-    skipped_count = 0
-    errors: list[dict[str, str]] = []
-    warnings: list[str] = []
-    events: list[dict[str, Any]] = []
-
+    refreshed = skipped = attempts = writes = 0
+    warnings = []
+    errors = []
+    events = []
+    coverage = {}
+    outputs = []
     for instrument in instruments:
-        skip_reason = market_data_subscription_skip_reason(
-            db,
-            key=instrument.key,
-            resource="quote",
-        )
-        if skip_reason:
-            skipped_count += 1
-            warnings.append(f"{instrument.symbol}: {skip_reason}")
-            continue
-        if instrument.provider != YAHOO_CHART_PROVIDER:
-            skipped_count += 1
-            warnings.append(f"{instrument.symbol}: unsupported provider {instrument.provider}")
-            continue
-
-        try:
-            payload, source_url = fetch_yahoo_chart_payload_for_interval(
-                instrument=instrument,
-                interval="1d" if answer_refresh else "1m",
-                **({"range_value": "5d", "timeout_seconds": timeout_seconds} if answer_refresh else {}),
+        owns_read = not db.in_transaction()
+        resources = []
+        for resource, requested in (("quote", quote), ("ohlcv", bars)):
+            if not requested:
+                continue
+            reason = market_data_subscription_skip_reason(
+                db, key=instrument.key, resource=resource, allowed_modes=allowed_modes,
             )
-            record = parse_yahoo_quote_record(
-                payload,
-                instrument=instrument,
-                source_url=source_url,
-            )
-            daily_records = []
-            if answer_refresh:
-                if (record.last_price is None or not math.isfinite(record.last_price)
-                        or record.event_time is None):
-                    raise ValueError("resource_quote_price_or_event_time_missing")
-                from app.resource_market.source_health import _as_utc
-                if _as_utc(record.event_time) > _as_utc(utc_now()) + timedelta(minutes=5):
-                    raise ValueError("resource_quote_event_time_in_future")
-                if include_daily and not market_data_subscription_skip_reason(
-                    db, key=instrument.key, resource="ohlcv"
-                ):
-                    daily_records = parse_yahoo_ohlcv_records(
-                        payload, instrument=instrument, interval="1d", source_url=source_url, limit=5,
-                    )
-                    if not daily_records:
-                        warnings.append(f"{instrument.symbol}: requested daily bars missing from provider response")
-            def persist():
-                # Recheck ordering inside the existing serialized write owner.
-                _upsert_resource_quote(db, record, **({"reject_older": True} if answer_refresh else {}))
-                if daily_records:
-                    _upsert_resource_ohlcv_many(db, daily_records)
-            _write_with_retry(db, persist)
-            refreshed_count += 1
-            events.append(
-                {
-                    "resource": "quote",
-                    "target": instrument.symbol,
-                    "status": "success",
-                    "message": "Resource quote refreshed from Yahoo chart.",
-                    "source_url": source_url,
-                    "detail": {
-                        "symbol": instrument.symbol,
-                        "provider_symbol": instrument.provider_symbol,
-                    },
-                }
-            )
-        except Exception as exc:  # network/API failures must stay per-symbol.
-            error_message = _short_status_message(str(exc)) or "Resource quote refresh failed."
+            if instrument.provider != YAHOO_CHART_PROVIDER:
+                reason = f"unsupported provider {instrument.provider}"
+            if reason:
+                warnings.append(f"{instrument.symbol} {resource}: {reason}")
+            else:
+                resources.append(resource)
+        if owns_read and db.in_transaction():
+            # Do not keep an implicit PostgreSQL policy read open over network I/O.
             db.rollback()
-            errors.append({"symbol": instrument.symbol, "message": error_message})
-            events.append(
-                {
-                    "resource": "quote",
-                    "target": instrument.symbol,
-                    "status": "error",
-                    "error_message": error_message,
-                    "detail": {
-                        "symbol": instrument.symbol,
-                        "provider_symbol": instrument.provider_symbol,
-                    },
-                }
+        if not resources:
+            skipped += 1
+            continue
+        options = {}
+        if interval == "1d":
+            options["range_value"] = _daily_range(limit) if "ohlcv" in resources else "5d"
+        if timeout_seconds is not None:
+            options["timeout_seconds"] = timeout_seconds
+        try:
+            attempts += 1
+            payload, source_url = fetch_yahoo_chart_payload_for_interval(
+                instrument=instrument, interval=interval, **options,
             )
+            failure = None
+        except Exception as exc:
+            failure = _short_status_message(str(exc)) or "Resource provider request failed."
+        for resource in resources:
+            target = instrument.symbol if resource == "quote" else f"{instrument.symbol}:{interval}"
+            event = {"resource": resource, "target": target}
+            detail = {"symbol": instrument.symbol, "provider_symbol": instrument.provider_symbol}
+            try:
+                if failure:
+                    raise ValueError(failure)
+                if resource == "quote":
+                    record = parse_yahoo_quote_record(
+                        payload, instrument=instrument, source_url=source_url,
+                    )
+                    _write_with_retry(db, lambda: _upsert_resource_quote(db, record))
+                    count = 1
+                    writes += 1
+                    outputs.append("quote.snapshot")
+                else:
+                    records = parse_yahoo_ohlcv_records(
+                        payload, instrument=instrument, interval=interval, source_url=source_url,
+                        limit=None if interval == "1d" else limit,
+                    )
+                    if interval == "1d":
+                        records = _daily_window_records(records, limit)
+                    written = _write_with_retry(db, lambda: _persist_resource_bars(db, records))
+                    writes += written
+                    count = len(records)
+                    detail.update(interval=interval, row_count=count, written_count=written)
+                    if interval == "1d":
+                        window = {}
+                        list_resource_ohlcv_bars(db, symbols=instrument.symbol,
+                                                 interval=interval, limit=limit, coverage=window)
+                        coverage[instrument.symbol] = window
+                        detail.update(window)
+                        if window["coverage_status"] != "complete":
+                            warnings.append(
+                                f"{instrument.symbol}: qualified daily bars {window['qualified_bars']}/{limit}, "
+                                f"invalid OHLC {window['invalid_ohlc_count']}, "
+                                f"latest {window.get('latest_data_date')}, expected {window.get('expected_data_date')}"
+                            )
+                        if window["qualified_bars"]:
+                            outputs.append("daily.ohlcv")
+                    if not records:
+                        kind = "daily bars" if interval == "1d" else "bars"
+                        warnings.append(f"{instrument.symbol}: requested {kind} missing from provider response")
+                refreshed += count
+                events.append({**event, "status": "success" if count else "empty",
+                               "source_url": source_url, "detail": detail})
+            except Exception as exc:
+                db.rollback()
+                message = _short_status_message(str(exc)) or "Resource refresh failed."
+                errors.append({"symbol": instrument.symbol, "resource": resource, "message": message})
+                events.append({**event, "status": "error", "error_message": message, "detail": detail})
 
     for event in events:
         _record_event(db, **event)
-    error_count = len(errors)
+    status = _refresh_status(
+        requested_count=len(instruments), refreshed_count=refreshed,
+        error_count=len(errors), skipped_count=skipped,
+    )
+    if status == "success" and (warnings or skipped):
+        status = "partial_success"
     return {
-        "status": _refresh_status(
-            requested_count=requested_count,
-            refreshed_count=refreshed_count,
-            error_count=error_count,
-            skipped_count=skipped_count,
-        ),
-        "provider": YAHOO_CHART_PROVIDER,
-        "resource": "quote",
-        "requested_count": requested_count,
-        "refreshed_count": refreshed_count,
-        "error_count": error_count,
-        "skipped_count": skipped_count,
-        "warnings": warnings,
-        "errors": errors,
-        "message": "Resource quotes refreshed from Yahoo chart.",
+        "status": status, "provider": YAHOO_CHART_PROVIDER,
+        "resource": "quote" if quote else "ohlcv",
+        "requested_count": len(instruments), "refreshed_count": refreshed,
+        "written_count": writes,
+        "error_count": len(errors), "skipped_count": skipped,
+        "warnings": warnings, "errors": errors, "external_fetches": attempts,
+        "produces": list(dict.fromkeys(outputs)), "daily_coverage": coverage,
+        **({"interval": interval} if bars else {}),
+        "message": "Yahoo chart resource refresh processed.",
     }
+
+
+def refresh_due_resource_subscriptions(db: Session, *, now: datetime | None = None) -> list[dict[str, Any]]:
+    """Scheduled only. Use existing provider receipts across restarts, including failed attempts."""
+    from .source_health import SESSION_OPEN, build_resource_source_health
+
+    if db.in_transaction():
+        raise ValueError("Scheduled refresh requires an idle owner session.")
+    now = now or utc_now()
+    settings = get_market_data_subscription_settings(db=db)
+    policies = {
+        item.key: item for item in settings.items
+        if item.market == "resource" and item.mode in ALWAYS_ON_SUBSCRIPTION_MODES
+    }
+    scheduled = []
+    for instrument in list_resource_instruments():
+        policy = policies.get(instrument.key)
+        if not policy or instrument.provider != YAHOO_CHART_PROVIDER:
+            continue
+        symbol = instrument.symbol
+        health = build_resource_source_health(db, symbols=symbol, intervals="1d", now=now, include_events=False)
+        due = set()
+        for entry in health["entries"]:
+            resource = entry["resource"]
+            if not policy.resources.get(resource) or resource not in {"quote", "ohlcv"}:
+                continue
+            if entry["ok"] and (resource == "ohlcv" or entry["session_status"] != SESSION_OPEN):
+                continue
+            key = "background_quote_seconds" if resource == "quote" else "ohlcv_seconds"
+            interval = timedelta(seconds=policy.intervals.get(key, RESOURCE_QUOTE_INTERVALS[key]))
+            last = db.query(ProviderEvent.event_time).filter_by(
+                market="resource", provider=instrument.provider, resource=resource,
+                target=entry["target"], event_type="refresh",
+            ).order_by(ProviderEvent.event_time.desc(), ProviderEvent.id.desc()).limit(1).scalar()
+            if last is not None and last.tzinfo is None:
+                last = last.replace(tzinfo=timezone.utc)
+            if last is None or last <= now - interval:
+                due.add(resource)
+        if due:
+            scheduled.append((symbol, due))
+    db.rollback()
+    results = []
+    for symbol, due in scheduled:
+        daily = "ohlcv" in due
+        results.append(_refresh_resource_series(
+            db, symbols=symbol, interval="1d" if daily else "1m",
+            limit=120, quote="quote" in due, bars=daily,
+            allowed_modes=ALWAYS_ON_SUBSCRIPTION_MODES,
+        ))
+    return results
+
+
+def refresh_resource_quotes(
+    db: Session, *, symbols: str | None = None, answer_refresh: bool = False,
+    include_daily: bool = False, timeout_seconds: int | None = None,
+    required_bars: int = 120,
+) -> dict[str, Any]:
+    return _refresh_resource_series(
+        db, symbols=symbols, interval="1d" if answer_refresh or include_daily else "1m",
+        limit=required_bars, quote=True, bars=include_daily, timeout_seconds=timeout_seconds,
+    )
+
+
+def refresh_resource_ohlcv(
+    db: Session, *, symbols: str | None = None, interval: str = "15m", limit: int = 120,
+    timeout_seconds: int | None = None,
+) -> dict[str, Any]:
+    return _refresh_resource_series(
+        db, symbols=symbols, interval=interval, limit=limit, quote=False, bars=True,
+        timeout_seconds=timeout_seconds,
+    )
 
 
 def refresh_resource_for_answer(
     db: Session, *, symbol: str, allow_external_fetch: bool,
     realtime_policy: str, before_answer: bool, budget: dict[str, int],
     requested_capabilities: tuple[str, ...],
+    required_bars: int = 120, refresh_latest: bool = False,
 ) -> dict[str, Any]:
     """One explicit, authorized command; all ordinary resource readers stay pure."""
     from app.resource_market.source_health import build_resource_source_health
@@ -626,7 +697,7 @@ def refresh_resource_for_answer(
                                "external_fetches": 0, "writes_cache": False}
     def skip(reason):
         return {**receipt, "reason": reason}
-    if not allow_external_fetch or realtime_policy != "prefer_live" or not before_answer:
+    if not allow_external_fetch or realtime_policy not in {"prefer_live", "require_live"} or not before_answer:
         return skip("external_refresh_not_authorized")
     if any(budget.get(key, 0) <= 0 for key in ("max_calls", "max_external_fetches", "max_total_seconds")):
         return skip("tool_budget_exhausted")
@@ -636,128 +707,40 @@ def refresh_resource_for_answer(
     instrument = instruments[0]
     if not {"quote.snapshot", "daily.ohlcv"}.intersection(requested_capabilities):
         return skip("no_quote_or_daily_capability_selected")
-    reason = market_data_subscription_skip_reason(db, key=instrument.key, resource="quote")
-    if reason:
-        return skip(reason)
-    health = build_resource_source_health(db, symbols=instrument.symbol, intervals="1d", include_events=False)
-    entries = {entry["resource"]: entry for entry in health["entries"]}
-    quote_needed = "quote.snapshot" in requested_capabilities and not entries["quote"]["ok"]
-    daily_needed = "daily.ohlcv" in requested_capabilities and not entries["ohlcv"]["ok"]
-    if not quote_needed and not daily_needed:
+    selected = {"quote.snapshot": "quote", "daily.ohlcv": "ohlcv"}
+    needed = {cap for cap, resource in selected.items()
+              if cap in requested_capabilities
+              and not market_data_subscription_skip_reason(db, key=instrument.key, resource=resource)}
+    if not needed:
+        return skip("selected_subscription_disabled")
+    if not refresh_latest:
+        health = build_resource_source_health(db, symbols=instrument.symbol, intervals="1d", include_events=False)
+        entries = {entry["resource"]: entry for entry in health["entries"]}
+        if entries.get("quote", {}).get("ok"):
+            needed.discard("quote.snapshot")
+        if "daily.ohlcv" in needed and entries.get("ohlcv", {}).get("ok"):
+            coverage = {}
+            list_resource_ohlcv_bars(db, symbols=instrument.symbol, interval="1d",
+                                     limit=required_bars, coverage=coverage)
+            if coverage.get("coverage_status") == "complete":
+                needed.discard("daily.ohlcv")
+    if not needed:
         return skip("selected_evidence_within_session_target")
-    daily_allowed = not market_data_subscription_skip_reason(db, key=instrument.key, resource="ohlcv")
-    if not quote_needed and not daily_allowed:
-        return skip("daily_subscription_disabled")
-    result = refresh_resource_quotes(
-        db, symbols=instrument.symbol, answer_refresh=True,
-        include_daily=daily_needed and daily_allowed,
-        timeout_seconds=min(10, budget["max_total_seconds"]),
-    )
-    after = build_resource_source_health(db, symbols=instrument.symbol, intervals="1d", include_events=False)
-    return {**receipt, "status": result["status"], "external_fetches": 1,
-            "writes_cache": result["refreshed_count"] > 0, "result_summary": result,
-            "freshness_after": after, "produces": ["quote.snapshot", *(["daily.ohlcv"] if daily_needed and daily_allowed else [])]}
-
-
-def refresh_resource_ohlcv(
-    db: Session,
-    *,
-    symbols: str | None = None,
-    interval: str = "15m",
-    limit: int = 120,
-) -> dict[str, Any]:
-    normalized_interval = normalize_resource_interval(interval)
-    instruments = _matching_resource_instruments(symbols)
-    requested_count = len(instruments)
-    refreshed_count = 0
-    skipped_count = 0
-    errors: list[dict[str, str]] = []
-    warnings: list[str] = []
-    events: list[dict[str, Any]] = []
-
-    for instrument in instruments:
-        skip_reason = market_data_subscription_skip_reason(
-            db,
-            key=instrument.key,
-            resource="ohlcv",
+    if "quote.snapshot" in needed:
+        result = refresh_resource_quotes(
+            db, symbols=instrument.symbol, answer_refresh=True,
+            include_daily="daily.ohlcv" in needed, required_bars=required_bars,
+            timeout_seconds=budget["max_total_seconds"],
         )
-        if skip_reason:
-            skipped_count += 1
-            warnings.append(f"{instrument.symbol}: {skip_reason}")
-            continue
-        if instrument.provider != YAHOO_CHART_PROVIDER:
-            skipped_count += 1
-            warnings.append(f"{instrument.symbol}: unsupported provider {instrument.provider}")
-            continue
-
-        try:
-            payload, source_url = fetch_yahoo_chart_payload_for_interval(
-                instrument=instrument,
-                interval=normalized_interval,
-            )
-            records = parse_yahoo_ohlcv_records(
-                payload,
-                instrument=instrument,
-                interval=normalized_interval,
-                source_url=source_url,
-                limit=limit,
-            )
-            _write_with_retry(db, lambda records=records: _upsert_resource_ohlcv_many(db, records))
-            refreshed_count += len(records)
-            events.append(
-                {
-                    "resource": "ohlcv",
-                    "target": f"{instrument.symbol}:{normalized_interval}",
-                    "status": "success" if records else "empty",
-                    "message": "Resource OHLCV refreshed from Yahoo chart.",
-                    "source_url": source_url,
-                    "detail": {
-                        "symbol": instrument.symbol,
-                        "provider_symbol": instrument.provider_symbol,
-                        "interval": normalized_interval,
-                        "row_count": len(records),
-                    },
-                }
-            )
-        except Exception as exc:  # network/API failures must stay per-symbol.
-            error_message = _short_status_message(str(exc)) or "Resource OHLCV refresh failed."
-            db.rollback()
-            errors.append({"symbol": instrument.symbol, "message": error_message})
-            events.append(
-                {
-                    "resource": "ohlcv",
-                    "target": f"{instrument.symbol}:{normalized_interval}",
-                    "status": "error",
-                    "error_message": error_message,
-                    "detail": {
-                        "symbol": instrument.symbol,
-                        "provider_symbol": instrument.provider_symbol,
-                        "interval": normalized_interval,
-                    },
-                }
-            )
-
-    for event in events:
-        _record_event(db, **event)
-    error_count = len(errors)
-    return {
-        "status": _refresh_status(
-            requested_count=requested_count,
-            refreshed_count=refreshed_count,
-            error_count=error_count,
-            skipped_count=skipped_count,
-        ),
-        "provider": YAHOO_CHART_PROVIDER,
-        "resource": "ohlcv",
-        "requested_count": requested_count,
-        "refreshed_count": refreshed_count,
-        "error_count": error_count,
-        "skipped_count": skipped_count,
-        "warnings": warnings,
-        "errors": errors,
-        "interval": normalized_interval,
-        "message": "Resource OHLCV refreshed from Yahoo chart.",
-    }
+    else:
+        result = refresh_resource_ohlcv(
+            db, symbols=instrument.symbol, interval="1d", limit=required_bars,
+            timeout_seconds=budget["max_total_seconds"],
+        )
+    after = build_resource_source_health(db, symbols=instrument.symbol, intervals="1d", include_events=False)
+    return {**receipt, "status": result["status"], "external_fetches": result.get("external_fetches", 1),
+            "writes_cache": result.get("written_count", result["refreshed_count"]) > 0, "result_summary": result,
+            "freshness_after": after, "produces": result.get("produces", [])}
 
 
 def refresh_resource_market_snapshot(
@@ -790,13 +773,14 @@ def refresh_resource_market_snapshot(
     refreshed_count = sum(int(result["refreshed_count"]) for result in results)
     error_count = sum(int(result["error_count"]) for result in results)
     skipped_count = sum(int(result["skipped_count"]) for result in results)
+    status = _refresh_status(
+        requested_count=requested_count, refreshed_count=refreshed_count,
+        error_count=error_count, skipped_count=skipped_count,
+    )
+    if status == "success" and any(item["status"] != "success" for item in results):
+        status = "partial_success"
     return {
-        "status": _refresh_status(
-            requested_count=requested_count,
-            refreshed_count=refreshed_count,
-            error_count=error_count,
-            skipped_count=skipped_count,
-        ),
+        "status": status,
         "provider": YAHOO_CHART_PROVIDER,
         "resource": "snapshot",
         "requested_count": requested_count,

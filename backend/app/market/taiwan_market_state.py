@@ -13,6 +13,7 @@ from typing import Any
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
+from app.db.postgres_coordination import reserve_market_writes
 from app.db.models import TaiwanMarketMinuteState, utc_now
 from app.market.trading_calendar import (
     TAIWAN_TZ,
@@ -731,6 +732,8 @@ def stage_taiwan_market_minute_state(
         else:
             # Upgrade a borrowed deferred transaction before reading precedence.
             connection.exec_driver_sql("UPDATE taiwan_market_minute_state SET id=id WHERE 0")
+    elif connection.dialect.name == "postgresql":
+        reserve_market_writes(db, ("tw-minute:" + str(item.get("market") or "").upper() for _, item in projected))
     admitted = monotonic()
     for minute_at, item in projected:
         market = str(item.get("market") or "").upper()
@@ -977,10 +980,10 @@ def reconcile_taiwan_market_minutes(db: Session, *, trade_date: date, as_of: dat
         for name in counts:
             counts[name] += result[name]
         skipped.extend(result["skipped"])
-        keys.update((row["market"], row["index_id"], datetime.fromisoformat(row["minute_at"]).replace(tzinfo=None))
+        keys.update((row["market"], row["index_id"], _as_taiwan_datetime(row["minute_at"], naive_is_local=True))
                     for row in result["rows"])
     stored = {
-        (row.market, row.index_id, row.minute_at.replace(tzinfo=None))
+        (row.market, row.index_id, _row_minute_at(row))
         for row in db.query(TaiwanMarketMinuteState).filter_by(
             trade_date=trade_date, calculation_version=MARKET_MINUTE_CALCULATION_VERSION).populate_existing()
         if minute_has_aligned_evidence(row)
@@ -2012,7 +2015,7 @@ def _read_taiwan_market_minute_volume_state(
     replay_visible_at: datetime | None = None, historical_visible_at: datetime | None = None,
 ) -> dict[str, Any]:
     generated_at = requested_at or datetime.now(timezone.utc)
-    cutoff = generated_at.astimezone(TAIWAN_TZ).replace(tzinfo=None)
+    cutoff = generated_at.astimezone(TAIWAN_TZ)
     latest_trade_date = db.query(TaiwanMarketMinuteState.trade_date).filter(
         TaiwanMarketMinuteState.trade_date <= cutoff.date(),
         TaiwanMarketMinuteState.minute_at <= cutoff,

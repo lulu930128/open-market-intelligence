@@ -476,6 +476,13 @@ class AcquisitionSummary(CanonicalModel):
     elapsed_ms: int | None = Field(default=None, ge=0)
     limitations: tuple[str, ...] = ()
 
+    @property
+    def data_limitations(self) -> tuple[str, ...]:
+        """Keep a satisfied cache read in the operation trace without degrading its evidence."""
+        if self.attempted:
+            return self.limitations
+        return tuple(code for code in self.limitations if code != "PRE_RESOLUTION_SATISFIED")
+
     @model_validator(mode="after")
     def _validate_attempt(self) -> AcquisitionSummary:
         if not self.attempted:

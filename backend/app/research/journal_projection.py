@@ -72,7 +72,7 @@ checkpoint = Table(
 )
 
 
-def projection_row(version: ProposalVersion):
+def projection_row(version: ProposalVersion, *, predecessors=None):
     from .trade_journal import workflow_origin
 
     signal = getattr(version.strategy, "screening", None)
@@ -86,6 +86,11 @@ def projection_row(version: ProposalVersion):
         {},
     )
     snapshot = snapshot if isinstance(snapshot, dict) else {}
+    if predecessors is not None:
+        context = (snapshot.get("observation") or {}).get("research_evaluation_context") or {}
+        parent = context.get("supersedes_observation")
+        if parent and parent["creation_id"] != version.creation_id:
+            predecessors.append(parent["creation_id"])
     price_map = snapshot.get("price_map")
     identity = price_map.get("payload") if isinstance(price_map, dict) else snapshot.get("identity")
     identity = identity if isinstance(identity, dict) else {}

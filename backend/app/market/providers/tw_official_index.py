@@ -98,6 +98,8 @@ TPEX_HIGHLIGHT_INDEX_DESCRIPTOR = TPEX_OFFICIAL_INDEX_DESCRIPTOR.model_copy(upda
 TWSE_RWD_INDEX_DESCRIPTOR = TWSE_OFFICIAL_INDEX_DESCRIPTOR.model_copy(update={
     "provider_key": twse.RWD_PROVIDER,
     "resource_id": TWSE_RWD_INDEX_RESOURCE_ID,
+    # FMTQIK returns all published trading days of one calendar month.
+    "max_range_days": 31,
     "priority": 20,
 })
 

@@ -8,7 +8,7 @@ from sqlalchemy import event
 from app.db.models import RawFetchResult, StockMaster
 from app.market.daily_ohlcv_platform import qualify_taiwan_eod_universe
 from app.market.daily_price_repository import TaiwanOfficialDailyBarRepository
-from app.market_data.eod_coverage import compute_eod_coverage
+from app.pipelines.eod_coverage import compute_eod_coverage
 from app.sources.defaults import TWSE_DAILY_TRADING_SOURCE_NAME
 from test_tw_daily_candidate_repository import db, _source_and_raw, _daily_row, _materialized_daily_row, _query
 

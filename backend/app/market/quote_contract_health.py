@@ -17,6 +17,7 @@ from app.market.quote_contract_capture import (
     quote_contract_snapshot_semantic_status,
 )
 from app.market.tw_intraday_universe import resolve_taiwan_tier_a_target_plan
+from app.market.trading_calendar import TAIWAN_TZ
 
 
 QUOTE_CONTRACT_HEALTH_VERSION = "tw.quote.health.v1"
@@ -128,7 +129,8 @@ def build_taiwan_quote_scheduler_contract(
             db.query(TaiwanQuoteContractSnapshot)
             .filter(TaiwanQuoteContractSnapshot.trade_date == trade_date)
             .filter(TaiwanQuoteContractSnapshot.stock_id.in_(scoped_symbols))
-            .filter(TaiwanQuoteContractSnapshot.captured_at <= current_time.replace(tzinfo=None))
+            .filter(TaiwanQuoteContractSnapshot.captured_at <= (
+                current_time if current_time.tzinfo is not None else current_time.replace(tzinfo=TAIWAN_TZ)))
             .filter(
                 TaiwanQuoteContractSnapshot.capture_slot.in_(required_slots)
             )

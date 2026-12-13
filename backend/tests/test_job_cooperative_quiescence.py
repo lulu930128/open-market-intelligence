@@ -845,7 +845,7 @@ def test_program_capacity_pauses_and_resumes_same_jobs_without_timer(database, m
     monkeypatch.setattr(program, "analyze", analyze)
     ids = []
     try:
-        for index in range(3):
+        for index in range(6):
             with Session(database) as db:
                 job, created = service.enqueue_job(db, job_type=program.JOB_TYPE, target=str(index),
                     request={"index": index}, task=program.run_analysis,
@@ -855,6 +855,11 @@ def test_program_capacity_pauses_and_resumes_same_jobs_without_timer(database, m
             if index == 0:
                 assert entered.wait(2)
         assert snapshot(database, ids[2])["status"] == "paused"
+        # Capacity events from unrelated owners cannot push an unserved
+        # analysis to the back or allow a later JobRun to replace it.
+        for _ in range(5):
+            service._resume_ready_tasks()
+            assert list(service._paused_tasks) == ids[2:]
         with Session(database) as db:
             paused = json.loads(service.get_job(db, ids[2]).result_json)
             assert paused[resumption.RESUME_KEY]["lane"] == "research"
@@ -862,10 +867,10 @@ def test_program_capacity_pauses_and_resumes_same_jobs_without_timer(database, m
         release.set()
     wait_idle()
     deadline = time.monotonic() + 3
-    while len(visits) < 3 and time.monotonic() < deadline:
+    while len(visits) < len(ids) and time.monotonic() < deadline:
         time.sleep(.01)
     wait_idle()
-    assert visits == [0, 1, 2]
+    assert visits == list(range(6))
     assert all(snapshot(database, jid)["status"] == "success" for jid in ids)
     with Session(database) as db:
-        assert db.query(JobRun).count() == 3
+        assert db.query(JobRun).count() == len(ids)

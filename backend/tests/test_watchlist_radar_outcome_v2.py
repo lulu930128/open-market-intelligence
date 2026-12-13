@@ -9,16 +9,13 @@ from sqlalchemy.orm import Session
 
 from app.db.models import (
     Base,
-    MarketDailyPrice,
-    RawFetchResult,
     RadarFeatureSnapshot,
     RadarOutcomePath,
     RadarRuleConfig,
     RadarRuleEvaluation,
-    SourceRegistry,
     StockMaster,
 )
-from app.sources.defaults import TWSE_DAILY_TRADING_SOURCE_NAME
+from test_tw_public_quote_platform import _publish_official_close
 from app.watchlists.radar_outcome_v2_service import (
     OutcomePathBar,
     _corporate_action_context,
@@ -243,14 +240,24 @@ class WatchlistRadarOutcomeV2PersistenceTests(unittest.TestCase):
         db.flush()
         return evaluation.id
 
+    def test_only_released_unpriced_path_with_receipt_terminates(self):
+        proof = {"trade_date": "2026-07-30", "receipt_id": "official-1",
+                 "reason": "OFFICIAL_SUSPENSION", "sha256": "4" * 64}
+        with Session(self.engine) as db, patch(
+            "app.watchlists.radar_outcome_v2_service._unpriced_session_evidence",
+            return_value={date(2026, 7, 30): proof},
+        ):
+            evaluation_id = self._evaluation(db)
+            args = dict(db=db, evaluation_id=evaluation_id, horizons=[1, 3, 5])
+            prior = evaluate_radar_outcome_v2(**args, now=datetime(2026, 7, 30, 15, tzinfo=UTC))
+            self.assertTrue(all(row["status"] == "pending" for row in prior))
+            after = evaluate_radar_outcome_v2(**args, now=datetime(2026, 7, 31, 15, tzinfo=UTC))
+            self.assertEqual([row["status"] for row in after], ["pending", "unevaluable", "pending"])
+            self.assertEqual(after[1]["raw_path"]["unpriced_sessions"], [proof])
+            self.assertIsNone(after[1]["entry_proxy_price"])
+            self.assertIsNone(after[1]["signal_close_return_pct"])
+
     def _add_daily_bars(self, db: Session, *, count: int) -> None:
-        source = SourceRegistry(
-            source_name=TWSE_DAILY_TRADING_SOURCE_NAME,
-            source_type="official",
-            category="market_daily_price",
-            reliability_level="official",
-        )
-        db.add(source)
         db.add(
             StockMaster(
                 stock_id="2330",
@@ -263,33 +270,9 @@ class WatchlistRadarOutcomeV2PersistenceTests(unittest.TestCase):
         db.flush()
         dates = trading_dates_after(date(2026, 7, 28), count)
         for index, trade_date in enumerate(dates, start=1):
-            raw = RawFetchResult(
-                source_id=source.id,
-                fetched_at=datetime.combine(
-                    trade_date,
-                    datetime.min.time(),
-                    tzinfo=UTC,
-                ).replace(hour=8),
-                method="GET",
-                content_hash=f"radar-outcome-{trade_date.isoformat()}",
-                parser_version="radar-outcome-test-v1",
-            )
-            db.add(raw)
-            db.flush()
-            db.add(
-                MarketDailyPrice(
-                    source_id=source.id,
-                    raw_result_id=raw.id,
-                    trade_date=trade_date,
-                    stock_id="2330",
-                    stock_name="台積電",
-                    open_price=100 + index - 1,
-                    high_price=104 + index,
-                    low_price=98,
-                    close_price=101 + index,
-                    trade_volume=1000 * index,
-                )
-            )
+            at = datetime.combine(trade_date, datetime.min.time(), tzinfo=UTC).replace(hour=8)
+            _publish_official_close(db, "2330", 101 + index, at,
+                ohl=(100 + index - 1, 104 + index, 98), volume=1000 * index)
         db.flush()
 
     @patch(

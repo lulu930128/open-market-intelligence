@@ -13,7 +13,10 @@ from sqlalchemy.orm import Session
 from app.db.models import StockMaster
 from app.market.intraday_repository import TaiwanIntradayBarRepository
 from app.market.intraday_transaction import TaiwanIntradayBarTransaction
-from app.market.trading_calendar import taiwan_presentation_session, is_taiwan_trading_day, taiwan_market_session
+from app.market.trading_calendar import (
+    TAIWAN_CLOSING_AUCTION_TIME, TAIWAN_SESSION_OPEN_TIME, TAIWAN_SESSION_CLOSE_TIME,
+    taiwan_presentation_session, is_taiwan_trading_day, taiwan_market_session, next_taiwan_trading_day,
+)
 from app.market.tw_bar_contracts import TaiwanBarSeriesRead, BarBucketCoverageStatus
 from app.market.public_quote_repository import TaiwanPublicQuoteRepository
 from app.market.tw_instrument import (
@@ -24,6 +27,8 @@ from app.market.tw_intraday_acquisition import TaiwanIntradayAcquisitionExecutor
 from app.market.tw_intraday_capabilities import (
     TW_INTRADAY_BARS_CAPABILITY_ID,
     TW_INTRADAY_DESCRIPTORS,
+    FUGLE_HISTORY_RESOURCE_ID,
+    intraday_session_descriptors,
 )
 from app.market_data.contracts import (
     BarObservation,
@@ -50,6 +55,12 @@ from app.market_data.provider_catalog import ProviderCapabilityDescriptorV2
 
 
 TAIPEI_TZ = timezone(timedelta(hours=8))
+# One typed page must fit even if every continuous minute actually traded.
+_INTRADAY_PAGE_ROWS = 5000
+_CONTINUOUS_MINUTES = (
+    datetime.combine(date.min, TAIWAN_CLOSING_AUCTION_TIME) - datetime.combine(date.min, TAIWAN_SESSION_OPEN_TIME)
+) // timedelta(minutes=1)
+COMPLETED_SESSIONS_PER_PAGE = _INTRADAY_PAGE_ROWS // _CONTINUOUS_MINUTES
 # RequestBounds count both endpoints, so a four-day delta is the bounded
 # five-calendar-day Yahoo ``range=5d`` window.
 INTRADAY_HISTORY_FIVE_TRADING_DAY_QUERY_DAYS = 4
@@ -275,6 +286,21 @@ def intraday_history_config(interval: str, range_value: str) -> dict[str, object
     return {"range": range_value, "days": days}
 
 
+def intraday_history_start(interval: str, range_value: str, now: datetime) -> datetime:
+    """The chart projection and its repair command cover the same sessions."""
+    from app.market.tw_bar_service import default_taiwan_intraday_start
+
+    config = intraday_history_config(interval, range_value)
+    local = now.astimezone(TAIPEI_TZ)
+    if range_value == "auto":
+        return default_taiwan_intraday_start(interval, local)
+    if range_value == "5d":
+        return default_taiwan_intraday_start("1m", local)
+    if range_value == "1d":
+        return datetime.combine(taiwan_presentation_session(local)["trade_date"], time.min, TAIPEI_TZ)
+    return local - timedelta(days=int(config["days"]))
+
+
 def _instrument(db: Session, stock_id: str) -> tuple[StockMaster, InstrumentKey]:
     normalized = normalize_taiwan_instrument_id(stock_id)
     instrument = resolve_taiwan_instrument(db, normalized)
@@ -391,7 +417,6 @@ def read_taiwan_intraday_bars(
     from app.market.tw_bar_service import TaiwanBarService
 
     _instrument(db, stock_id)
-    config = intraday_history_config(interval, range_value)
     now = requested_at or datetime.now(TAIPEI_TZ)
     if now.tzinfo is None or now.utcoffset() is None:
         raise ValueError("requested_at must be timezone-aware")
@@ -403,7 +428,7 @@ def read_taiwan_intraday_bars(
         )
     return service.read_bars(
         instrument_id=stock_id, interval=interval,
-        from_time=(None if range_value == "auto" else now - timedelta(days=int(config["days"]))),
+        from_time=(None if range_value == "auto" else intraday_history_start(interval, range_value, now)),
         to_time=now, requested_at=now,
     )
 
@@ -421,6 +446,7 @@ def refresh_taiwan_intraday_bars(
     acquisition_bounds: RequestBounds | None = None,
     target_trade_date: date | None = None,
     desired_coverage_end_at: datetime | None = None,
+    repair_days: tuple[date, ...] = (),
 ) -> MarketDataResultV1:
     if policy not in {RealtimePolicy.PREFER_LIVE, RealtimePolicy.REQUIRE_LIVE}:
         raise ValueError("intraday refresh requires prefer_live or require_live")
@@ -438,7 +464,23 @@ def refresh_taiwan_intraday_bars(
     )
     catalog = tuple(descriptors)
     coverage_satisfied = None
-    if target_trade_date is not None:
+    if repair_days:
+        # This fetch may supply adjacent frozen obligations. Each date still
+        # resolves separately through TaiwanBarService before it can complete.
+        if (target_trade_date not in repair_days or interval != "1m" or not requirement.request.completed_only
+                or repair_days[-1] >= taiwan_presentation_session(now)["trade_date"]
+                or len(repair_days) > COMPLETED_SESSIONS_PER_PAGE
+                or not is_taiwan_trading_day(repair_days[0])
+                or any(next_taiwan_trading_day(a) != b for a, b in zip(repair_days, repair_days[1:]))):
+            raise ValueError("TW_INTRADAY_INVALID_REPAIR_PAGE")
+        request = requirement.request.model_copy(update={
+            "start_at": datetime.combine(repair_days[0], TAIWAN_SESSION_OPEN_TIME, TAIPEI_TZ),
+            "end_at": datetime.combine(repair_days[-1], TAIWAN_SESSION_CLOSE_TIME, TAIPEI_TZ),
+            "coverage": BarCoverageRequirement(minimum_bar_count=_CONTINUOUS_MINUTES * len(repair_days)),
+            "price_basis": "raw",
+        })
+        requirement = requirement.model_copy(update={"request": request})
+    elif target_trade_date is not None:
         from app.market.tw_bar_aggregation import continuous_session_coverage
         from app.market.tw_disposition import get_taiwan_disposition_status
         from app.market.tw_instrument_trading_policy import TAIWAN_TRADING_POLICY_VERSION, resolve_taiwan_instrument_trading_policy
@@ -450,15 +492,21 @@ def refresh_taiwan_intraday_bars(
         reader = TaiwanIntradayBarRepository(db)
         needs_actual_minutes = opening or requirement.request.completed_only or (
             interval == "1m" and desired_coverage_end_at is not None)
-        cached_bars = tuple(bar for candidate in reader.read_bar_candidates(requirement).candidates
-                            for bar in candidate.bars) if needs_actual_minutes else ()
+        cached_bars = tuple(
+            bar for candidate in reader.read_bar_candidates(requirement).candidates
+            for bar in candidate.bars
+            if not requirement.request.completed_only or (
+                bar.finalization.value in {"final", "corrected"} and bar.end_at <= requirement.request.end_at
+                and bar.lineage.raw_receipt_id and bar.lineage.content_hash)
+        ) if needs_actual_minutes else ()
         reconciled = reader.reconciled_empty_minutes(instrument, target_trade_date, now, cached_bars)
         expected = continuous_session_coverage(cached_bars, trade_date=target_trade_date,
             trading_policy_version=TAIWAN_TRADING_POLICY_VERSION, trading_policy=trading_policy, as_of=now,
             instrument=instrument, opening_quote_evidence=opening, reconciled_empty_minutes=reconciled)
         required_buckets = [item for item in expected if item.expected_by_trading_policy
                             and item.bucket_end <= requirement.request.end_at]
-        if (interval == "1m" and desired_coverage_end_at is not None and required_buckets
+        if (interval == "1m" and (desired_coverage_end_at is not None or requirement.request.completed_only)
+                and required_buckets
                 and policy is not RealtimePolicy.REQUIRE_LIVE and trading_policy.market_semantics_usable):
             # A fixed elapsed prefix is a coverage obligation. A timestamp age
             # measured against the caller's wall clock is a separate live fact.
@@ -473,7 +521,8 @@ def refresh_taiwan_intraday_bars(
                 coverage = continuous_session_coverage(bars, trade_date=target_trade_date,
                     trading_policy_version=TAIWAN_TRADING_POLICY_VERSION, trading_policy=trading_policy,
                     as_of=now, instrument=instrument,
-                    opening_quote_evidence=opening, reconciled_empty_minutes=reconciled)
+                    opening_quote_evidence=opening, reconciled_empty_minutes=reader.reconciled_empty_minutes(
+                        instrument, target_trade_date, now, bars) if requirement.request.completed_only else reconciled)
                 expected_rows = [item for item in coverage if item.expected_by_trading_policy
                                  and item.bucket_end <= requirement.request.end_at]
                 return bool(expected_rows) and all(item.status in {
@@ -510,9 +559,10 @@ def refresh_taiwan_intraday_bars(
     executor = acquisition or TaiwanIntradayAcquisitionExecutor(
         clock=lambda: datetime.now(TAIPEI_TZ)
     )
-    if not getattr(executor, "fugle_http_available", True):
-        from app.market.tw_intraday_capabilities import FUGLE_HTTP_INTRADAY_RESOURCE_ID
-        catalog = tuple(item for item in catalog if item.resource_id != FUGLE_HTTP_INTRADAY_RESOURCE_ID)
+    catalog = intraday_session_descriptors(target=repair_days[0] if repair_days else target_trade_date,
+        now=now, descriptors=catalog, fugle_available=getattr(executor, "fugle_http_available", True))
+    if repair_days:
+        catalog = tuple(d for d in catalog if d.resource_id == FUGLE_HISTORY_RESOURCE_ID)
     return MarketDataGateway().resolve_bars(
         requirement,
         reader=TaiwanIntradayBarRepository(db),
@@ -529,7 +579,9 @@ def completed_taiwan_intraday_repair_eligibility(trade_date: str, *, now: dateti
     target = date.fromisoformat(trade_date)
     local = now.astimezone(TAIPEI_TZ)
     completed = local >= datetime.combine(target, time(13, 30), tzinfo=TAIPEI_TZ)
-    reach = max((item.max_lookback_days or 0 for item in TW_INTRADAY_DESCRIPTORS
+    from app.config import settings
+    descriptors = intraday_session_descriptors(target=target, now=now, fugle_available=bool(settings.fugle_api_key))
+    reach = max((item.max_lookback_days or 0 for item in descriptors
                  if item.supports_dated_queries), default=0)
     eligible = completed and is_taiwan_trading_day(target) and 0 <= (local.date() - target).days <= reach
     return {"completed": completed, "eligible": eligible,

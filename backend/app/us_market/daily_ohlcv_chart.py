@@ -215,6 +215,12 @@ def read_us_daily_ohlcv_chart(
         requested_bar_count=bars,
         history_fetch_scope="canonical_cache",
     )
+    boundary = None
+    proof = platform_result.projection.get("history_boundary")
+    if timeframe == "daily" and proof and len(points) < bars:
+        from app.us_market.ohlc_continuity import required_dates
+        boundary = {**proof, "requested_bars": bars, "from_date": str(required_dates(expected_date, bars)[0]),
+                    "unavailable_before_first_trade": bars - len(points)}
     latest_display_date = points[-1]["time"] if timeframe == "daily" and points else None
     previous_expected = (
         previous_us_trading_day(latest_display_date, include_value=False)
@@ -244,9 +250,12 @@ def read_us_daily_ohlcv_chart(
             )
         )
     )
+    if proof and not boundary:
+        limitations = [reason for reason in limitations if reason != proof["reason"]]
     return {
         "symbol": normalized_symbol,
         "timeframe": timeframe,
+        **({"history_boundary": boundary} if boundary else {}),
         "bars": bars,
         "lookback_days": lookback_days,
         "from_date": start_date,
@@ -292,7 +301,7 @@ def read_us_daily_ohlcv_chart(
             platform_result.projection.get("refresh_recommended")
         ),
         "coverage_refresh_recommended": (
-            continuity["coverage_status"] != "complete"
+            continuity["coverage_status"] != "complete" and not boundary
         ),
         "selected_provider": platform_result.projection.get("selected_provider"),
         "selected_source": platform_result.projection.get("selected_source"),

@@ -576,8 +576,14 @@ namespace Omi.OwnedShutdown {
         public static string SchemaSourceRelease(string repo) {
             var paths = new List<string>(Directory.GetFiles(Path.Combine(repo, "backend", "app"), "*.py", SearchOption.AllDirectories));
             paths.AddRange(Directory.GetFiles(Path.Combine(repo, "backend", "alembic"), "*.py", SearchOption.AllDirectories));
+            var postgres = Path.Combine(repo, "backend", "postgres");
+            if (Directory.Exists(postgres)) {
+                paths.AddRange(Directory.GetFiles(postgres, "*.py", SearchOption.AllDirectories));
+                paths.AddRange(Directory.GetFiles(postgres, "*.sql", SearchOption.AllDirectories));
+            }
             paths.Add(Path.Combine(repo, "scripts", "omi-schema-maintenance.py"));
             paths.Add(Path.Combine(repo, "scripts", "backup-omi-sqlite.py"));
+            paths.Add(Path.Combine(repo, "scripts", "omi_sqlite_compaction.py"));
             paths.Sort((a,b) => StringComparer.Ordinal.Compare(a.Replace('\\','/'), b.Replace('\\','/')));
             using (var bytes = new MemoryStream()) using (var sha = SHA256.Create()) {
                 foreach (var path in paths) {

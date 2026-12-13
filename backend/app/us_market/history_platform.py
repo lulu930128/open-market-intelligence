@@ -23,7 +23,8 @@ from app.us_market.history_acquisition import daily_symbol_batches, history_page
 from app.us_market.market_data.descriptors import (
     ALPACA_BATCH_DAILY_DESCRIPTOR, ALPACA_ACTIONS_DESCRIPTOR, us_daily_history_descriptors,
 )
-from app.us_market.trading_calendar import previous_us_trading_day, US_MARKET_TIMEZONE
+from app.us_market.trading_calendar import US_MARKET_TIMEZONE
+from app.us_market.ohlc_continuity import required_dates
 from app.us_market.watchlist_store import list_us_watchlist_symbols
 from app.us_market.providers.alpaca import ALPACA_BAR_PAGE_SIZE, alpaca_batch_request
 
@@ -99,17 +100,6 @@ def committed_minute_windows(db, *, opening, cutoff):
     return covered
 
 
-@exchange_calendar_read_scope()
-def required_dates(basis, bars):
-    if not 1 <= bars <= 2000:
-        raise ValueError("US_RESEARCH_HISTORY_BOUND")
-    days, current = [], basis
-    for _ in range(bars):
-        days.append(current)
-        current = previous_us_trading_day(current, include_value=False)
-    return tuple(reversed(days))
-
-
 def _plan(descriptor, *, symbols, start, end, now, scope="enabled_us_watchlist", dataset_id=None, max_calls=None):
     dataset = dataset_id or descriptor.dataset_ids[0]
     requirement = RefreshRequirementV1(dataset_id=dataset,
@@ -149,13 +139,14 @@ def _history_read_evidence(read):
     return {
         "status": "ready" if read.temporal_postcondition_satisfied and read.coverage_postcondition_satisfied else "partial",
         "available_bars": len(rows), "latest_trade_date": read.projection.get("latest_trade_date"),
+        **({"history_boundary": read.projection["history_boundary"]} if read.projection.get("history_boundary") else {}),
         "reason_codes": list(read.projection.get("limitations", [])),
     }, rows[0].end_at.astimezone(US_MARKET_TIMEZONE).date() if rows else None
 
 
 @exchange_calendar_read_scope()
 def ensure_symbol_history(db, *, symbols, basis, bars, include_actions=True, fetcher=None, progress=None,
-                          scope="us_research_targets", max_external_calls=None):
+                          scope="us_research_targets", max_external_calls=None, require_final_raw=False):
     symbols = tuple(dict.fromkeys(symbols))
     now = datetime.now(timezone.utc)
     knowledge_day = now.astimezone(US_MARKET_TIMEZONE).replace(hour=0,minute=0,second=0,microsecond=0)
@@ -164,6 +155,9 @@ def ensure_symbol_history(db, *, symbols, basis, bars, include_actions=True, fet
     instruments, missing, errors = {}, {}, {}
     evidence = {}
     first_dates = {}
+    def admissible(bar):
+        return not require_final_raw or (bar.finalization.value in {"final", "corrected"} and bar.price_basis == "raw")
+
     for symbol in symbols:
         try:
             identity = resolve_us_instrument_identity(db, symbol)
@@ -173,15 +167,21 @@ def ensure_symbol_history(db, *, symbols, basis, bars, include_actions=True, fet
             instruments[symbol] = identity.instrument
             read = read_history(db, symbol=symbol, basis=basis, bars=bars, cutoff=now)
             evidence[symbol], first_dates[symbol] = _history_read_evidence(read)
-            present = {bar.end_at.astimezone(US_MARKET_TIMEZONE).date() for bar in read.result.resolved.bars}
-            if not (read.temporal_postcondition_satisfied and read.coverage_postcondition_satisfied):
+            present = {bar.end_at.astimezone(US_MARKET_TIMEZONE).date() for bar in read.result.resolved.bars if admissible(bar)}
+            # Fixed reports retain their stronger repeated, fresh omission
+            # proof. A routine backfill cannot extend a proven pre-trade prefix.
+            if (not require_final_raw and read.projection.get("history_boundary")
+                    and read.temporal_postcondition_satisfied and present
+                    and expected - present == {day for day in expected if day < min(present)}):
+                continue
+            if not (read.temporal_postcondition_satisfied and read.coverage_postcondition_satisfied) or expected - present:
                 # A new coherent Alpaca series must not be completed with another provider's rows.
                 if read.projection.get("selected_provider") != "alpaca":
                     candidates = USDailyBarRepository(db).load_daily_bars(DailyBarCandidateQuery(
                         instrument=identity.instrument, start_date=min(expected), end_date=basis,
                         available_at=now, max_rows=5000))
                     present = {bar.end_at.astimezone(US_MARKET_TIMEZONE).date()
-                        for series in candidates.series if series.provider == "alpaca" for bar in series.bars}
+                        for series in candidates.series if series.provider == "alpaca" for bar in series.bars if admissible(bar)}
                 missing[symbol] = expected - present
                 if not missing[symbol]:
                     missing[symbol] = {basis}
@@ -192,6 +192,7 @@ def ensure_symbol_history(db, *, symbols, basis, bars, include_actions=True, fet
     raw_ids = []
     cache_hits = 0
     source_absent = {}
+    omission_proofs = {}
     earliest_gap = min((min(days) for days in missing.values()), default=basis)
     range_sessions = sum(day >= earliest_gap for day in expected)
     symbols_per_page = max(1, ALPACA_BAR_PAGE_SIZE // max(1, range_sessions))
@@ -203,6 +204,8 @@ def ensure_symbol_history(db, *, symbols, basis, bars, include_actions=True, fet
                                   scope=scope, dataset_id="us.daily.ohlcv.priority_research" if scope == "us_research_targets" else None,
                                   max_calls=None if max_external_calls is None else max_external_calls - calls)
         unreported = {s: set(missing[s]) for s in batch}
+        fresh_pages = True
+        query_receipts = []
         for page in history_pages(requirement, plan, instruments={s: instruments[s] for s in batch},
                                   fetcher=fetcher, read_cached_page=cached):
             calls += page.acquisition.summary.external_calls
@@ -214,11 +217,18 @@ def ensure_symbol_history(db, *, symbols, basis, bars, include_actions=True, fet
                 lambda: USDailyPriceTransaction(db).persist_bar_acquisition(requirement, acquired),
                 reset_session_before_attempt=True)
             raw_ids.extend(persisted.raw_result_ids)
+            query_receipts.extend(persisted.raw_result_ids)
+            fresh_pages = fresh_pages and page.acquisition.summary.external_calls > 0
             for bar in acquired.observations:
                 unreported[bar.instrument.symbol].discard(bar.end_at.astimezone(US_MARKET_TIMEZONE).date())
             pages += 1
             if page.next_page_token is None:
                 source_absent.update({s: len(days) for s, days in unreported.items() if days})
+                for symbol, days in unreported.items():
+                    if days and require_final_raw:
+                        omission_proofs[symbol] = {"missing_dates": sorted(str(d) for d in days),
+                            "observed_at": now.isoformat(), "fresh_pages": fresh_pages,
+                            "raw_result_ids": list(query_receipts)}
             if progress:
                 progress({"stage": "daily_history", "pages": pages, "external_calls": calls})
             if max_external_calls is not None and calls >= max_external_calls:
@@ -262,7 +272,7 @@ def ensure_symbol_history(db, *, symbols, basis, bars, include_actions=True, fet
         if outcome["status"] != "complete":
             errors.update({s: "CORPORATE_ACTION_PAGES_REMAIN" for s in batch})
     return {"external_calls": calls, "daily_pages": pages, "daily_cache_hits": cache_hits, "daily_raw_result_ids": raw_ids,
-            "provider_omitted_date_counts": source_absent, "requested_bars": bars, "symbols": evidence, "errors": errors}
+            "omission_proofs": omission_proofs, "provider_omitted_date_counts": source_absent, "requested_bars": bars, "symbols": evidence, "errors": errors}
 
 
 def acquire_action_interval(db, *, instruments, start, end, now, scope, cached, fetcher=None, progress=None,

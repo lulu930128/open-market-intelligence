@@ -96,6 +96,75 @@ def _daily_revisions(db, symbols, basis, bars):
     return {symbol: [count, updated.isoformat() if updated else None] for symbol, count, updated in rows}
 
 
+def _priority_inputs(db, *, symbols, critical, required, basis, bars, at):
+    """Bind a full scheduled audit to exactly its visible data and loaded code."""
+    import sys
+
+    from app.config import settings
+    from app.market.exchange_calendar_cache import exchange_calendar_read_scope
+    from app.research.trade_proposal import content_hash
+    from app.us_market.corporate_action_history import market_interval_proofs
+    from app.us_market.daily_price_repository import USDailyBarRepository
+    from app.us_market.ohlc_continuity import required_dates, us_trading_dates_between
+    from app.us_market.trading_calendar import us_session_close_time
+
+    release = sys.modules.get("_omi_owned_release")
+    if (db.get_bind().dialect.name != "postgresql" or not getattr(release, "verified", False)
+            or not settings.postgres_publication_id):
+        return None
+    equities = set(symbols).difference(PRIORITY_US_INDEX_SYMBOLS)
+    lower = basis - timedelta(days=max(14, bars * 3))
+    with exchange_calendar_read_scope():
+        dates = required_dates(basis, bars)
+        calendar = [[str(day), str(us_session_close_time(day))] for day in us_trading_dates_between(lower, basis)]
+    proofs = market_interval_proofs(db, symbols=equities, start=dates[0], end=basis, cutoff=at)
+    if set(proofs) != equities:
+        return None  # Never bypass the batch owner's action coverage repair.
+    directory = db.query(USStockMaster.symbol, USStockMaster.exchange, USStockMaster.is_etf,
+                         USStockMaster.is_active, USStockMaster.listing_source).filter(
+        USStockMaster.symbol.in_(equities)).order_by(USStockMaster.symbol)
+    candidates = USDailyBarRepository(db).priority_revision(
+        symbols=symbols, start=lower, end=basis, available_at=at)
+    if not candidates:
+        return None
+    return content_hash([
+        "us.priority.inputs.v1", str(settings.postgres_publication_id), release.release_id,
+        repr(PRIORITY_DAILY_RESEARCH_CONTRACT), str(basis), bars, list(symbols), list(critical),
+        list(required), calendar, [list(row) for row in directory], candidates, proofs,
+    ])
+
+
+def _verified_priority_result(db, *, reference, revision, symbols, basis, bars, at):
+    """Revalidate short histories separately, including possible older ticker reuse."""
+    if not revision or not reference:
+        return None
+    prior = reference.get("pass_audit") or {}
+    checks = prior.get("checks") or {}
+    short = reference.get("history_boundaries") or []
+    verified = {s for s, ok in checks.items() if ok is True}
+    if (prior.get("input_revision") != revision or set(checks) != set(symbols)
+            or reference.get("error_count") != 0 or reference.get("continuation_required") is not False
+            or reference.get("checked_count") != len(symbols) or reference.get("unscanned_count") != 0
+            or reference.get("expected_trade_date") != str(basis)
+            or reference.get("status") != ("partial" if short else "completed")
+            or prior.get("satisfied_count") != len(verified)
+            or reference.get("unresolved_count") != len(short)
+            or set(symbols) - verified != {b["symbol"] for b in short}):
+        return None
+    for boundary in short:
+        read = USDailyOhlcvPlatform(db).read(
+            symbol=boundary["symbol"], bars=bars, to_date=basis, now=at)
+        if (not read.temporal_postcondition_satisfied
+                or read.projection.get("history_boundary") != boundary):
+            return None
+    return {**reference, "repaired_count": 0, "external_call_count": 0,
+            "external_call_budget_used": 0, "provider_call_count": 0,
+            "checked_at": at, "revision_verified_count": len(verified),
+            "boundary_reread_count": len(short),
+            "message": ("Revalidated the priority daily audit. The first-trade boundaries still limit history."
+                        if short else "Revalidated the complete priority daily audit.")}
+
+
 def reconcile_us_priority_ohlc(
     *,
     max_runtime_seconds: int | None = None,
@@ -110,11 +179,14 @@ def reconcile_us_priority_ohlc(
     platform_factory: PlatformFactory | None = None,
     repair: bool = True,
     required_symbols: Iterable[str] | None = None,
+    required_only: bool = False,
     continuation_remaining_count: int | None = None,
     continuation=None,
     resume_state=None,
     batch_research_history: bool = False,
     previous_pass: dict | None = None,
+    scheduled_validation: bool = False,
+    reference_result: dict | None = None,
 ) -> dict:
     """Run a bounded priority read and optional explicit Shared-platform repair."""
 
@@ -135,7 +207,7 @@ def reconcile_us_priority_ohlc(
     resolved_session_factory = session_factory or SessionLocal
     universe_db = resolved_session_factory()
     try:
-        base_universe_symbols = list_us_priority_ohlc_symbols(universe_db)
+        base_universe_symbols = () if required_only else list_us_priority_ohlc_symbols(universe_db)
         normalized_required_symbols = tuple(
             dict.fromkeys(
                 symbol
@@ -143,6 +215,8 @@ def reconcile_us_priority_ohlc(
                 if (symbol := normalize_us_symbol(raw_symbol))
             )
         )
+        if required_only and not normalized_required_symbols:
+            raise ValueError("US_PRIORITY_EXACT_SCOPE_EMPTY")
         universe_symbols = tuple(
             dict.fromkeys((*base_universe_symbols, *normalized_required_symbols))
         )
@@ -157,7 +231,7 @@ def reconcile_us_priority_ohlc(
             # counters and cursor. The OwnerWork identity still detects other drift.
             reserved_members = set(resume_state["identity"]["universe"]) if resume_state else set()
             universe_symbols = tuple(s for s in universe_symbols if s not in inactive or s in reserved_members)
-        base_critical_symbols = list_us_priority_ohlc_critical_symbols(universe_db)
+        base_critical_symbols = () if required_only else list_us_priority_ohlc_critical_symbols(universe_db)
         critical_symbols = tuple(
             symbol
             for symbol in dict.fromkeys(
@@ -211,6 +285,24 @@ def reconcile_us_priority_ohlc(
                  continuation_remaining_count, repair])
     if batch_research_history:
         identity["options"].append({"batch_research_history": bars_needed})
+    # Only full, scheduled, post-release passes can reuse prior work. Never
+    # shortcut an explicit operation, an interrupted ledger or a dated shard.
+    audit_start = monotonic()
+    revision = None
+    if (scheduled_validation and batch_research_history and not required_only
+            and not resume_state and not previous_pass and continuation_remaining_count is None
+            and len(run_symbols) == len(universe_symbols) and universe_symbols
+            and identity["date"] == identity["release"]):
+        inputs = dict(symbols=universe_symbols, critical=critical_symbols,
+                      required=normalized_required_symbols, basis=expected_date, bars=bars_needed)
+        with resolved_session_factory() as audit_db:
+            revision = _priority_inputs(audit_db, **inputs, at=decision_time)
+            verified = _verified_priority_result(audit_db, reference=reference_result, revision=revision,
+                symbols=universe_symbols, basis=expected_date, bars=bars_needed, at=decision_time)
+        if verified:
+            if progress_callback:
+                progress_callback(len(universe_symbols), len(universe_symbols), verified["message"])
+            return {**verified, "runtime_seconds": round(monotonic() - audit_start, 3)}
     work = OwnerWork("us_priority_symbols", identity, list(run_symbols),
         continuation=continuation, resume_state=resume_state,
         context={"rotatable": list(rotatable_symbols), "remaining": remaining, "cursor": normalized_cursor or None,
@@ -314,11 +406,14 @@ def reconcile_us_priority_ohlc(
             except Exception as exc:
                 raise OwnerOutcomeUnknown("US_PRIORITY_SESSION_CLOSE_UNKNOWN") from exc
         if error is None and not history_satisfied:
+            boundary = platform_result.projection.get("history_boundary")
             unresolved_item = {"symbol": symbol,
+                **({"history_boundary": boundary} if boundary else {}),
                 "coverage_status": platform_result.projection.get("coverage_status"),
                 "latest_trade_date": platform_result.projection.get("latest_trade_date"),
                 "expected_trade_date": platform_result.projection.get("expected_trade_date"),
                 "reason": ("inactive_official_listing" if symbol in inactive else
+                           boundary["reason"] if boundary else
                            "shared_core_postcondition_unsatisfied" if repair else "repair_not_requested")}
             unresolved.append(unresolved_item)
             stopped_reason = "shared_core_postcondition_unsatisfied"
@@ -362,7 +457,17 @@ def reconcile_us_priority_ohlc(
             if satisfied and revisions.get(symbol) != latest.get(symbol, [0, None]):
                 checks[symbol] = False
     qualified = sum(checks.values())
+    unavailable = [item["history_boundary"] for item in unresolved if item.get("history_boundary")]
+    only_unavailable = bool(unavailable) and len(unavailable) == len(universe_symbols) - qualified and not errors
     status = "completed" if qualified == len(universe_symbols) and universe_symbols else "partial"
+    # An acquisition or concurrent correction can change a row while the
+    # canonical audit runs. Never seal a receipt over two different inputs.
+    seal = {}
+    if (revision and (status == "completed" or only_unavailable)
+            and not errors and not unknown_usage and checked_count == len(universe_symbols)):
+        with resolved_session_factory() as audit_db:
+            if revision == _priority_inputs(audit_db, **inputs, at=datetime.now(timezone.utc)):
+                seal = {"input_revision": revision, "canonical_checked_at": str(decision_time)}
     return {
         "status": status,
         "dataset_id": PRIORITY_DAILY_RESEARCH_CONTRACT.dataset_id,
@@ -385,14 +490,15 @@ def reconcile_us_priority_ohlc(
         },
         "universe_count": len(universe_symbols),
         "inactive_listing_symbols": sorted(inactive),
-        "pass_audit": {"identity": audit_identity, "checks": checks, "revisions": revisions,
+        "pass_audit": {**seal, "identity": audit_identity, "checks": checks, "revisions": revisions,
                        "basis": "per_symbol_canonical_read_at_audit",
                        "checked_count": len(checks), "satisfied_count": qualified},
         "expected_trade_date": expected_date.isoformat(),
         "run_target_count": len(run_symbols),
         "checked_count": checked_count,
         "satisfied_count": satisfied_count,
-        "repair_available": True,
+        "repair_available": not only_unavailable,
+        "history_boundaries": unavailable,
         "repair_requested": repair,
         "repaired_count": repaired_count,
         "external_call_count": None if unknown_usage else provider_call_count,
@@ -423,6 +529,8 @@ def reconcile_us_priority_ohlc(
             if stopped_reason == "symbol_budget_exhausted"
             else "Priority US OHLC reconcile exhausted its external-call budget."
             if stopped_reason == "external_call_budget_exhausted"
+            else "Verified available US history. The required window extends before the first trade."
+            if only_unavailable
             else "Priority US OHLC Shared-platform reconcile left unresolved coverage."
         ),
     }

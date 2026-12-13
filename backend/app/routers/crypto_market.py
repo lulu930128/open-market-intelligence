@@ -9,7 +9,9 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
+from app.crypto_market.contract import SPOT, provider_supports_ohlcv_interval, research_instrument
 from app.crypto_market.schemas import (
+    CryptoRefreshResultRead,
     CryptoCvdHistoryRead,
     CryptoCvdRefreshResultRead,
     CryptoDerivativesMetricRead,
@@ -82,6 +84,7 @@ from app.crypto_market.service import (
 )
 from app.crypto_market.auto_refresh import (
     crypto_auto_refresh_status,
+    refresh_crypto_subscription,
     reload_crypto_auto_refresh,
 )
 from app.crypto_market.realtime import build_crypto_realtime_stream_specs, crypto_realtime_store
@@ -508,9 +511,30 @@ def refresh_crypto_order_book_cache(
         raise _bad_request(exc) from exc
 
 
+@router.post("/subscriptions/{asset}/refresh", response_model=list[CryptoRefreshResultRead])
+def refresh_subscription(asset: str, on_select: bool):
+    try:
+        return refresh_crypto_subscription(asset, on_select=on_select)
+    except ValueError as exc:
+        raise _bad_request(exc) from exc
+
+
+def _research_chart(
+    pair: str | None, interval: str | None, provider: str | None, instrument_type: str | None,
+):
+    if (not pair or provider is not None or instrument_type not in (None, SPOT)
+            or ":" in pair or "," in pair or not interval):
+        raise HTTPException(status_code=400, detail="Use a single research pair and interval.")
+    instrument = research_instrument(pair, resource="ohlcv")
+    if not instrument or not provider_supports_ohlcv_interval(instrument.provider, interval):
+        raise HTTPException(status_code=400, detail="Unsupported research pair or interval.")
+    return instrument.provider, instrument.symbol, instrument.instrument_type
+
+
 @router.get("/ohlcv/latest", response_model=list[CryptoOhlcvBarRead])
 def get_latest_crypto_ohlcv(
     closed_only: bool = False,
+    research: bool = False,
     provider: str | None = None,
     symbols: str | None = None,
     instrument_type: str | None = None,
@@ -518,6 +542,9 @@ def get_latest_crypto_ohlcv(
     limit: int = Query(default=500, ge=1, le=5000),
     db: Session = Depends(get_db),
 ):
+    if research:
+        provider, symbols, instrument_type = _research_chart(symbols, interval, provider, instrument_type)
+        closed_only = closed_only or interval == "1d"
     if closed_only and interval != "1d":
         raise HTTPException(status_code=400, detail="Closed history requires interval=1d.")
     return list_latest_crypto_ohlcv_bars(
@@ -533,14 +560,19 @@ def get_latest_crypto_ohlcv(
 
 @router.get("/ohlcv/coverage", response_model=list[CryptoOhlcvCoverageRead])
 def get_crypto_ohlcv_coverage(
+    research: bool = False,
+    limit: int = Query(default=500, ge=1, le=5000),
     provider: str | None = None,
     symbols: str | None = None,
     instrument_type: str | None = None,
     interval: str | None = None,
     db: Session = Depends(get_db),
 ):
+    if research:
+        provider, symbols, instrument_type = _research_chart(symbols, interval, provider, instrument_type)
     return list_crypto_ohlcv_coverage(
         db,
+        daily_limit=limit if research and interval == "1d" else None,
         provider=provider,
         symbols=symbols,
         instrument_type=instrument_type,
@@ -550,6 +582,7 @@ def get_crypto_ohlcv_coverage(
 
 @router.post("/ohlcv/refresh", response_model=CryptoOhlcvRefreshResultRead)
 def refresh_crypto_ohlcv_cache(
+    research: bool = False,
     providers: str | None = Query(default=None),
     symbols: str | None = Query(default=None),
     interval: str = Query(default="1m"),
@@ -558,6 +591,8 @@ def refresh_crypto_ohlcv_cache(
     end_time: datetime | None = Query(default=None),
     db: Session = Depends(get_db),
 ):
+    if research:
+        providers, symbols, _ = _research_chart(symbols, interval, providers, None)
     try:
         return refresh_crypto_ohlcv(
             db,

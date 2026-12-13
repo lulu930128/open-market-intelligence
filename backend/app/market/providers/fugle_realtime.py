@@ -435,11 +435,41 @@ def _validate_stock_payload_identity(
     payload: dict[str, Any],
     instrument: InstrumentKey,
 ) -> None:
-    expected_market = "TSE" if instrument.venue == "TWSE" else "OTC"
     exchange = str(payload.get("exchange") or "").strip().upper()
     market = str(payload.get("market") or "").strip().upper()
-    if exchange != instrument.venue or market != expected_market:
+    # Taiwan Innovation Board is a TWSE equity segment. Never admit emerging
+    # board (ESB), a crossed venue, or a TIB ticker for an ETF.
+    valid_board = (exchange, market) in {("TWSE", "TSE"), ("TPEX", "OTC")} or (
+        (exchange, market) == ("TWSE", "TIB") and instrument.instrument_type is InstrumentType.STOCK
+        and payload.get("type") == "EQUITY")
+    if exchange != instrument.venue or not valid_board:
         raise ValueError("Fugle stock payload crossed canonical venue identity")
+
+
+def confirmed_board_lot_total(data, *, instrument, trade_date, received_at):
+    """A dated vendor total for minute reconciliation. Never an exchange close."""
+    from app.market.trading_calendar import (
+        TAIWAN_SESSION_OPEN_TIME, TAIWAN_SESSION_CLOSE_TIME, TAIWAN_CLOSE_RESOLUTION_TIME,
+    )
+    _validate_stock_payload_identity(data, instrument)
+    close = datetime.combine(trade_date, TAIWAN_SESSION_CLOSE_TIME, TAIPEI_TZ)
+    last = data.get("lastTrade")
+    total = data.get("total")
+    if (data.get("date") != trade_date.isoformat() or data.get("symbol") != instrument.symbol
+            or data.get("type") not in {"EQUITY", "ETF"} or data.get("isClose") is not True
+            or data.get("isTrial") is True or not isinstance(last, dict) or not isinstance(total, dict)
+            or received_at < datetime.combine(trade_date, TAIWAN_CLOSE_RESOLUTION_TIME, TAIPEI_TZ)
+            or _microsecond_time(data.get("lastUpdated")) != close):
+        return None
+    stamp = _microsecond_time(last.get("time"))
+    price = _decimal(last.get("price"), positive=True)
+    lots = _decimal(total.get("tradeVolume"), positive=True)
+    if (stamp is None or not datetime.combine(trade_date, TAIWAN_SESSION_OPEN_TIME, TAIPEI_TZ) <= stamp <= close
+            or stamp != _microsecond_time(data.get("closeTime")) or stamp != _microsecond_time(total.get("time"))
+            or price is None or price != _decimal(data.get("closePrice"), positive=True)
+            or lots is None or lots != lots.to_integral_value()):
+        return None
+    return stamp, price, lots
 
 
 def _lineage(record: FugleStreamRecord, *, source: str, parser: str) -> SourceLineage:
@@ -598,7 +628,7 @@ def fugle_opening_trade_at(data: dict[str, Any], *, trade_date: date, received_a
     opened = _microsecond_time(data.get("openTime"))
     if (opened is None or opened.date() != trade_date or opened > received_at
             or not (9, 0) <= (opened.hour, opened.minute) <= (13, 30)
-            or data.get("isTrial") is True or data.get("market") not in {"TSE", "OTC"}
+            or data.get("isTrial") is True or data.get("market") not in {"TSE", "OTC", "TIB"}
             or data.get("type") not in {"EQUITY", "ETF"}
             or _decimal(data.get("openPrice"), positive=True) is None):
         return None
@@ -623,7 +653,7 @@ def fugle_cumulative_fields(data: dict[str, Any], *, trade_date: date, received_
         and (9, 0) <= (opened.hour, opened.minute) <= (13, 30) and opened <= at <= received_at
         and quantity is not None and quantity.value > 0
         and _decimal(data.get("openPrice"), positive=True) is not None
-        and data.get("market") in {"TSE", "OTC"}
+        and data.get("market") in {"TSE", "OTC", "TIB"}
     ) else None
     return {
         "cumulative_quantity": quantity,

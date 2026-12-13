@@ -8,6 +8,7 @@ import json
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.db.postgres_coordination import reserve_market_writes
 from app.db.models import (
     RawFetchResult,
     SourceRegistry,
@@ -131,6 +132,8 @@ class TaiwanCurrentMarketTransaction:
         from app.db.write_coordination import run_with_sqlite_write_retry
 
         def publish():
+            from app.db.postgres_coordination import reserve_market_writes
+            reserve_market_writes(self._db, ["source:" + receipt.source])
             binding = current_source_binding(provider=receipt.provider, source=receipt.source)
             if not binding or binding.descriptor.resource_id not in {
                 "tw.fugle.index.intraday_candles", "tw.fugle.index.historical_candles"
@@ -400,6 +403,7 @@ class TaiwanCurrentMarketTransaction:
             connection = self._db.connection()
             if connection.dialect.name == "sqlite" and not connection.connection.driver_connection.in_transaction:
                 connection.exec_driver_sql("BEGIN IMMEDIATE")
+            reserve_market_writes(self._db, ("source:" + r.source for r in acquisition.receipts))
             for receipt in acquisition.receipts:
                 key = (receipt.provider, receipt.source)
                 if key in stored or key in reused:

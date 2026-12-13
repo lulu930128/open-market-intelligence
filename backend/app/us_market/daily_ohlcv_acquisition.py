@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from app.config import Settings
+from app.config import Settings, settings as application_settings
 from app.market_data.contracts import (
     BarFinalization,
     BarObservation,
@@ -326,7 +326,7 @@ class USDailyOhlcvAcquisitionExecutor:
         monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         self._fetchers = dict(fetchers or {})
-        self._settings = settings or Settings()
+        self._settings = application_settings if settings is None else settings
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._monotonic = monotonic
 

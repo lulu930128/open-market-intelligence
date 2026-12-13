@@ -196,3 +196,38 @@ def test_obsolete_assessment_detaches_only_after_exact_preserved_copy(tmp_path):
     assert state["deferred"]["2330"] == before["deferred"]["2330"]
     assert json.loads(p.read_text()) == original
     assert scheduler._detach_archived_screening_assessments(tmp_path, "2026-11-17", state, "current") == 0
+
+
+def test_incompatible_files_do_not_consume_viable_turn_and_repaired_file_is_rechecked(harness, monkeypatch):
+    harness.symbols = ["2330", "2640", "2676"]
+    monkeypatch.setattr(scheduler.settings, "taiwan_swing_research_batch_size", 1)
+    harness.run()
+    current = harness.path()
+    day = harness.now.date()
+    older, eligible = day - timedelta(days=2), day - timedelta(days=1)
+    first = current.with_name(f"{older}.json")
+    second = current.with_name(f"{eligible}.json")
+    state = {**harness.read(), "status": "partial"}
+    scheduler._write_taiwan_swing_checkpoint(first, {
+        **state, "frozen_observation_settings": None, "basis_trade_date": str(older), "deferred": {},
+    })
+    scheduler._write_taiwan_swing_checkpoint(second, {**state, "basis_trade_date": str(eligible)})
+    original = first.read_bytes()
+    rotation = current.with_name("basis-rotation.json")
+
+    def pick():
+        harness.now += timedelta(minutes=1)
+        cfg = json.loads(rotation.read_bytes()) if rotation.exists() else {}
+        cfg.update(next_historical=True, after_path="")
+        scheduler._write_taiwan_swing_checkpoint(rotation, cfg)
+        return scheduler._select_taiwan_research_checkpoint(current.parent, day, harness.now)[0]
+
+    assert pick() == second and first.read_bytes() == original
+    assert json.loads(rotation.read_bytes())["unavailable"][first.name]["reason"] == "CHECKPOINT_FROZEN_SETTINGS_UNAVAILABLE"
+    parse = Mock(wraps=scheduler._checkpoint_screening_policy)
+    monkeypatch.setattr(scheduler, "_checkpoint_screening_policy", parse)
+    assert pick() == second and parse.call_count == 1
+    monkeypatch.setattr(scheduler, "_checkpoint_reader_generation", "replacement")
+    assert pick() == second and parse.call_count == 3
+    scheduler._write_taiwan_swing_checkpoint(first, {**state, "basis_trade_date": str(older)})
+    assert pick() == first and "unavailable" not in json.loads(rotation.read_bytes())

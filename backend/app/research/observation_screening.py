@@ -11,7 +11,7 @@ from app.market.technical_parameters import get_technical_analysis_parameters
 from app.market.technical_evidence import daily_research_seed_bars, period_research_input_requirement
 from app.market.technical_read_contract import technical_input_fingerprint
 from app.market.trading_calendar import TAIWAN_TZ
-from app.market.tw_bar_service import TaiwanBarService
+from app.market.tw_bar_service import TaiwanBarService, taiwan_bar_read_scope
 from app.market.tw_technical_service import TaiwanTechnicalService
 from app.research.trade_proposal import (
     FrozenInput, EvidenceItem, ObservationStrategy, ProposalEvidence, canonical_json, content_hash,
@@ -186,6 +186,9 @@ def save_observation(db, *, stock_id, basis, cutoff, assessment, directions=("lo
                 stock_id, str(basis), direction, assessment["settings_revision"], assessment["technical_parameter_revision"],
                 *([signal.family, signal.event_id, assessment.get("dependency_fingerprint") or
                    assessment["technical_revisions"]] if signal else [])])))
+            if trade_journal.expired(db, identity):
+                result["deduplicated"] += 1
+                continue
             versions = trade_journal.list_versions(db, creation_id=identity, as_of=now)
             if versions and versions[-1].deleted_at is not None:
                 continue
@@ -221,6 +224,44 @@ def save_observation(db, *, stock_id, basis, cutoff, assessment, directions=("lo
     return result
 
 
+def _screening_quality(bars, baseline, technical):
+    """Keep dated qualification, blockers and the exact bar revision.
+
+    Both computations consume the same immutable instrument days. Freeze
+    their receipt references once, outside the two method projections.
+    """
+    from app.market.tw_workspace_research import project_technical_input_quality
+    quality = {}
+    for key, series in (("daily", baseline), ("methods", technical)):
+        quality[key] = project_technical_input_quality(
+            series.input_quality, details_projection="canonical_series", retain_dates=True)
+    states = baseline.input_quality.get("day_states")
+    if states and "day_state_summary" in quality["daily"]:
+        # Day states were already serialized by the canonical technical owner.
+        # A repeated event window can contribute identical evidence to hundreds
+        # of days; keep order and occurrence, including duplicate references.
+        from pydantic_core import to_json
+        indices, receipts, dates = {}, [], []
+        def references(lines):
+            refs = []
+            for line in lines:
+                # Serialized SourceLineage dictionaries have one fixed field order.
+                key = to_json(line)
+                if key not in indices:
+                    indices[key] = len(receipts)
+                    receipts.append(line)
+                refs.append(indices[key])
+            return refs
+        for state in states:
+            dates.append({"trade_date": state["trade_date"],
+                "lineage": references(state.get("lineage", ())),
+                "price_basis_lineage": references((state.get("price_basis") or {}).get("lineage", ()))})
+        quality["canonical_series"] = {"series_revision": bars.identity.series_revision,
+            "instrument": bars.instrument.model_dump(mode="json"), "receipts": receipts, "days": dates}
+    return quality
+
+
+@taiwan_bar_read_scope()
 def _evaluate_screening(db, *, stock_id, basis, cutoff, parameters, policy, inputs_only=False,
                         prior_assessment=None, swing_inputs=None, research_mode=None):
     from app.market.price_map_snapshot_repository import read_input_revisions, read_price_map_external_revision
@@ -259,30 +300,28 @@ def _evaluate_screening(db, *, stock_id, basis, cutoff, parameters, policy, inpu
     config = policy.screening.accumulation
     journal_inputs = None
     if not missing:
-        previous = trade_journal.list_proposal_heads(db, as_of=cutoff, limit=1, offset=0, market="TW",
-            symbol=stock_id, screening_family="range", before_basis=basis,
-            screening_settings_revision=policy.screening.revision, observations_only=True)
-        old = previous[0].strategy.screening if previous else None
-        volume = trade_journal.list_proposal_heads(db, as_of=cutoff, limit=1, offset=0, market="TW",
-            symbol=stock_id, screening_family="volume", before_basis=basis,
-            event_subtype="volume_anomaly",
-            screening_settings_revision=policy.screening.revision, observations_only=True) if policy.screening.quality else []
-        accumulation = trade_journal.list_proposal_heads(db, as_of=cutoff, limit=1, offset=0, market="TW",
-            symbol=stock_id, event_subtype="accumulation_launch", before_basis=basis,
-            screening_settings_revision=policy.screening.revision, observations_only=True) if policy.screening.accumulation else []
+        def prior_signals(*, limit=1, **match):
+            # Same Journal heads and cutoff. An observation transition needs
+            # the signal, not the previous assessment's entire history graph.
+            filters = dict(as_of=cutoff, limit=limit, offset=0, market="TW", symbol=stock_id,
+                           before_basis=basis, screening_settings_revision=policy.screening.revision,
+                           observations_only=True, **match)
+            rows = trade_journal.list_proposal_heads(db, summaries=True, **filters)
+            if any(row.screening is None for row in rows):
+                return [row.strategy.screening for row in trade_journal.list_proposal_heads(db, **filters)]
+            return [row.screening for row in rows]
+
+        previous = prior_signals(screening_family="range")
+        old = previous[0] if previous else None
+        volume = prior_signals(screening_family="volume", event_subtype="volume_anomaly") if policy.screening.quality else []
+        accumulation = prior_signals(event_subtype="accumulation_launch") if policy.screening.accumulation else []
         reversals = []
         if policy.screening.left_reversal is not None:
             for direction in ("long", "short"):
-                heads = trade_journal.list_proposal_heads(db, as_of=cutoff, limit=1, offset=0, market="TW",
-                    symbol=stock_id, screening_family="reversal", direction=direction, before_basis=basis,
-                    screening_settings_revision=policy.screening.revision, observations_only=True)
-                reversals.extend(head.strategy.screening for head in heads)
-        previous_trends = trade_journal.list_proposal_heads(db, as_of=cutoff, limit=2, offset=0, market="TW",
-            symbol=stock_id, screening_family="trend", before_basis=basis,
-            screening_settings_revision=policy.screening.revision, observations_only=True) if policy.screening.directions else ()
-        prior_signals = [s for s in (old, *(h.strategy.screening for h in volume),
-            *(h.strategy.screening for h in accumulation), *reversals, *(h.strategy.screening for h in previous_trends)) if s]
-        journal_inputs = content_hash([s.model_dump(mode="json", exclude={"event_history"}) for s in prior_signals])
+                reversals.extend(prior_signals(screening_family="reversal", direction=direction))
+        previous_trends = prior_signals(limit=2, screening_family="trend") if policy.screening.directions else ()
+        journal_inputs = content_hash([s.model_dump(mode="json", exclude={"event_history"})
+            for s in (old, *volume, *accumulation, *reversals, *previous_trends) if s])
     if not missing and not inputs_only:
         methods = technical.availability.methods if technical.availability else {}
         unavailable = {name for name, method in {"ma": "ma", "atr": "atr_dmi_adx"}.items() if method not in methods
@@ -308,9 +347,9 @@ def _evaluate_screening(db, *, stock_id, basis, cutoff, parameters, policy, inpu
                 or policy.screening.directions and policy.screening.directions.trend_enabled and "trend" not in blocked) else {}
         signals, families = evaluate_screens(symbol=stock_id, points=points, swings=advanced.get("swings", {}),
             parameters=parameters, settings=policy.screening, previous_range=old, blocked_families=blocked,
-            previous_volume=volume[0].strategy.screening if volume else None,
-            previous_accumulation=accumulation[0].strategy.screening if accumulation else None,
-            previous_reversals=reversals, previous_trends=tuple(v.strategy.screening for v in previous_trends),
+            previous_volume=volume[0] if volume else None,
+            previous_accumulation=accumulation[0] if accumulation else None,
+            previous_reversals=reversals, previous_trends=tuple(previous_trends),
             event_context=_event_context(bars, technical))
     map_input = None
     reconstruct = mode in {"historical_reconstruction", "point_in_time"}
@@ -366,7 +405,7 @@ def _evaluate_screening(db, *, stock_id, basis, cutoff, parameters, policy, inpu
         "stock_id": stock_id, "stock_name": db.query(StockMaster.stock_name).filter(StockMaster.stock_id == stock_id).scalar(),
         "basis_date": str(basis), "observed_at": cutoff.isoformat(), "technical_parameter_revision": parameters.revision,
         "technical_revisions": {"daily": technical.technical_revision, "base": baseline.technical_revision},
-        "input_quality": {"daily": baseline.input_quality, "methods": technical.input_quality},
+        **({} if inputs_only else {"input_quality": _screening_quality(bars, baseline, technical)}),
         "input_revision": revision, "external_revision": external,
         "extended_history_input": extended_history, "map_input": map_input, "map_read_mode": mode or "current_basis",
         "dependency_fingerprint": content_hash([policy.revision, parameters.revision,

@@ -51,6 +51,106 @@ def _session() -> Session:
     return db
 
 
+def check_equity_history_boundary(db, fault=None):
+    import hashlib
+    import json
+    from datetime import date, timezone
+    from app.db.models import RawFetchResult, SourceRegistry
+    from app.us_market.history_platform import ensure_symbol_history
+    from test_us_daily_ohlcv_acquisition import _alpaca_payload
+
+    day = date(2026, 8, 21)
+    fetched = (NOW - timedelta(hours=1)).astimezone(timezone.utc)
+    symbol = "VENDX"
+    db.add(USStockMaster(symbol=symbol, exchange="NASDAQ", asset_type="stock", is_active=True))
+    yf = _yahoo_payload(symbol)
+    result = yf["chart"]["result"][0]
+    result["meta"].update(instrumentType="EQUITY", firstTradeDate=result["timestamp"][0],
+                          exchangeTimezoneName="America/New_York")
+    sip = _alpaca_payload(symbol)
+    if fault == "other_symbol": result["meta"]["symbol"] = "XYZ"
+    if fault == "first_day": result["meta"]["firstTradeDate"] -= 86_400
+    if fault == "paginated": sip["next_page_token"] = "later"
+    if fault == "corrupt": sip["bars"][0]["o"] = 239
+    start = "2026-08-21" if fault == "range" else "2024-09-01"
+    ids = {}
+    for provider, source, version, url, payload, volume, close in (
+        ("yahoo_chart", "yahoo.chart.1d", "yahoo.chart.v8",
+         f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?range=10y&interval=1d&includePrePost=false", yf, 1000, 244.0),
+        ("alpaca", "alpaca.sip.stock_bars.1d", "alpaca.stock_bars.v2",
+         f"https://data.alpaca.markets/v2/stocks/{symbol}/bars?timeframe=1Day&start={start}T13%3A30%3A00Z&end=2026-08-21T20%3A00%3A00Z&limit=1560&feed=sip&adjustment=raw&sort=asc",
+         sip, 1234567, 244.2)):
+        if fault == "single" and provider == "yahoo_chart":
+            continue
+        src = db.query(SourceRegistry).filter_by(source_name=source).first()
+        if src is None:
+            src = SourceRegistry(source_name=source, source_type="fixture", category="market_data", enabled=True)
+            db.add(src)
+            db.flush()
+        body = json.dumps(payload)
+        digest = hashlib.sha256(body.encode()).hexdigest()
+        raw = RawFetchResult(source_id=src.id, fetched_at=fetched, status_code=200, method="GET", url=url,
+            content_hash=digest, raw_text=body + (" " if fault == "digest" else ""), parser_version=version)
+        if fault == "late" and provider == "yahoo_chart":
+            raw.fetched_at = (NOW + timedelta(hours=1)).astimezone(timezone.utc)
+        db.add(raw)
+        db.flush()
+        ids[provider] = raw.id
+        for trade_date in ((day, day - timedelta(days=2)) if fault == "earlier" else (day,)):
+            db.add(USDailyPrice(provider=provider, symbol=symbol, trade_date=trade_date, open_price=240,
+                high_price=245, low_price=239, close_price=close, trade_volume=volume, fetched_at=fetched,
+                source_id=src.id, raw_result_id=raw.id, authority="vendor", raw_contract_version=version,
+                event_at=fetched, finalization="final", price_basis="raw", volume_unit="shares",
+                volume_status="observed", raw_payload_hash=digest))
+    db.commit()
+    platform = USDailyOhlcvPlatform(db)
+    read = platform.read(symbol=symbol, now=NOW, to_date=day, bars=400)
+    proof = read.projection.get("history_boundary")
+    assert not read.coverage_postcondition_satisfied
+    if fault:
+        assert proof is None
+        assert read.projection["coverage_refresh_recommended"]
+        return
+    assert proof["raw_result_ids"] == ids
+    assert proof["unavailable_before_first_trade"] == 399
+    chart = USOhlcChartRead.model_validate(read_us_daily_ohlcv_chart(db, symbol=symbol, now=NOW, bars=400))
+    assert chart.history_boundary == proof
+    assert chart.point_count == 1 and chart.coverage_status == "partial"
+    assert chart.is_current and not chart.coverage_refresh_recommended
+    assert "US_BEFORE_VENDOR_FIRST_TRADE" in chart.limitations
+    result = ensure_symbol_history(db, symbols=(symbol,), basis=day, bars=400, include_actions=False,
+        fetcher=lambda **kw: pytest.fail("cannot acquire before the first trade"))
+    assert result["external_calls"] == 0
+    assert result["symbols"][symbol]["history_boundary"] == proof
+
+
+@pytest.mark.parametrize("fault", [None, "paginated", "first_day", "single", "other_symbol", "corrupt",
+                                   "digest", "late", "range", "earlier"])
+def test_short_history_requires_both_original_receipts_and_a_contiguous_series(fault):
+    with _session() as db:
+        check_equity_history_boundary(db, fault)
+
+
+def test_daily_and_intraday_use_loaded_settings_and_one_calendar_per_resolution() -> None:
+    from app.config import settings
+    from app.market import exchange_calendar_cache as calendars
+    from app.us_market.intraday_acquisition import USIntradayAcquisitionExecutor
+
+    for cls in (USDailyOhlcvAcquisitionExecutor, USIntradayAcquisitionExecutor):
+        assert cls()._settings is settings
+        isolated = settings.model_copy()
+        assert cls(settings=isolated)._settings is isolated
+    with _session() as db:
+        platform = USDailyOhlcvPlatform(db)
+        with patch.object(calendars, "read_exchange_calendar_cache",
+                          wraps=calendars.read_exchange_calendar_cache) as read_cache:
+            one = platform.read(symbol="TSM", now=NOW, bars=400)
+            assert read_cache.call_count == 1
+            two = platform.read(symbol="TSM", now=NOW, bars=400)
+            assert read_cache.call_count == 2
+            assert one.projection == two.projection
+
+
 def test_cache_read_is_zero_io_and_explicit_refresh_mandatorily_rereads() -> None:
     db = _session()
     calls = []

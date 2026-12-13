@@ -451,6 +451,9 @@ JPX_LISTED_ROWS_SAMPLE = [
 
 class JPMarketDataTests(unittest.TestCase):
     def setUp(self) -> None:
+        # These fixtures write the compatibility JPDailyPrice table. Exercise
+        # canonical storage separately in test_jp_canonical_daily, independent of .env.
+        self.enterContext(patch("app.jp_market.service.settings.jp_canonical_daily_mode", "off"))
         self.engine = create_engine("sqlite:///:memory:")
         Base.metadata.create_all(self.engine)
         self.db = Session(self.engine)

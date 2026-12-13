@@ -77,6 +77,42 @@ def test_recovery_requires_changed_dependency_and_accepts_fourth_token(engine, m
         assert db.query(JobRun).count() == 4
 
 
+def test_first_worker_defers_recovery_measurement_and_rechecks_identity(engine, monkeypatch):
+    from dataclasses import replace
+    JobRun.__table__.create(engine)
+    monkeypatch.setattr(program, "utc_now", lambda: DECISION)
+    monkeypatch.setattr(program, "_recovery_probe_hint", lambda *a: "stable")
+    measure = Mock(return_value="token")
+    monkeypatch.setattr(program, "_recovery_readiness", measure)
+    dispatch = Mock(return_value=(object(), True))
+    monkeypatch.setattr(program.jobs, "enqueue_job", dispatch)
+    monkeypatch.setattr(program.jobs, "serialize_job", lambda job: {})
+    with Session(engine) as db:
+        source = observation(db, "deferred")
+        db.commit()
+        program.enqueue_analysis(db, source.creation_id, source.revision_id)
+        payload = json.loads(json.dumps(dispatch.call_args.kwargs["request"]))
+        assert "readiness_token" not in payload and payload["recovery_probe"]["hint"] == "stable"
+        results = []
+        monkeypatch.setattr(program.jobs, "run_tracked_job",
+                            lambda job, fn: results.append(fn(db, Mock())))
+        monkeypatch.setattr(program, "analyze", lambda *a: {"status": "watching"})
+        program.run_analysis(1, payload)
+        measure.assert_not_called()
+        monkeypatch.setattr(program, "analyze", lambda *a: {"status": "data_blocked"})
+        program.run_analysis(2, payload)
+        assert results[-1]["recovery_probe"]["token"] == results[-1]["readiness_token"] == "token"
+        monkeypatch.setattr(program, "_recovery_probe_hint", Mock(side_effect=["stable", "moved"]))
+        program.run_analysis(3, payload)
+        assert "readiness_token" not in results[-1]
+        head = program._observation_head(db, source.creation_id)
+        monkeypatch.setattr(program, "_recovery_probe_hint", lambda *a: "stable")
+        monkeypatch.setattr(program, "_observation_head", Mock(side_effect=[
+            head, replace(head, revision_id="other")]))
+        program.run_analysis(4, payload)
+        assert "readiness_token" not in results[-1]
+
+
 def test_substantive_rejection_never_retries_even_if_dependency_changes(engine, monkeypatch):
     JobRun.__table__.create(engine)
     monkeypatch.setattr(program, "utc_now", lambda: DECISION)

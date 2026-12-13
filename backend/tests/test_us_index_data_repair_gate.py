@@ -227,13 +227,28 @@ def test_worker_delegates_to_existing_owners_and_rereads_persistence(monkeypatch
 
     assert result["status"] == "completed"
     assert audit.call_count == 2
-    assert daily.call_args.kwargs["max_symbols"] == 6
+    assert daily.call_args.kwargs["max_symbols"] == 1
+    assert daily.call_args.kwargs["required_only"] is True
+    assert daily.call_args.kwargs["required_symbols"] == ("^GSPC",)
     assert daily.call_args.kwargs["max_external_calls"] == 4
     assert quote.call_args.args == ("quote.snapshot",)
     assert quote.call_args.kwargs["configured_symbols"] == "^GSPC"
     assert quote.call_args.kwargs["lane_id"] == "index_repair_gate"
     db.rollback.assert_called_once()
     db.expire_all.assert_called_once()
+
+
+def test_worker_does_not_reacquire_gaps_already_repaired(monkeypatch):
+    daily, quote = Mock(), Mock()
+    monkeypatch.setattr(gate, "audit_us_index_data", Mock(return_value=_audit()))
+    outcome = gate.repair_us_index_data(
+        Mock(), Mock(), requested_at=NOW, missing_daily_symbols=["^VIX"], missing_quote_symbols=["^NDX"],
+        daily_max_external_calls=1, quote_max_external_calls=1, max_runtime_seconds=60,
+        daily_reconciler=daily, quote_materializer=quote,
+    )
+    daily.assert_not_called()
+    quote.assert_not_called()
+    assert outcome["status"] == "completed"
 
 
 def test_worker_fails_tracked_job_when_persisted_reread_is_still_missing(monkeypatch) -> None:

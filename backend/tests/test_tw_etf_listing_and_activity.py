@@ -63,6 +63,18 @@ def test_currency_uses_dated_exchange_pair_and_round_lot():
         parse_etf_trading_units(json.dumps(report), DAY)
 
 
+def test_regular_session_requires_exact_reconciliation_across_both_odd_lot_lanes():
+    from app.market.daily_price_repository import verified_odd_lot_only
+    reports = {"intraday": (7, "a" * 64, {"4572": (20, 2202, 5)}),
+               "after": (8, "b" * 64, {"4572": (17, 1776, 2)})}
+    result = verified_odd_lot_only("4572", (37, 3978, 7), reports)
+    assert result["after"]["raw_result_id"] == 8 and result["intraday"]["activity"] == (20, 2202, 5)
+    for disagreement in ((38, 3978, 7), (37, 3979, 7), (37, 3978, 8), (0, 0, 0)):
+        assert verified_odd_lot_only("4572", disagreement, reports) is None
+    assert verified_odd_lot_only("4572", (37, 3978, 7), {"intraday": reports["intraday"]}) is None
+    assert verified_odd_lot_only("9999", (37, 3978, 7), reports) is None
+
+
 def test_odd_lot_requires_exact_session_and_distinguishes_absent_and_zero():
     body = {"stat": "ok", "date": "20261125", "type": "ALL", "title": "盤中零股交易行情單",
             "fields": ["證券代號", "證券名稱", "成交股數", "成交金額", "成交筆數"],
@@ -125,9 +137,11 @@ def test_exchange_notice_uses_trading_halt_only_and_requires_matching_document()
               "發文字號": ref, "公告事項": "受益憑證停止在市場買賣日期：自114年6月11日起至114年6月17日。\n"
               "停止受益人名簿記載變更起迄日期：自114年6月13日起至114年6月17日。\n"
               "新受益憑證上市開始買賣暨舊受益憑證終止上市日期：114年6月18日。"}
-    kw = dict(subject=subject, reference=ref, instrument=SimpleNamespace(symbol="0050"),
+    kw = dict(subject=subject, reference=ref, instrument=SimpleNamespace(symbol="0050", instrument_type="etf"),
               receipt={"url": "https://www.twse.com.tw", "content_hash": "0"*64, "receipt_id": "r", "fetched_at": "2025-06-19T00:00:00Z"})
-    halted, resumed = _notice_events(record, **kw)
+    halted, resumed, basis = _notice_events(record, **kw)
+    assert basis["notice_only"] and basis["subtype"] == "etf_split_or_reverse"
+    assert basis["start_date"] == resumed["start_date"]
     assert (halted["start_date"], halted["end_date"], resumed["start_date"]) == ("2025-06-11", "2025-06-17", "2025-06-18")
     other = {**record, "公告事項": record["公告事項"].split("\n", 1)[1]}
     assert _notice_events(other, **kw) == []

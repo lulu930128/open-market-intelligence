@@ -199,7 +199,7 @@ def test_volume_only_demand_preserves_actual_atr_for_new_and_continuing_event(en
         assert start["families"]["volume"]["status"] == "matched"
         event = ScreeningSignal.model_validate(start["signals"][0])
         assert event.metrics["atr"] > 0
-        previous.append(SimpleNamespace(strategy=SimpleNamespace(screening=event)))
+        previous.append(SimpleNamespace(screening=event))
         complete = _evidence("2330").bars
         series = series.model_copy(update={"bars": tuple(bars), "bar_states": complete.bar_states,
                                            "expected_sessions": complete.expected_sessions})

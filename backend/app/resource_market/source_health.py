@@ -21,6 +21,7 @@ from app.resource_market.contract import (
 from app.resource_market.sources import normalize_resource_interval
 from app.resource_market.fx_freshness import (
     FxFreshnessEvaluation,
+    completed_fx_data_date,
     evaluate_fx_freshness,
     fx_daily_data_date,
     latest_completed_fx_data_date,
@@ -60,8 +61,17 @@ RESOURCE_QUOTE_HEALTH_COLUMNS = (
 )
 RESOURCE_OHLCV_HEALTH_COLUMNS = (
     ResourceOhlcvBar.id,
+    ResourceOhlcvBar.exchange,
+    ResourceOhlcvBar.symbol,
+    ResourceOhlcvBar.provider,
+    ResourceOhlcvBar.instrument_type,
+    ResourceOhlcvBar.contract_key,
+    ResourceOhlcvBar.open_price,
+    ResourceOhlcvBar.high_price,
+    ResourceOhlcvBar.low_price,
+    ResourceOhlcvBar.close_price,
+    ResourceOhlcvBar.volume,
     ResourceOhlcvBar.bar_time,
-    ResourceOhlcvBar.raw_payload_json,
     ResourceOhlcvBar.fetched_at,
 )
 
@@ -154,6 +164,114 @@ def _quote_stale_seconds(*, provider_status: str, session_status: str) -> int:
     return threshold
 
 
+def _commodity_close(local: datetime) -> datetime:
+    close = local.replace(hour=17, minute=0, second=0, microsecond=0)
+    if close > local:
+        close -= timedelta(days=1)
+    while close.weekday() >= 5:
+        close -= timedelta(days=1)
+    return close
+
+
+def _commodity_label(local: datetime) -> date:
+    return local.date() + timedelta(days=int(local.hour >= 18))
+
+
+def expected_daily_date(exchange: str, now: datetime) -> date | None:
+    if exchange == "FX":
+        return latest_completed_fx_data_date(now)
+    try:
+        tz = ZoneInfo(EXCHANGE_TIMEZONE_BY_EXCHANGE[exchange])
+    except (KeyError, ZoneInfoNotFoundError):
+        return None
+    return _commodity_close(_as_utc(now).astimezone(tz)).date()
+
+
+def _fx_metadata(row):
+    return row.raw_payload if hasattr(row, "raw_payload") else row.raw_payload_json
+
+
+def daily_bar_data_date(row) -> date | None:
+    if row.exchange == "FX":
+        return fx_daily_data_date(row.bar_time, _fx_metadata(row))
+    try:
+        tz = ZoneInfo(EXCHANGE_TIMEZONE_BY_EXCHANGE[row.exchange])
+    except (KeyError, ZoneInfoNotFoundError):
+        return None
+    return _commodity_label(_as_utc(row.bar_time).astimezone(tz))
+
+
+def daily_price_valid(row) -> bool:
+    prices = row.open_price, row.high_price, row.low_price, row.close_price
+    if any(p is None or not math.isfinite(p) for p in prices):
+        return False
+    if row.exchange == "FX" and min(prices) <= 0:
+        return False
+    return (row.low_price == min(prices) and row.high_price == max(prices)
+            and (row.volume is None or (math.isfinite(row.volume) and row.volume >= 0)))
+
+
+def released_daily_date(row) -> date | None:
+    if row.exchange == "FX":
+        return completed_fx_data_date(row.bar_time, _fx_metadata(row), row.fetched_at)
+    if not row.fetched_at or _as_utc(row.bar_time) > _as_utc(row.fetched_at):
+        return None
+    close = expected_daily_date(row.exchange, row.fetched_at)
+    label = daily_bar_data_date(row)
+    return label if close and label and label.weekday() < 5 and label <= close else None
+
+
+def completed_daily_bars(query, *, limit: int, now: datetime, coverage: dict | None = None):
+    """Read the requested number of distinct, released, coherent provider bars.
+
+    An invalid range never qualifies as OHLC. FX close-only consumers apply
+    their own price qualification to the original observation.
+    """
+    now = _as_utc(now)
+    query = query.populate_existing().filter(
+        ResourceOhlcvBar.bar_time <= now, ResourceOhlcvBar.fetched_at <= now,
+    ).order_by(ResourceOhlcvBar.bar_time.desc(), ResourceOhlcvBar.symbol,
+               ResourceOhlcvBar.fetched_at.desc(), ResourceOhlcvBar.id.desc())
+    chosen = {}
+    invalid = set()
+    provisional = set()
+    # Yield size bounds transport only. Keep reading past duplicates and
+    # provisional observations until the window is filled or exhausted.
+    for row in query.yield_per(min(max(limit, 32), 512)):
+        label = daily_bar_data_date(row)
+        if not label or label.weekday() >= 5:
+            continue
+        key = (row.provider, row.symbol, row.instrument_type, row.contract_key, label)
+        if len(chosen) >= limit and label < next(reversed(chosen))[-1]:
+            break
+        if not released_daily_date(row):
+            provisional.add(key)
+            continue
+        if not daily_price_valid(row):
+            invalid.add(key)
+            continue
+        prior = chosen.get(key)
+        if prior is None or (row.fetched_at, row.bar_time, row.id) > (prior.fetched_at, prior.bar_time, prior.id):
+            chosen[key] = row
+    rows = list(chosen.values())[:limit]
+    if coverage is not None:
+        invalid -= chosen.keys()
+        provisional -= chosen.keys()
+        coverage.update(
+            requested_bars=limit, qualified_bars=len(rows),
+            invalid_ohlc_count=len(invalid), provisional_count=len(provisional),
+            coverage_status="complete" if len(rows) == limit and not invalid else "partial",
+        )
+        if rows:
+            latest = daily_bar_data_date(rows[0])
+            expected = expected_daily_date(rows[0].exchange, now)
+            coverage.update(latest_data_date=latest.isoformat(),
+                            expected_data_date=expected.isoformat() if expected else None)
+            if latest != expected:
+                coverage["coverage_status"] = "partial"
+    return rows
+
+
 def commodity_freshness(*, exchange: str, event_time: datetime | None,
                         now: datetime, daily: bool = False) -> dict[str, Any]:
     """Event-time policy for watch-only futures; never infer time from receipt.
@@ -171,11 +289,7 @@ def commodity_freshness(*, exchange: str, event_time: datetime | None,
                 "reason_codes": ["exchange_timezone_unavailable"], "limitations": limitations}
     local = _as_utc(now).astimezone(tz)
     session = _exchange_session_status(exchange, now)
-    close = local.replace(hour=17, minute=0, second=0, microsecond=0)
-    if close > local:
-        close -= timedelta(days=1)
-    while close.weekday() >= 5:
-        close -= timedelta(days=1)
+    close = _commodity_close(local)
     reference = local if session == SESSION_OPEN else close
     age = _age_seconds(now, event_time)
     lag = _age_seconds(reference, event_time)
@@ -188,8 +302,8 @@ def commodity_freshness(*, exchange: str, event_time: datetime | None,
         reasons.append("source_event_time_in_future")
     elif daily:
         bar_local = _as_utc(event_time).astimezone(tz)
-        data_date = bar_local.date() + timedelta(days=int(bar_local.hour >= 18))
-        status = "delayed" if data_date >= close.date() else "stale"
+        data_date = _commodity_label(bar_local)
+        status = "delayed" if data_date == close.date() else "stale"
         reasons.append("daily_bar_not_official_settlement")
     else:
         status = "delayed" if lag is not None and lag <= 7200 else "stale"
@@ -436,6 +550,8 @@ def _ohlcv_entry(
     instrument,
     interval: str,
     now: datetime,
+    coverage: dict | None = None,
+    daily_limit: int = 1,
 ) -> ResourceSourceHealthEntry:
     session_status = _exchange_session_status(instrument.exchange, now)
     stale_seconds = RESOURCE_OHLCV_STALE_SECONDS_BY_INTERVAL[interval]
@@ -455,36 +571,12 @@ def _ohlcv_entry(
         .one()
     )
     is_fx = (instrument.exchange or "").strip().upper() == "FX"
-    if is_fx and interval == "1d":
-        expected_data_date = latest_completed_fx_data_date(now)
-        completed_cutoff = datetime.combine(
-            expected_data_date + timedelta(days=1),
-            datetime.min.time(),
-            tzinfo=timezone.utc,
-        )
-        candidate_rows = (
-            query.options(load_only(*RESOURCE_OHLCV_HEALTH_COLUMNS))
-            .filter(ResourceOhlcvBar.bar_time < completed_cutoff)
-            .order_by(
-                ResourceOhlcvBar.bar_time.desc(),
-                ResourceOhlcvBar.fetched_at.desc(),
-                ResourceOhlcvBar.id.desc(),
-            )
-            .limit(64)
-            .all()
-        )
-        latest = next(
-            (
-                row
-                for row in candidate_rows
-                if (
-                    fx_daily_data_date(row.bar_time, row.raw_payload_json)
-                    or date.min
-                )
-                <= expected_data_date
-            ),
-            None,
-        )
+    if interval == "1d" and (is_fx or instrument.root_folder == "commodity"):
+        if is_fx:
+            query = query.options(load_only(ResourceOhlcvBar.raw_payload_json))
+        latest = next(iter(completed_daily_bars(
+            query.options(load_only(*RESOURCE_OHLCV_HEALTH_COLUMNS)), limit=daily_limit, now=now, coverage=coverage,
+        )), None)
     elif instrument.root_folder == "commodity":
         latest = query.options(load_only(*RESOURCE_OHLCV_HEALTH_COLUMNS)).order_by(
             ResourceOhlcvBar.bar_time.desc(), ResourceOhlcvBar.id.desc()
@@ -586,8 +678,10 @@ def build_resource_source_health(
     intervals: str | None = None,
     include_events: bool = True,
     max_entries: int | None = None,
+    daily_limit: int | None = None,
+    now: datetime | None = None,
 ) -> dict[str, Any]:
-    now = _now()
+    now = now or _now()
     interval_values = _split_intervals(intervals)
     instruments = _matching_resource_instruments(symbols=symbols, group=group)
     if provider:
@@ -612,7 +706,14 @@ def build_resource_source_health(
 
         entries.append(_quote_entry(db, instrument=instrument, now=now).to_dict())
         for interval in interval_values:
-            entries.append(_ohlcv_entry(db, instrument=instrument, interval=interval, now=now).to_dict())
+            window = {} if daily_limit and interval == "1d" else None
+            entry = _ohlcv_entry(
+                db, instrument=instrument, interval=interval, now=now,
+                coverage=window, daily_limit=daily_limit or 1,
+            ).to_dict()
+            if window:
+                entry["daily_coverage"] = window
+            entries.append(entry)
 
     if include_events and entries:
         entries = enrich_source_health_entries(db, market="resource", entries=entries)

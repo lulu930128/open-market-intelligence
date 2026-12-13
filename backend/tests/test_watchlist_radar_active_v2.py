@@ -252,6 +252,42 @@ def _base_radar(v1_item: dict) -> dict:
     }
 
 
+def exercise_scheduled_drain(db):
+    origin = WatchlistRadarActiveV2Tests()
+    ids = origin._seed_slice_evaluations(db, group_id=701, with_bars=False)
+    also = origin._seed_slice_evaluations(db, group_id=702, with_bars=False)
+    assert set(also) == set(ids)
+    cutoff = date(2026, 8, 7)
+    def run():
+        return radar_automation.reconcile_watchlist_radar_v2_outcomes(
+            db=db, group_ids=[701, 702], as_of_trade_date=cutoff, limit=1, initialize_limit=1,
+            work_slice=radar_outcome_v2_service.RadarOutcomeWorkSlice(drain_due=True, started_at=0.0))
+    with patch.object(radar_outcome_v2_service, "_corporate_action_context", return_value=("partial_coverage", [], [])):
+        initial = run()
+        assert initial["initialized_path_count"] == 9 and not initial["yielded"]
+        assert initial["attempted_path_count"] == 0 and initial["remaining_due_count"] == 9
+        due = run()
+        assert due["due_count_before"] == due["attempted_path_count"] == due["remaining_due_count"] == 9
+        assert due["awaiting_daily_bar_count"] == 9 and due["status"] == "partial_success"
+        stale = db.query(RadarOutcomePath).filter(RadarOutcomePath.evaluation_id.in_(ids)).first()
+        stale.outcome_config_hash = "f" * 64
+        db.commit()
+        coverage = radar_automation.get_watchlist_radar_v2_outcome_due_coverage(
+            db=db, group_ids=[701, 702], as_of_trade_date=cutoff)
+        assert coverage["due_count"] == 8 and coverage["initialization_pending_count"] == 1
+        trade_date = date(2026, 7, 30)
+        for _ in range(5):
+            trade_date = next_taiwan_trading_day(trade_date)
+            for stock_id in ("1100", "1101", "1102"):
+                _add_canonical_daily_bar(db, stock_id=stock_id, trade_date=trade_date)
+        db.commit()
+        finished = run()
+        assert finished["status"] == "success" and finished["remaining_due_count"] == 0
+        assert finished["finalized_count"] == 8 and finished["initialized_path_count"] == 1
+        assert db.get(RadarOutcomePath, stale.id).status == "pending"
+        assert run()["status"] == "skipped"
+
+
 class WatchlistRadarActiveV2Tests(unittest.TestCase):
     def setUp(self) -> None:
         self.engine = create_engine("sqlite+pysqlite:///:memory:")
@@ -259,6 +295,10 @@ class WatchlistRadarActiveV2Tests(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.engine.dispose()
+
+    def test_scheduled_pass_pages_all_horizons_exactly_once_across_groups(self):
+        with Session(self.engine) as db:
+            exercise_scheduled_drain(db)
 
     def _seed_slice_evaluations(self, db, *, with_bars=True, group_id=7, stock_base=1100):
         items = [_source_item(str(stock_base + i), signal_keys=[], source_rank=i + 1) for i in range(3)]
@@ -295,7 +335,7 @@ class WatchlistRadarActiveV2Tests(unittest.TestCase):
             for remaining in (2, 1, 0):
                 result = radar_automation.reconcile_watchlist_radar_v2_outcomes(
                     db=db, group_ids=[7], as_of_trade_date=date(2026, 8, 7),
-                    work_slice=radar_outcome_v2_service.RadarOutcomeWorkSlice(started_at=clock[0]),
+                    work_slice=radar_outcome_v2_service.RadarOutcomeWorkSlice(budget_seconds=5.0, started_at=clock[0]),
                 )
                 assert result["initialization_pending_count"] == remaining
                 assert result["remaining_due_count"] == 0
@@ -347,7 +387,7 @@ class WatchlistRadarActiveV2Tests(unittest.TestCase):
                     result = evaluate_pending_radar_v2_outcomes(
                         db=db, group_id=7, mode="action", rule_version=RADAR_V2_ACTIVE_RULE_VERSION,
                         as_of_trade_date=date(2026, 8, 7),
-                        work_slice=radar_outcome_v2_service.RadarOutcomeWorkSlice(started_at=clock[0]),
+                        work_slice=radar_outcome_v2_service.RadarOutcomeWorkSlice(budget_seconds=5.0, started_at=clock[0]),
                     )
                     assert result["attempted_evaluation_count"] == 1
                     assert result["attempted_path_count"] == result["finalized_count"] == 3
@@ -410,7 +450,7 @@ class WatchlistRadarActiveV2Tests(unittest.TestCase):
                 for _ in ids:
                     result = radar_automation.reconcile_watchlist_radar_v2_outcomes(
                         db=db, group_ids=[7, 8], initialize_limit=0, as_of_trade_date=date(2026, 8, 7),
-                        work_slice=radar_outcome_v2_service.RadarOutcomeWorkSlice(started_at=clock[0]),
+                        work_slice=radar_outcome_v2_service.RadarOutcomeWorkSlice(budget_seconds=5.0, started_at=clock[0]),
                     )
                     assert result["status"] == "partial_success"
                     assert result["due_count_before"] == result["remaining_due_count"] == 18

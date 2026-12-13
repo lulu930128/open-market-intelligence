@@ -13,7 +13,7 @@ from app.market.daily_ohlcv_platform import (
     refresh_taiwan_official_daily,
 )
 from app.market.tw_universe import list_taiwan_stock_universe
-from app.market_data import eod_coverage as owner
+from app.pipelines import eod_coverage as owner
 from test_tw_official_daily_platform import FakeResponse
 
 DAY = date(2026, 11, 4)
@@ -77,7 +77,9 @@ def test_production_dict_route_collects_non_watchlist_etf(db, venue, symbol, att
     calls = []
     result = refresh_taiwan_official_daily_venue(db, venue=venue, trade_date=DAY, requested_at=NOW,
         route_state=state, refresh_published=False, acquisition=executor([symbol], calls))
-    expected_sources = 1 if attempted else 2
+    # MI_INDEX_ALLBUT0999 in this fixture explicitly excludes odd-lot and
+    # after-hours volume. Only STOCK_DAY_ALL may publish final TWSE bars.
+    expected_sources = 1 if attempted or venue.upper() == "TWSE" else 2
     assert result["inserted_count"] == expected_sources
     read = read_taiwan_official_daily(db, stock_id=symbol, from_date=DAY, to_date=DAY, requested_at=NOW)
     bar = read.resolved.bars[0]
@@ -97,7 +99,7 @@ def test_stock_complete_etf_missing_drives_existing_job_and_preserves_stock(db, 
         route_state={}, refresh_published=False, acquisition=executor(["2330"], []))
     before = [(row.id, row.raw_result_id, row.updated_at) for row in
               db.query(MarketDailyPrice).filter_by(stock_id="2330").order_by(MarketDailyPrice.id)]
-    assert len(before) == 2
+    assert len(before) == 1
     monkeypatch.setattr(owner, "utc_now", lambda: NOW)
     old = owner.reconcile_eod_coverage(db, market="TW", expected_trade_date=DAY, taiwan_daily_qualifier=qualifier)
     assert old["postcondition_met"] and old["attempted_count"] == 0
@@ -168,7 +170,8 @@ def test_alias_single_refresh_batch_and_cache_only_reread(db):
         requested_at=NOW, acquisition=executor(["0050"], []))
     assert result.persistence.committed
     rows = db.query(MarketDailyPrice).all()
-    assert len(rows) == len({row.source_id for row in rows}) == 2
+    assert len(rows) == len({row.source_id for row in rows}) == 1
+    assert rows[0].derivation_kind is None and rows[0].finalization == "final"
     assert {(row.stock_id, row.instrument_type) for row in rows} == {("0050", "etf")}
     statements = []
     def record(_c, _cu, statement, *_args): statements.append(statement)

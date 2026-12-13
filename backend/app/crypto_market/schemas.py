@@ -4,7 +4,9 @@ from datetime import datetime
 import json
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, computed_field, model_validator
+
+from .contract import daily_data_date
 
 
 class CryptoProviderContractRead(BaseModel):
@@ -268,7 +270,14 @@ class CryptoOhlcvBarRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 
+    @computed_field
+    @property
+    def data_date(self) -> str | None:
+        return daily_data_date(self.provider, self.bar_time) if self.interval == "1d" else None
+
+
 class CryptoOhlcvCoverageRead(BaseModel):
+    daily_coverage: dict[str, Any] | None = None
     provider: str
     exchange: str | None = None
     symbol: str

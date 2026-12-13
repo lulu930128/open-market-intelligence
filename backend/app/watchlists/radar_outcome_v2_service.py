@@ -48,20 +48,22 @@ def measure_outcome_phase(callback, phase: str):
 class RadarOutcomeWorkSlice:
     """Invocation-local budget; never interrupts an evaluation transaction."""
 
-    budget_seconds: float = 5.0
+    budget_seconds: float | None = None
+    drain_due: bool = False
+    visited_path_ids: set[int] = field(default_factory=set)
     started_at: float = field(default_factory=monotonic)
     phase_seconds: dict[str, float] = field(default_factory=dict)
     slow_unit_count: int = 0
     yield_reason: str | None = None
 
     def exhausted(self) -> bool:
-        if monotonic() - self.started_at >= self.budget_seconds:
+        if self.budget_seconds is not None and monotonic() - self.started_at >= self.budget_seconds:
             self.yield_reason = "TIME_BUDGET"
         return self.yield_reason is not None
 
     def record(self, phase: str, seconds: float) -> None:
         self.phase_seconds[phase] = self.phase_seconds.get(phase, 0.0) + seconds
-        if seconds >= self.budget_seconds and phase not in {"initialize", "reconcile"}:
+        if self.budget_seconds is not None and seconds >= self.budget_seconds and phase not in {"initialize", "reconcile"}:
             logger.warning("RADAR_OUTCOME_SLOW_PHASE phase=%s seconds=%.3f reason=NON_PREEMPTIBLE_PHASE",
                            phase, seconds)
 
@@ -77,7 +79,7 @@ class RadarOutcomeWorkSlice:
         finally:
             seconds = max(0.0, monotonic() - started)
             self.record(phase, seconds)
-            if seconds >= self.budget_seconds:
+            if self.budget_seconds is not None and seconds >= self.budget_seconds:
                 self.slow_unit_count += 1
                 logger.warning(
                     "RADAR_OUTCOME_SLOW_UNIT phase=%s evaluation_id=%s seconds=%.3f "
@@ -88,6 +90,7 @@ class RadarOutcomeWorkSlice:
     def evidence(self) -> dict[str, Any]:
         return {
             "budget_seconds": self.budget_seconds,
+            "drain_due": self.drain_due,
             "elapsed_seconds": round(max(0.0, monotonic() - self.started_at), 3),
             "phase_seconds": {key: round(value, 3) for key, value in sorted(self.phase_seconds.items())},
             "slow_unit_count": self.slow_unit_count,
@@ -489,6 +492,44 @@ def _daily_bars(
     return bars, missing_dates, invalid_dates
 
 
+def _unpriced_session_evidence(db, stock_id, missing_dates, *, available_at):
+    """Only a proven unpriced session can terminate a mature raw OHLC path."""
+    from app.market.daily_price_repository import TaiwanOfficialDailyBarRepository
+    from app.market.tw_corporate_events import taiwan_session_suspensions
+    from app.market.tw_daily_day_state import TaiwanDailyState
+    from app.market.tw_instrument import resolve_taiwan_instrument
+    from app.market.tw_universe import effective_venue_departure_evidence
+
+    if not missing_dates:
+        return {}
+    try:
+        instrument = resolve_taiwan_instrument(db, stock_id)
+    except ValueError:
+        return {}
+    daily = TaiwanOfficialDailyBarRepository(db, available_at=available_at)
+    states = daily.resolve_daily_days(
+        instrument=instrument, start_date=min(missing_dates), end_date=max(missing_dates),
+        resolved_bars=(), replay_missing_activity=True,
+    )
+    venues = {stock_id: instrument.venue}
+    evidence = {}
+    for state in states:
+        if state.trade_date not in missing_dates or state.market_open is not True:
+            continue
+        proof = None
+        if state.state == TaiwanDailyState.INSTRUMENT_SUSPENDED:
+            proof = taiwan_session_suspensions(
+                venues, state.trade_date, available_at=available_at).get(stock_id)
+        elif state.state in {TaiwanDailyState.VERIFIED_NO_TRADE, TaiwanDailyState.TRADE_ACTIVITY_WITHOUT_PRICE}:
+            proof = daily.unpriced_regular_session(state, available_at=available_at)
+        elif state.state == TaiwanDailyState.MISSING_EVIDENCE:
+            proof = effective_venue_departure_evidence(
+                db, venues, trade_date=state.trade_date, available_at=available_at).get(stock_id)
+        if proof and proof.get("receipt_id") and proof.get("sha256"):
+            evidence[state.trade_date] = proof
+    return evidence
+
+
 def _corporate_action_context(
     *,
     stock_id: str,
@@ -602,6 +643,7 @@ def evaluate_radar_outcome_v2(
     horizons: Iterable[int] = DEFAULT_HORIZONS,
     signal_event_id: int | None = None,
     commit: bool = True,
+    initialize_only: bool = False,
     now: datetime | None = None,
     outcome_contract_version: str = RADAR_V2_OUTCOME_CONTRACT_VERSION,
     outcome_config_hash: str = RADAR_V2_OUTCOME_CONFIG_HASH,
@@ -611,6 +653,8 @@ def evaluate_radar_outcome_v2(
     checkpoint: Callable[[dict], None] | None = None,
 ) -> list[dict[str, Any]]:
     with measure_outcome_phase(timing_callback, "evaluation_load"):
+        from app.db.postgres_coordination import reserve_market_writes
+        reserve_market_writes(db, [f"radar-outcome:{evaluation_id}"])
         evaluation = (
             db.query(RadarRuleEvaluation)
             .filter(RadarRuleEvaluation.id == evaluation_id)
@@ -659,18 +703,39 @@ def evaluate_radar_outcome_v2(
                 status=contract_status,
                 description="Radar v2 ATR-normalized multi-horizon outcome contract.",
             )
+        # Candidate selection can overlap snapshot publication. Re-read the
+        # exact contract after acquiring the evaluation reservation.
+        existing = {
+            row.horizon_trading_days: row for row in db.query(RadarOutcomePath)
+            .filter(
+                RadarOutcomePath.evaluation_id == evaluation.id,
+                RadarOutcomePath.outcome_contract_version == outcome_contract_version,
+                RadarOutcomePath.outcome_config_hash == outcome_config_hash,
+                RadarOutcomePath.horizon_trading_days.in_(normalized_horizons),
+            ).populate_existing()
+        }
+        if initialize_only:
+            normalized_horizons = [h for h in normalized_horizons if h not in existing]
         results: list[dict[str, Any]] = []
-        for horizon in normalized_horizons:
-            expected_dates = trading_dates_after(
-                feature.signal_trade_date,
-                horizon,
-            )
+        if normalized_horizons:
+            # All horizons have the same origin. Resolve the longest once and
+            # project exact prefixes, never skipping a missing session.
+            dates = trading_dates_after(feature.signal_trade_date, normalized_horizons[-1])
             with measure_outcome_phase(timing_callback, "daily_read"):
-                bars, missing_dates, invalid_dates = _daily_bars(
-                    db=db,
-                    stock_id=feature.stock_id,
-                    expected_dates=expected_dates,
+                all_bars, all_missing, all_invalid = _daily_bars(
+                    db=db, stock_id=feature.stock_id, expected_dates=dates,
                 )
+                cutoff = now or utc_now()
+                from app.market.taiwan_rules import expected_daily_price_date
+                released = expected_daily_price_date(now=cutoff.astimezone(TAIWAN_TZ))
+                unpriced = _unpriced_session_evidence(
+                    db, feature.stock_id, [d for d in all_missing if d <= released], available_at=cutoff,
+                )
+        for horizon in normalized_horizons:
+            expected_dates = dates[:horizon]
+            bars = [bar for bar in all_bars if bar.trade_date <= expected_dates[-1]]
+            missing_dates = [day for day in all_missing if day <= expected_dates[-1]]
+            invalid_dates = [day for day in all_invalid if day <= expected_dates[-1].isoformat()]
             limitations = ["entry_proxy_not_execution", "daily_ohlc_path_unordered"]
             if feature.data_status != "current":
                 limitations.append(f"feature_data_status:{feature.data_status}")
@@ -728,7 +793,22 @@ def evaluate_radar_outcome_v2(
                 "evaluated_at": now or utc_now(),
             }
 
-            if missing_dates:
+            proofs = [unpriced[day] for day in missing_dates if day in unpriced]
+            if proofs and expected_dates[-1] <= released:
+                # One unpriced leg makes a continuous raw path impossible.
+                # Never impute a price, substitute another date or score a hit.
+                values.update({
+                    "status": "unevaluable", "summary_state": "unevaluable", "outcome_quality": "invalid",
+                    "corporate_action_status": "not_checked", "corporate_actions_json": "[]",
+                    "outcome_source": "tw.daily.day_state.v1",
+                    "limitations_json": json_dumps(limitations + [
+                        "unpriced_session:" + p["trade_date"] + ":" + p["reason"] for p in proofs]),
+                    "raw_path_json": json_dumps({
+                        "expected_dates": expected_dates, "available_dates": [bar.trade_date for bar in bars],
+                        "unpriced_sessions": proofs, "missing_dates": missing_dates,
+                    }),
+                })
+            elif missing_dates:
                 values.update(
                     {
                         "status": "pending",
@@ -833,20 +913,7 @@ def evaluate_radar_outcome_v2(
                     }
                 )
 
-            row = (
-                db.query(RadarOutcomePath)
-                .filter(RadarOutcomePath.evaluation_id == evaluation.id)
-                .filter(
-                    RadarOutcomePath.outcome_contract_version
-                    == outcome_contract_version
-                )
-                .filter(
-                    RadarOutcomePath.outcome_config_hash
-                    == outcome_config_hash
-                )
-                .filter(RadarOutcomePath.horizon_trading_days == horizon)
-                .one_or_none()
-            )
+            row = existing.get(horizon)
             if row is None:
                 row = RadarOutcomePath(**values)
                 db.add(row)

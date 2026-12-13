@@ -343,7 +343,7 @@ def _period_start(day: date, interval: str) -> date:
     return day - timedelta(days=day.weekday()) if interval == "1w" else day.replace(day=1)
 
 
-def _default_start(requested_interval: str, requested_at: datetime) -> datetime:
+def default_taiwan_intraday_start(requested_interval: str, requested_at: datetime) -> datetime:
     local_now = _aware_taipei(requested_at)
     if requested_interval == "1m":
         trade_date = taiwan_presentation_session(local_now)["trade_date"]
@@ -1263,7 +1263,7 @@ class TaiwanBarService:
         now = _aware_taipei(requested_at or datetime.now(TAIWAN_TZ))
         requested_to = _aware_taipei(to_time or now)
         requested_from = _aware_taipei(
-            from_time or _default_start(requested_interval, requested_to)
+            from_time or default_taiwan_intraday_start(requested_interval, requested_to)
         )
         if requested_to <= requested_from:
             raise ValueError("to_time must be after from_time")

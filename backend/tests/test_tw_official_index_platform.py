@@ -28,6 +28,7 @@ from app.market.official_index_platform import (
     build_taiwan_official_index_read_requirement,
     read_taiwan_official_index,
     read_taiwan_official_index_series,
+    repair_taiex_official_month,
 )
 from app.market.official_index_repository import TaiwanOfficialIndexRepository
 from app.market.tw_bar_contracts import TAIEX_OFFICIAL_DAILY_SOURCE
@@ -151,6 +152,46 @@ def db() -> Session:
     finally:
         session.close()
         engine.dispose()
+
+
+def test_repair_taiex_consumes_one_month_once_and_preserves_target_and_clock(db):
+    now = datetime(2026, 12, 12, tzinfo=timezone.utc)
+    dates = (date(2026, 11, 2), date(2026, 11, 4))
+    calls = []
+
+    def fetch(route):
+        calls.append(route.resource_id)
+        return FakeResponse(
+            json.dumps({
+                "stat": "OK", "date": "20261101",
+                "fields": ["日期", "成交股數", "成交金額", "成交筆數", "發行量加權股價指數", "漲跌點數"],
+                "data": [[f"115/11/0{i}", "1,234", "54,321", "55", "44,920.14", "+0.05"]
+                         for i in range(2, 5)],
+            }, ensure_ascii=False),
+            url="https://www.twse.com.tw/rwd/zh/afterTrading/FMTQIK?date=20261101&response=json",
+        )
+
+    acquisition = TaiwanOfficialIndexAcquisitionExecutor(
+        fetchers={TWSE_RWD_INDEX_RESOURCE_ID: fetch}, clock=lambda: now)
+
+    def repair(days):
+        return repair_taiex_official_month(db, trade_dates=days, requested_at=now, acquisition=acquisition)
+
+    result = repair(dates)
+    assert result["status"] == "ready", result
+    assert len(result["raw_result_ids"]) == result["external_calls"] == 1
+    assert {r.trade_date for r in db.query(MarketIndexDailyStat)} == set(dates)
+    for day in dates:
+        point = read_taiwan_official_index(db, index_id="TAIEX", trade_date=day, requested_at=now)
+        assert str(point.resolved.market_index.close_value) == "44920.14"
+        before = read_taiwan_official_index(db, index_id="TAIEX", trade_date=day,
+                                            requested_at=now - timedelta(hours=1))
+        assert before.resolved.market_index is None
+    assert repair(dates)["external_calls"] == 0
+    for invalid in [(), (date(2026, 11, 1),), (*dates, date(2026, 12, 1)), (date(2026, 12, 14),)]:
+        with pytest.raises(ValueError, match="one calendar month"):
+            repair(invalid)
+    assert calls == [TWSE_RWD_INDEX_RESOURCE_ID]
 
 
 def test_actual_twse_and_tpex_payloads_preserve_official_index_semantics() -> None:

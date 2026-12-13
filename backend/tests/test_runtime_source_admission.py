@@ -16,6 +16,8 @@ from test_runtime_launcher_recovery import _run_isolated_launcher
 ROOT = Path(__file__).resolve().parents[2]
 LOAD_PUBLISH = r"""
 $controlAst=[Management.Automation.Language.Parser]::ParseFile((Join-Path (Split-Path $ast.Extent.File) 'omi-runtime-control.ps1'),[ref]$null,[ref]$null)
+$publish=$controlAst.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-OmiFrontendObservation'},$false)
+. ([scriptblock]::Create($publish.Extent.Text))
 $publish=$controlAst.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Publish-OmiRuntimeControlStatus'},$false)
 . ([scriptblock]::Create($publish.Extent.Text))
 $script:RuntimeController | Add-Member ScriptMethod Publish {
@@ -29,6 +31,9 @@ $script:RuntimeController | Add-Member ScriptMethod Publish {
     ("backend/app/example.py", False, True),
     ("backend/alembic/versions/new.py", False, False),
     ("backend/alembic/env.py", False, False),
+    ("backend/postgres/catalog.py", False, False),
+    ("backend/postgres/versions/example.sql", False, False),
+    ("scripts/omi_sqlite_compaction.py", False, False),
     ("scripts/omi-launcher.ps1", True, False),
     ("scripts/omi-runtime-control.ps1", True, False),
     ("scripts/OmiRuntimeControl.cs", True, False),
@@ -41,6 +46,8 @@ def test_actual_digest_classifies_source(tmp_path, changed, lifecycle_changed, a
         "function Get-OmiLifecycleSourceId {", 1)[1].split("\nfunction ", 1)[0]
     names = re.findall(r"'((?:scripts/|backend/|\.venv/)[^']+)'", body)
     for name in [*names, "backend/app/example.py", "backend/alembic/env.py",
+                 "backend/postgres/catalog.py", "backend/postgres/versions/example.sql",
+                 "scripts/omi_sqlite_compaction.py",
                  "backend/alembic/versions/new.py"]:
         target = tmp_path / name
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -54,7 +61,9 @@ $schema=Get-OmiSchemaSourceRelease
 [IO.File]::AppendAllText((Join-Path $script:RepoRoot 'CHANGED'),'# changed')
 if (((Get-OmiLifecycleSourceId) -cne $lifecycle) -ne LIFE -or
     ((Get-OmiBackendApplicationRelease) -cne $application) -ne APP) {throw 'SOURCE_CLASSIFICATION_WRONG'}
-if ('CHANGED' -like 'backend/alembic/*' -and (Get-OmiSchemaSourceRelease) -ceq $schema) {throw 'SCHEMA_DRIFT_LOST'}
+if (('CHANGED' -like 'backend/alembic/*' -or 'CHANGED' -like 'backend/postgres/*' -or
+        'CHANGED' -eq 'scripts/omi_sqlite_compaction.py') -and
+        (Get-OmiSchemaSourceRelease) -ceq $schema) {throw 'SCHEMA_DRIFT_LOST'}
 # Missing required source is typed UNKNOWN, never the exception's local path.
 [IO.File]::Delete((Join-Path $script:RepoRoot 'scripts/omi-launcher.ps1'))
 try {Get-OmiLifecycleSourceId;throw 'MISSING_ACCEPTED'}

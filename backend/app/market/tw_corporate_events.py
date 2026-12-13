@@ -782,7 +782,7 @@ def _project_semantic_revision(selected, cutoff, archive_status):
 
 def refresh_taiwan_instrument_event_history(
     *, instrument, start_date: date, end_date: date, timeout_seconds: int = 20,
-    cache_path: Path | None = None,
+    cache_path: Path | None = None, unresolved_session: bool = False, max_external_calls: int | None = None,
 ) -> dict[str, Any]:
     # Acquisition is serialized only inside this owner; cache reads never join
     # this lock or acquire providers. The existing persisted receipt is shared.
@@ -796,14 +796,15 @@ def refresh_taiwan_instrument_event_history(
             return {"status": "unresolved", "reason": "INSTRUMENT_EVENT_OWNER_BUSY",
                     "error_type": "TimeoutError", "request_count": 0}
         return _refresh_taiwan_instrument_event_history(instrument=instrument,
-            start_date=start_date, end_date=end_date, timeout_seconds=remaining, cache_path=cache_path)
+            start_date=start_date, end_date=end_date, timeout_seconds=remaining, cache_path=cache_path,
+            unresolved_session=unresolved_session, max_external_calls=max_external_calls)
     finally:
         _INSTRUMENT_REFRESH_LOCK.release()
 
 
 def _refresh_taiwan_instrument_event_history(
     *, instrument, start_date: date, end_date: date, timeout_seconds: int,
-    cache_path: Path | None,
+    cache_path: Path | None, unresolved_session: bool = False, max_external_calls: int | None = None,
 ) -> dict[str, Any]:
     """Acquire or replay through the existing instrument event Writer."""
     from urllib.parse import parse_qs, urlsplit
@@ -820,6 +821,23 @@ def _refresh_taiwan_instrument_event_history(
         return {"status": "unresolved", "reason": "UNSUPPORTED_INSTRUMENT_EVENT_MARKET"}
     attempted = datetime.now(timezone.utc)
     previous = (read_taiwan_corporate_event_cache(path=cache_path).get("providers") or {}).get(key) or {}
+    if unresolved_session:
+        if instrument.venue != "TWSE" or start_date != end_date:
+            raise ValueError("TWSE_SINGLE_SESSION_REQUIRED")
+        if taiwan_session_suspensions({instrument.symbol: "TWSE"}, end_date,
+                                      available_at=attempted, cache_path=cache_path):
+            return {"status": "skipped_current", "request_count": 0}
+        window = _next_twse_notice_window(previous, instrument.symbol, end_date, attempted)
+        if window is None:
+            return {"status": "unresolved", "reason": "OFFICIAL_SUSPENSION_NOT_PROVEN", "request_count": 0}
+        part = fetch_twse_dated_suspensions(instrument=instrument, start_date=window[0],
+            end_date=window[1], timeout_seconds=timeout_seconds, max_external_calls=max_external_calls)
+        _write_refresh(updates={key: {**part, "merge_instrument_evidence": True}}, errors={},
+                       attempted_at=attempted, path=cache_path)
+        resolved = taiwan_session_suspensions({instrument.symbol: "TWSE"}, end_date,
+            available_at=datetime.now(timezone.utc), cache_path=cache_path)
+        return {"status": "success" if resolved else "unresolved", "request_count": part["request_count"],
+                "reason": None if resolved else "OFFICIAL_SUSPENSION_NOT_PROVEN"}
     evidence = read_taiwan_instrument_event_evidence(instrument=instrument, available_at=attempted, path=cache_path)
     events = evidence["events"]
     basis_events = [e for e in events if e.get("event_type") in _PRICE_EVENTS - {"ex_dividend"}]
@@ -1039,6 +1057,38 @@ def refresh_tpex_daily_status(day, *, timeout_seconds, cache_path=None, complete
             "report_day": day.isoformat(), "receipt_ids": [batch["raw_receipts"][0]["receipt_id"]]}
 
 
+def _next_twse_notice_window(provider, symbol, day, now):
+    """Look for the *publication*, possibly in the preceding year.
+
+    A checked list avoids repeating the same acquisition. It does not prove
+    a suspension or a negative status. Only the original detail does that.
+    """
+    from urllib.parse import parse_qs, urlsplit
+    from app.market.providers.tw_trading_status import TWSE_DATED_ANNOUNCEMENTS
+    from app.market.taiwan_rules import taiwan_daily_price_release_at
+    for year in (day.year, day.year - 1):
+        start, end = date(year, 1, 1), min(day, date(year, 12, 31))
+        for raw in provider.get("raw_receipts", ()):
+            if raw.get("url", "").partition("?")[0] != TWSE_DATED_ANNOUNCEMENTS:
+                continue
+            params = parse_qs(urlsplit(raw["url"]).query)
+            if (params.get("keyword") == [symbol] and params.get("startDate") == [start.strftime("%Y%m%d")]
+                    and params.get("endDate") == [end.strftime("%Y%m%d")] and raw.get("complete") is not False
+                    and _receipt_body_valid(raw) and (checked := _receipt_checked_at(provider, raw))
+                    and taiwan_daily_price_release_at(day) <= checked <= now):
+                break
+        else:
+            return start, end
+    return None
+
+
+def twse_unresolved_status_due(symbols, day, *, available_at, cache_path=None):
+    if not symbols:
+        return ()
+    provider = read_taiwan_corporate_event_cache(path=cache_path)["providers"].get("twse_instrument_history", {})
+    return tuple(sorted(symbol for symbol in symbols if _next_twse_notice_window(provider, symbol, day, available_at)))
+
+
 def taiwan_session_suspensions(symbol_venues, trade_date, *, available_at, cache_path=None):
     """Positive whole-session evidence for unresolved EOD symbols in one cache read."""
     if not symbol_venues:
@@ -1068,7 +1118,7 @@ def taiwan_session_suspensions(symbol_venues, trade_date, *, available_at, cache
     return {code: proof for code, proof in suspended.items() if code not in resumed}
 
 
-def taiwan_delisting_dates(*, trade_date: date, available_at: datetime, cache_path=None):
+def taiwan_delisting_evidence(*, trade_date: date, available_at: datetime, cache_path=None):
     """Positive, receipt-backed venue departures visible at the caller's cutoff."""
     providers = read_taiwan_corporate_event_cache(path=cache_path).get("providers", {})
     result = {}
@@ -1083,8 +1133,9 @@ def taiwan_delisting_dates(*, trade_date: date, available_at: datetime, cache_pa
             except (TypeError, ValueError):
                 continue
             key = venue, event["stock_id"]
-            if event["start_date"] <= trade_date:
-                result[key] = max(result.get(key, date.min), event["start_date"])
+            if (event["start_date"] <= trade_date and
+                    (key not in result or result[key]["start_date"] < event["start_date"])):
+                result[key] = event
     return result
 
 

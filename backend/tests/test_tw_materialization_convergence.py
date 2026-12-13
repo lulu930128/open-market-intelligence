@@ -53,7 +53,8 @@ def test_dated_route_uses_historical_reach_not_query_span():
     plan = plan_data_acquisition_v2(recent, TW_INTRADAY_DESCRIPTORS)
     assert [route.provider_key for route in plan.routes] == [YAHOO_INTRADAY_PROVIDER]
     assert recent.request.acquisition_window == "dated"
-    old = requirement(date(2026, 9, 15))
+    assert plan_data_acquisition_v2(requirement(date(2026, 9, 15)), TW_INTRADAY_DESCRIPTORS).routes
+    old = requirement(date(2026, 8, 21))
     assert (old.request.end_at - old.request.start_at).total_seconds() == 4.5 * 3600
     assert not plan_data_acquisition_v2(old, TW_INTRADAY_DESCRIPTORS).routes
 
@@ -184,11 +185,25 @@ def test_chart_command_preserves_range_interval_and_exposes_pending(env, monkeyp
             range_value="1mo", policy="prefer_live", requested_at=NOW, wait_seconds=0)
         assert result["interval"] == "5m" and result["range"] == "1mo"
         assert result["acquisition_status"] == "pending"
-        assert len(result["materialization_jobs"]) <= 3
-        assert result["repair_scope"]["unattempted_trade_dates"]
-        assert "TW_INTRADAY_REPAIR_WINDOW_BOUNDED" in result["limitations"]
+        scope = result["repair_scope"]
+        assert len(result["materialization_jobs"]) == len(scope["attempted_trade_dates"]) > 3
+        assert set(scope["attempted_trade_dates"]) | set(scope["unattempted_trade_dates"]) == set(scope["requested_trade_dates"])
+        assert all((NOW.date() - date.fromisoformat(day)).days > 29 for day in scope["unattempted_trade_dates"])
         requests = [demand.materialization_request(row) for row in db.query(JobRun).all()]
-        assert sum(row["max_external_calls"] for row in requests) <= 6
+        assert sum(row["max_external_calls"] for row in requests) == scope["max_external_calls"]
+        assert all(row["max_external_calls"] == 2 for row in requests)
+        assert len({r["expires_at"] for r in requests}) == len(requests)
+
+
+def test_chart_five_sessions_crosses_weekend_and_matches_auto(env, monkeypatch):
+    from app.jobs import taiwan_intraday_commands as command
+    monkeypatch.setattr(command, "get_market_intraday_history", lambda **kw: {})
+    with env.factory() as db:
+        result = command.refresh_intraday_history_command(db, stock_id="2330", interval="1m",
+            range_value="5d", policy="prefer_live", requested_at=NOW, wait_seconds=0)
+        dates = result["repair_scope"]["attempted_trade_dates"]
+        assert len(dates) == 5
+        assert dates[-1] == command.intraday_history_start("1m", "auto", NOW).date().isoformat()
 
 
 def test_historical_policy_requires_target_date_snapshot(monkeypatch):
@@ -205,6 +220,9 @@ def test_historical_policy_requires_target_date_snapshot(monkeypatch):
 
 
 def test_dated_provider_persists_then_exact_day_canonical_read_completes(env, monkeypatch):
+    from app.config import settings
+    # This single-call scenario explicitly exercises the offline Yahoo adapter.
+    monkeypatch.setattr(settings, "fugle_api_key", "")
     from app.market import tw_disposition as disposition
     from app.market.providers.tw_intraday_bars import IntradayProviderPayload, YahooIntradayAdapter
     from app.market.tw_intraday_acquisition import TaiwanIntradayAcquisitionExecutor

@@ -16,7 +16,7 @@ from test_runtime_launcher_recovery import LAUNCHER, SERVICE_RUNNER, _powershell
 FUNCTIONS = (
     'Test-FrontendRecoveryAdmission',
     'Get-FrontendProcessSnapshot', 'Get-FrontendCreationTicks', 'Assert-FrontendRunnerIdentity',
-    'Assert-FrontendListenerOwnership',
+    'Assert-FrontendListenerOwnership', 'Update-FrontendObservation',
     'Assert-FrontendSafeStopAvailable', 'Invoke-FrontendTreeTermination',
     'Stop-FrontendService', 'Restart-Frontend', 'Start-Frontend', 'Start-LoggedService',
 )
@@ -82,6 +82,36 @@ function Invoke-FrontendTreeTermination {
 function Stop-ProcessTree {throw 'LEGACY_FORCE_FORBIDDEN'}
 function Stop-FrontendPortOwners {throw 'PORT_KILL_FORBIDDEN'}
 """
+
+
+def test_frontend_observation_requires_matching_health_process_and_retained_root(tmp_path):
+    result = _run_isolated_launcher(tmp_path, TREE_SETUP + r"""
+$control=[Management.Automation.Language.Parser]::ParseFile((Join-Path (Split-Path $ast.Extent.File) 'omi-runtime-control.ps1'),[ref]$null,[ref]$null)
+$definition=$control.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-OmiFrontendObservation'},$false)
+. ([scriptblock]::Create($definition.Extent.Text))
+function Unknown { if ((Get-OmiFrontendObservation).identity -ne 'UNATTESTED') {throw 'FALSE_FRONTEND_IDENTITY'} }
+$health=@{runtime=@{pid=41002;next_version='16.4.6'}}
+Update-FrontendObservation $health
+Unknown
+$health.runtime.pid=41003
+Update-FrontendObservation $health
+$read=Get-OmiFrontendObservation
+if ($read.identity -ne 'OWNED_LISTENER' -or $read.readiness -ne 'HEALTH_MATCHED' -or
+    $read.pid -ne 41003 -or $read.runner_pid -ne 41001 -or $read.next_version -cne '16.4.6') {throw 'IDENTITY_MISSING'}
+$script:FrontendPort=43124
+Unknown
+$script:FrontendPort=43123
+$script:Grandchild.HasExited=$true
+Unknown
+Update-FrontendObservation $null
+$script:Grandchild.HasExited=$false
+Unknown
+$script:Rows[1].ParentProcessId=47111
+Update-FrontendObservation $health
+Unknown
+if ($script:Terminations) {throw 'IDENTITY_PROBE_TERMINATED_PROCESS'}
+""")
+    assert not result["calls"]
 
 
 def test_owned_live_tree_stops_runner_and_all_children_without_backend_or_port_kill(tmp_path):

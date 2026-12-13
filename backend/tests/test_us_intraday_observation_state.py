@@ -147,16 +147,22 @@ def test_batch_watermark_queries_and_writes_are_bounded(db_engine, monkeypatch, 
             result = USIntradayBarTransaction(db).persist_bar_acquisition(*batch)
         event.remove(db_engine, "before_cursor_execute", record)
         state_reads = [sql for sql, _ in statements if sql.startswith("SELECT") and "FROM us_intraday_observation_state" in sql]
+        lineage_reads = [sql for sql, _ in statements if sql.startswith("SELECT") and "FROM market_intraday_bar_lineage" in sql]
+        raw_reads = [sql for sql, _ in statements if sql.startswith("SELECT") and "FROM raw_fetch_result" in sql]
         state_writes = [(sql, n) for sql, n in statements if sql.startswith("UPDATE us_intraday_observation_state")]
         state_inserts = [(sql, n) for sql, n in statements if sql.startswith("INSERT INTO us_intraday_observation_state")]
         dml = [sql for sql, _ in statements if sql.startswith(("UPDATE", "INSERT", "DELETE"))]
-        assert len(state_reads) == (0 if first else math.ceil(count / 500))
-        assert all(sql.count("?") <= 500 for sql in state_reads)
+        chunks = math.ceil(count / 500)
+        assert len(state_reads) == len(lineage_reads) == (0 if first else chunks)
+        assert all(sql.count("?") <= 500 for sql in state_reads + lineage_reads)
+        assert len(raw_reads) == 1 and "raw_text" not in raw_reads[0]
         assert len(flushes) <= 5 and len(commits) == 1
-        assert sum(s.startswith("SELECT") for s, _ in statements) == (3 if first else 4 + math.ceil(count / 500))
+        assert sum(s.startswith("SELECT") for s, _ in statements) == 2 + chunks * (1 if first else 3)
         assert result.observations_written == (count if first else 0)
         assert result.observations_unchanged == (0 if first else count)
         if first:
+            bar_inserts = [sql for sql in dml if sql.startswith("INSERT INTO market_intraday_bar (")]
+            assert len(bar_inserts) < 3
             assert len(state_inserts) == 1 and state_inserts[0][1] == count
         elif replay:
             assert dml == []
@@ -166,6 +172,56 @@ def test_batch_watermark_queries_and_writes_are_bounded(db_engine, monkeypatch, 
             state_selects=len(state_reads), state_update_batches=len(state_writes), state_insert_batches=len(state_inserts), dml_statements=len(dml),
             flushes=len(flushes), commits=len(commits)))
     print("SQL_COUNTS=" + json.dumps(reports, sort_keys=True))
+
+
+def test_new_rows_across_lookup_batches_roll_back_after_lineage_insert(db_engine):
+    batch = _many_batch(1, 1001)
+
+    def fail_after_lineage(_connection, _cursor, sql, *_args):
+        if sql.startswith("INSERT INTO us_intraday_observation_state"):
+            raise RuntimeError("after bar and lineage DML")
+
+    before = _four_tables(db_engine)
+    event.listen(db_engine, "before_cursor_execute", fail_after_lineage)
+    try:
+        with pytest.raises(RuntimeError, match="after bar and lineage DML"):
+            _persist(db_engine, batch)
+    finally:
+        event.remove(db_engine, "before_cursor_execute", fail_after_lineage)
+    assert _four_tables(db_engine) == before
+    assert _persist(db_engine, batch).observations_written == 1001
+    after = _four_tables(db_engine)
+    bars = after[MarketIntradayBar.__tablename__]
+    lineages = after[MarketIntradayBarLineage.__tablename__]
+    states = after[USIntradayObservationState.__tablename__]
+    assert {row["id"] for row in bars} == {row["bar_id"] for row in lineages} == {row["bar_id"] for row in states}
+    assert len(bars) == len(lineages) == len(states) == 1001
+    assert _persist(db_engine, batch).observations_unchanged == 1001
+    assert _four_tables(db_engine) == after
+
+
+def test_raw_replay_uses_hash_index_and_preserves_exact_text(db_engine):
+    batch = _batch(1, "100", payload="市場\x00" * 10_000)
+    first = _persist(db_engine, batch)
+    raw_lookups = []
+
+    def track(_connection, _cursor, statement, parameters, *_args):
+        if statement.startswith("SELECT") and "FROM raw_fetch_result" in statement:
+            raw_lookups.append((statement, parameters))
+
+    event.listen(db_engine, "before_cursor_execute", track)
+    try:
+        replay = _persist(db_engine, batch)
+    finally:
+        event.remove(db_engine, "before_cursor_execute", track)
+    assert replay.receipts_written == 0 and replay.raw_result_ids == first.raw_result_ids
+    (statement, parameters), = raw_lookups
+    assert "raw_text" not in statement
+    with db_engine.connect() as connection:
+        plan = connection.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, parameters).all()
+        assert any("ix_raw_fetch_result_content_hash" in node[3] and "SEARCH" in node[3] for node in plan)
+        saved = connection.execute(select(RawFetchResult.raw_text)).scalar_one()
+        assert saved == batch[1].receipts[0].raw_text
 
 
 def test_state_flush_failure_rolls_back_entire_acquisition(db_engine, monkeypatch):

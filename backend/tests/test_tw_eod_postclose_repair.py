@@ -12,7 +12,7 @@ from app.jobs import scheduler
 from app.market.daily_ohlcv_acquisition import TaiwanOfficialDailyAcquisitionExecutor
 from app.market.daily_ohlcv_platform import refresh_taiwan_official_daily_venue, qualify_taiwan_eod_universe
 from app.market.providers.tw_official_daily import parse_tpex_official_daily_payload
-from app.market_data import eod_coverage as owner
+from app.pipelines import eod_coverage as owner
 from test_tw_official_daily_platform import db, FakeResponse, FIXTURE_ROOT  # noqa: F401
 
 

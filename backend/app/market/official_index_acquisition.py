@@ -147,6 +147,7 @@ class TaiwanOfficialIndexAcquisitionExecutor:
         *,
         index_id: str,
         trade_date: date,
+        requested_days: frozenset[date] | None = None,
     ) -> _RouteOutcome:
         checked_at = self._clock()
         try:
@@ -224,7 +225,7 @@ class TaiwanOfficialIndexAcquisitionExecutor:
             matching = tuple(
                 record
                 for record in parsed.records
-                if record.index_id == index_id and record.trade_date == trade_date
+                if record.index_id == index_id and record.trade_date in (requested_days or {trade_date})
             )
             observations = tuple(
                 official_index_record_to_observation(
@@ -240,6 +241,8 @@ class TaiwanOfficialIndexAcquisitionExecutor:
             issue_codes = tuple(issue.reason_code for issue in parsed.issues)
             if not matching:
                 issue_codes = (*issue_codes, "TARGET_TRADE_DATE_NOT_FOUND")
+            elif requested_days and len(matching) != len(requested_days):
+                issue_codes = (*issue_codes, "TARGET_TRADE_DATES_INCOMPLETE")
             limitations = _unique(issue_codes)
         except Exception as exc:
             return _RouteOutcome(
@@ -294,7 +297,14 @@ class TaiwanOfficialIndexAcquisitionExecutor:
         trade_date: date,
         routes: Sequence[ProviderResourceRouteV2],
         timeout_seconds: float = 30,
+        requested_days: frozenset[date] | None = None,
     ) -> MarketIndexAcquisitionResult:
+        if requested_days is not None and (
+            not requested_days or trade_date not in requested_days or index_id != "TAIEX"
+            or any(route.resource_id != TWSE_RWD_INDEX_RESOURCE_ID for route in routes)
+            or any(d.replace(day=1) != trade_date.replace(day=1) for d in requested_days)
+        ):
+            raise ValueError("TWSE monthly acquisition must stay within its requested month")
         started_at = self._monotonic()
         outcomes = []
         attempted_routes = []
@@ -308,12 +318,14 @@ class TaiwanOfficialIndexAcquisitionExecutor:
                 break
             route = route.model_copy(update={"timeout_seconds": min(route.timeout_seconds, int(remaining))})
             attempted_routes.append(route)
-            outcome = self._run_route(route, index_id=index_id, trade_date=trade_date)
+            outcome = self._run_route(route, index_id=index_id, trade_date=trade_date, requested_days=requested_days)
             outcomes.append(outcome)
             if outcome.success:
                 break
         successful = sum(1 for outcome in outcomes if outcome.success)
-        if successful == len(outcomes) and outcomes:
+        if requested_days and successful and any(len(r.observations) != len(requested_days) for r in outcomes):
+            status = AcquisitionStatus.PARTIAL
+        elif successful == len(outcomes) and outcomes:
             status = AcquisitionStatus.COMPLETED
         elif successful:
             status = AcquisitionStatus.PARTIAL

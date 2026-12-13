@@ -10,7 +10,7 @@ from typing import Any, Callable
 from app.config import settings
 from app.db.models import JobRun
 from app.db.session import SessionLocal
-from app.jobs.service import MARKET_BACKGROUND_MAX_IN_FLIGHT
+from app.jobs.service import MARKET_BACKGROUND_MAX_IN_FLIGHT, available_background_slots
 from app.jobs.taiwan_intraday_demand import (
     JOB_TYPE, PREFIX, _reread, dispatch_due_materializations,
     enqueue_intraday_materialization_demand, materialization_request,
@@ -52,7 +52,10 @@ def _background_slots(db, *, now: datetime | None = None) -> int:
         and not (now is not None and request["consumer"] == "completed_session_repair")
         for job in active
     )
-    return max(0, MARKET_BACKGROUND_MAX_IN_FLIGHT - count)
+    remaining = max(0, MARKET_BACKGROUND_MAX_IN_FLIGHT - count)
+    # Historical obligations are already durable in the repair table. Do
+    # not start their timeout while non-TW tasks occupy every worker.
+    return min(remaining, available_background_slots()) if now is None else remaining
 
 
 def _checkpoint(db, target):
@@ -186,10 +189,11 @@ def reconcile_taiwan_intraday_close_tails(*, now: datetime | None = None,
 def audit_completed_taiwan_intraday_coverage(*, now: datetime | None = None,
     session_factory: Callable = SessionLocal,
     enqueuer: Callable = enqueue_intraday_materialization_demand,
-    should_pause: Callable = lambda: False) -> dict:
+    should_pause: Callable = lambda: False,
+    submit_read: Callable | None = None) -> dict:
     """Freeze/audit normal ingestion, then resume only residual recovery."""
     local = (now or datetime.now(TAIWAN_TZ)).astimezone(TAIWAN_TZ)
-    budget = AuditSlice(should_pause)
+    budget = AuditSlice(should_pause, submit_read=submit_read)
     if should_pause():
         return {"status": "skipped", "reason": "scheduler_pause"}
     with session_factory() as db:
@@ -222,7 +226,8 @@ def add_taiwan_intraday_bar_jobs(scheduler: Any) -> bool:
         (resume_taiwan_materializations, "taiwan_intraday_materialization_retry", 15),
     ):
         scheduler.add_job(function, trigger="interval", seconds=seconds, id=job_id,
-            kwargs=({"should_pause": scheduler.restart_pause_requested}
+            kwargs=({"should_pause": scheduler.restart_pause_requested,
+                     "submit_read": getattr(scheduler, "submit_coverage_read", None)}
                     if function is audit_completed_taiwan_intraday_coverage
                     and hasattr(scheduler, "restart_pause_requested") else {}),
             replace_existing=True, coalesce=True, max_instances=1,

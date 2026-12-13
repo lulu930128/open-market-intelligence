@@ -15,7 +15,7 @@ from app.market.official_index_acquisition import TaiwanOfficialIndexAcquisition
 from app.market.official_index_platform import refresh_taiwan_official_index, read_taiwan_official_index
 from app.market.official_index_repository import TaiwanOfficialIndexRepository
 from app.market.tw_daily_reconciliation import TaiwanDailyReconciliationTransaction
-from app.market_data import eod_coverage
+from app.pipelines import eod_coverage
 from test_tw_official_daily_platform import FakeResponse
 
 

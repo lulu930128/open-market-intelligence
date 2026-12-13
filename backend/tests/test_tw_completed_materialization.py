@@ -54,6 +54,126 @@ def env(tmp_path, monkeypatch):
     engine.dispose()
 
 
+def _frozen_pages(db, days, now, symbol):
+    identity = {"stock_id": symbol, "venue": "TWSE", "instrument_type": "stock"}
+    for day in days:
+        db.add(State(key=coordinator.AUDIT_PREFIX + str(day), state_json=json.dumps({
+            "universe": [identity], "universe_revision": str(day), "trade_date": str(day)})))
+        db.add(Item(trade_date=day, stock_id=symbol, status="pending", acquisition_lane="repair",
+                    scanned_at=now, last_reason="REOPENED_DATED_ROUTE_AVAILABLE"))
+    db.commit()
+    return {symbol: identity}
+
+
+def exercise_emergency_closure(db):
+    day = datetime(2026, 10, 23, tzinfo=TAIWAN_TZ).date()
+    now = datetime(2026, 12, 13, tzinfo=TAIWAN_TZ)
+    row, state = coordinator.checkpoint(db, coordinator.AUDIT_PREFIX + str(day),
+        initial={"universe_revision": "original", "universe": [{"stock_id": "2330"}],
+                 "lifecycle_complete": True, "unfillable_count": 1, "trade_date": str(day)})
+    item = Item(stock_id="2330", trade_date=day, status="unfillable", last_reason="OUT_OF_REPAIR_HORIZON",
+                scanned_at=now, coverage_json=json.dumps({"current_session_bar_count": 1, "reread_trade_date": str(day)}))
+    db.add(item)
+    db.commit()
+    newest, _ = coordinator.checkpoint(db, coordinator.AUDIT_PREFIX + "2026-12-11")
+    assert row in coordinator._audit_session_turn(db, newest, now)
+    coordinator._reopen_reachable(db, row, state, day, now)
+    assert item.status == "unfillable"
+    item.coverage_json = json.dumps({"current_session_bar_count": 0, "reread_trade_date": str(day)})
+    db.commit()
+    coordinator._reopen_reachable(db, row, state, day, now)
+    db.refresh(item)
+    assert item.status == "not_applicable" and item.last_reason == "TW_TYPHOON_EMERGENCY_CLOSURE"
+    assert state["market_closure"]["reclassified"] == 1 and state["universe_revision"] == "original"
+    summary = coordinator._summary(db, row, state, day, now)
+    assert summary["repair_complete"] and not summary["data_complete"]
+    assert summary["not_applicable_count"] == 1 and summary["unfillable_count"] == 0
+
+
+def test_covered_emergency_closure_is_not_an_unfillable_trading_day(env):
+    with env.factory() as db:
+        exercise_emergency_closure(db)
+
+
+def exercise_page_membership(db, now, symbol):
+    db.add(StockMaster(stock_id=symbol,market="TWSE",instrument_type="stock",is_active=True))
+    days = tuple(datetime(2026, 11, day).date() for day in range(2, 7))
+    scope = _frozen_pages(db, days, now, symbol)
+    row = db.get(Item, (days[2], symbol))
+    def plan():
+        return coordinator._history_page(db, row, scope, now)
+    assert plan() == days
+    db.get(Item, (days[0], symbol)).status = "complete"
+    db.get(Item, (days[4], symbol)).status = "active"
+    db.commit()
+    assert plan() == days[1:4]
+    db.get(Item, (days[1], symbol)).next_check_at = now + timedelta(seconds=30)
+    db.commit()
+    assert plan() == days[2:4]
+    stale = db.get(State, coordinator.AUDIT_PREFIX + str(days[3]))
+    stale.state_json = stale.state_json.replace("TWSE", "TPEX")
+    db.commit()
+    assert not plan()
+
+
+def test_history_page_respects_membership_and_independent_due_dates(env, monkeypatch):
+    monkeypatch.setattr(coordinator.settings, "fugle_api_key", "test")
+    with env.factory() as db:
+        exercise_page_membership(db, datetime(2026, 12, 13, tzinfo=TAIWAN_TZ), "3028")
+
+
+def test_adjacent_ledger_needs_own_canonical_read_even_when_primary_job_succeeded(env, monkeypatch):
+    env.add("3028")
+    now = env.clock[0] = datetime(2026, 12, 13, tzinfo=TAIWAN_TZ)
+    monkeypatch.setattr(coordinator.settings, "fugle_api_key", "test")
+    days = tuple(datetime(2026, 11, day).date() for day in range(2, 5))
+    with env.factory() as db:
+        frozen = _frozen_pages(db, days, now, "3028")
+        reads = []
+        def observe(db, request, at):
+            reads.append((request["stock_id"], request["trade_date"]))
+            return env.reread(db, request, at)
+        monkeypatch.setattr(demand, "_reread", observe)
+        def run(target):
+            coordinator._process_backlog(db, target, now, observe, demand.enqueue_intraday_materialization_demand,
+                                         lambda db: 1, frozen, coordinator.AuditSlice())
+        run(days[0])
+        assert reads == [("3028", days[0].isoformat())]
+        job = db.query(JobRun).one()
+        request = demand.materialization_request(job)
+        assert request["repair_days"] == list(map(str, days))
+        assert request["max_external_calls"] == 1 and job.status == "running"
+        assert db.query(Item).filter_by(status="active", last_job_id=job.id).count() == 3
+        run(days[1])
+        assert db.get(Item, (days[1], "3028")).status == "active"
+        demand._finish(db, job, {"reread_ready": True}, "CANONICAL_CURRENT_SESSION_READY")
+        assert coordinator._latest_job(db, db.get(Item, (days[1], "3028"))).id == job.id
+        newest, _ = coordinator.checkpoint(db, f"{coordinator.AUDIT_PREFIX}2026-12-11")
+        assert [s.key for s in coordinator._audit_session_turn(db, newest, now)] == [
+            newest.key, coordinator.AUDIT_PREFIX + str(days[1])]
+        assert [s.key for s in coordinator._audit_session_turn(db, newest, now)] == [
+            coordinator.AUDIT_PREFIX + str(days[0]), newest.key]
+        run(days[1])
+        assert db.get(Item, (days[1], "3028")).status == "pending"
+        env.ready.add("3028")
+        run(days[2])
+        assert db.get(Item, (days[2], "3028")).status == "complete"
+        assert db.query(JobRun).count() == 1
+
+
+def test_repair_gap_cannot_claim_success_or_be_reused_across_targets_or_scans():
+    request = dict(stock_id="3028", trade_date=DAY.date().isoformat(), consumer="completed_session_repair")
+    gap = dict(reread_ready=False, reread_trade_date=request["trade_date"])
+    item = Item(stock_id=request["stock_id"], trade_date=DAY.date(), status="pending", acquisition_lane="repair",
+                scanned_at=DAY, last_reason="CANONICAL_COVERAGE_INCOMPLETE", coverage_json=json.dumps(gap))
+    assert demand._observed_repair_gap(item, request, DAY) == gap
+    for change in (dict(stock_id="3005"), dict(trade_date="2026-09-21"), dict(consumer="front")):
+        assert demand._observed_repair_gap(item, dict(request, **change), DAY) is None
+    assert demand._observed_repair_gap(item, request, DAY + timedelta(seconds=1)) is None
+    item.coverage_json = json.dumps(dict(gap, reread_ready=True))
+    assert demand._observed_repair_gap(item, request, DAY) is None
+
+
 def test_frozen_universe_complete_skip_and_no_membership_drift(env):
     h = env
     for s in ("1101", "2303", "2330", "2454", "2603"):
@@ -153,6 +273,20 @@ def test_retry_after_is_durable_and_worker_checks_before_io(env, monkeypatch):
         assert db.query(JobRun).count() == 2
         for item in db.query(Item):
             assert item.next_check_at >= until.replace(tzinfo=None)
+
+
+def test_empty_history_retry_after_stays_on_symbol_without_blocking_other_sessions(env, monkeypatch):
+    h = env
+    h.add("2303")
+    h.run()
+    monkeypatch.setattr(demand, "refresh_taiwan_intraday_bars", lambda *a, **kw: SimpleNamespace(
+        acquisition=SimpleNamespace(external_calls=1, limitations=("FUGLE_HISTORY_NO_DATA", "PROVIDER_RETRY_AFTER_SECONDS:60")),
+        persistence=SimpleNamespace(observations_written=0, attempted=False, committed=False)))
+    demand.run_consumer_demand(h.submitted[0][0])
+    with h.factory() as db:
+        assert demand.completed_lane_backoff(db) is None
+        data = json.loads(db.query(JobRun).one().result_json)
+        assert datetime.fromisoformat(data["retry_not_before_at"]) == DAY + timedelta(seconds=60)
 
 
 def test_provider_retry_after_propagates_to_lane(env, monkeypatch):
@@ -271,10 +405,11 @@ def test_holiday_restart_keeps_september_24_as_completed_session(env):
         assert db.get(State, "tw-coverage-audit:2026-09-28") is None
 
 
-def test_september_24_sparse_backlog_terminalizes_after_horizon_across_restart(env):
+def test_september_24_sparse_backlog_terminalizes_after_horizon_across_restart(env, monkeypatch):
+    monkeypatch.setattr(coordinator.settings, "fugle_api_key", None)
     h = env
     h.add("1101")
-    h.clock[0] = datetime(2026, 9, 30, 8, 35, tzinfo=TAIWAN_TZ)
+    h.clock[0] = datetime(2026, 10, 30, 8, 35, tzinfo=TAIWAN_TZ)
     old = DAY.date() - timedelta(days=1)
     target = DAY.date() + timedelta(days=2)  # 2026-09-24
     with h.factory() as db:
@@ -438,6 +573,34 @@ def test_shared_time_budget_stops_freeze_before_next_candidate(env, monkeypatch)
         state = json.loads(db.get(State, f"{coordinator.AUDIT_PREFIX}{DAY.date()}").state_json)
         assert state["freeze_cursor"] == db.query(Item).count() == 5
         assert not db.query(JobRun).count()
+
+
+@pytest.mark.parametrize("pausing", [False, True])
+def test_committed_slice_updates_counts_without_sampling_or_crossing_pause(env, monkeypatch, pausing):
+    h = env
+    for symbol in ("2303", "2330", "2409"):
+        h.add(symbol)
+    h.ready.add("2303")
+    with h.factory() as db:
+        row, state = coordinator.checkpoint(db, f"{coordinator.AUDIT_PREFIX}{DAY.date()}")
+        coordinator._freeze(db, row, state, DAY.date(), DAY)
+    ticks = [0.0]
+    monkeypatch.setattr(coordinator, "monotonic", lambda: ticks[0])
+    original = scheduler._reread
+    def slow(db, request, now):
+        ticks[0] += coordinator.AUDIT_SLICE_SECONDS + 1
+        return original(db, request, now)
+    monkeypatch.setattr(scheduler, "_reread", slow)
+    monkeypatch.setattr(coordinator, "_provider_metrics", lambda *args: pytest.fail("extra historical scan"))
+    result = scheduler.audit_completed_taiwan_intraday_coverage(
+        now=DAY, session_factory=h.factory, should_pause=lambda: pausing and ticks[0] > 0)
+    assert result["reason"] == ("scheduler_pause" if pausing else "slice_budget")
+    with h.factory() as db:
+        state = json.loads(db.get(State, f"{coordinator.AUDIT_PREFIX}{DAY.date()}").state_json)
+        assert db.query(Item).filter_by(status="complete").count() == 1
+        assert state.get("complete_count", 0) == (0 if pausing else 1)
+        assert not state.get("lifecycle_complete") and not state.get("provider_metrics_as_of")
+        assert not state.get("next_repair_cycle_at")
 
 
 def test_slow_scan_cannot_starve_previously_scanned_admission(env, monkeypatch):
@@ -714,7 +877,7 @@ def test_history_rotation_bounds_json_reads_and_reaches_every_open_day(env):
     observed = []
     sql_page = []
     def trace(conn, cursor, sql, params, context, many):
-        if "json_type" in sql and "tw_intraday_scheduler_state" in sql:
+        if "ORDER BY" in sql and "tw_intraday_scheduler_state" in sql and "LIMIT" in sql:
             sql_page.append((sql, params))
     event.listen(env.engine, "before_cursor_execute", trace)
     elapsed = []

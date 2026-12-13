@@ -12,6 +12,7 @@ from app.market.broker_branch import (
     NSTOCK_BRANCH_SOURCE_NAME,
     NSTOCK_BRANCH_TOP15_URL,
     ensure_broker_branch_daily,
+    prior_branch_release_receipts,
     probe_broker_branch_release,
 )
 from app.market.broker_branch_quality import (
@@ -62,6 +63,7 @@ def get_taiwan_broker_branch_market_coverage(
     db: Session,
     *,
     trade_date: date,
+    plan_acquisition: bool = False,
 ) -> dict:
     universe = list_taiwan_broker_branch_stock_ids(db)
     covered = _covered_stock_ids(db, trade_date=trade_date, universe=universe)
@@ -72,6 +74,7 @@ def get_taiwan_broker_branch_market_coverage(
         "covered_count": len(covered),
         "missing_count": len(missing),
         "complete": bool(universe) and not missing,
+        **(_collection_state(db, trade_date, universe, covered)[1] if plan_acquisition else {}),
     }
 
 
@@ -88,6 +91,41 @@ def _completed_snapshot_ids(db: Session, trade_date: date, universe: list[str]) 
         BrokerBranchSnapshotQuality.fetch_status.in_(
             (BROKER_BRANCH_FETCH_EMPTY, BROKER_BRANCH_FETCH_SUCCESS, BROKER_BRANCH_FETCH_PARTIAL)),
     ).all()}
+
+
+def _collection_state(
+    db: Session, trade_date: date, universe: list[str], covered: set[str],
+) -> tuple[set[str], dict]:
+    """Keep ranking coverage, same-day acquisition and dated non-trading evidence separate."""
+    missing = set(universe) - covered
+    acquired = _completed_snapshot_ids(db, trade_date, sorted(missing)) if missing else set()
+    prior = prior_branch_release_receipts(db, stock_ids=missing - acquired, trade_date=trade_date)
+    unavailable = {}
+    if prior:
+        from app.market.daily_ohlcv_platform import qualify_taiwan_eod_universe
+
+        proofs = qualify_taiwan_eod_universe(db, trade_date=trade_date)["collection_dispositions"]
+        for symbol, receipt in prior.items():
+            proof = proofs.get(symbol, {})
+            if proof.get("symbol") != symbol or proof.get("trade_date") != trade_date.isoformat():
+                continue
+            # A regular board-lot bar can be absent while odd lots still traded.
+            if (proof.get("reason") == "VERIFIED_NO_TRADE"
+                    and proof.get("full_share_activity") == (0, 0, 0)
+                    and proof.get("consolidated_receipts")) or (
+                proof.get("reason") == "OFFICIAL_SUSPENSION" and proof.get("receipt_id") and proof.get("sha256")
+            ):
+                unavailable[symbol] = {"provider": receipt, "exchange": proof}
+    completed = covered | acquired | set(unavailable)
+    remaining = len(set(universe) - completed)
+    return completed, {
+        "acquisition_remaining_count": remaining,
+        "acquisition_complete": bool(universe) and remaining == 0,
+        "acquired_without_rows_count": len(acquired),
+        "no_trade_count": sum(v["exchange"]["reason"] == "VERIFIED_NO_TRADE" for v in unavailable.values()),
+        "suspended_count": sum(v["exchange"]["reason"] == "OFFICIAL_SUSPENSION" for v in unavailable.values()),
+        "unavailable_receipts": unavailable,
+    }
 
 
 def _record_collection_event(
@@ -191,7 +229,7 @@ def refresh_taiwan_broker_branch_market(
         trade_date=trade_date,
         covered_stock_ids=covered_before,
     )
-    completed_before = covered_before | _completed_snapshot_ids(db, trade_date, universe)
+    completed_before, acquisition = _collection_state(db, trade_date, universe, covered_before)
     missing = [stock_id for stock_id in universe if stock_id not in completed_before]
     request_budget = max(int(max_stocks), 1)
     candidates = state["candidates"] if state else missing[:max(request_budget - offset, 0)]
@@ -201,6 +239,7 @@ def refresh_taiwan_broker_branch_market(
         result = {
             "status": "partial",
             "reason": "empty_universe",
+            **acquisition,
             "trade_date": trade_date,
             "source_name": NSTOCK_BRANCH_SOURCE_NAME,
             "expected_count": 0,
@@ -235,6 +274,7 @@ def refresh_taiwan_broker_branch_market(
         return {
             "status": "completed" if len(covered_before) == len(universe) else "partial",
             "reason": "already_complete" if len(covered_before) == len(universe) else "snapshots_attempted",
+            **acquisition,
             "trade_date": trade_date,
             "source_name": NSTOCK_BRANCH_SOURCE_NAME,
             "expected_count": len(universe),
@@ -263,12 +303,13 @@ def refresh_taiwan_broker_branch_market(
         result = {
             "status": "partial",
             "reason": "provider_probe_failed",
+            **acquisition,
             "trade_date": trade_date,
             "source_name": NSTOCK_BRANCH_SOURCE_NAME,
             "expected_count": len(universe),
             "covered_before_count": len(covered_before),
             "covered_count": len(covered_before),
-            "remaining_count": len(missing),
+            "remaining_count": len(universe) - len(covered_before),
             "request_count": 1,
             "success_count": 0,
             "no_data_count": 0,
@@ -295,13 +336,14 @@ def refresh_taiwan_broker_branch_market(
         result = {
             "status": "partial",
             "reason": "provider_not_ready",
+            **acquisition,
             "trade_date": trade_date,
             "provider_trade_date": provider_trade_date,
             "source_name": NSTOCK_BRANCH_SOURCE_NAME,
             "expected_count": len(universe),
             "covered_before_count": len(covered_before),
             "covered_count": len(covered_before),
-            "remaining_count": len(missing),
+            "remaining_count": len(universe) - len(covered_before),
             "request_count": 1,
             "success_count": 0,
             "no_data_count": 0,
@@ -414,6 +456,7 @@ def refresh_taiwan_broker_branch_market(
         universe=universe,
     )
     remaining_count = len(universe) - len(covered_after)
+    _, acquisition = _collection_state(db, trade_date, universe, covered_after)
     if remaining_count == 0:
         status = "completed"
         reason = "coverage_complete"
@@ -435,6 +478,7 @@ def refresh_taiwan_broker_branch_market(
         "covered_before_count": state["covered_before_count"],
         "covered_count": len(covered_after),
         "remaining_count": remaining_count,
+        **acquisition,
         "request_count": attempted_count + 1,
         "success_count": success_count,
         "no_data_count": no_data_count,

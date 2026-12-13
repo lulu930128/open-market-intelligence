@@ -5,7 +5,7 @@ from datetime import date, datetime, time, timezone
 from hashlib import sha256
 import json
 
-from sqlalchemy import inspect
+from sqlalchemy import case, func, inspect
 from sqlalchemy.orm import Session, defer
 
 from app.db.models import StockMaster, TaiwanPriceMapSnapshot, TaiwanTechnicalInputRevision
@@ -14,12 +14,18 @@ from app.market.tw_universe import list_taiwan_stock_universe
 
 
 def read_price_map_publication_targets(db: Session, *, timeframe: str, stock_ids) -> dict[str, date | None]:
-    from sqlalchemy import JSON, type_coerce
     snapshot = TaiwanPriceMapSnapshot
-    target = type_coerce(snapshot.payload_json, JSON)["candidate"]["target_trade_date"].as_string()
+    payload = case((func.json_valid(snapshot.payload_json) == 1, snapshot.payload_json))
+    target = func.json_extract(payload, "$.candidate.target_trade_date")
     rows = db.query(snapshot.claim_token, target).filter(
         snapshot.timeframe == timeframe, snapshot.stock_id.in_(stock_ids)).all()
-    return {token: date.fromisoformat(value) if value else None for token, value in rows}
+    targets = {}
+    for token, value in rows:
+        try:
+            targets[token] = date.fromisoformat(value) if value else None
+        except (ValueError, TypeError):
+            targets[token] = None
+    return targets
 
 
 def price_map_target_state_changed(target_trade_date: date | None, published_at: datetime | None, cutoff: datetime) -> bool:

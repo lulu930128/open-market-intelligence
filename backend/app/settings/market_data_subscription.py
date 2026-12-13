@@ -177,12 +177,14 @@ def update_market_data_subscription_settings(
 def get_market_data_subscription_item(
     db: Session | None,
     key: str,
+    *,
+    snapshot: MarketDataSubscriptionSettingsRead | None = None,
 ) -> MarketDataSubscriptionItemRead | None:
     normalized_key = key.strip()
     if not normalized_key:
         return None
 
-    settings = get_market_data_subscription_settings(db=db)
+    settings = snapshot if snapshot is not None else get_market_data_subscription_settings(db=db)
     return next((item for item in settings.items if item.key == normalized_key), None)
 
 
@@ -192,8 +194,10 @@ def market_data_subscription_skip_reason(
     key: str,
     resource: str,
     allowed_modes: frozenset[str] = MANUAL_REFRESH_SUBSCRIPTION_MODES,
+    snapshot: MarketDataSubscriptionSettingsRead | None = None,
 ) -> str | None:
-    item = get_market_data_subscription_item(db, key)
+    """Reuse a snapshot within a single plan. Re-read for new plans or dispatch."""
+    item = get_market_data_subscription_item(db, key, snapshot=snapshot)
     normalized_resource = resource.strip()
     if item is None:
         return f"missing data subscription policy for {key}"

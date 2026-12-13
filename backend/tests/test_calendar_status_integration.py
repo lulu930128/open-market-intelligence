@@ -573,7 +573,12 @@ class CalendarStatusIntegrationTests(unittest.TestCase):
             added = scheduler._add_taiwan_futures_collector_job(fake_scheduler)
 
         self.assertTrue(added)
-        fake_scheduler.add_job.assert_called_once()
+        self.assertEqual(fake_scheduler.add_job.call_count, 3)
+        release, reconcile, _ = fake_scheduler.add_job.call_args_list
+        assert release.kwargs["id"] == "taiwan_futures_daily_release"
+        assert (release.kwargs["hour"], release.kwargs["minute"]) == (14, 30)
+        assert reconcile.kwargs["id"] == "taiwan_futures_daily_reconcile"
+        assert reconcile.kwargs["next_run_time"] is not None
         kwargs = fake_scheduler.add_job.call_args.kwargs
         self.assertIs(fake_scheduler.add_job.call_args.args[0], scheduler.collect_taiwan_futures_quotes)
         self.assertEqual(kwargs["trigger"], "interval")
@@ -607,11 +612,8 @@ class CalendarStatusIntegrationTests(unittest.TestCase):
         with (
             patch.object(scheduler, "datetime") as datetime_mock,
             patch.object(scheduler, "SessionLocal", return_value=fake_db),
-            patch.object(
-                scheduler.settings,
-                "scheduler_taiwan_derivatives_success_cooldown_seconds",
-                43200,
-            ),
+            patch.object(scheduler, "dated_derivatives_sessions", return_value=set()),
+            patch.object(scheduler.job_service, "find_active_job_by_target", return_value=None),
             patch.object(
                 scheduler.job_service,
                 "enqueue_job",
@@ -630,7 +632,8 @@ class CalendarStatusIntegrationTests(unittest.TestCase):
         self.assertEqual(kwargs["request"]["retry_policy"]["provider_request_budget"], 15)
         self.assertEqual(kwargs["request"]["expected_trade_date"], "2026-07-17")
         self.assertEqual(kwargs["task_args"], (date(2026, 7, 17),))
-        self.assertEqual(kwargs["reuse_success_within_seconds"], 43200)
+        self.assertEqual(kwargs["reuse_success_within_seconds"], 0)
+        self.assertEqual(kwargs["request"]["transport"], "dated_files")
         fake_db.close.assert_called_once()
 
     def test_taiwan_derivatives_scheduler_skips_before_release(self) -> None:
@@ -672,8 +675,12 @@ class CalendarStatusIntegrationTests(unittest.TestCase):
             added = scheduler._add_taiwan_derivatives_refresh_job(fake_scheduler)
 
         self.assertTrue(added)
-        self.assertEqual(fake_scheduler.add_job.call_count, 3)
-        calls = fake_scheduler.add_job.call_args_list
+        self.assertEqual(fake_scheduler.add_job.call_count, 4)
+        calls = fake_scheduler.add_job.call_args_list[:-1]
+        reconcile = fake_scheduler.add_job.call_args.kwargs
+        self.assertEqual(reconcile["kwargs"], {"reconcile": True})
+        self.assertIsNotNone(reconcile["next_run_time"])
+        self.assertEqual(reconcile["trigger"], "interval")
         kwargs = calls[0].kwargs
         self.assertIs(
             fake_scheduler.add_job.call_args.args[0],
@@ -994,11 +1001,6 @@ class CalendarStatusIntegrationTests(unittest.TestCase):
 
         with (
             patch.object(scheduler.settings, "scheduler_watchlist_radar_time", "15:45"),
-            patch.object(
-                scheduler.settings,
-                "scheduler_watchlist_radar_reconcile_until",
-                "18:15",
-            ),
             patch.object(scheduler, "datetime") as datetime_mock,
             patch.object(scheduler, "enqueue_watchlist_radar_auto_snapshot") as enqueue,
         ):
@@ -1008,11 +1010,41 @@ class CalendarStatusIntegrationTests(unittest.TestCase):
 
             datetime_mock.now.return_value = datetime(2026, 7, 7, 15, 45, tzinfo=timezone)
             scheduler.reconcile_watchlist_radar_auto_snapshot()
-            enqueue.assert_called_once_with()
+            enqueue.assert_called_once_with(reconcile_for=date(2026, 7, 7))
 
             datetime_mock.now.return_value = datetime(2026, 7, 7, 18, 16, tzinfo=timezone)
             scheduler.reconcile_watchlist_radar_auto_snapshot()
-            enqueue.assert_called_once_with()
+            assert enqueue.call_count == 2
+            for stamp in ("2026-12-13T03:00", "2026-12-14T07:59"):
+                datetime_mock.now.return_value = datetime.fromisoformat(stamp).replace(tzinfo=timezone)
+                scheduler.reconcile_watchlist_radar_auto_snapshot()
+                enqueue.assert_called_with(reconcile_for=date(2026, 12, 11))
+            datetime_mock.now.return_value = datetime(2026, 12, 14, 8, tzinfo=timezone)
+            scheduler.reconcile_watchlist_radar_auto_snapshot()
+            assert enqueue.call_count == 4
+
+    def test_weekend_radar_recovery_needs_actual_latest_daily_and_missing_scopes(self):
+        timezone = ZoneInfo("Asia/Taipei")
+        now = datetime(2026, 12, 13, 3, tzinfo=timezone)
+        day = date(2026, 12, 11)
+        with (
+            patch.object(scheduler, "datetime") as clock,
+            patch.object(scheduler, "SessionLocal"),
+            patch.object(scheduler, "latest_taiwan_daily_date", side_effect=[day-timedelta(days=1), day, day]),
+            patch.object(scheduler.radar_automation, "get_watchlist_radar_daily_coverage",
+                side_effect=[dict(complete=False, expected_count=3),
+                    dict(complete=True, expected_count=3, covered_count=3, pending_evaluation_count=2,
+                         snapshot_date=day)]),
+            patch.object(scheduler.job_service, "enqueue_job", return_value=(SimpleNamespace(id=42), True)) as enqueue,
+        ):
+            clock.now.return_value = now
+            scheduler.reconcile_watchlist_radar_auto_snapshot()
+            enqueue.assert_not_called()
+            scheduler.reconcile_watchlist_radar_auto_snapshot()
+            scheduler.reconcile_watchlist_radar_auto_snapshot()
+            assert enqueue.call_count == 1
+            request = enqueue.call_args.kwargs["request"]
+            assert request["evaluate_before_date"] == day and request["reconciled_at"] == now.isoformat()
 
 
 if __name__ == "__main__":

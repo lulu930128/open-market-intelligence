@@ -599,7 +599,7 @@ def _update_from_binance_order_book(
     normalized_symbol = normalize_symbol(str(symbol or ""))
     if not normalized_symbol:
         return None
-    provider_symbol = normalized_symbol.replace("-", "")
+    provider_symbol = str(payload.get("s") or (stream_name or "").split("@", 1)[0]).strip().upper()
     event_time = _datetime_from_millis(payload.get("E"))
     bids_key = "bids" if "bids" in payload else "b"
     asks_key = "asks" if "asks" in payload else "a"

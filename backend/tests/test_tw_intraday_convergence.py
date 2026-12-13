@@ -187,8 +187,12 @@ def test_legacy_universe_equivalence_is_proved_by_producer_contract():
 
 @pytest.mark.parametrize("history_days", [4, 5, 20])
 def test_only_proven_legacy_scopes_join_5d_20d_baselines_without_writes(db, history_days):
-    history = [date(2026, 8, 3) + timedelta(days=i) for i in range(45)]
-    history = [day for day in history if day.weekday() < 5][:history_days]
+    from app.market.trading_calendar import previous_taiwan_trading_day
+    history = []
+    prior = NOW.date()
+    for _ in range(history_days):
+        prior = previous_taiwan_trading_day(prior, include_value=False)
+        history.insert(0, prior)
     for day in history:
         persist_volume(db, day, "registered_universe", "tw.market.breadth.v2")
     persist_volume(db, NOW.date())
@@ -245,6 +249,7 @@ def test_volume_comparison_rejects_non_equivalent_history_with_specific_diagnost
     # Raw scope differences can also occur across comparable legacy aliases.
     # These inconsistent rows fail the underlying value/lineage check.
     exclusion = "unusable_value_or_lineage" if reason == "raw_scope_mismatch" else reason
-    assert exclusion in diagnostic["sessions"][0]["exclusion_reasons"]
+    sample = next(item for item in diagnostic["sessions"] if item["trade_date"] == "2026-09-21")
+    assert exclusion in sample["exclusion_reasons"]
     assert result["same_time_baseline_5d"]["pace_ratio"] is None
     assert not result["same_time_baseline_20d"]["decision_usable"]

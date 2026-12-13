@@ -18,7 +18,7 @@ from app.market.cross_market.requirements import (
 from app.market.cross_market.types import taiwan_stock_ref
 from app.observability.provider_health import ERROR_STATUSES, record_provider_event
 from app.resource_market import service as resource_market_service
-from app.resource_market.fx_freshness import evaluate_fx_freshness, fx_daily_data_date
+from app.resource_market.fx_freshness import evaluate_fx_freshness, completed_fx_data_date
 from app.us_market.daily_ohlcv_platform import refresh_us_daily_ohlcv
 from app.us_market.daily_ohlcv_platform import USDailyOhlcvPlatform
 
@@ -92,7 +92,7 @@ def _latest_fx_evidence(
         (
             row
             for row in daily_rows
-            if fx_daily_data_date(row.bar_time, row.raw_payload_json)
+            if completed_fx_data_date(row.bar_time, row.raw_payload_json, row.fetched_at)
             == expected_data_date
             and isinstance(row.close_price, (int, float))
             and row.close_price > 0
@@ -100,7 +100,7 @@ def _latest_fx_evidence(
         None,
     )
     if aligned is not None:
-        data_date = fx_daily_data_date(aligned.bar_time, aligned.raw_payload_json)
+        data_date = completed_fx_data_date(aligned.bar_time, aligned.raw_payload_json, aligned.fetched_at)
         return {
             "as_of": aligned.bar_time,
             "fetched_at": aligned.fetched_at,

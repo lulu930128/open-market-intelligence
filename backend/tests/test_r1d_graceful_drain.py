@@ -301,13 +301,14 @@ def test_scheduled_radar_jobrun_public_status_preserves_result(db, monkeypatch, 
     from app.jobs import backfill_tasks
     from app.watchlists.radar_outcome_v2_service import RadarOutcomeWorkSlice
 
-    job = service.create_job(db, job_type="watchlist.radar_v2.outcome_reconcile", progress_total=2)
+    job = service.create_job(db, job_type="watchlist.radar_v2.outcome_reconcile", progress_total=2,
+                             request={"schedule": "watchlist_radar_v2_outcome_reconcile"})
     job_id = job.id
     monkeypatch.setattr(service, "SessionLocal", lambda: db)
 
     def reconcile(**kwargs):
         assert isinstance(kwargs["work_slice"], RadarOutcomeWorkSlice)
-        assert kwargs["work_slice"].budget_seconds == 5.0
+        assert kwargs["work_slice"].budget_seconds is None and kwargs["work_slice"].drain_due
         kwargs["progress_callback"](0, 2, "Durable remainder")
         return {"status": status, "message": "Durable remainder", "remaining_due_count": 3,
                 "initialization_pending_count": 2}
@@ -317,7 +318,7 @@ def test_scheduled_radar_jobrun_public_status_preserves_result(db, monkeypatch, 
     saved = service.get_job(db, job_id)
     for include_payload in (True, False):
         public = service.serialize_job(saved, include_payload=include_payload)
-        assert public["public_status"] == {"partial_success": "partial", "error": "failed", "success": "completed"}[status]
+        assert public["public_status"] == {"partial_success": "partial", "error": "failed", "success": "partial"}[status]
         assert public["result"]["remaining_due_count"] == 3
         assert public["result"]["initialization_pending_count"] == 2
     if status == "partial_success":

@@ -72,6 +72,10 @@ class JPDailyPriceRead(BaseModel):
 
 
 class JPDailyPriceRefreshResultRead(BaseModel):
+    target_received: bool | None = None
+    expected_data_date: date | None = None
+    missing_session_count: int | None = None
+    page_count: int | None = None
     status: str
     provider: str
     symbol: str
@@ -233,6 +237,8 @@ class JPOhlcPointRead(BaseModel):
 
 
 class JPOhlcChartRead(BaseModel):
+    coverage_status: str = "unknown"
+    missing_session_count: int | None = None
     schema_version: str | None = None
     source: str | None = None
     selected_provider: str | None = None

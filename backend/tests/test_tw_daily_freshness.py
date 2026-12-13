@@ -19,9 +19,11 @@ from app.market.tw_daily_freshness import (
     read_taiwan_daily_freshness_batch,
 )
 from app.market_data.contracts import DatasetHealthStatus
-from app.market_data.eod_coverage import compute_eod_coverage, persist_eod_coverage
+from app.market.providers.tw_official_daily import FULL_SHARE_CONTRACTS
+from app.pipelines.eod_coverage import compute_eod_coverage
+from app.db.eod_checkpoint import persist_eod_coverage
 from app.sources.defaults import (
-    TPEX_DAILY_QUOTES_SOURCE_NAME,
+    TPEX_DAILY_CLOSE_QUOTES_SOURCE_NAME,
     TWSE_DAILY_TRADING_SOURCE_NAME,
 )
 
@@ -60,6 +62,9 @@ def _price(
     raw = RawFetchResult(
         source_id=source.id,
         method="GET",
+        status_code=200,
+        content_hash="a" * 64,
+        parser_version=FULL_SHARE_CONTRACTS.get(source.source_name, ("legacy",))[0],
         fetched_at=fetched_at or datetime(
             trade_date.year,
             trade_date.month,
@@ -76,6 +81,11 @@ def _price(
             stock_id=stock_id,
             stock_name=stock_id,
             trade_date=trade_date,
+            trade_volume=1000,
+            official=True,
+            authority="exchange",
+            release_status="released",
+            finalization="final",
             open_price=100.0 if complete else None,
             high_price=101.0 if complete else None,
             low_price=99.0 if complete else None,
@@ -243,6 +253,9 @@ def test_daily_freshness_separates_storage_from_release_qualified_state() -> Non
         released_receipt = RawFetchResult(
             source_id=official.id,
             method="GET",
+            status_code=200,
+            content_hash="b" * 64,
+            parser_version=FULL_SHARE_CONTRACTS[official.source_name][0],
             fetched_at=datetime(2026, 8, 28, 7, 18),
         )
         db.add(released_receipt)
@@ -281,7 +294,7 @@ def test_all_market_freshness_uses_full_market_checkpoint_not_cross_venue_max() 
             ]
         )
         twse = _source(db, TWSE_DAILY_TRADING_SOURCE_NAME)
-        tpex = _source(db, TPEX_DAILY_QUOTES_SOURCE_NAME)
+        tpex = _source(db, TPEX_DAILY_CLOSE_QUOTES_SOURCE_NAME)
         _price(
             db,
             source=twse,

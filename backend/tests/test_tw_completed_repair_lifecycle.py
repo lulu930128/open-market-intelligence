@@ -20,6 +20,42 @@ from app.market.trading_calendar import TAIWAN_TZ
 DAY = datetime(2026, 9, 21, 15, tzinfo=TAIWAN_TZ)
 
 
+def check_repair_metrics(db):
+    from datetime import timezone
+    day = DAY.date().replace(year=2028, month=5, day=23)
+    target = f"{demand.PREFIX}TW:TWSE:4623:{day}:tw.intraday.1m:1m"
+    now = datetime(2028, 5, 23, 8, tzinfo=timezone.utc)
+    request = json.dumps({"consumer": "completed_session_repair", "trade_date": str(day)})
+    normal = request.replace("completed_session_repair", "completed_session")
+    large = json.dumps(dict(provider_failure_count=2, provider_backoff_count=3, attempt_count=4,
+                            details=["測試" * 4096]))
+    for rq, value in [(request, large), (normal, '{"provider_failure_count":1,"attempt_count":1}'),
+                      (request, '{}'), (request, ''), (request, None), (request, '{bad'),
+                      (request, '{"provider_failure_count":false,"attempt_count":true}'),
+                      (request, '{"provider_failure_count":"8","provider_backoff_count":-1,"attempt_count":2.5}'),
+                      (request, '{"provider_failure_count":null}'),
+                      (request.replace("completed_session_repair", "current"), large),
+                      ('invalid', large), (request.replace(str(day), "2028-05-22"), large)]:
+        db.add(JobRun(job_type=demand.JOB_TYPE, target=target, request_json=rq, result_json=value,
+                      status="success", created_at=now))
+    db.flush()
+    got = repair._provider_metrics(db, day)
+    assert got == dict(provider_failure_count=3, provider_backoff_count=3, provider_retry_count=3,
+                       provider_metrics_unknown_jobs=7)
+    assert all(type(v) is int for v in got.values())
+    assert not any(repair._provider_metrics(db, day - timedelta(days=1)).values())
+
+
+def test_provider_metrics_exclude_wrong_scope_and_untyped_counters():
+    engine = create_engine("sqlite:///:memory:")
+    try:
+        JobRun.__table__.create(engine)
+        with sessionmaker(engine)() as db:
+            check_repair_metrics(db)
+    finally:
+        engine.dispose()
+
+
 @pytest.fixture
 def harness(monkeypatch):
     engine = create_engine("sqlite:///:memory:")
@@ -66,6 +102,50 @@ def harness(monkeypatch):
     monkeypatch.setattr(scheduler.settings, "scheduler_taiwan_intraday_repair_max_symbols_per_window", 2)
     yield SimpleNamespace(factory=factory, ready=ready, calls=calls, reads=reads, add=add, run=run, enqueue=enqueue)
     engine.dispose()
+
+
+@pytest.mark.parametrize("reason", ["OFFICIAL_SUSPENSION", "OFFICIAL_VENUE_DELISTING"])
+def test_authoritative_status_requires_zero_actual_bars_and_correct_scope(harness, monkeypatch, reason):
+    from app.market import tw_corporate_events, tw_universe
+    h = harness
+    for symbol in ("2330", "2431"):
+        h.add(symbol)
+    h.ready.add((DAY.date().isoformat(), "2330"))
+    def evidence(venues):
+        return {code: {"reason": reason, "receipt_id": "proof-" + code} for code in venues}
+    if reason == "OFFICIAL_SUSPENSION":
+        monkeypatch.setattr(tw_corporate_events, "taiwan_session_suspensions",
+                            lambda venues, target, available_at: evidence(venues))
+    else:
+        monkeypatch.setattr(tw_universe, "effective_venue_departure_evidence",
+                            lambda db, venues, **kwargs: evidence(venues))
+    result = h.run()
+    assert not h.calls and result["not_applicable_count"] == 1
+    with h.factory() as db:
+        suspended = db.get(Item, (DAY.date(), "2431"))
+        assert suspended.status == "not_applicable" and suspended.last_reason == reason
+        assert json.loads(suspended.coverage_json)["instrument_status_evidence"]["receipt_id"] == "proof-2431"
+        assert db.get(Item, (DAY.date(), "2330")).status == "complete"
+
+
+def test_reopen_only_reachable_horizon_exits_once(harness, monkeypatch):
+    with harness.factory() as db:
+        target = DAY.date()
+        row, state = repair.checkpoint(db, repair.AUDIT_PREFIX + str(target), initial={
+            "lifecycle_completed_at": DAY.isoformat(), "lifecycle_complete": True, "unfillable_count": 2})
+        for code, status, reason in (("2330", "complete", "CANONICAL_COVERAGE_READY"),
+                                      ("2431", "unfillable", "OUT_OF_REPAIR_HORIZON"),
+                                      ("3028", "unfillable", "DIFFERENT_TERMINAL_REASON")):
+            db.add(Item(trade_date=target, stock_id=code, status=status, last_reason=reason, attempt_count=3))
+        db.commit()
+        monkeypatch.setattr(repair, "completed_taiwan_intraday_repair_eligibility", lambda *a, **k: {"eligible": True})
+        for _ in range(2):
+            repair._reopen_reachable(db, row, state, target, DAY)
+        assert [db.get(Item, (target, code)).status for code in ("2330", "2431", "3028")] == [
+            "complete", "pending", "unfillable"]
+        assert db.get(Item, (target, "2431")).attempt_count == 3
+        assert not state["lifecycle_complete"] and len(state["horizon_recoveries"]) == 1
+        assert state["horizon_recoveries"][0]["previous_closed_at"] == DAY.isoformat()
 
 
 def test_scan_preserves_all_obligations_after_quota_and_reopening(harness):
@@ -155,13 +235,14 @@ def test_persistently_partial_active_items_do_not_starve_unattempted_universe(ha
     assert result["completed_repair_count"] == 0
 
 
-def test_horizon_closes_lifecycle_but_not_coverage(harness):
+def test_horizon_closes_lifecycle_but_not_coverage(harness, monkeypatch):
+    monkeypatch.setattr(repair.settings, "fugle_api_key", None)
     h = harness
     h.add("2344")
     h.run()
     with h.factory() as db:
         mark_interrupted_jobs(db)
-    result = h.run(datetime(2026, 9, 28, 9, tzinfo=TAIWAN_TZ))
+    result = h.run(datetime(2026, 10, 28, 9, tzinfo=TAIWAN_TZ))
     result = next(s for s in result["sessions"] if s["trade_date"] == "2026-09-21")
     assert result["trade_date"] == "2026-09-21"
     assert result["unfillable_count"] == 1
@@ -302,6 +383,7 @@ def test_backlog_replenishes_within_same_execution_day(harness):
 
 
 def test_expired_date_with_read_failure_does_not_retry_forever(harness, monkeypatch):
+    monkeypatch.setattr(repair.settings, "fugle_api_key", None)
     h = harness
     h.add("2344")
     h.run()
@@ -310,7 +392,7 @@ def test_expired_date_with_read_failure_does_not_retry_forever(harness, monkeypa
     def broken(*args):
         raise ValueError("policy unavailable")
     monkeypatch.setattr(scheduler, "_reread", broken)
-    result = h.run(datetime(2026, 9, 28, 9, tzinfo=TAIWAN_TZ))
+    result = h.run(datetime(2026, 10, 28, 9, tzinfo=TAIWAN_TZ))
     result = next(s for s in result["sessions"] if s["trade_date"] == "2026-09-21")
     assert result["unfillable_count"] == 1 and result["lifecycle_complete"]
     assert not result["repair_complete"]

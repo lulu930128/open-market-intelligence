@@ -96,6 +96,7 @@ class ResourceOhlcvBarRead(BaseModel):
     contract_month: str | None = None
     interval: str
     bar_time: datetime
+    data_date: str | None = None
 
     open_price: float | None = None
     high_price: float | None = None
@@ -118,6 +119,7 @@ class ResourceRefreshResultRead(BaseModel):
     resource: str
     requested_count: int
     refreshed_count: int
+    written_count: int | None = None
     error_count: int
     skipped_count: int
     warnings: list[str] = Field(default_factory=list)
@@ -125,6 +127,9 @@ class ResourceRefreshResultRead(BaseModel):
     message: str
     interval: str | None = None
     results: list[dict[str, Any]] | None = None
+    daily_coverage: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    external_fetches: int | None = None
+    produces: list[str] = Field(default_factory=list)
 
 
 class ResourceSourceHealthRead(BaseModel):

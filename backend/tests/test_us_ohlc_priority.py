@@ -389,6 +389,23 @@ def test_priority_reconcile_promotes_required_consumer_symbols() -> None:
         db.close()
 
 
+def test_exact_index_repair_never_substitutes_a_holding_or_roster_prefix():
+    with _session() as db:
+        platform = Mock()
+        platform.read.return_value = _platform_result(satisfied=False)
+        platform.ensure_history_coverage.return_value = _platform_result(satisfied=True, attempts=1)
+        with patch("app.us_market.ohlc_priority.list_us_priority_ohlc_symbols",
+                   side_effect=AssertionError("unrelated symbols")):
+            result = reconcile_us_priority_ohlc(
+                max_symbols=1, required_symbols=("^VIX",), required_only=True,
+                session_factory=lambda: Session(db.get_bind()), platform_factory=lambda _: platform)
+        assert result["status"] == "completed" and result["universe_count"] == 1
+        assert platform.read.call_args.kwargs["symbol"] == "^VIX"
+        assert platform.ensure_history_coverage.call_args.kwargs["symbol"] == "^VIX"
+        with pytest.raises(ValueError, match="EXACT_SCOPE_EMPTY"):
+            reconcile_us_priority_ohlc(required_only=True, session_factory=lambda: Session(db.get_bind()))
+
+
 def test_priority_reconcile_repairs_through_same_platform_with_bounded_calls() -> None:
     db = _session()
     try:

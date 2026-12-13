@@ -9,43 +9,37 @@ from app.db.models import JobRun
 from app.jobs.taiwan_intraday_demand import enqueue_intraday_materialization_demand
 from app.market.intraday import get_market_intraday_history
 from app.market.trading_calendar import TAIWAN_TZ, is_taiwan_trading_day, taiwan_presentation_session
-from app.market.tw_intraday_capabilities import TW_INTRADAY_DESCRIPTORS
-from app.market.tw_intraday_platform import intraday_history_config
+from app.market.tw_intraday_platform import (
+    completed_taiwan_intraday_repair_eligibility, intraday_history_start,
+)
 
 
 def refresh_intraday_history_command(
     db: Session, *, stock_id: str, interval: str, range_value: str,
     policy: str, requested_at: datetime | None = None, wait_seconds: float = 8,
 ) -> dict:
-    """Preserve chart projection/range while bounding repair to six calls total.
-
-    The public range describes the read window. Repair covers at most three
-    reachable sessions per command; older/unattempted coverage stays explicit.
-    """
-    now = requested_at or datetime.now(TAIWAN_TZ)
-    config = intraday_history_config(interval, range_value)
+    """Bound each session's work, return the entire chart's durable job set."""
+    now = (requested_at or datetime.now(TAIWAN_TZ)).astimezone(TAIWAN_TZ)
     presentation_date = taiwan_presentation_session(now)["trade_date"]
-    days = int(config["days"])
-    first = presentation_date if range_value == "1d" else (now - timedelta(days=days)).date()
+    first = intraday_history_start(interval, range_value, now).date()
     dates = [presentation_date - timedelta(days=i)
              for i in range((presentation_date - first).days + 1)
              if is_taiwan_trading_day(presentation_date - timedelta(days=i))]
-    lookback = max((item.max_lookback_days or 0 for item in TW_INTRADAY_DESCRIPTORS
-                    if item.supports_dated_queries), default=0)
-    reachable = [day for day in dates if (now.date() - day).days <= lookback]
+    reachable = [day for day in dates if day == presentation_date or
+                 completed_taiwan_intraday_repair_eligibility(day.isoformat(), now=now)["eligible"]]
     # require_live applies to the acquisition demand, never to a historical repair.
     if policy == "require_live":
         reachable = reachable[:1]
     jobs: list[JobRun] = []
     attempted_dates: list[str] = []
-    for day in reachable[:3]:
+    for position, day in enumerate(reachable):
         job, _ = enqueue_intraday_materialization_demand(
             db, stock_id=stock_id, consumer="front", requested_at=now,
             trade_date=day.isoformat(), policy=policy, timeout_seconds=60,
-            max_external_calls=2,
+            max_external_calls=2, preceding_sessions=position,
         )
-        attempted_dates.append(day.isoformat())
         if job is not None:
+            attempted_dates.append(day.isoformat())
             jobs.append(job)
     deadline = monotonic() + max(0, min(wait_seconds, 8))
     while jobs and any(job.status in {"queued", "running"} for job in jobs) and monotonic() < deadline:
@@ -67,7 +61,7 @@ def refresh_intraday_history_command(
         {"job_id": job.id, "status": job.status, "poll_url": f"/api/ai/refresh-status/{job.id}"}
         for job in jobs]
     payload["repair_scope"] = {"requested_trade_dates": [day.isoformat() for day in dates],
-        "attempted_trade_dates": attempted_dates, "max_external_calls": 6,
+        "attempted_trade_dates": attempted_dates, "max_external_calls": 2 * len(reachable),
         "unattempted_trade_dates": [day.isoformat() for day in dates if day.isoformat() not in attempted_dates]}
     limitations = list(payload.get("limitations") or [])
     if pending:

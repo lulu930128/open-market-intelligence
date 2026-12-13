@@ -185,6 +185,9 @@ class KRMarketBreadthRefreshResultRead(BaseModel):
 
 
 class KRIndexRefreshResultRead(BaseModel):
+    missing_session_count: int | None = None
+    latest_data_date: date | None = None
+    target_received: bool | None = None
     status: str
     provider: str
     index_id: str
@@ -350,6 +353,12 @@ class KROhlcChartRead(BaseModel):
 
 
 class KRIndexOhlcChartRead(BaseModel):
+    selected_provider: str | None = None
+    facts_usable: bool = False
+    research_usable: bool = False
+    decision_usable: bool = False
+    coverage_status: str = "unknown"
+    missing_session_count: int | None = None
     index_id: str
     provider_symbol: str
     name: str

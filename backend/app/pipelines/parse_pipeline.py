@@ -380,6 +380,8 @@ def _replace_trade_context_rows(db: Session, model, raw: RawFetchResult, parsed_
         raise ValueError("Duplicate symbol/date identity in trade context report")
 
     def persist():
+        from app.db.postgres_coordination import reserve_market_writes
+        reserve_market_writes(db, [f"trade-context:{model.__tablename__}:{source}"])
         source_column = model.source_id if tpex_detail is None else RawFetchResult.source_id
         columns = (model, RawFetchResult.error_message)
         if tpex_detail is not None:

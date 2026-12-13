@@ -1033,6 +1033,7 @@ def _upsert_evaluation(
         decision_at=max(
             _utc_comparable(feature.effective_at),
             _utc_comparable(feature.source_available_at),
+            _utc_comparable(now),
         ),
         evaluated_at=now,
     )
@@ -1481,7 +1482,7 @@ def _upsert_v2_snapshot_run(
     rule_version: str,
 ) -> WatchlistRadarSnapshotRun:
     include_children = bool(radar.get("include_children", True))
-    enabled_only = True
+    enabled_only = bool(radar.get("enabled_only", True))
     row = (
         db.query(WatchlistRadarSnapshotRun)
         .filter(WatchlistRadarSnapshotRun.group_id == group_id)
@@ -1627,6 +1628,10 @@ def persist_radar_v2(
     }
 
     try:
+        from app.db.postgres_coordination import reserve_market_writes
+        # Features and signal events can span overlapping watchlists. Reserve
+        # their shared rule, including newly observed or departing members.
+        reserve_market_writes(db, [f"radar-publication:{rule_version}:{rule_config_hash}"])
         if contract.get("mode") == "active":
             snapshot_run = _upsert_v2_snapshot_run(
                 db=db,
@@ -1945,6 +1950,8 @@ def radar_v2_initialization_query(
         ))
         .filter(RadarRuleEvaluation.rule_version == rule_version)
         .filter(RadarUniverseObservation.rule_version == rule_version)
+        .filter(RadarRuleEvaluation.rule_config_hash == contract["rule_config_hash"])
+        .filter(RadarUniverseObservation.rule_config_hash == contract["rule_config_hash"])
     )
     if group_id is not None:
         query = query.filter(RadarUniverseObservation.group_id == group_id)
@@ -1961,6 +1968,7 @@ def evaluate_pending_radar_v2_outcomes(
     db: Session,
     evaluation_ids: list[int] | None = None,
     propagate_contention: bool = False,
+    initialize_only: bool = False,
     group_id: int | None = None,
     mode: str | None = None,
     limit: int = 200,
@@ -1982,17 +1990,22 @@ def evaluate_pending_radar_v2_outcomes(
         dict.fromkeys(int(value) for value in evaluation_ids or [])
     )
     timing = work_slice.record if work_slice is not None else None
+    drain_due = bool(work_slice is not None and work_slice.drain_due)
     with measure_outcome_phase(timing, "candidate_query"):
         if evaluation_ids is None and bounded_initialize_limit:
             candidate_query = radar_v2_initialization_query(
                 db, rule_version=rule_version, group_id=group_id, mode=mode,
             )
             if candidate_query is not None:
-                candidate_ids = [int(value) for (value,) in candidate_query.order_by(
+                ordered = candidate_query.order_by(
                     func.min(RadarUniverseObservation.snapshot_date).asc(),
                     RadarUniverseObservation.evaluation_id.asc(),
-                ).limit(bounded_initialize_limit).all() if value is not None]
-    candidate_ids = candidate_ids[:bounded_initialize_limit]
+                )
+                candidates = (ordered.yield_per(bounded_initialize_limit) if drain_due
+                              else ordered.limit(bounded_initialize_limit))
+                candidate_ids = [int(value) for (value,) in candidates if value is not None]
+    if not drain_due or evaluation_ids is not None:
+        candidate_ids = candidate_ids[:bounded_initialize_limit]
     evaluated: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
     initialized_evaluation_ids: list[int] = []
@@ -2045,6 +2058,7 @@ def evaluate_pending_radar_v2_outcomes(
                     db=db,
                     evaluation_id=evaluation_id,
                     horizons=missing_horizons,
+                    initialize_only=True,
                     commit=True,
                     timing_callback=timing,
                     **({"checkpoint": checkpoint} if checkpoint is not None else {}),
@@ -2070,14 +2084,18 @@ def evaluate_pending_radar_v2_outcomes(
                 }
             )
             continue
+        if not outcomes:
+            continue
         initialized_evaluation_ids.append(evaluation_id)
+        if drain_due:
+            work_slice.visited_path_ids.update(outcome["id"] for outcome in outcomes)
         initialized_path_count += len(outcomes)
         evaluated.append(
             {
                 "phase": "initialize",
                 "evaluation_id": evaluation_id,
                 "outcome_count": len(outcomes),
-                "horizons": missing_horizons,
+                "horizons": [outcome["horizon_trading_days"] for outcome in outcomes],
                 "statuses": sorted(
                     {str(outcome["status"]) for outcome in outcomes}
                 ),
@@ -2112,6 +2130,11 @@ def evaluate_pending_radar_v2_outcomes(
         if mode is not None:
             query = query.filter(RadarUniverseObservation.mode == mode)
         if rule_version == RADAR_V2_ACTIVE_CONTRACT["rule_version"]:
+            query = query.filter(RadarRuleEvaluation.rule_config_hash == RADAR_V2_ACTIVE_CONTRACT["rule_config_hash"])
+            if group_id is not None or mode is not None:
+                query = query.filter(
+                    RadarUniverseObservation.rule_version == rule_version,
+                    RadarUniverseObservation.rule_config_hash == RADAR_V2_ACTIVE_CONTRACT["rule_config_hash"])
             query = query.filter(
                 RadarOutcomePath.outcome_contract_version
                 == str(RADAR_V2_ACTIVE_CONTRACT["outcome_contract_version"])
@@ -2132,26 +2155,35 @@ def evaluate_pending_radar_v2_outcomes(
             RadarOutcomePath.horizon_end_trade_date
             <= latest_available_trade_date
         ) if latest_available_trade_date is not None else query.filter(False)
+        if initialize_only:
+            # The dedicated scheduled reconciliation owns mature paths.
+            due_query = due_query.filter(False)
         due_count_before = int(
             due_query.with_entities(
                 func.count(func.distinct(RadarOutcomePath.id))
             ).scalar()
             or 0
         )
-        due_rows = (
-            due_query.order_by(
+        # Fetch only immutable path identities in pages. Finish the read
+        # before the first commit (a server-side cursor cannot span commits).
+        ordered = (
+            due_query.with_entities(
+                RadarOutcomePath.id, RadarOutcomePath.evaluation_id, RadarOutcomePath.horizon_trading_days,
+                RadarOutcomePath.evaluated_at, RadarOutcomePath.horizon_end_trade_date,
+            ).order_by(
                 RadarOutcomePath.evaluated_at.asc(),
                 RadarOutcomePath.horizon_end_trade_date.asc(),
                 RadarOutcomePath.id.asc(),
             )
             .distinct()
-            .limit(bounded_limit)
-            .all()
         )
+        due_rows = (ordered.yield_per(bounded_limit) if drain_due else ordered.limit(bounded_limit)).all()
     due_horizons_by_evaluation: dict[int, list[int]] = {}
     path_ids_by_evaluation: dict[int, list[int]] = {}
     attempted_path_ids: list[int] = []
     for row in due_rows:
+        if drain_due and row.id in work_slice.visited_path_ids:
+            continue
         path_ids_by_evaluation.setdefault(int(row.evaluation_id), []).append(int(row.id))
         due_horizons_by_evaluation.setdefault(
             int(row.evaluation_id), []
@@ -2162,6 +2194,8 @@ def evaluate_pending_radar_v2_outcomes(
         if work_slice is not None and work_slice.exhausted():
             break
         attempted_path_ids.extend(path_ids_by_evaluation[evaluation_id])
+        if drain_due:
+            work_slice.visited_path_ids.update(path_ids_by_evaluation[evaluation_id])
         try:
             with work_slice.unit("reconcile", evaluation_id) if work_slice is not None else nullcontext():
                 evaluation = (
@@ -2219,7 +2253,7 @@ def evaluate_pending_radar_v2_outcomes(
 
     with measure_outcome_phase(timing, "backlog_query"):
         attempted_rows = (
-            db.query(RadarOutcomePath)
+            db.query(RadarOutcomePath.status)
             .filter(RadarOutcomePath.id.in_(attempted_path_ids))
             .all()
             if attempted_path_ids

@@ -143,7 +143,7 @@ def test_recovery_preserves_twse_and_unifies_eod_daily_bar_and_research_dates(db
     from app.market.daily_price_repository import TaiwanOfficialDailyBarRepository
     from app.market.service import read_market_daily_snapshot
     from app.market.tw_bar_service import TaiwanBarService
-    from app.market_data.eod_coverage import compute_eod_coverage
+    from app.pipelines.eod_coverage import compute_eod_coverage
     from app.market.tw_swing_screening import SwingScreenRequest, SwingReason, read_tw_swing_evidence, screen_tw_swing_candidates
     seed(db)
     twse_raw = json.dumps(json.loads((FIXTURE_ROOT / "twse_rwd_eod_excerpt_20261102.json").read_text(
@@ -258,7 +258,7 @@ def test_partial_primary_secondary_failure_keeps_primary_and_missing_truth(db, s
 
 
 def eod_harness(db, monkeypatch, *, extra_missing=False):
-    from app.market_data.eod_coverage import reconcile_eod_coverage
+    from app.pipelines.eod_coverage import reconcile_eod_coverage
     from app.market.daily_ohlcv_platform import qualify_taiwan_eod_universe
     from app.market.providers.tw_official_daily import TPEX_HIGHLIGHT_RESOURCE_ID, TWSE_DAILY_RESOURCE_ID
     from test_tw_published_breadth import payload as synthetic_twse_breadth
@@ -287,7 +287,7 @@ def eod_harness(db, monkeypatch, *, extra_missing=False):
         response = responses[route.resource_id]
         return response if isinstance(response, FakeResponse) else FakeResponse(text=json.dumps(response))
     executor = TaiwanOfficialDailyAcquisitionExecutor(fetchers={key: fetch for key in responses}, clock=lambda: clock[0])
-    monkeypatch.setattr("app.market_data.eod_coverage.utc_now", lambda: clock[0])
+    monkeypatch.setattr("app.pipelines.eod_coverage.utc_now", lambda: clock[0])
     def reconcile(day=DAY, *, advance=True):
         if advance:
             clock[0] += timedelta(seconds=61)
@@ -411,7 +411,7 @@ def test_complementary_sources_retain_independent_correction_revisions_and_cutof
 
 
 def test_breadth_only_continuation_succeeds_independently_while_bars_remain_partial(db, monkeypatch):
-    from app.market_data.eod_coverage import reconcile_eod_coverage
+    from app.pipelines.eod_coverage import reconcile_eod_coverage
     from app.market.daily_ohlcv_platform import qualify_taiwan_eod_universe
     from app.market.providers.tw_official_daily import TPEX_HIGHLIGHT_RESOURCE_ID
     from test_tpex_published_breadth import DAY as breadth_day, NOW as breadth_now, RAW as breadth_raw
@@ -428,7 +428,7 @@ def test_breadth_only_continuation_succeeds_independently_while_bars_remain_part
         return FakeResponse(text=breadth_raw.decode("utf-8") if route.resource_id == TPEX_HIGHLIGHT_RESOURCE_ID else raw)
     executor = TaiwanOfficialDailyAcquisitionExecutor(fetchers={resource: fetch for resource in (
         TPEX_DAILY_RESOURCE_ID, TPEX_DAILY_CLOSE_RESOURCE_ID, TPEX_DATED_DAILY_RESOURCE_ID, TPEX_HIGHLIGHT_RESOURCE_ID)}, clock=lambda: clock[0])
-    monkeypatch.setattr("app.market_data.eod_coverage.utc_now", lambda: clock[0])
+    monkeypatch.setattr("app.pipelines.eod_coverage.utc_now", lambda: clock[0])
     def run():
         return reconcile_eod_coverage(db, market="TW", expected_trade_date=breadth_day, max_symbols=2,
             taiwan_daily_qualifier=qualify_taiwan_eod_universe, error_backoff_seconds=60,

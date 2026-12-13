@@ -180,6 +180,7 @@ class USOhlcChartRead(BaseModel):
     request_coverage_status: str = "missing"
     continuity_status: str = "missing"
     history_status: str = "missing"
+    history_boundary: dict | None = None
     history_fetch_scope: str = "unknown"
     first_data_date: date | None = None
     continuity_start_date: date | None = None

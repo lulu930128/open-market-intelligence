@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
+from sqlalchemy import and_, func
 from sqlalchemy.orm import Session
 
 from app.config import settings
@@ -107,7 +108,8 @@ def _status_for_latest(
 
 def _normalize_base(value: str | None) -> str | None:
     normalized = str(value or "").strip().upper()
-    return normalized or None
+    asset = get_crypto_asset(normalized) if normalized else None
+    return asset.asset if asset else (normalized or None)
 
 
 def _target_matches_base(target: str, base: str | None) -> bool:
@@ -138,29 +140,79 @@ def _filter_instruments(
     return rows
 
 
+def _latest_observation(query, model, timestamp, data_key):
+    # One statement keeps count and tip on the same PG snapshot and avoids
+    # deserializing provider payloads just to render availability.
+    count = (
+        query.statement.with_only_columns(func.count(), maintain_column_froms=True)
+        .correlate(None)
+        .scalar_subquery()
+    )
+    latest = (
+        query.with_entities(count, timestamp, data_key)
+        .order_by(timestamp.desc(), model.id.desc())
+        .first()
+    )
+    return tuple(latest) if latest is not None else (0, None, None)
+
+
+_Observations = dict[tuple[str, str, str], tuple[int, datetime, str | None]]
+
+
+def _instrument_observations(db: Session, model) -> _Observations:
+    # Reading the whole registry by symbol would repeatedly walk the time
+    # index past active pairs when a less active pair is requested. Aggregate
+    # once and rank only rows at each tip. Ties use the same PK as a single read.
+    keys = (model.provider, model.symbol, model.instrument_type)
+    tips = (
+        db.query(*keys, func.count().label("n"), func.max(model.fetched_at).label("tip"))
+        .group_by(*keys)
+        .subquery()
+    )
+    ranked = (
+        db.query(
+            *keys, tips.c.n, tips.c.tip, model.provider_symbol,
+            func.row_number().over(partition_by=keys, order_by=model.id.desc()).label("position"),
+        )
+        .select_from(model)
+        .join(tips, and_(
+            model.provider == tips.c.provider, model.symbol == tips.c.symbol,
+            model.instrument_type == tips.c.instrument_type, model.fetched_at == tips.c.tip,
+        ))
+        .subquery()
+    )
+    return {
+        (p, s, t): (n, timestamp, key)
+        for p, s, t, n, timestamp, key, _ in db.query(ranked).filter(ranked.c.position == 1)
+    }
+
+
 def _latest_query_entry(
     db: Session,
     *,
     model,
+    observations: dict[type, _Observations] | None,
     resource: str,
     provider: str,
     target: str,
     now: datetime,
     stale_seconds: int,
-    instrument_type: str | None = None,
+    instrument_type: str,
     required: bool = True,
 ) -> CryptoSourceHealthEntry:
-    query = db.query(model)
-    if hasattr(model, "provider"):
-        query = query.filter(model.provider == provider)
-    if target != "all" and hasattr(model, "symbol"):
-        query = query.filter(model.symbol == target)
-    if instrument_type is not None and hasattr(model, "instrument_type"):
-        query = query.filter(model.instrument_type == instrument_type)
-    row_count = query.count()
-    latest = query.order_by(model.fetched_at.desc(), model.id.desc()).first()
-    latest_fetched_at = getattr(latest, "fetched_at", None) if latest else None
-    latest_data_key = getattr(latest, "provider_symbol", None) if latest else None
+    if observations is None:
+        query = db.query(model).filter(
+            model.provider == provider, model.symbol == target, model.instrument_type == instrument_type
+        )
+        row_count, latest_fetched_at, latest_data_key = _latest_observation(
+            query, model, model.fetched_at, model.provider_symbol
+        )
+    else:
+        if model not in observations:
+            observations[model] = _instrument_observations(db, model)
+        row_count, latest_fetched_at, latest_data_key = observations[model].get(
+            (provider, target, instrument_type), (0, None, None)
+        )
     status, ok, data_quality, reason = _status_for_latest(
         row_count=row_count,
         latest_fetched_at=latest_fetched_at,
@@ -197,9 +249,9 @@ def _market_cap_entry(
             query = query.filter(CryptoMarketCapSnapshot.coin_id == asset.coin_id)
         else:
             query = query.filter(CryptoMarketCapSnapshot.symbol == base)
-    row_count = query.count()
-    latest = query.order_by(CryptoMarketCapSnapshot.fetched_at.desc(), CryptoMarketCapSnapshot.id.desc()).first()
-    latest_fetched_at = latest.fetched_at if latest else None
+    row_count, latest_fetched_at, latest_data_key = _latest_observation(
+        query, CryptoMarketCapSnapshot, CryptoMarketCapSnapshot.fetched_at, CryptoMarketCapSnapshot.coin_id
+    )
     status, ok, data_quality, reason = _status_for_latest(
         row_count=row_count,
         latest_fetched_at=latest_fetched_at,
@@ -214,7 +266,7 @@ def _market_cap_entry(
         ok=ok,
         row_count=row_count,
         latest_fetched_at=latest_fetched_at,
-        latest_data_key=latest.coin_id if latest else None,
+        latest_data_key=latest_data_key,
         data_quality=data_quality,
         reason=reason,
     )
@@ -225,9 +277,9 @@ def _spread_entry(db: Session, *, base: str | None, now: datetime, stale_seconds
     query = db.query(CryptoSpreadSnapshot)
     if base:
         query = query.filter(CryptoSpreadSnapshot.base_asset == target)
-    row_count = query.count()
-    latest = query.order_by(CryptoSpreadSnapshot.observed_at.desc(), CryptoSpreadSnapshot.id.desc()).first()
-    latest_observed = latest.observed_at if latest else None
+    row_count, latest_observed, latest_data_key = _latest_observation(
+        query, CryptoSpreadSnapshot, CryptoSpreadSnapshot.observed_at, CryptoSpreadSnapshot.global_provider
+    )
     status, ok, data_quality, reason = _status_for_latest(
         row_count=row_count,
         latest_fetched_at=latest_observed,
@@ -242,7 +294,7 @@ def _spread_entry(db: Session, *, base: str | None, now: datetime, stale_seconds
         ok=ok,
         row_count=row_count,
         latest_fetched_at=latest_observed,
-        latest_data_key=latest.global_provider if latest else None,
+        latest_data_key=latest_data_key,
         data_quality=data_quality,
         reason=reason,
     )
@@ -275,23 +327,18 @@ def _base_required(base: str) -> bool:
     return asset.default_subscription_mode == SUBSCRIPTION_ALWAYS_ON
 
 
-def build_crypto_source_health(
+def stored_crypto_health_entries(
     db: Session,
     *,
-    provider: str | None = None,
-    symbol: str | None = None,
-    base: str | None = None,
+    normalized_base: str | None,
+    observations: dict[type, _Observations] | None = None,
+    generated_at: datetime,
+    normalized_provider: str | None = None,
+    normalized_symbol: str | None = None,
     required_only: bool = False,
-    include_events: bool = False,
-    max_entries: int | None = None,
-    now: datetime | None = None,
-    sync_snapshots: bool = False,
-) -> dict[str, Any]:
-    generated_at = now or _generated_at()
+) -> list[CryptoSourceHealthEntry]:
+    """Persisted resources only, without evaluating unrelated live stream policy."""
     stale_seconds = max(int(settings.crypto_market_ticker_stale_seconds), 1)
-    normalized_provider = normalize_provider(provider) if provider else None
-    normalized_symbol = normalize_symbol(symbol) if symbol else None
-    normalized_base = _normalize_base(base)
     entries: list[CryptoSourceHealthEntry] = []
     spot_instruments = _filter_instruments(
         list_provider_instruments(
@@ -308,6 +355,7 @@ def build_crypto_source_health(
         entries.append(
             _latest_query_entry(
                 db,
+                observations=observations,
                 model=CryptoTickerSnapshot,
                 resource="crypto_ticker",
                 provider=instrument.provider,
@@ -321,6 +369,7 @@ def build_crypto_source_health(
         entries.append(
             _latest_query_entry(
                 db,
+                observations=observations,
                 model=CryptoOrderBookSnapshot,
                 resource="crypto_order_book",
                 provider=instrument.provider,
@@ -334,6 +383,7 @@ def build_crypto_source_health(
         entries.append(
             _latest_query_entry(
                 db,
+                observations=observations,
                 model=CryptoOhlcvBar,
                 resource="crypto_ohlcv",
                 provider=instrument.provider,
@@ -348,6 +398,7 @@ def build_crypto_source_health(
             entries.append(
                 _latest_query_entry(
                     db,
+                    observations=observations,
                     model=CryptoCvdHistory,
                     resource="crypto_cvd_spot",
                     provider=instrument.provider,
@@ -373,6 +424,7 @@ def build_crypto_source_health(
         entries.append(
             _latest_query_entry(
                 db,
+                observations=observations,
                 model=CryptoDerivativesMetric,
                 resource="crypto_derivatives",
                 provider=instrument.provider,
@@ -387,6 +439,7 @@ def build_crypto_source_health(
             entries.append(
                 _latest_query_entry(
                     db,
+                    observations=observations,
                     model=CryptoLiquidationEvent,
                     resource="crypto_liquidation_event",
                     provider=instrument.provider,
@@ -401,6 +454,7 @@ def build_crypto_source_health(
                 entries.append(
                     _latest_query_entry(
                         db,
+                        observations=observations,
                         model=CryptoLiquidationHeatmapCell,
                         resource="crypto_liquidation_heatmap",
                         provider=heatmap_provider,
@@ -415,6 +469,7 @@ def build_crypto_source_health(
             entries.append(
                 _latest_query_entry(
                     db,
+                    observations=observations,
                     model=CryptoCvdHistory,
                     resource="crypto_cvd_perpetual",
                     provider=instrument.provider,
@@ -429,6 +484,7 @@ def build_crypto_source_health(
             entries.append(
                 _latest_query_entry(
                     db,
+                    observations=observations,
                     model=CryptoLongShortRatioHistory,
                     resource="crypto_long_short_ratio",
                     provider=instrument.provider,
@@ -459,6 +515,35 @@ def build_crypto_source_health(
                     stale_seconds=stale_seconds,
                 )
             )
+    return entries
+
+
+def build_crypto_source_health(
+    db: Session,
+    *,
+    provider: str | None = None,
+    symbol: str | None = None,
+    base: str | None = None,
+    required_only: bool = False,
+    include_events: bool = False,
+    max_entries: int | None = None,
+    now: datetime | None = None,
+    sync_snapshots: bool = False,
+) -> dict[str, Any]:
+    generated_at = now or _generated_at()
+    stale_seconds = max(int(settings.crypto_market_ticker_stale_seconds), 1)
+    normalized_provider = normalize_provider(provider) if provider else None
+    normalized_symbol = normalize_symbol(symbol) if symbol else None
+    normalized_base = _normalize_base(base)
+    entries = stored_crypto_health_entries(
+        db,
+        observations={} if not any((normalized_base, normalized_symbol, normalized_provider)) else None,
+        normalized_base=normalized_base,
+        normalized_provider=normalized_provider,
+        normalized_symbol=normalized_symbol,
+        generated_at=generated_at,
+        required_only=required_only,
+    )
     collector_status = crypto_realtime_collector_status()
     entry_payloads = [entry.to_dict() for entry in entries]
     realtime_stream_specs = (

@@ -127,14 +127,17 @@ def resolve_taiwan_daily_day_state(
         blockers = ("OFFICIAL_DAILY_EVIDENCE_REQUIRED",)
         if status is InstrumentTradability.UNKNOWN:
             blockers += ("HISTORICAL_INSTRUMENT_STATUS_UNKNOWN",)
-    lineage = tuple(dict.fromkeys(item.model_dump_json() for item in (
-        *(item.lineage for item in statuses), *(item.lineage for item in prices),
-        *(item.lineage for item in daily), *basis.lineage)))
+    # Preserve exact serialized identity (including timezone representation)
+    # and order. Lineage values are already validated and immutable.
+    lineage = {}
+    for item in (*(item.lineage for item in statuses), *(item.lineage for item in prices),
+                 *(item.lineage for item in daily), *basis.lineage):
+        lineage.setdefault(item.model_dump_json(), item)
     return TaiwanDailyDayState(
         instrument=instrument, trade_date=trade_date, state=state,
         market_open=market_open, instrument_status=status,
         expected_session=state not in {TaiwanDailyState.MARKET_CLOSED, TaiwanDailyState.INSTRUMENT_SUSPENDED},
-        price_basis=basis, lineage=tuple(SourceLineage.model_validate_json(item) for item in lineage),
+        price_basis=basis, lineage=tuple(lineage.values()),
         zero_activity_lineage=tuple(item.lineage for item in daily if item.zero_activity and item.all_prices_missing),
         status_missing_inputs=status_missing_inputs, blockers=blockers, limitations=limitations,
     )

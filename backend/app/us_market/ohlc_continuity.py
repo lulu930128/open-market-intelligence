@@ -3,10 +3,21 @@ from __future__ import annotations
 from collections.abc import Iterable
 from datetime import date, timedelta
 
-from app.us_market.trading_calendar import is_us_trading_day
+from app.market.exchange_calendar_cache import exchange_calendar_read_scope
+from app.us_market.trading_calendar import is_us_trading_day, previous_us_trading_day
 
 
 MAX_OUTWARD_MISSING_TRADE_DATES = 20
+
+
+@exchange_calendar_read_scope()
+def required_dates(basis: date, bars: int) -> tuple[date, ...]:
+    if not 1 <= bars <= 5000:
+        raise ValueError("US_RESEARCH_HISTORY_BOUND")
+    days = [basis]
+    while len(days) < bars:
+        days.append(previous_us_trading_day(days[-1], include_value=False))
+    return tuple(reversed(days))
 
 
 def us_trading_dates_between(start_date: date, end_date: date) -> tuple[date, ...]:
@@ -104,5 +115,6 @@ def build_us_daily_continuity(
 __all__ = [
     "MAX_OUTWARD_MISSING_TRADE_DATES",
     "build_us_daily_continuity",
+    "required_dates",
     "us_trading_dates_between",
 ]

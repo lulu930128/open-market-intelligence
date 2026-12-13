@@ -933,6 +933,7 @@ def sync_us_symbol_master(
 
 @_translate_us_provider_errors
 def sync_us_sec_company_data(db: Session) -> dict:
+    from app.db.postgres_coordination import reserve_market_writes
     payload, _source_url = fetch_sec_company_tickers_exchange_payload(
         sec_user_agent=_require_sec_user_agent(),
         timeout_seconds=settings.us_market_http_timeout_seconds,
@@ -941,7 +942,8 @@ def sync_us_sec_company_data(db: Session) -> dict:
 
     updated_count = 0
     matched_tickers = set()
-    master = db.query(USStockMaster).filter(or_(
+    reserve_market_writes(db, [catalog_store.DIRECTORY_WRITE_KEY])
+    master = db.query(USStockMaster).populate_existing().filter(or_(
         USStockMaster.symbol.in_(sec_mapping), USStockMaster.symbol.like("%._"),
     ))
     for stock in master:
@@ -969,6 +971,7 @@ _apply_sec_company_data = catalog_store._apply_sec_company_data
 
 
 def _ensure_us_stock_cik(db: Session, *, symbol: str) -> USStockMaster:
+    from app.db.postgres_coordination import reserve_market_writes
     stock = get_us_stock(db, symbol=symbol)
     if _clean_setting(stock.cik):
         return stock
@@ -978,6 +981,8 @@ def _ensure_us_stock_cik(db: Session, *, symbol: str) -> USStockMaster:
         timeout_seconds=settings.us_market_http_timeout_seconds,
     )
     sec_mapping = parse_sec_company_tickers_exchange(payload)
+    reserve_market_writes(db, [catalog_store.DIRECTORY_WRITE_KEY])
+    db.refresh(stock)
     sec_item = sec_mapping.get(sec_ticker_for_listing(stock, sec_mapping))
     if sec_item is None or not _clean_setting(sec_item.get("cik")):
         raise USMarketConfigurationError(

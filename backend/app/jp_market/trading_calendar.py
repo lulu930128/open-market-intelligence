@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from datetime import date, datetime, time, timedelta, timezone
+from functools import cache
+from types import MappingProxyType
 from zoneinfo import ZoneInfo
 
 from app.market.exchange_calendar_cache import cached_market_holiday
@@ -90,12 +92,18 @@ def jp_national_holiday_names(year: int) -> dict[date, str]:
     return holidays
 
 
-def jp_market_holiday_names(year: int) -> dict[date, str]:
+@cache
+def _rule_holidays(year: int):
+    """Only the deterministic fallback is reusable across calendar revisions."""
     holidays = jp_national_holiday_names(year)
     holidays.setdefault(date(year, 1, 2), "Market Holiday")
     holidays.setdefault(date(year, 1, 3), "Market Holiday")
     holidays.setdefault(date(year, 12, 31), "Market Holiday")
-    return holidays
+    return MappingProxyType(holidays)
+
+
+def jp_market_holiday_names(year: int) -> dict[date, str]:
+    return dict(_rule_holidays(year))
 
 
 def jp_market_holiday_name(value: date) -> str | None:
@@ -104,9 +112,9 @@ def jp_market_holiday_name(value: date) -> str | None:
         if cached.name and (
             cached.name == "Holiday" or cached.name.startswith("Holiday ")
         ):
-            return jp_market_holiday_names(value.year).get(value, cached.name)
+            return _rule_holidays(value.year).get(value, cached.name)
         return cached.name
-    return jp_market_holiday_names(value.year).get(value)
+    return _rule_holidays(value.year).get(value)
 
 
 def is_jp_trading_day(value: date) -> bool:

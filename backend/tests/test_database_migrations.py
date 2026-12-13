@@ -71,11 +71,11 @@ class DatabaseMigrationTests(unittest.TestCase):
                 engine.dispose()
 
             self.assertIn("alembic_version", table_names)
-            # The research journal, its projections and the candidate store own
+            # The research journal, its projections, retention and candidate store own
             # separate metadata. Require their tables as well as the main ORM.
-            from app.research import candidate_store, journal_projection, trade_journal
+            from app.research import candidate_store, journal_projection, retention_schema, trade_journal
 
-            owners = (Base, candidate_store, journal_projection, trade_journal)
+            owners = (Base, candidate_store, journal_projection, retention_schema, trade_journal)
             self.assertEqual(
                 table_names - {"alembic_version"},
                 {name for owner in owners for name in owner.metadata.tables},

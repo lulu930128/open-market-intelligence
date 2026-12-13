@@ -32,6 +32,7 @@ QUEUED_TASKS = frozenset({
     ('app.jobs.backfill_tasks', 'run_market_chip_daily_refresh_job'),
     ('app.jobs.backfill_tasks', 'run_market_index_summary_refresh_job'),
     ('app.jobs.backfill_tasks', 'run_taiwan_derivatives_refresh_job'),
+    ('app.jobs.backfill_tasks', 'run_taiwan_futures_daily_job'),
     ('app.jobs.backfill_tasks', 'run_taiwan_broker_branch_market_refresh_job'),
     ('app.jobs.backfill_tasks', 'run_taiwan_broker_branch_behavior_shadow_job'),
     ('app.jobs.backfill_tasks', 'run_stock_daily_metrics_history_job'),

@@ -2101,7 +2101,7 @@ class IntradayContractRemediationTests(unittest.TestCase):
                 dependencies=dependencies,
             )
 
-        quote_depth.assert_called_once_with(db=unittest.mock.ANY, stock_id="2330")
+        quote_depth.assert_called_once_with(db=unittest.mock.ANY, stock_id="2330", requested_at=dependencies.now())
         self.assertGreaterEqual(intraday_history.call_count, 1)
         for call in intraday_history.call_args_list:
             self.assertNotIn("refresh", call.kwargs)

@@ -366,6 +366,8 @@ catch {if ($_.Exception.Message -ne 'PORT_OBSERVATION_UNAVAILABLE') {throw}}
 def test_status_publisher_tracks_new_generation_and_keeps_old_queue_fenced(tmp_path):
     result = _run_isolated_launcher(tmp_path, START_SETUP + r"""
 $controlAst=[Management.Automation.Language.Parser]::ParseFile((Join-Path (Split-Path $ast.Extent.File) 'omi-runtime-control.ps1'),[ref]$null,[ref]$null)
+$publish=$controlAst.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-OmiFrontendObservation'},$false)
+. ([scriptblock]::Create($publish.Extent.Text))
 $publish=$controlAst.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Publish-OmiRuntimeControlStatus'},$false)
 . ([scriptblock]::Create($publish.Extent.Text))
 $script:RuntimeController | Add-Member ScriptMethod Publish {

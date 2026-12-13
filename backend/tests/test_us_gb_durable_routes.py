@@ -77,7 +77,7 @@ def rig(tmp_path):
     def run(minutes=0, **kwargs):
         clock[0] = AFTER_HOURS + timedelta(minutes=minutes)
         return owner.reconcile_us_intraday_session(
-            configured_symbols='SSO', trade_date=DAY, now=clock[0],
+            configured_symbols='SSO', trade_date=DAY, now=clock[0], clock=lambda: clock[0],
             session_factory=lambda: Session(engine), platform_factory=platform, **kwargs)
 
     yield engine, calls, behavior, descriptors, health, run

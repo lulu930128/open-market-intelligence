@@ -157,6 +157,7 @@ def _workspace_family_dates(item: Any, member_date: str) -> Any:
 
 def project_technical_input_quality(
     quality: dict[str, Any], *, details_projection: str = "full", workspace_family_dates: bool = False,
+    retain_dates: bool = False,
 ) -> dict[str, Any]:
     """Group daily semantics without carrying repeated raw receipt lineage.
 
@@ -192,6 +193,8 @@ def project_technical_input_quality(
         if key not in groups:
             groups[key] = {"semantics": semantic, "count": 0, "first_trade_date": day, "last_trade_date": day}
         group = groups[key]
+        if retain_dates:
+            group.setdefault("trade_dates", []).append(day)
         group["count"] += 1
         group["first_trade_date"] = min(group["first_trade_date"], day)
         group["last_trade_date"] = max(group["last_trade_date"], day)
@@ -204,6 +207,8 @@ def project_technical_input_quality(
         if key not in blockers:
             blockers[key] = {"semantics": semantic, "count": 0, "first_trade_date": day, "last_trade_date": day}
         group = blockers[key]
+        if retain_dates:
+            group.setdefault("trade_dates", []).append(day)
         group["count"] += 1
         group["first_trade_date"] = min(group["first_trade_date"], day)
         group["last_trade_date"] = max(group["last_trade_date"], day)

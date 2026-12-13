@@ -5,6 +5,8 @@ from hashlib import sha256
 
 from sqlalchemy.orm import Session
 
+from app.db.postgres_coordination import reserve_market_writes
+
 from app.db.models import JPBarEvidence, RawFetchResult, SourceRegistry
 from app.jp_market.market_data.adapters import DailyAdapterResult
 from app.jp_market.market_data.descriptors import daily_descriptor
@@ -17,7 +19,12 @@ class JPBarTransaction:
     def __init__(self, db: Session) -> None:
         self._db = db
 
+    def _require_clean(self) -> None:
+        if self._db.new or self._db.dirty or self._db.deleted:
+            raise ValueError("JP canonical transaction requires a clean session")
+
     def persist_daily(self, result: DailyAdapterResult) -> PersistenceSummary:
+        self._require_clean()
         return self._persist_daily(result, commit=True)
 
     def persist_bar_acquisition(self, requirement, acquisition) -> PersistenceSummary:
@@ -35,8 +42,10 @@ class JPBarTransaction:
                     or not requirement.request.start_at <= bar.start_at < bar.end_at <= requirement.request.end_at
                     or (bar.lineage.provider, bar.lineage.source, bar.lineage.content_hash) not in indexed):
                 raise ValueError("JP acquisition observation is outside request or lacks receipt")
+        self._require_clean()
         summaries = []
         try:
+            reserve_market_writes(self._db, ("source:" + r.source for r in acquisition.receipts))
             for key, receipt in indexed.items():
                 bars = tuple(b for b in acquisition.observations if (b.lineage.provider, b.lineage.source, b.lineage.content_hash) == key)
                 summaries.append(self._persist_daily(DailyAdapterResult(receipt, bars, ()), commit=False))
@@ -58,12 +67,16 @@ class JPBarTransaction:
         descriptor = daily_descriptor(receipt.provider)
         if receipt.resource_id != descriptor.resource_id or receipt.source != descriptor.resource_id:
             raise ValueError("JP receipt registration mismatch")
+        if receipt.error_message or receipt.status_code != 200:
+            raise ValueError("JP bar persistence requires a successful raw receipt")
         if receipt.raw_text is None or sha256(receipt.raw_text.encode("utf-8")).hexdigest() != receipt.content_hash:
             raise ValueError("JP receipt content hash mismatch")
         if len(result.bars) > 5000:
             raise ValueError("JP daily persistence exceeds observation bound")
         inserted = unchanged = 0
         try:
+            if commit:
+                reserve_market_writes(self._db, ["source:" + receipt.source])
             source = self._db.query(SourceRegistry).filter_by(source_name=receipt.source).one_or_none()
             if source is None:
                 source = SourceRegistry(
@@ -89,6 +102,24 @@ class JPBarTransaction:
                 )
                 self._db.add(raw)
                 self._db.flush()
+            # Resolve collisions and prior revisions in two bounded reads. A
+            # late receipt must compare with what existed at that cutoff.
+            observations = {row.observation_id: row for row in
+                self._db.query(JPBarEvidence).filter(JPBarEvidence.observation_id.in_(
+                    [b.lineage.observation_id for b in result.bars]))}
+            latest_by_key = {}
+            if result.bars:
+                days = {b.end_at.astimezone(JP_MARKET_TIMEZONE).date() for b in result.bars}
+                prior = self._db.query(JPBarEvidence).filter(
+                    JPBarEvidence.symbol.in_({b.instrument.symbol for b in result.bars}),
+                    JPBarEvidence.provider == receipt.provider, JPBarEvidence.interval == "1d",
+                    JPBarEvidence.price_basis == "raw",
+                    JPBarEvidence.trade_date.between(min(days), max(days)),
+                    JPBarEvidence.available_at <= receipt.fetched_at.astimezone(timezone.utc),
+                ).order_by(JPBarEvidence.available_at.desc(), JPBarEvidence.id.desc())
+                for row in prior.yield_per(256):
+                    latest_by_key.setdefault((row.symbol, row.venue, row.instrument_type, row.trade_date), row)
+            seen = {}
             for bar in result.bars:
                 if (bar.instrument.market is not Market.JP or bar.interval != "1d"
                         or bar.instrument.venue not in descriptor.venue_scope
@@ -104,9 +135,15 @@ class JPBarTransaction:
                         or bar.lineage.fetched_at != receipt.fetched_at
                         or bar.end_at > receipt.fetched_at):
                     raise ValueError("JP observation/receipt contract mismatch")
-                existing = self._db.query(JPBarEvidence).filter_by(
-                    observation_id=bar.lineage.observation_id,
-                ).one_or_none()
+                key = (bar.instrument.symbol, bar.instrument.venue, bar.instrument.instrument_type.value,
+                       bar.end_at.astimezone(JP_MARKET_TIMEZONE).date())
+                if key in seen:
+                    if seen[key] != bar:
+                        raise ValueError("Conflicting JP observations for one session")
+                    unchanged += 1
+                    continue
+                seen[key] = bar
+                existing = observations.get(bar.lineage.observation_id)
                 if existing is not None:
                     # Same receipt is replay-safe. A collision must never overwrite evidence.
                     previous = BarObservation.model_validate_json(existing.observation_json)
@@ -114,12 +151,7 @@ class JPBarTransaction:
                         raise ValueError("JP immutable observation identity conflict")
                     unchanged += 1
                     continue
-                latest = self._db.query(JPBarEvidence).filter_by(
-                    symbol=bar.instrument.symbol, venue=bar.instrument.venue,
-                    instrument_type=bar.instrument.instrument_type.value,
-                    provider=bar.lineage.provider, interval=bar.interval,
-                    start_at=bar.start_at.astimezone(timezone.utc), price_basis=bar.price_basis,
-                ).order_by(JPBarEvidence.available_at.desc(), JPBarEvidence.id.desc()).first()
+                latest = latest_by_key.get(key)
                 if latest is not None:
                     previous = BarObservation.model_validate_json(latest.observation_json)
                     if (previous.model_dump(exclude={"lineage"}) == bar.model_dump(exclude={"lineage"})
@@ -129,7 +161,7 @@ class JPBarTransaction:
                 stored = bar.model_copy(update={"lineage": bar.lineage.model_copy(update={
                     "raw_receipt_id": str(raw.id), "cache_hit": True,
                 })})
-                self._db.add(JPBarEvidence(
+                row = JPBarEvidence(
                     observation_id=stored.lineage.observation_id,
                     symbol=stored.instrument.symbol, venue=stored.instrument.venue,
                     instrument_type=stored.instrument.instrument_type.value,
@@ -139,9 +171,11 @@ class JPBarTransaction:
                     end_at=stored.end_at.astimezone(timezone.utc), price_basis=stored.price_basis,
                     available_at=receipt.fetched_at.astimezone(timezone.utc),
                     raw_result_id=raw.id, observation_json=stored.model_dump_json(),
-                ))
-                self._db.flush()
+                )
+                observations[row.observation_id] = row
+                self._db.add(row)
                 inserted += 1
+            self._db.flush()
             raw_id = raw.id
             if commit:
                 self._db.commit()

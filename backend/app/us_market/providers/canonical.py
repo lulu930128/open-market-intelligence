@@ -276,6 +276,53 @@ def _snapshot_from_bars(
     )
 
 
+def replay_equity_history_start(*, instrument, provider, body, url, fetched_at, first, start):
+    """Recheck the first session of an already acquired, unpaginated daily response."""
+    from urllib.parse import parse_qs, quote
+    from .alpaca import ALPACA_STOCK_BARS_URL
+    from .yahoo import YAHOO_CHART_URL
+
+    symbol = instrument.symbol
+    endpoint, _, query = url.partition("?")
+    params = parse_qs(query, strict_parsing=True, keep_blank_values=True)
+    if provider == "yahoo_chart":
+        if (endpoint != YAHOO_CHART_URL.format(symbol=quote(symbol, safe=""))
+                or params != {"range": ["10y"], "interval": ["1d"], "includePrePost": ["false"]}
+                or body["chart"].get("error") is not None or len(body["chart"]["result"]) != 1):
+            return None
+        result = body["chart"]["result"][0]
+        meta = result["meta"]
+        stamp = meta["firstTradeDate"]
+        if (meta["symbol"] != symbol or meta["currency"] != "USD" or meta["instrumentType"] != "EQUITY"
+                or meta["exchangeTimezoneName"] != "America/New_York" or type(stamp) is not int
+                or datetime.fromtimestamp(stamp, US_EASTERN).date() != first
+                or min(result["timestamp"]) != result["timestamp"][0]
+                or datetime.fromtimestamp(result["timestamp"][0], US_EASTERN).date() != first):
+            return None
+        batch = canonical_yahoo_chart_payload(instrument=instrument, payload=body, fetched_at=fetched_at, interval="1d")
+    elif provider == "alpaca":
+        if (endpoint != ALPACA_STOCK_BARS_URL.format(symbol=quote(symbol, safe=""))
+                or set(params) != {"timeframe", "start", "end", "limit", "feed", "adjustment", "sort"}
+                or any(len(values) != 1 for values in params.values())
+                or params["timeframe"] != ["1Day"] or params["feed"] != ["sip"]
+                or params["adjustment"] != ["raw"] or params["sort"] != ["asc"]
+                or body["symbol"] != symbol or body["next_page_token"] is not None):
+            return None
+        since, until = (datetime.fromisoformat(params[key][0]) for key in ("start", "end"))
+        if (since.utcoffset() is None or until.utcoffset() is None
+                or since > datetime.combine(start, time(9, 30), US_EASTERN)
+                or until < datetime.combine(first, us_session_close_time(first), US_EASTERN)):
+            return None
+        batch = canonical_alpaca_stock_bars_payload(instrument=instrument, payload=body, fetched_at=fetched_at, interval="1d")
+    else:
+        return None
+    if (batch.skipped_bar_count or not batch.bars
+            or min(bar.end_at for bar in batch.bars).astimezone(US_EASTERN).date() != first
+            or batch.bars[0].end_at.astimezone(US_EASTERN).date() != first):
+        return None
+    return batch.bars[0]
+
+
 def canonical_yahoo_chart_payload(
     *,
     instrument: InstrumentKey,

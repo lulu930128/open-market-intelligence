@@ -132,6 +132,39 @@ class ResourceMarketTests(unittest.TestCase):
         self.assertEqual(quotes[0].quote_asset, "USD")
         self.assertEqual(quotes[0].provider_symbol, "TWDUSD=X")
 
+    def test_scheduled_quotes_use_policy_and_last_attempt_across_sessions(self):
+        from app.settings.market_data_subscription import update_market_data_subscription_settings
+        from app.settings.schemas import MarketDataSubscriptionSettingsWrite
+
+        def policy(mode, quote=True):
+            update_market_data_subscription_settings(self.db, MarketDataSubscriptionSettingsWrite(items=[{
+                "key": "commodity:metals:GC", "mode": mode,
+                "resources": {"quote": quote, "ohlcv": False},
+                "intervals": {"background_quote_seconds": 300},
+            }]))
+            self.db.commit()
+
+        def run(*, now=None):
+            with Session(self.engine) as owner:
+                def fail(**kwargs):
+                    self.assertFalse(owner.in_transaction())
+                    self.assertEqual((kwargs["instrument"].symbol, kwargs["interval"]), ("GC", "1m"))
+                    raise TimeoutError("source unavailable")
+
+                with patch.object(resource_service, "fetch_yahoo_chart_payload_for_interval", side_effect=fail) as fetch:
+                    results = resource_service.refresh_due_resource_subscriptions(owner, now=now)
+                    self.assertEqual(fetch.call_count, len(results))
+                    return results
+
+        self.assertEqual(run(), [])
+        policy("always_on")
+        self.assertEqual([r["status"] for r in run()], ["error"])
+        self.assertEqual(run(), [])
+        self.assertEqual(len(run(now=utc_now() + timedelta(seconds=301))), 1)
+        for mode, quote in (("disabled", True), ("manual", True), ("on_select", True), ("always_on", False)):
+            policy(mode, quote)
+            self.assertEqual(run(now=utc_now() + timedelta(days=1)), [])
+
     def test_resource_interval_supports_overview_and_professional_modes(self) -> None:
         self.assertEqual(normalize_resource_interval("1m"), "1m")
         self.assertEqual(normalize_resource_interval("5m"), "5m")
@@ -150,7 +183,7 @@ class ResourceMarketTests(unittest.TestCase):
         self.assertEqual(YAHOO_RANGE_BY_INTERVAL["1M"], "max")
 
     def test_resource_quote_and_ohlcv_read_queries_are_cache_only(self) -> None:
-        fetched_at = utc_now()
+        fetched_at = datetime(2026, 6, 5, 22, tzinfo=timezone.utc)
         self.db.add(
             ResourceQuoteSnapshot(
                 provider="yahoo_chart",
@@ -184,7 +217,8 @@ class ResourceMarketTests(unittest.TestCase):
                 instrument_type="futures",
                 contract_key="front_month",
                 interval="1d",
-                bar_time=fetched_at,
+                bar_time=fetched_at.replace(hour=4),
+                open_price=2398.0, low_price=2395.0, high_price=2401.0,
                 close_price=2400.0,
                 fetched_at=fetched_at,
             )
@@ -455,8 +489,9 @@ class ResourceMarketTests(unittest.TestCase):
                 contract_key="spot",
                 interval="1d",
                 bar_time=bar_time,
+                open_price=32.4, low_price=32.3, high_price=32.6,
                 close_price=32.5,
-                fetched_at=bar_time,
+                fetched_at=bar_time.replace(hour=22),
             )
         )
         self.db.commit()
@@ -507,6 +542,7 @@ class ResourceMarketTests(unittest.TestCase):
                     contract_key="spot",
                     interval="1d",
                     bar_time=bar_time,
+                    open_price=32.2, low_price=32.0, high_price=32.5,
                     close_price=close_price,
                     raw_payload_json=payload,
                     fetched_at=now,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import date, time
 
 from app.market_data.contracts import AuthorityClass, InstrumentType, Market, MarketSession
 from app.market_data.provider_catalog import (
@@ -21,6 +22,12 @@ FUGLE_INTRADAY_PARSER_VERSION = "fugle.websocket.candles.v1"
 FUGLE_HTTP_INTRADAY_SOURCE = "fugle_intraday_candles"
 FUGLE_HTTP_INTRADAY_RESOURCE_ID = "tw.fugle.candles.http"
 FUGLE_HTTP_INTRADAY_PARSER_VERSION = "fugle.http.candles.v1"
+FUGLE_HISTORY_SOURCE = "fugle_historical_candles"
+FUGLE_HISTORY_RESOURCE_ID = "tw.fugle.historical.candles.http"
+FUGLE_HISTORY_PARSER_VERSION = "fugle.http.historical.candles.v1"
+# https://developer.fugle.tw/docs/data/http-api/historical/candles/
+FUGLE_MINUTE_HISTORY_START = date(2023, 5, 23)
+FUGLE_MINUTE_HISTORY_RELEASE = time(16, 30)
 
 KGI_INTRADAY_PROVIDER = "kgi_superpy"
 KGI_INTRADAY_SOURCE = "kgi_superpy_minute_kbars"
@@ -69,8 +76,8 @@ NSTOCK_INTRADAY_DESCRIPTOR = ProviderCapabilityDescriptorV2(
     max_external_calls_per_attempt=1,
     max_symbols_per_call=1,
     max_range_days=1,
-    # The date-stamped current-day response remains usable after the close.
-    # This is not arbitrary-date history; the catalog rejects every older date.
+    # The date-stamped last session may survive a closure. Only the market
+    # calendar owner can extend this binding for that specific session.
     supports_current_date_window=True,
     health_ttl_seconds=60,
     allow_unknown_health=True,
@@ -157,8 +164,9 @@ YAHOO_INTRADAY_DESCRIPTOR = ProviderCapabilityDescriptorV2(
     max_symbols_per_call=1,
     max_range_days=5,
     supports_dated_queries=True,
-    # Deliberately bounded operational reach; never a vendor retention SLA.
-    max_lookback_days=5,
+    # Dated period1/period2 is independent of the relative range. Probed
+    # successfully at 27 days and HTTP 422 at 30 days. Never a retention SLA.
+    max_lookback_days=29,
     health_ttl_seconds=300,
     allow_unknown_health=True,
     limitations=(
@@ -177,6 +185,16 @@ FUGLE_HTTP_INTRADAY_DESCRIPTOR = NSTOCK_INTRADAY_DESCRIPTOR.model_copy(update={
     "max_timeout_seconds": 5,
     "limitations": ("API_KEY_REQUIRED", "CURRENT_SESSION_ONLY", "ROUND_LOT_ONLY",
                     "CUMULATIVE_AVERAGE_NOT_MINUTE_TURNOVER"),
+})
+
+FUGLE_HISTORY_DESCRIPTOR = FUGLE_HTTP_INTRADAY_DESCRIPTOR.model_copy(update={
+    "resource_id": FUGLE_HISTORY_RESOURCE_ID, "priority": 7,
+    # Inclusive span strictly shorter than one calendar year. The HTTP owner
+    # also checks month/day. The shared 5,000-row cap binds 1m requests first.
+    "max_range_days": 366,
+    "can_produce_live": False, "supports_current_date_window": False,
+    "supports_dated_queries": True, "supported_sessions": (MarketSession.CLOSED,),
+    "limitations": ("API_KEY_REQUIRED", "ROUND_LOT_ONLY", "HISTORICAL_ONLY"),
 })
 
 TW_INTRADAY_DESCRIPTORS = (
@@ -199,6 +217,10 @@ class TaiwanIntradaySourceBinding:
 
 
 _BINDINGS = (
+    TaiwanIntradaySourceBinding(
+        descriptor=FUGLE_HISTORY_DESCRIPTOR, source=FUGLE_HISTORY_SOURCE,
+        parser_version=FUGLE_HISTORY_PARSER_VERSION, auth_type="api_key",
+    ),
     TaiwanIntradaySourceBinding(
         descriptor=FUGLE_HTTP_INTRADAY_DESCRIPTOR,
         source=FUGLE_HTTP_INTRADAY_SOURCE,
@@ -232,6 +254,36 @@ _BINDINGS = (
         parser_version=YAHOO_INTRADAY_PARSER_VERSION,
     ),
 )
+
+
+MATERIALIZATION_TARGET_PREFIX = "tw-demand:"
+
+
+def minute_materialization_target(venue, symbol, day):
+    return f"{MATERIALIZATION_TARGET_PREFIX}TW:{venue}:{symbol}:{day}:tw.intraday.1m:1m"
+
+
+def intraday_session_descriptors(*, target, now, fugle_available, descriptors=TW_INTRADAY_DESCRIPTORS):
+    """Bind calendar-specific reach before the shared planner orders routes."""
+    from app.market.trading_calendar import TAIWAN_TZ, taiwan_presentation_session
+    local = now.astimezone(TAIWAN_TZ)
+    catalog = tuple(descriptors)
+    if not fugle_available:
+        catalog = tuple(d for d in catalog if d.resource_id not in {
+            FUGLE_HTTP_INTRADAY_RESOURCE_ID, FUGLE_HISTORY_RESOURCE_ID})
+    if target is None or target >= local.date():
+        return catalog
+    if target == taiwan_presentation_session(local)["trade_date"]:
+        # Never advertise previous-day coverage to a live quote or to an
+        # arbitrary date. Both adapters still verify their response date.
+        return tuple(d.model_copy(update={"supports_dated_queries": True,
+            "max_lookback_days": (local.date() - target).days}) if d.supports_current_date_window else d
+            for d in catalog)
+    if (target >= FUGLE_MINUTE_HISTORY_START and FUGLE_HTTP_INTRADAY_DESCRIPTOR in catalog
+            and not any(d.resource_id == FUGLE_HISTORY_RESOURCE_ID for d in catalog)):
+        catalog += (FUGLE_HISTORY_DESCRIPTOR.model_copy(update={
+            "max_lookback_days": (local.date() - FUGLE_MINUTE_HISTORY_START).days}),)
+    return catalog
 
 
 def intraday_source_binding(

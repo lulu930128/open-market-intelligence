@@ -7,6 +7,7 @@ from typing import Any
 from app.crypto_market.assets import (
     CryptoAssetDefinition,
     coin_ids_by_asset,
+    get_crypto_asset,
     list_crypto_assets,
 )
 
@@ -41,6 +42,8 @@ class ProviderInstrument:
     instrument_type: str
     resources: tuple[str, ...]
     role: str
+    previous_provider_symbol: str | None = None
+    provider_symbol_since: datetime | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -48,6 +51,8 @@ class ProviderInstrument:
             "exchange": self.exchange,
             "symbol": self.symbol,
             "provider_symbol": self.provider_symbol,
+            "previous_provider_symbol": self.previous_provider_symbol,
+            "provider_symbol_since": self.provider_symbol_since.isoformat() if self.provider_symbol_since else None,
             "base_asset": self.base_asset,
             "quote_asset": self.quote_asset,
             "instrument_type": self.instrument_type,
@@ -100,7 +105,10 @@ def _build_supported_instruments() -> tuple[ProviderInstrument, ...]:
                     provider=BINANCE_PROVIDER,
                     exchange="Binance",
                     symbol=_global_symbol(asset),
-                    provider_symbol=f"{asset.asset}USDT",
+                    provider_symbol=f"{asset.current_ticker or asset.asset}USDT",
+                    # https://www.binance.com/en/support/announcement/detail/fe307fba935b44698fde4db01e84a7eb
+                    previous_provider_symbol="TONUSDT" if asset.asset == "TON" else None,
+                    provider_symbol_since=datetime(2026, 7, 2, 8, tzinfo=timezone.utc) if asset.asset == "TON" else None,
                     base_asset=asset.asset,
                     quote_asset="USDT",
                     instrument_type=SPOT,
@@ -142,7 +150,7 @@ def _build_supported_instruments() -> tuple[ProviderInstrument, ...]:
                     provider=OKX_PROVIDER,
                     exchange="OKX Swap",
                     symbol=_global_symbol(asset),
-                    provider_symbol=f"{_global_symbol(asset)}-SWAP",
+                    provider_symbol=f"{asset.current_ticker or asset.asset}-USDT-SWAP",
                     base_asset=asset.asset,
                     quote_asset="USDT",
                     instrument_type=PERPETUAL,
@@ -166,8 +174,12 @@ def normalize_symbol(value: str | None) -> str:
     cleaned = (value or "").strip().upper().replace("/", "-").replace("_", "-")
     parts = [part for part in cleaned.split("-") if part]
     if len(parts) == 2:
-        return f"{parts[0]}-{parts[1]}"
-    return cleaned
+        asset = get_crypto_asset(parts[0])
+        return f"{asset.asset if asset else parts[0]}-{parts[1]}"
+    if len(parts) == 1 and cleaned.endswith("USDT") and (asset := get_crypto_asset(cleaned[:-4])):
+        return f"{asset.asset}-USDT"
+    asset = get_crypto_asset(cleaned)
+    return asset.asset if asset else cleaned
 
 
 def normalize_instrument_type(value: str | None = None) -> str:
@@ -273,6 +285,11 @@ def daily_open(provider: str, at: datetime) -> datetime:
     return clock.astimezone(zone).replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
 
 
+def daily_data_date(provider: str, stamp: datetime) -> str:
+    clock = stamp if stamp.tzinfo else stamp.replace(tzinfo=timezone.utc)
+    return clock.astimezone(_daily_zone(provider)).date().isoformat()
+
+
 def daily_coverage(provider: str, bars, *, limit: int, as_of: datetime) -> dict[str, Any]:
     """Count distinct *qualified* opening times in the requested 24/7 window."""
     end = daily_open(provider, as_of)
@@ -294,8 +311,8 @@ def daily_coverage(provider: str, bars, *, limit: int, as_of: datetime) -> dict[
         "qualified_bars": len(times),
         "expected_bar_time": expected.isoformat(),
         "latest_bar_time": latest.isoformat() if latest else None,
-        "expected_data_date": expected.astimezone(_daily_zone(provider)).date().isoformat(),
-        "latest_data_date": latest.astimezone(_daily_zone(provider)).date().isoformat() if latest else None,
+        "expected_data_date": daily_data_date(provider, expected),
+        "latest_data_date": daily_data_date(provider, latest) if latest else None,
         "current": latest == expected,
         "missing_bars": limit - len(times),
         "coverage_status": "complete" if len(times) == limit else "partial" if times else "missing",
@@ -437,7 +454,15 @@ def provider_contract() -> dict[str, Any]:
             provider: list(intervals)
             for provider, intervals in OHLCV_INTERVALS_BY_PROVIDER.items()
         },
-        "assets": [asset.to_dict() for asset in list_crypto_assets()],
+        "assets": [
+            {
+                **asset.to_dict(),
+                "global_spot": market.to_dict() if (
+                    market := research_instrument(_global_symbol(asset), resource="ohlcv")
+                ) else None,
+            }
+            for asset in list_crypto_assets()
+        ],
         "instruments": [instrument.to_dict() for instrument in SUPPORTED_INSTRUMENTS],
         "coin_ids": dict(COINGECKO_COIN_IDS),
     }

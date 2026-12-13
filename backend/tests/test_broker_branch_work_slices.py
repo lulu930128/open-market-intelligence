@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 
 from app.db.models import BrokerBranchSnapshotQuality, BrokerBranchTradeDaily, JobRun, RawFetchResult, StockMaster
 from app.jobs import backfill_tasks, eod_coverage, resumption, service
-from app.market import broker_branch, broker_branch_market_refresh as market
+from app.market import broker_branch, broker_branch_market_refresh as market, taiwan_rules
 from r1d_test_support import isolated_job_lifecycle, offline_asyncio  # noqa: F401
 from test_job_cooperative_quiescence import (  # noqa: F401
     ARGS, DAY, TASK, database, make_job, provider_result, snapshot, wait_idle,
@@ -43,6 +43,8 @@ def observe_slices(monkeypatch):
 
 
 def test_1314_stocks_same_id_slices_let_tw_eod_pass_older_submitted_daily_futures(database, monkeypatch, record_property):
+    # Only the released session preempts older work. Keep this historical fixture on its release day.
+    monkeypatch.setattr(taiwan_rules, "expected_daily_price_date", lambda **kwargs: DAY)
     symbols = seed_universe(database, 1314)
     entered, release = Event(), Event()
     fetched, order, probes, eod_receipts = [], [], [], []

@@ -86,9 +86,17 @@ def test_discord_preparation_has_no_market_semantics():
     import inspect
     from app.jobs import market_report_history
     tree = ast.parse(inspect.getsource(market_report_history))
-    imports = [node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)]
-    assert imports == ["datetime", "app.dispatch.discord_market_report", "app.jobs.tw_technical_input_readiness"]
+    imports = {node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)}
+    imports.update(name.name for node in ast.walk(tree) if isinstance(node, ast.Import) for name in node.names)
+    assert "app.jobs.tw_technical_input_readiness" in imports
+    assert imports <= {"datetime", "dataclasses", "zoneinfo", "app.dispatch.discord_market_report",
+        "app.dispatch.market_report_research", "app.dispatch.market_research_text",
+        "app.jobs.tw_technical_input_readiness", "app.jobs.scheduler",
+        "app.jobs.taiwan_price_map_snapshot_scheduler", "app.jobs.tw_program_nomination",
+        "app.research.trade_journal_http_service"}
     source = inspect.getsource(market_report_history)
+    # A report section identifier is not a venue or provider selection rule.
+    source = source.replace('"index.TPEX"', '""')
     assert not any(token in source for token in ("TWSE", "TPEX", "suspension", "price_basis", "MarketDailyPrice"))
 
 

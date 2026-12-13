@@ -103,13 +103,18 @@ def ensure_rule_config(
     code_commit_sha: str | None = None,
 ) -> RadarRuleConfig:
     canonical = canonical_config_json(config)
-    existing = (
+    query = (
         db.query(RadarRuleConfig)
         .filter(RadarRuleConfig.contract_type == contract_type)
         .filter(RadarRuleConfig.version == version)
         .filter(RadarRuleConfig.config_hash == config_hash)
-        .one_or_none()
     )
+    existing = query.one_or_none()
+    if existing is None and db.get_bind().dialect.name == "postgresql":
+        # Different evaluation ids may first see this contract concurrently.
+        from app.db.postgres_coordination import reserve_market_writes
+        reserve_market_writes(db, [f"radar-config:{contract_type}:{version}:{config_hash}"])
+        existing = query.one_or_none()
     if existing is not None:
         if canonical_config_json(json_loads(existing.config_json, {})) != canonical:
             raise RadarConfigConflictError(

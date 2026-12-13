@@ -11,6 +11,7 @@ from math import sqrt
 
 from sqlalchemy.orm import Session
 
+from app.db.postgres_coordination import reserve_market_writes
 from app.db.models import (
     BrokerBranchBehaviorFeatureSnapshot,
     BrokerBranchSnapshotQuality,
@@ -681,6 +682,8 @@ def materialize_broker_branch_behavior_shadow(
         db.rollback()
         if db.get_bind().dialect.name == "sqlite":
             db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+        else:
+            reserve_market_writes(db, [f"broker-branch:{as_of_trade_date}:{bounded_lookback}:{normalized_methodology}"])
 
         profiles_written = 0
         profiles_deleted = 0

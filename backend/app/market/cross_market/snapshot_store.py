@@ -234,6 +234,11 @@ def materialize_cross_market_context_snapshot(
 
 def _store_materialized_context(db, latest_context, normalized_decision_at,
                                 normalized_materializer, materialized_at):
+    from app.db.postgres_coordination import reserve_market_writes
+    reserve_market_writes(db, [
+        f"cross-market:{latest_context.target.canonical_symbol}:{normalized_decision_at.isoformat()}:"
+        f"{latest_context.methodology_version}"
+    ])
     existing = (
         db.query(CrossMarketSignalSnapshot)
         .filter(

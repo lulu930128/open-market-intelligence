@@ -23,6 +23,7 @@ from app.market.providers.fugle_realtime import (
     _validate_stock_payload_identity, fugle_opening_trade_at, fugle_quote_acquisition, is_fugle_stock_symbol,
 )
 from app.market.tw_intraday_capabilities import (
+    FUGLE_HISTORY_SOURCE, FUGLE_HISTORY_RESOURCE_ID, FUGLE_HISTORY_PARSER_VERSION,
     FUGLE_HTTP_INTRADAY_PARSER_VERSION, FUGLE_HTTP_INTRADAY_RESOURCE_ID,
     FUGLE_HTTP_INTRADAY_SOURCE,
 )
@@ -84,12 +85,14 @@ def read_fugle_http(kind: str, symbol: str, timeout_seconds: int, *,
         or (kind in {"quote", "candles", "historical_index_candles"} and symbol in {"IX0001", "IX0043"})
         or (kind == "snapshot_quotes" and symbol in {"TSE", "OTC"})
     )
-    if kind not in {"quote", "candles", "snapshot_quotes", "historical_index_candles"} or not supported_symbol:
+    historical = kind in {"historical_index_candles", "historical_candles"}
+    if (kind not in {"quote", "candles", "snapshot_quotes"} and not historical) or not supported_symbol:
         raise ValueError("unsupported Fugle HTTP target")
-    if kind == "historical_index_candles" and (symbol not in {"IX0001", "IX0043"}
-            or from_date is None or to_date is None or to_date < from_date
-            or (to_date.year - from_date.year, to_date.month, to_date.day) >= (1, from_date.month, from_date.day)):
+    if kind == "historical_index_candles" and symbol not in {"IX0001", "IX0043"}:
         raise ValueError("Fugle historical index candles require an index and a sub-year window")
+    if historical and (from_date is None or to_date is None or to_date < from_date
+            or (to_date.year - from_date.year, to_date.month, to_date.day) >= (1, from_date.month, from_date.day)):
+        raise ValueError("Fugle historical candles require a sub-year window")
     key = str(settings.fugle_api_key or "").strip()
     if not key:
         return FugleHttpPayload(error="FUGLE_CREDENTIAL_MISSING")
@@ -98,7 +101,7 @@ def read_fugle_http(kind: str, symbol: str, timeout_seconds: int, *,
         return FugleHttpPayload(error="FUGLE_PREVIOUS_TRANSPORT_IN_FLIGHT")
     with _lock:
         now = monotonic()
-        window = _windows["historical" if kind == "historical_index_candles" else "intraday"]
+        window = _windows["historical" if historical else "intraday"]
         while window.calls and window.calls[0] <= now - 60:
             window.calls.popleft()
         next_at = window.cooldown_until
@@ -122,22 +125,23 @@ def read_fugle_http(kind: str, symbol: str, timeout_seconds: int, *,
                 _session = new_session()
             url = (f"{BASE_URL.rsplit('/', 1)[0]}/snapshot/quotes/{symbol}"
                    if kind == "snapshot_quotes" else f"{BASE_URL}/{kind}/{symbol}")
-            if kind == "historical_index_candles":
+            if historical:
                 url = f"{BASE_URL.rsplit('/', 1)[0]}/historical/candles/{symbol}"
             response = get(url, provider=FUGLE_PROVIDER, request_callable=_session.request,
-                resource="historical.candles" if kind == "historical_index_candles" else f"intraday.{kind}", target=symbol, timeout_seconds=budget,
+                resource="historical.candles" if historical else f"intraday.{kind}", target=symbol, timeout_seconds=budget,
                 headers={"X-API-KEY": key, "Accept": "application/json"},
                 params={"timeframe": "1", "sort": "asc"} if kind == "candles" else
                     {"type": "COMMONSTOCK"} if kind == "snapshot_quotes" else
                     {"timeframe": "1", "from": from_date.isoformat(), "to": to_date.isoformat(),
-                     "fields": "volume", "sort": "asc"} if kind == "historical_index_candles" else None,
+                     "fields": "volume" if kind == "historical_index_candles" else "open,high,low,close,volume",
+                     "sort": "asc"} if historical else None,
                 allow_redirects=False)
             code = response.status_code
             headers = getattr(response, "headers", {})
             limit = str(headers.get("X-RateLimit-Limit", ""))
             if limit.isascii() and limit.isdigit() and int(limit) > 0:
                 with _lock:
-                    window.limit = min(60, int(limit))
+                    window.limit = int(limit)
                     if headers.get("X-RateLimit-Remaining") == "0":
                         try:
                             delay = float(headers["Retry-After"])
@@ -149,6 +153,8 @@ def read_fugle_http(kind: str, symbol: str, timeout_seconds: int, *,
                 401: "FUGLE_AUTH_FAILED", 403: "FUGLE_PLAN_RESTRICTED",
                 429: "FUGLE_RATE_LIMITED",
             }.get(code, "FUGLE_HTTP_FAILED")
+            if historical and code == 404:
+                error = "FUGLE_HISTORY_NO_DATA"
             retry = 60 if code == 429 else None
             outcome.append(FugleHttpPayload(response.text if code == 200 else None,
                 code, error, 1, retry))
@@ -156,6 +162,10 @@ def read_fugle_http(kind: str, symbol: str, timeout_seconds: int, *,
             code = exc.http_status_code
             error = {401: "FUGLE_AUTH_FAILED", 403: "FUGLE_PLAN_RESTRICTED",
                      429: "FUGLE_RATE_LIMITED"}.get(code, "FUGLE_TRANSPORT_FAILED")
+            if historical and code == 404:
+                # A dated 404 means no data in this window. The associated
+                # retry clock is not evidence of provider-wide rate limiting.
+                error = "FUGLE_HISTORY_NO_DATA"
             outcome.append(FugleHttpPayload(status_code=code, error=error,
                 external_calls=1, retry_after_seconds=exc.retry_after_seconds))
         except Exception as exc:
@@ -245,14 +255,53 @@ def read_fugle_current_index(scope: str, timeout_seconds: int):
         raw_text=result.raw_text)
 
 
-def _identity(data: dict, requirement: DataRequirementV2, received: datetime) -> date:
+def historical_candle_days(data, first: date, last: date) -> set[date]:
+    """Validate every received timestamp before slicing a shared receipt by day."""
+    from app.market.trading_calendar import is_taiwan_trading_day
+
+    if (last < first or (last.year - first.year, last.month, last.day) >= (1, first.month, first.day)
+            or (data.get("date") is not None and (first != last or data["date"] != first.isoformat()))
+            or str(data.get("timeframe")) != "1" or data.get("adjusted") or not isinstance(data.get("data"), list)):
+        raise ValueError("FUGLE_HISTORY_SCOPE_MISMATCH")
+    days = set()
+    for row in data["data"]:
+        stamp = _iso_time(row.get("date")) if isinstance(row, dict) else None
+        if stamp is None:
+            raise ValueError("FUGLE_HISTORY_SCOPE_MISMATCH")
+        days.add(stamp.astimezone(TAIPEI_TZ).date())
+    if any(day < first or day > last or not is_taiwan_trading_day(day) for day in days):
+        raise ValueError("FUGLE_HISTORY_SCOPE_MISMATCH")
+    return days
+
+
+def _identity(data: dict, requirement: DataRequirementV2, received: datetime, *, historical=False) -> date:
     if not isinstance(data, dict):
         raise ValueError("FUGLE_SCHEMA_OBJECT_REQUIRED")
     instrument = requirement.target.instrument
     if data.get("symbol") != instrument.symbol or data.get("type") not in {"EQUITY", "ETF"}:
         raise ValueError("FUGLE_INSTRUMENT_SCOPE_MISMATCH")
     _validate_stock_payload_identity(data, instrument)
+    request = requirement.request
+    if isinstance(request, BarCapabilityRequest) and request.acquisition_window == "dated":
+        day = request.start_at.astimezone(TAIPEI_TZ).date()
+        last = request.end_at.astimezone(TAIPEI_TZ).date()
+        if not request.completed_only or (not historical and last != day) or request.end_at > received:
+            raise ValueError("FUGLE_SESSION_SCOPE_MISMATCH")
+        if historical:
+            historical_candle_days(data, day, last)
+        elif data.get("date") != day.isoformat():
+            raise ValueError("FUGLE_CURRENT_DATE_MISMATCH")
+        return day
     trade_date = date.fromisoformat(data["date"])
+    if not isinstance(request, BarCapabilityRequest) and requirement.freshness.basis.value == "completed_session_date":
+        from app.market.trading_calendar import taiwan_presentation_session
+        from app.market.providers.fugle_realtime import confirmed_board_lot_total
+        if (trade_date != taiwan_presentation_session(requirement.requested_at)["trade_date"]
+                or trade_date != taiwan_presentation_session(received)["trade_date"]
+                or not confirmed_board_lot_total(data, instrument=instrument,
+                    trade_date=trade_date, received_at=received)):
+            raise ValueError("FUGLE_SESSION_TOTAL_UNCONFIRMED")
+        return trade_date
     if trade_date != requirement.requested_at.astimezone(TAIPEI_TZ).date() or trade_date != received.astimezone(TAIPEI_TZ).date():
         raise ValueError("FUGLE_CURRENT_DATE_MISMATCH")
     return trade_date
@@ -266,9 +315,10 @@ class FugleHttpAdapter:
     def acquire_route(self, requirement: DataRequirementV2, route: ProviderResourceRouteV2):
         if not isinstance(requirement.target, InstrumentTarget):
             raise ValueError("Fugle HTTP requires an instrument")
-        is_bar = route.resource_id == FUGLE_HTTP_INTRADAY_RESOURCE_ID
+        historical = route.resource_id == FUGLE_HISTORY_RESOURCE_ID
+        is_bar = historical or route.resource_id == FUGLE_HTTP_INTRADAY_RESOURCE_ID
         if route.provider_key != FUGLE_PROVIDER or route.resource_id not in {
-            FUGLE_HTTP_INTRADAY_RESOURCE_ID, FUGLE_HTTP_QUOTE_RESOURCE_ID,
+            FUGLE_HTTP_INTRADAY_RESOURCE_ID, FUGLE_HTTP_QUOTE_RESOURCE_ID, FUGLE_HISTORY_RESOURCE_ID,
         }:
             raise ValueError("unsupported Fugle HTTP route")
         if not route.fetch_allowed or route.subscription_allowed or route.max_external_calls != 1:
@@ -276,7 +326,22 @@ class FugleHttpAdapter:
         kind = "candles" if is_bar else "quote"
         source = FUGLE_HTTP_INTRADAY_SOURCE if is_bar else FUGLE_HTTP_QUOTE_SOURCE
         parser = FUGLE_HTTP_INTRADAY_PARSER_VERSION if is_bar else FUGLE_HTTP_QUOTE_PARSER_VERSION
-        payload = self.reader(kind, requirement.target.instrument.symbol, route.timeout_seconds)
+        symbol = requirement.target.instrument.symbol
+        url = f"{BASE_URL}/{kind}/{symbol}"
+        if historical:
+            request = requirement.request
+            if (not isinstance(request, BarCapabilityRequest) or request.acquisition_window != "dated"
+                    or not request.completed_only or request.end_at > requirement.requested_at):
+                raise ValueError("FUGLE_COMPLETED_SESSION_REQUIRED")
+            day = request.start_at.astimezone(TAIPEI_TZ).date()
+            last = request.end_at.astimezone(TAIPEI_TZ).date()
+            if (last - day).days + 1 > route.max_range_days:
+                raise ValueError("FUGLE_HISTORY_SCOPE_MISMATCH")
+            source, parser = FUGLE_HISTORY_SOURCE, FUGLE_HISTORY_PARSER_VERSION
+            url = f"{BASE_URL.rsplit('/', 1)[0]}/historical/candles/{symbol}?timeframe=1&from={day}&to={last}&fields=open,high,low,close,volume&sort=asc"
+            payload = self.reader("historical_candles", symbol, route.timeout_seconds, from_date=day, to_date=last)
+        else:
+            payload = self.reader(kind, symbol, route.timeout_seconds)
         received = self.clock()
         if received.utcoffset() is None:
             raise ValueError("Fugle receipt clock must be aware")
@@ -288,9 +353,9 @@ class FugleHttpAdapter:
         if error is None:
             try:
                 data = json.loads(raw)
-                trade_date = _identity(data, requirement, received)
+                trade_date = _identity(data, requirement, received, historical=historical)
                 if is_bar:
-                    observations, rejected = self._bars(data, requirement, received, digest, trade_date)
+                    observations, rejected = self._bars(data, requirement, received, digest, trade_date, source, parser)
                     if rejected:
                         limits.append(f"FUGLE_REJECTED_BAR_COUNT:{rejected}")
                 else:
@@ -323,7 +388,7 @@ class FugleHttpAdapter:
             limits.append("PROVIDER_RETURNED_NO_BARS" if is_bar else "PROVIDER_RETURNED_NO_QUOTE")
         receipt = RawFetchReceiptV1(provider=FUGLE_PROVIDER, source=source,
             resource_id=route.resource_id, fetched_at=received, method="GET",
-            url=f"{BASE_URL}/{kind}/{requirement.target.instrument.symbol}",
+            url=url,
             status_code=payload.status_code, content_type="application/json",
             content_hash=digest, raw_text=payload.raw_text, parser_version=parser, error_message=error)
         health = ProviderResourceHealth(provider=FUGLE_PROVIDER, market="TW",
@@ -335,6 +400,8 @@ class FugleHttpAdapter:
             freshness="unknown" if observations else "missing", checked_at=received,
             detail_code=error or "FUGLE_HTTP_OBSERVATIONS_AVAILABLE",
             retry_after_seconds=payload.retry_after_seconds)
+        if payload.retry_after_seconds is not None:
+            limits.append(f"PROVIDER_RETRY_AFTER_SECONDS:{payload.retry_after_seconds}")
         return (BarAcquisitionResult if is_bar else QuoteAcquisitionResult)(
             summary=AcquisitionSummary(attempted=True, status=status,
                 providers_attempted=(FUGLE_PROVIDER,),
@@ -343,21 +410,28 @@ class FugleHttpAdapter:
             observations=observations, receipts=(receipt,), provider_health=(health,))
 
     @staticmethod
-    def _bars(data, requirement, received, digest, trade_date):
+    def _bars(data, requirement, received, digest, trade_date, source=FUGLE_HTTP_INTRADAY_SOURCE,
+              parser=FUGLE_HTTP_INTRADAY_PARSER_VERSION):
         request = requirement.request
         if not isinstance(request, BarCapabilityRequest) or request.interval != "1m" or str(data.get("timeframe", "1")) != "1":
             raise ValueError("FUGLE_BASE_1M_REQUIRED")
         if not isinstance(data.get("data"), list):
             raise ValueError("FUGLE_CANDLES_DATA_MISSING")
         from app.market.tw_instrument_trading_policy import is_taiwan_continuous_time_bar_start
+        from app.market.trading_calendar import TAIWAN_SESSION_CLOSE_TIME
         by_time = {}
         conflicts = set()
         rejected = 0
         for row in data["data"]:
             try:
                 start = _iso_time(row.get("date"))
-                if start is None or start.astimezone(TAIPEI_TZ).date() != trade_date or start > received:
+                if start is None or start > received or (source != FUGLE_HISTORY_SOURCE
+                        and start.astimezone(TAIPEI_TZ).date() != trade_date):
                     raise ValueError("invalid event")
+                if start.astimezone(TAIPEI_TZ).time() == TAIWAN_SESSION_CLOSE_TIME:
+                    # A separate closing match can prove the regular-lot total.
+                    # It is never a continuous minute or a malformed candle.
+                    continue
                 if start.second or start.microsecond or not is_taiwan_continuous_time_bar_start(start):
                     raise ValueError("not regular minute")
                 if not request.start_at <= start <= request.end_at:
@@ -371,8 +445,8 @@ class FugleHttpAdapter:
                         volume is None or volume.value <= 0):
                     raise ValueError("regular equity candle has no positive trade volume")
                 bar = BarObservation(instrument=requirement.target.instrument,
-                    lineage=SourceLineage(provider=FUGLE_PROVIDER, source=FUGLE_HTTP_INTRADAY_SOURCE,
-                        authority="vendor", raw_contract_version=FUGLE_HTTP_INTRADAY_PARSER_VERSION,
+                    lineage=SourceLineage(provider=FUGLE_PROVIDER, source=source,
+                        authority="vendor", raw_contract_version=parser,
                         event_at=start, received_at=received, fetched_at=received, content_hash=digest),
                     interval="1m", start_at=start, end_at=end, open_price=prices[0], high_price=prices[1],
                     low_price=prices[2], close_price=prices[3], volume=volume,
@@ -384,4 +458,6 @@ class FugleHttpAdapter:
             except (ValueError, TypeError, AttributeError):
                 rejected += 1
         # Conflicting duplicates have no ordering/revision evidence: reject the bucket.
+        if source == FUGLE_HISTORY_SOURCE and len(by_time) > request.max_bars:
+            raise ValueError("FUGLE_HISTORY_ROW_BOUND_EXCEEDED")
         return tuple(by_time[t] for t in sorted(by_time) if t not in conflicts)[-request.max_bars:], rejected + len(conflicts)

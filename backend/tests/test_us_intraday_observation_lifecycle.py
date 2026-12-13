@@ -8,7 +8,6 @@ from alembic import command
 from alembic.script import ScriptDirectory
 import pytest
 from sqlalchemy import create_engine, event, inspect, text
-from sqlalchemy.exc import OperationalError
 from sqlalchemy.pool import NullPool
 
 from app.db.migrations import create_alembic_config
@@ -30,14 +29,6 @@ TRIGGER = "tr_us_intraday_observation_state_bar_delete"
 
 def _legacy_0098_fixture(path):
     config = create_alembic_config(f"sqlite:///{path}")
-    command.upgrade(config, "20261030_0095")
-    # Isolate the preexisting 0001/current-metadata -> 0096 duplicate-table
-    # defect. This removes an EMPTY fixture table only, never runtime data.
-    engine = create_engine(f"sqlite:///{path}", poolclass=NullPool)
-    with engine.begin() as c:
-        assert c.exec_driver_sql("SELECT count(*) FROM market_daily_price_revision").scalar() == 0
-        c.exec_driver_sql("DROP TABLE market_daily_price_revision")
-    engine.dispose()
     command.upgrade(config, "20261101_0098")
     return config
 
@@ -46,7 +37,6 @@ def _legacy_0098_fixture(path):
 def migrated_template(tmp_path_factory):
     path = tmp_path_factory.mktemp("observation-schema") / "head.db"
     config = _legacy_0098_fixture(path)
-    assert ScriptDirectory.from_config(config).get_heads() == ["20261104_0099"]
     command.upgrade(config, "head")  # Sidecar already exists from metadata.
     return path
 
@@ -72,18 +62,19 @@ def _assert_schema(engine):
     assert columns[2]["type"].length == 128
     assert [fk["referred_table"] for fk in inspect(engine).get_foreign_keys(TABLE)] == ["market_intraday_bar"]
     with engine.connect() as c:
-        assert c.exec_driver_sql("SELECT version_num FROM alembic_version").scalar() == "20261104_0099"
+        head = ScriptDirectory.from_config(create_alembic_config("sqlite://")).get_current_head()
+        assert c.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == head
         assert c.execute(text("SELECT sql FROM sqlite_master WHERE type='trigger' AND name=:n"), {"n": TRIGGER}).scalar()
 
 
-@pytest.mark.xfail(strict=True, raises=OperationalError,
-                   reason="Inherited 0001/current metadata -> 0096 duplicate daily revision table; before 0099")
 def test_empty_alembic_chain_to_head(tmp_path):
+    url = f"sqlite:///{tmp_path / 'empty.db'}"
+    command.upgrade(create_alembic_config(url), "head")
+    engine = create_engine(url)
     try:
-        command.upgrade(create_alembic_config(f"sqlite:///{tmp_path / 'empty.db'}"), "head")
-    except OperationalError as exc:
-        assert str(exc.orig) == "table market_daily_price_revision already exists"
-        raise
+        _assert_schema(engine)
+    finally:
+        engine.dispose()
 
 
 def test_0099_handles_metadata_bootstrap(migrated_engine):

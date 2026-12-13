@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 from app.crypto_market.assets import CryptoAssetDefinition, list_crypto_assets
 from app.crypto_market.auto_refresh import crypto_auto_refresh_status
 from app.crypto_market.contract import PERPETUAL, SPOT, list_provider_instruments
-from app.crypto_market.source_health import build_crypto_source_health
+from app.crypto_market.source_health import stored_crypto_health_entries
 from app.crypto_market.watchlist import list_crypto_watchlist_items
 from app.crypto_market.ws_runtime import crypto_realtime_collector_status
 from app.settings.market_data_subscription import get_market_data_subscription_settings
@@ -247,21 +247,14 @@ def build_crypto_workspace_summary(
     }
     asset_rows: list[dict[str, Any]] = []
 
+    observations = {}  # Scope to this summary, never across requests.
     for asset in assets:
         subscription = subscriptions_by_asset.get(asset.asset)
-        source_health = build_crypto_source_health(
-            db,
-            base=asset.asset,
-            required_only=False,
-            include_events=False,
-            max_entries=200,
-            now=generated_at,
-        )
         health_entries = [
-            entry
-            for entry in source_health.get("entries") or []
-            if isinstance(entry, dict)
-            and not str(entry.get("resource") or "").startswith("crypto_realtime")
+            entry.to_dict()
+            for entry in stored_crypto_health_entries(
+                db, normalized_base=asset.asset, generated_at=generated_at, observations=observations
+            )
         ]
         slots = [
             _build_slot(asset, spec, health_entries)

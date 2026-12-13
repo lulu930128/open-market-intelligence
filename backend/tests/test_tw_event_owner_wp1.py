@@ -1048,6 +1048,24 @@ def test_cross_year_publication_window_uses_real_notice_parser(monkeypatch, tmp_
         trade_date=date(2025, 1, 2))[0].status.value == "suspended"
     assert any(item["event_type"] == "resume" and item["start_date"] == day for item in evidence["events"])
 
+    # Missing daily OHLC without a known next-session basis must also reach
+    # the dated venue notices. Resume through the same immutable receipts.
+    status_path = tmp_path / "eod.json"
+    halted = date(2025, 1, 2)
+    args = dict(instrument=_stock("2327"), start_date=halted, end_date=halted, timeout_seconds=8,
+                unresolved_session=True, cache_path=status_path, max_external_calls=2)
+    before = datetime.now(timezone.utc)
+    assert owner.refresh_taiwan_instrument_event_history(**args)["status"] == "unresolved"
+    assert owner.twse_unresolved_status_due(["2327"], halted, available_at=datetime.now(timezone.utc),
+                                             cache_path=status_path) == ("2327",)
+    assert owner.refresh_taiwan_instrument_event_history(**args)["status"] == "success"
+    assert owner.refresh_taiwan_instrument_event_history(**args)["request_count"] == 0
+    assert not owner.taiwan_session_suspensions({"2327": "TWSE"}, halted, available_at=before, cache_path=status_path)
+    assert not owner.taiwan_session_suspensions({"2327": "TWSE"}, day,
+        available_at=datetime.now(timezone.utc), cache_path=status_path)
+    assert owner.taiwan_session_suspensions({"2327": "TWSE"}, halted,
+        available_at=datetime.now(timezone.utc), cache_path=status_path)["2327"]["reason"] == "OFFICIAL_SUSPENSION"
+
 
 def test_long_notice_is_a_fact_independent_of_request_slice(tmp_path):
     long = ENGLISH.replace("August 14, 2025", "August 14, 2023")

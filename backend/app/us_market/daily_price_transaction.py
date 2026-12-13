@@ -12,6 +12,7 @@ from app.utils.owner_checkpoint import OwnerOutcomeUnknown
 from sqlalchemy.orm import Session
 
 from app.db.models import RawFetchResult, SourceRegistry, USDailyPrice, MarketDatasetCoverageCheckpoint
+from app.db.postgres_coordination import eod_write_key, reserve_market_writes
 from app.market_data.contracts import (
     BarFinalization,
     InstrumentType,
@@ -28,7 +29,6 @@ from app.market_data.integration_contracts import (
 )
 from app.us_market.market_data.descriptors import (
     ALPACA_BATCH_DAILY_RESOURCE_ID,
-    MASSIVE_GROUPED_DAILY_RESOURCE_ID,
     us_daily_descriptor_for_resource,
     us_provider_auth_type,
 )
@@ -59,6 +59,7 @@ class USDailyPriceTransaction:
         from app.us_market.daily_price_eligibility import us_daily_exact_volume
 
         with self._db.no_autoflush:
+            seen = {}
             for receipt in acquisition.receipts:
                 raw = (self._db.query(RawFetchResult).join(SourceRegistry)
                        .filter(SourceRegistry.source_name == receipt.source,
@@ -67,16 +68,19 @@ class USDailyPriceTransaction:
                                RawFetchResult.fetched_at == receipt.fetched_at.astimezone(timezone.utc)).first())
                 if raw is None:
                     return "unknown"
+                seen[(receipt.provider, receipt.source)] = raw.id
             by_key = {}
             keys = [(o.lineage.provider, o.instrument.symbol, o.end_at.date()) for o in acquisition.observations]
             for offset in range(0, len(keys), 250):
-                for row in self._db.query(USDailyPrice).filter(
+                for row in self._db.query(USDailyPrice).populate_existing().filter(
                     tuple_(USDailyPrice.provider, USDailyPrice.symbol, USDailyPrice.trade_date).in_(keys[offset:offset + 250])
                 ).all():
                     by_key[(row.provider, row.symbol, row.trade_date)] = row
             for observation, key in zip(acquisition.observations, keys):
                 row = by_key.get(key)
-                if row is None or row.raw_payload_hash != observation.lineage.content_hash or row.price_basis != "raw":
+                if (row is None or row.raw_payload_hash != observation.lineage.content_hash or row.price_basis != "raw"
+                        or row.raw_result_id != seen.get((observation.lineage.provider, observation.lineage.source))
+                        or not _same_value(row.fetched_at, observation.lineage.fetched_at)):
                     return "unknown"
                 if any(Decimal(str(getattr(row, field))) != getattr(observation, field)
                        for field in ("open_price", "high_price", "low_price", "close_price")):
@@ -158,7 +162,7 @@ class USDailyPriceTransaction:
             dependencies[next_us_trading_day(day)].update(symbols)
         dates = sorted(dependencies)
         for offset in range(0, len(dates), 250):
-            rows = self._db.query(MarketDatasetCoverageCheckpoint).filter(
+            rows = self._db.query(MarketDatasetCoverageCheckpoint).populate_existing().filter(
                 MarketDatasetCoverageCheckpoint.dataset_id == US_DATASET_ID,
                 MarketDatasetCoverageCheckpoint.scope_key == US_SCOPE_KEY,
                 MarketDatasetCoverageCheckpoint.expected_trade_date.in_(dates[offset:offset + 250]),
@@ -210,10 +214,18 @@ class USDailyPriceTransaction:
         if self._db.new or self._db.dirty or self._db.deleted:
             raise ValueError("US daily transaction requires a clean Session")
         commit_started = False
-        grouped = any(receipt.resource_id == MASSIVE_GROUPED_DAILY_RESOURCE_ID for receipt in acquisition.receipts)
         batch_daily = any(receipt.resource_id == ALPACA_BATCH_DAILY_RESOURCE_ID for receipt in acquisition.receipts)
         new_prices = []
         try:
+            if self._db.get_bind().dialect.name == "postgresql":
+                from app.us_market.trading_calendar import next_us_trading_day
+
+                # One date can change today's distribution and the next
+                # session's comparison. Reserve both in the same lock order
+                # as publication. Lock count scales with dates, not symbols.
+                dates = {o.end_at.date() for o in acquisition.observations}
+                reserve_market_writes(self._db, {"source:" + r.source for r in acquisition.receipts}
+                    | {eod_write_key("US", d) for d in dates | {next_us_trading_day(day) for day in dates}})
             for receipt in acquisition.receipts:
                 key = (receipt.provider, receipt.source)
                 if key in receipt_index:
@@ -233,7 +245,7 @@ class USDailyPriceTransaction:
             existing = {}
             keys = sorted(identities)
             for offset in range(0, len(keys), 250):
-                for row in self._db.query(USDailyPrice).filter(
+                for row in self._db.query(USDailyPrice).populate_existing().filter(
                     tuple_(USDailyPrice.provider, USDailyPrice.symbol, USDailyPrice.trade_date).in_(keys[offset:offset + 250])
                 ).all():
                     existing[(row.provider, row.symbol, row.trade_date)] = row
@@ -259,6 +271,8 @@ class USDailyPriceTransaction:
                 source, raw, bar_url = source_raw
                 if observation.lineage.content_hash != raw.content_hash:
                     raise ValueError("canonical observation content hash mismatches receipt")
+                if not _same_value(raw.fetched_at, observation.lineage.fetched_at):
+                    raise ValueError("US_DAILY_RECEIPT_CLOCK_MISMATCH")
                 trade_date = observation.end_at.date()
                 row = existing.get((observation.lineage.provider, observation.instrument.symbol, trade_date))
                 if row is not None and row.fetched_at is not None:
@@ -349,6 +363,7 @@ class USDailyPriceTransaction:
                 self._db.execute(USDailyPrice.__table__.insert(), new_prices)
             if changes:
                 self._invalidate_distribution(changes, raw_ids)
+            self._db.flush()
             commit_started = True
             self._db.commit()
         except Exception as exc:
@@ -356,7 +371,7 @@ class USDailyPriceTransaction:
                 self._db.rollback()
             except Exception as rollback_exc:
                 raise OwnerOutcomeUnknown("US_DAILY_ROLLBACK_OUTCOME_UNKNOWN") from rollback_exc
-            if commit_started and grouped:
+            if commit_started:
                 raise OwnerOutcomeUnknown("US_DAILY_COMMIT_OUTCOME_UNKNOWN_RECONCILE_BEFORE_RETRY") from exc
             raise
         from app.us_market.intraday_read_model_cache import invalidate_us_intraday_read_cache

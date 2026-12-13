@@ -201,9 +201,11 @@ class TaiwanPublicQuoteCandidateReader:
         repository: TaiwanPublicQuoteRepository,
         *,
         session_close: bool = False,
+        board_lot_evidence: bool = False,
     ) -> None:
         self._repository = repository
         self._session_close = session_close
+        self._board_lot_evidence = board_lot_evidence
 
     def read_quote_candidates(
         self,
@@ -219,23 +221,28 @@ class TaiwanPublicQuoteCandidateReader:
             requirement.requested_at
         )["trade_date"]
         limits_demand = "price_limits" in requirement.request.required_fields
-        stored_reads = self._repository.load_quote_candidates(
-            requirement.target.instrument,
-            max_candidates=requirement.bounds.max_candidates,
-            trade_date=expected_trade_date if self._session_close or limits_demand else None,
-            prefer_price_limits=limits_demand,
-            allowed_sessions=(
-                (
-                    MarketSession.CLOSING_AUCTION,
-                    MarketSession.CLOSE_RESOLUTION,
-                    MarketSession.POST_CLOSE,
-                )
-                if self._session_close
-                else None
-            ),
-            requested_at=requirement.requested_at,
-        )
-        if self._session_close and not any(
+        if self._board_lot_evidence:
+            total = self._repository.confirmed_board_lot_close(requirement.target.instrument,
+                trade_date=expected_trade_date, requested_at=requirement.requested_at)
+            stored_reads = [total] if total else []
+        else:
+            stored_reads = self._repository.load_quote_candidates(
+                requirement.target.instrument,
+                max_candidates=requirement.bounds.max_candidates,
+                trade_date=expected_trade_date if self._session_close or limits_demand else None,
+                prefer_price_limits=limits_demand,
+                allowed_sessions=(
+                    (
+                        MarketSession.CLOSING_AUCTION,
+                        MarketSession.CLOSE_RESOLUTION,
+                        MarketSession.POST_CLOSE,
+                    )
+                    if self._session_close
+                    else None
+                ),
+                requested_at=requirement.requested_at,
+            )
+        if self._session_close and not self._board_lot_evidence and not any(
             stored.observation is not None for stored in stored_reads
         ):
             # Keep the closeout role filter ahead of the candidate bound.  If
@@ -722,6 +729,10 @@ def acquire_taiwan_public_last_trade_quote(
         transaction_port=TaiwanPublicQuoteTransaction(db),
         route_resolution_gate=True,
     )
+    # The Gateway already re-read this exact price requirement. Repeating
+    # resolution without the attempted routes erases a real route fallback.
+    if "cumulative_turnover_value" not in requirement.request.required_fields:
+        return _with_cumulative_evidence(db, result)
     # Amount is a command demand, never a global price availability gate.
     # Reread through the normal resolver and retain the command's receipts.
     price_requirement = build_taiwan_public_quote_requirement(
@@ -733,7 +744,7 @@ def acquire_taiwan_public_last_trade_quote(
         reader=TaiwanPublicQuoteCandidateReader(TaiwanPublicQuoteRepository(db)))
     return _with_cumulative_evidence(db, price).model_copy(update={"acquisition": result.acquisition,
         "persistence": result.persistence, "provider_health": result.provider_health,
-        "limitations": tuple(dict.fromkeys((*price.limitations, *result.acquisition.limitations)))})
+        "limitations": tuple(dict.fromkeys((*price.limitations, *result.acquisition.data_limitations)))})
 
 
 def acquire_taiwan_session_close(
@@ -744,6 +755,7 @@ def acquire_taiwan_session_close(
     acquisition: QuoteAcquisitionPort | None = None,
     timeout_seconds: int | None = None,
     max_external_calls: int | None = None,
+    board_lot_evidence: bool = False,
 ) -> MarketDataResultV1:
     """Confirm a session close through the bounded existing quote transaction."""
 
@@ -753,6 +765,15 @@ def acquire_taiwan_session_close(
             "limitations": ("ACQUISITION_BUDGET_ZERO",)})})
     effective_requested_at = requested_at or datetime.now(TAIWAN_TZ)
     descriptor_catalog = (_SESSION_CLOSE_ROUTE_DESCRIPTOR,)
+    if board_lot_evidence:
+        # The regular-lot total is an input to minute reconciliation. It
+        # cannot satisfy the exchange-only session close price contract.
+        from app.market.tw_realtime_capabilities import FUGLE_HTTP_QUOTE_DESCRIPTOR
+        descriptor_catalog = (FUGLE_HTTP_QUOTE_DESCRIPTOR.model_copy(update={
+            "supported_sessions": _SESSION_CLOSE_ROUTE_DESCRIPTOR.supported_sessions,
+            "can_produce_live": False,
+            "limitations": ("API_KEY_REQUIRED", "ROUND_LOT_ONLY", "SESSION_TOTAL_EVIDENCE_ONLY"),
+        }),)
     bounds = _acquisition_bounds(descriptor_catalog)
     bounds = bounds.model_copy(update={
         "timeout_seconds": min(bounds.timeout_seconds, timeout_seconds) if timeout_seconds is not None else bounds.timeout_seconds,
@@ -768,6 +789,7 @@ def acquire_taiwan_session_close(
         reader=TaiwanPublicQuoteCandidateReader(
             TaiwanPublicQuoteRepository(db),
             session_close=True,
+            board_lot_evidence=board_lot_evidence,
         ),
         descriptors=descriptor_catalog,
         acquisition_port=acquisition or TaiwanPublicQuoteAcquisitionExecutor(),

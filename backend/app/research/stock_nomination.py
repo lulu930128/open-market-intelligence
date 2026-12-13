@@ -209,6 +209,9 @@ def create_nominations(db: Session, request: StockNomination, *, automatic: bool
                         creation_id = str(uuid5(NAMESPACE_URL, canonical_json(["tw.screening.historical_research.v1",
                             observation_source, item.price_map.payload.get("dependency_fingerprint") or
                             item.price_map.payload["basis_revision"], entry_date.isoformat()])))
+                    if trade_journal.expired(db, creation_id):
+                        row.update(status="DELETED", reason_codes=["RESEARCH_SCREEN_EXPIRED"], deduplicated=True)
+                        continue
                     versions = trade_journal.list_versions(db, creation_id=creation_id, as_of=now)
                     if versions:
                         if versions[-1].deleted_at is not None:
@@ -423,6 +426,9 @@ def create_nominations(db: Session, request: StockNomination, *, automatic: bool
                     raise ValueError("SCREENING_INPUT_CHANGED_BEFORE_PLAN")
             for row, write_args in prepared:
                 identity = write_args["creation_id"]
+                if identity and trade_journal.expired(db, identity):
+                    row.update(status="DELETED", reason_codes=["RESEARCH_SCREEN_EXPIRED"], decision_usable=False, deduplicated=True)
+                    continue
                 versions = trade_journal.list_versions(db, creation_id=identity, as_of=utc_now()) if identity else ()
                 if versions and versions[-1].deleted_at is not None:
                     row.update(status="DELETED", reason_codes=["PROPOSAL_DELETED"], decision_usable=False, deduplicated=True)

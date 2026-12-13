@@ -9,23 +9,46 @@ from app.db.models import JobRun
 from app.jobs import taiwan_historical_input_repair as repair, scheduler
 from app.market import tw_swing_prefilter as prefilter
 from app.market.tw_swing_screening import SwingReason
+from app.research import observation_screening as observation
 from test_taiwan_mid_swing_scheduler import harness, valid_result
 from test_tw_price_map_screening import sessions, NOW
 
 ORIGINAL_CHEAP = prefilter.build_tw_swing_discovery_snapshot
 ORIGINAL_PREPARE = repair.prepare_taiwan_mid_swing_history
+ORIGINAL_SCORE = observation.evaluate_observation
+GAP = {"decision_usable": False, "qualified_directions": [], "missing": ["DAILY_HISTORY_GAP"]}
 
 
-def make_job(db, symbol, *, status="success", domain="partial", action="NEXT_PRODUCER_VISIT_CONTINUES_SAME_JOB", retry=None):
+def isolate_repair_sources(monkeypatch, directory):
+    """This fixture owns a temporary database AND all file-backed receipts."""
+    import socket
+    from app.market import tw_corporate_events as events
+    monkeypatch.setattr(events.settings, "tw_corporate_event_cache_path", directory / "events.json")
+    monkeypatch.setattr(events.settings, "market_calendar_cache_path", directory / "calendars.json")
+    monkeypatch.setattr(socket.socket, "connect", Mock(side_effect=AssertionError("external transport forbidden")))
+    monkeypatch.setattr(events, "refresh_taiwan_annual_basis_report", lambda **kw: {
+        "status": "unresolved", "request_count": 1, "family": kw["family"],
+        "reason": "OFFICIAL_REFERENCE_NOT_IN_FIXTURE"})
+    monkeypatch.setattr(repair.readiness, "refresh_taiwan_price_basis_events", lambda **kw: {
+        "status": "unresolved", "request_count": 1, "reason": "OFFICIAL_REFERENCE_NOT_IN_FIXTURE"})
+
+
+def make_job(db, symbol, *, status="success", domain="partial", action="NEXT_PRODUCER_VISIT_CONTINUES_SAME_JOB",
+             retry=None, screening_basis=None):
     plan = {"dates": {"2026-08-20": ["daily_backfill"]}, "blocked": []}
     state = {"status": domain, "remaining": plan, "next_action": action, "attempts": {}}
     if retry:
         state["attempts"] = {"2026-08:daily_backfill": {"dates": ["2026-08-20"], "count": 1,
-            "status": "attempted", "retry_at": retry.isoformat(), "receipt": {"status": "unresolved"}}}
+            "status": "attempted", "retry_at": retry.isoformat(), "receipt": {"status": "unresolved", "rate_limited": True}}}
+        state["next_retry_at"] = retry.isoformat()
     if domain == "repaired" or action == "REVIEW_CANONICAL_BLOCKERS":
         plan["dates"] = {}
+    request = {"stock_id": symbol, "basis": "2026-09-11", "repair_scope": "mid_swing", "dates": plan["dates"]}
+    if screening_basis is not None:
+        request.update(basis=str(screening_basis), repair_scope="screening_daily", research_mode="current_basis",
+                       frozen_policy=observation.TaiwanObservationSettings().model_dump(mode="json"))
     job = JobRun(job_type=repair.JOB_TYPE, target=symbol + ":daily:fixture", status=status,
-        request_json=json.dumps({"stock_id": symbol, "basis": "2026-09-11", "repair_scope": "mid_swing", "dates": plan["dates"]}),
+        request_json=json.dumps(request),
         result_json=json.dumps(state))
     db.add(job)
     db.commit()
@@ -65,6 +88,8 @@ def test_stale_price_map_does_not_block_daily_observation(harness, monkeypatch):
 
 def test_same_stock_gap_then_stale_price_map_resumes_observation(harness, monkeypatch):
     phase = install_unprepared_cheap(harness, monkeypatch, gap=True)
+    ready = harness.score.return_value
+    harness.score.side_effect = lambda *a, **kw: dict(GAP if phase["gap"] else ready)
     harness.repair.return_value = {"status": "continued", "pending": True, "job_id": 17}
     harness.run()
     assert harness.read()["deferred"]["2330"]["repair"]["job_id"] == 17
@@ -97,8 +122,9 @@ def test_cooldown_page_advances_to_due_fifty_first_job(harness, sessions, monkey
     harness.symbols = [str(value) for value in range(1309, 1360)]
     with sessions() as db:
         for symbol in harness.symbols[:50]:
-            make_job(db, symbol, retry=harness.now + timedelta(hours=6), action="WAIT_RETRY")
-        make_job(db, harness.symbols[50])
+            make_job(db, symbol, retry=harness.now + timedelta(hours=6), action="WAIT_RETRY",
+                     screening_basis=harness.now.date())
+        make_job(db, harness.symbols[50], screening_basis=harness.now.date())
     # Establish the same existing checkpoint owner, without a scheduler run or
     # snapshot warmup; this represents its crash/restart continuation ledger.
     harness.symbols = ["1309"]
@@ -116,11 +142,10 @@ def test_cooldown_page_advances_to_due_fifty_first_job(harness, sessions, monkey
     harness.repair.reset_mock()
     harness.now += timedelta(minutes=5)
     harness.run()
-    assert not harness.repair.called
-    assert harness.read()["last_repair_probe"]["examined"] == 50
-    assert harness.read()["repair_cursor_stock"] == harness.symbols[49]
-    harness.now += timedelta(minutes=5)
-    harness.run()
+    # The owner filters future retry times in SQL, before pagination.
+    assert harness.read()["last_repair_probe"]["examined"] == 1
+    assert harness.read()["repair_cursor_stock"] == harness.symbols[50]
+    assert harness.repair.call_count == 1
     assert harness.repair.call_args.kwargs["stock_id"] == harness.symbols[50]
 
 
@@ -151,6 +176,8 @@ def test_scheduler_reserves_existing_due_work_and_new_ready_neighbours(harness, 
     monkeypatch.setattr(scheduler.settings, "taiwan_swing_research_external_calls", 2)
     monkeypatch.setattr(scheduler.settings, "taiwan_mid_swing_history_external_calls", 2)
     backlog = ["1310", "1311"]
+    ready = harness.score.return_value
+    harness.score.side_effect = lambda *a, stock_id, **kwargs: dict(GAP if stock_id in (*backlog, "1312", "1313") else ready)
     visits = []
 
     def obligations(db, *, after_stock, **kwargs):
@@ -258,6 +285,7 @@ def test_blocked_new_source_is_consumed_once_then_waits(harness, monkeypatch, bl
         return SimpleNamespace(checkpoint=SimpleNamespace(rows=[row], model_dump=lambda **kw: {}), top_stock_ids=())
     monkeypatch.setattr(prefilter, "build_tw_swing_discovery_snapshot", cheap)
     if blocked_stage == "history":
+        harness.score.return_value = dict(GAP)
         harness.repair.return_value = {"status": "not_repairable", "pending": False,
             "blocked": [{"reasons": ["ALTERNATE_OFFICIAL_PRICE_REQUIRED"]}],
             "blocked_reason_counts": {"ALTERNATE_OFFICIAL_PRICE_REQUIRED": 1}}
@@ -293,7 +321,8 @@ def test_evaluated_eligible_new_version_deadline_tail_is_not_consumed(harness, m
     harness.run()
     tail = harness.read()["deferred"]["1311"]
     assert tail["research_evaluated"] and tail["source_change_pending"]
-    assert tail["input_revision"] == "v1" and harness.discover.call_count == 3
+    assert tail["input_revision"] == "v1" and harness.discover.call_count == 4
+    assert harness.read()["deferred"]["1309"]["input_revision"] == "v2"
     timer["exhaust"] = False
     harness.now += timedelta(minutes=5)
     harness.run()
@@ -350,30 +379,31 @@ def test_daily_observation_does_not_resume_monthly_publication(harness, monkeypa
     assert frames == [] and harness.discover.call_count == 1
 
 
-def test_true_activity_without_price_stays_blocked_without_enqueue(sessions, monkeypatch):
+def test_true_activity_without_price_requests_official_price_without_fabricating_a_trade(sessions, monkeypatch):
     from app.jobs import tw_technical_input_readiness as readiness, service as jobs
     from test_taiwan_historical_input_repair import quality
     value = quality(["2026-08-20"])
     value["repair_scope"] = "mid_swing"
     value["day_states"][0].update(state="TRADE_ACTIVITY_WITHOUT_PRICE", blockers=["ALTERNATE_OFFICIAL_PRICE_REQUIRED"])
     monkeypatch.setattr(readiness, "read_taiwan_historical_repair_input", lambda *a, **kw: value)
-    submit = Mock(side_effect=AssertionError("unavailable official price cannot enqueue a fictitious action"))
+    submit = Mock()
     monkeypatch.setattr(jobs, "submit_job_task", submit)
     with sessions() as db:
         result = repair.admit_taiwan_historical_input_repair(db, stock_id="2330", basis=date(2026, 9, 11),
             input_revision=0, now=NOW, repair_scope="mid_swing")
-        assert result["status"] == "not_repairable" and result["next_action"] == "REVIEW_CANONICAL_BLOCKERS"
-        assert result["blocked_reason_counts"] == {"ALTERNATE_OFFICIAL_PRICE_REQUIRED": 1}
-        assert db.query(JobRun).count() == 0 and not submit.called
+        from app.db.models import MarketDailyPrice
+        assert result["status"] == "queued" and result["pending"] and submit.call_count == 1
+        assert json.loads(db.query(JobRun).one().request_json)["dates"] == {"2026-08-20": ["daily_backfill"]}
+        assert db.query(MarketDailyPrice).count() == 0
 
 
-def test_same_stock_real_job_repairs_gap_without_false_observation(harness, sessions, monkeypatch):
+def test_same_stock_real_job_repairs_gap_without_false_observation(harness, sessions, monkeypatch, tmp_path):
     """One stock through real repair owners; incomplete evidence stays pending.
 
     The simulated executor drains between ticks, as an asynchronous JobService
     worker would. Numerical Price Map/F01 strategy tests remain in their modules.
     """
-    import socket
+    isolate_repair_sources(monkeypatch, tmp_path)
     from urllib.parse import parse_qs, urlparse
     from app.db.models import MarketDailyPrice, RawFetchResult, SourceRegistry, StockMaster
     from app.jobs import service as jobs, tw_technical_input_readiness as readiness
@@ -381,6 +411,7 @@ def test_same_stock_real_job_repairs_gap_without_false_observation(harness, sess
     from app.market import backfill, tw_corporate_events
     from app.market.trading_calendar import is_taiwan_trading_day, TAIWAN_TZ
     from app.sources.defaults import TWSE_DAILY_TRADING_SOURCE_NAME
+    from app.market.providers.tw_official_daily import TWSE_DAILY_PARSER_VERSION
     from test_taiwan_historical_input_repair import step
 
     harness.now = datetime(2026, 11, 10, 18, tzinfo=TAIWAN_TZ)
@@ -400,20 +431,24 @@ def test_same_stock_real_job_repairs_gap_without_false_observation(harness, sess
             days.append(cursor)
         cursor -= timedelta(days=1)
     with sessions() as db:
+        from app.research.journal_projection import metadata as projection_metadata
+        projection_metadata.create_all(db.get_bind())
+        from app.research.trade_journal import metadata as journal_metadata
+        journal_metadata.create_all(db.get_bind())
         source = SourceRegistry(source_name=TWSE_DAILY_TRADING_SOURCE_NAME, source_type="official", category="market", reliability_level="official")
         db.add(source); db.flush()
         raw = RawFetchResult(source_id=source.id, fetched_at=(harness.now - timedelta(hours=2)).astimezone(timezone.utc),
             url="https://www.twse.com.tw/exchangeReport/STOCK_DAY", status_code=200,
-            content_hash="phase3-original", parser_version="twse_stock_day_v1", raw_text="{}")
+            content_hash="phase3-original", parser_version=TWSE_DAILY_PARSER_VERSION, raw_text="[]")
         db.add(raw); db.flush()
         db.add(StockMaster(stock_id="2330", stock_name="2330", market="TWSE", instrument_type="stock", is_active=True))
         for day in days:
             if day != missing:
                 db.add(MarketDailyPrice(stock_id="2330", source_id=source.id, raw_result_id=raw.id, trade_date=day,
+                    authority="exchange", official=True, release_status="released", finalization="final",
                     open_price=100, high_price=101, low_price=99, close_price=100,
                     trade_volume=100000, trade_value=10000000, transaction_count=100))
         db.commit()
-    monkeypatch.setattr(socket.socket, "connect", Mock(side_effect=AssertionError("external transport forbidden")))
     monkeypatch.setattr(tw_corporate_events, "read_taiwan_corporate_event_cache", lambda **kw: tw_corporate_events._empty_cache())
     monkeypatch.setattr(scheduler, "SessionLocal", sessions)
     monkeypatch.setattr(jobs, "SessionLocal", sessions)
@@ -437,6 +472,7 @@ def test_same_stock_real_job_repairs_gap_without_false_observation(harness, sess
     monkeypatch.setattr(producer, "produce_taiwan_price_map_snapshots",
         Mock(side_effect=AssertionError("automatic observation cannot publish Price Maps")))
     monkeypatch.setattr(prefilter, "build_tw_swing_discovery_snapshot", ORIGINAL_CHEAP)
+    monkeypatch.setattr(observation, "evaluate_observation", ORIGINAL_SCORE)
     for _ in range(4):
         result = harness.run()
         while queue:
@@ -449,7 +485,8 @@ def test_same_stock_real_job_repairs_gap_without_false_observation(harness, sess
     assert result["progress"]["valid_completed"] == 0
     assert not harness.publications and not harness.discover.called
     row = harness.read()["deferred"]["2330"]
-    assert row["research_attempts"] == 0 and row["repair"]["pending"]
+    assert row["research_attempts"] == 1 and not row["repair"]["pending"]
+    assert row["detail_outcome"] == "data_blocked" and "SCREENING_METHOD_NOT_USABLE:ma" in row["reason_codes"]
     with sessions() as db:
         assert db.query(JobRun).count() == 1
         assert db.query(MarketDailyPrice).filter_by(stock_id="2330", trade_date=missing).one().close_price == 100

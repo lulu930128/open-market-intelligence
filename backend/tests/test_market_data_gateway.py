@@ -337,6 +337,27 @@ def test_cache_only_resolves_persisted_candidate_with_zero_acquisition() -> None
     assert result.resolved.health.status is ResolvedEvidenceStatus.SELECTED
     assert result.acquisition.attempted is False
     assert result.acquisition.limitations == ("PRE_RESOLUTION_SATISFIED",)
+    assert result.acquisition.data_limitations == ()
+    assert "PRE_RESOLUTION_SATISFIED" not in result.limitations
+
+
+@pytest.mark.parametrize("policy, calls", [(RealtimePolicy.CACHE_ONLY, 0), (RealtimePolicy.PREFER_LIVE, 1)])
+def test_explicit_refresh_with_fresh_cache_still_requires_policy_and_reread(policy, calls):
+    reader = FakeReader([_batch(freshness=EvidenceFreshness.FRESH)] * 2)
+    acquisition = FakeAcquisition(
+        AcquisitionSummary(attempted=True, status=AcquisitionStatus.COMPLETED,
+                           providers_attempted=("twse_openapi",), resource_attempts=(_attempt(),), external_calls=1),
+        observations=(_bar(cache_hit=False),), receipts=(_receipt(),),
+    )
+    result = MarketDataGateway().resolve_bars(
+        _requirement(policy, max_calls=calls), reader=reader, descriptors=(_descriptor(),),
+        acquisition_port=acquisition, transaction_port=FakeTransaction(), refresh_requested=True,
+    )
+
+    assert acquisition.calls == calls
+    assert reader.calls == 1 + calls
+    assert result.acquisition.attempted == bool(calls)
+    assert result.resolved.health.status is ResolvedEvidenceStatus.SELECTED
 
 
 def test_explicit_bar_coverage_does_not_short_circuit_on_fresh_short_series() -> None:
@@ -823,6 +844,8 @@ def test_completed_session_policy_never_calls_acquisition() -> None:
 
 
 def test_actual_tw_repository_can_flow_through_cache_gateway() -> None:
+    from app.market.providers.tw_official_daily import TWSE_DAILY_PARSER_VERSION
+
     engine = create_engine("sqlite:///:memory:")
     Base.metadata.create_all(bind=engine)
     db = Session(engine)
@@ -852,6 +875,7 @@ def test_actual_tw_repository_can_flow_through_cache_gateway() -> None:
             ).astimezone(timezone.utc),
             raw_text="[]",
             content_hash="fixture-hash",
+            parser_version=TWSE_DAILY_PARSER_VERSION, status_code=200,
         )
         db.add(raw)
         db.flush()
@@ -859,6 +883,8 @@ def test_actual_tw_repository_can_flow_through_cache_gateway() -> None:
             MarketDailyPrice(
                 source_id=source.id,
                 raw_result_id=raw.id,
+                canonical_market="TW", venue="TWSE", instrument_type="stock",
+                official=True, authority="exchange", release_status="released", finalization="final",
                 trade_date=date(2026, 8, 21),
                 stock_id="2330",
                 open_price=100,

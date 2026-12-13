@@ -198,10 +198,12 @@ $script:Calls.Add('fresh-owner-admission')
 
 
 def test_existing_worker_upgrades_0093_to_dynamic_source_head_without_backup(tmp_path):
+    from alembic import command
+    from app.db.migrations import create_alembic_config
+
     database = tmp_path / "maintenance.db"
+    command.upgrade(create_alembic_config("sqlite:///" + database.as_posix()), "20261025_0093")
     with sqlite3.connect(database) as db:
-        db.execute("CREATE TABLE alembic_version (version_num VARCHAR(32) PRIMARY KEY)")
-        db.execute("INSERT INTO alembic_version VALUES ('20261025_0093')")
         db.execute("CREATE TABLE preserved_fixture (id INTEGER PRIMARY KEY, value TEXT)")
         db.execute("INSERT INTO preserved_fixture VALUES (1, 'preserve')")
     backup = tmp_path / "before.db"

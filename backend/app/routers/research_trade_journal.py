@@ -5,6 +5,7 @@
                        prefix="/api/research/trade-proposals", tags=["research"])
 """
 from datetime import date
+import re
 import time
 from typing import Callable, TypeVar, Literal
 
@@ -34,7 +35,13 @@ def _call(operation: Callable[..., T], *args, **kwargs) -> T:
         return operation(*args, **kwargs)
     except service.JournalHttpError as exc:
         raise HTTPException(exc.status_code, detail={"code": exc.code, "message": str(exc)}) from exc
+    except service.trade_journal.ScreenExpiredError as exc:
+        raise HTTPException(410, detail={"code": "RESEARCH_SCREEN_EXPIRED",
+                            "message": "Expired Taiwan screen evidence was reclaimed."}) from exc
     except OperationalError as exc:
+        if "no such table: research_proposal_expired" in str(exc.orig):
+            raise HTTPException(503, detail={"code":"RESEARCH_JOURNAL_SCHEMA_UNAVAILABLE",
+                "message":"Research Journal migration 0112 is required."}) from exc
         if any(missing in str(exc.orig) for missing in ("no such table: research_proposal_list_revision",
                 "no such table: research_proposal_active_retirement", "no such column: research_trade_proposal_version.writer_format")):
             raise HTTPException(503, detail={"code":"RESEARCH_JOURNAL_SCHEMA_UNAVAILABLE",
@@ -121,13 +128,19 @@ def get_retention_status():
 
 
 @router.get("/fixed-postclose")
-def get_fixed_postclose(basis: date | None = None, stock_id: str | None = Query(None, pattern=r"^[0-9]{4}$"),
+def get_fixed_postclose(basis: date | None = None, stock_id: str | None = None,
+                        market: Literal["TW", "US"] = "TW",
                         offset: int = Query(0, ge=0), limit: int = Query(100, ge=1, le=100),
                         db: Session = Depends(get_db)):
     from app.research.fixed_history import history
+    from app.research.fixed_roster import US_SYMBOL_PATTERN
+    if stock_id is not None and not re.fullmatch(US_SYMBOL_PATTERN if market == "US" else r"[0-9]{4}", stock_id):
+        raise HTTPException(422, detail="INVALID_FIXED_RESEARCH_SYMBOL")
     try:
-        return history(db, basis=basis, stock_id=stock_id, offset=offset, limit=limit)
+        return history(db, market=market, basis=basis, stock_id=stock_id, offset=offset, limit=limit)
     except OperationalError as exc:
+        if "no such table: us_fixed_research_" in str(exc.orig):
+            raise HTTPException(503, detail="US_FIXED_RESEARCH_MIGRATION_0111_REQUIRED") from exc
         if "no such table: tw_fixed_research_" in str(exc.orig):
             raise HTTPException(503, detail="FIXED_RESEARCH_MIGRATION_0109_REQUIRED") from exc
         raise

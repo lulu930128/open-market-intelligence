@@ -943,6 +943,7 @@ class MarketDataGateway:
         excluded_providers: tuple[str, ...] = (),
         before_acquire: Callable[[ProviderResourceRouteV2], None] | None = None,
         coverage_satisfied: Callable[[ResolvedBarSeries], bool] | None = None,
+        refresh_requested: bool = False,
     ) -> MarketDataResultV1:
         if not isinstance(requirement.target, InstrumentTarget):
             raise ValueError("bar resolution requires an instrument target")
@@ -992,7 +993,9 @@ class MarketDataGateway:
             status=resolved.health.status,
             bar_count=len(resolved.bars),
         )
-        if initial_satisfied:
+        # An explicit refresh requests new evidence even if local depth is
+        # already sufficient. Policy, provider eligibility and budgets still apply.
+        if initial_satisfied and not refresh_requested:
             acquisition = _not_attempted("PRE_RESOLUTION_SATISFIED")
         elif not allows_external_acquisition(requirement.realtime_policy):
             acquisition = _not_attempted("READ_POLICY_FORBIDS_ACQUISITION")
@@ -1129,7 +1132,7 @@ class MarketDataGateway:
                 (
                     *final_batch.limitations,
                     *resolved.composition.limitations,
-                    *acquisition.limitations,
+                    *acquisition.data_limitations,
                 )
             ),
         )
@@ -1308,7 +1311,7 @@ class MarketDataGateway:
             limitations=_unique(
                 (
                     *final_batch.limitations,
-                    *acquisition.limitations,
+                    *acquisition.data_limitations,
                 )
             ),
         )
@@ -1421,7 +1424,7 @@ class MarketDataGateway:
             limitations=_unique(
                 (
                     *final_batch.limitations,
-                    *acquisition.limitations,
+                    *acquisition.data_limitations,
                 )
             ),
         )
@@ -1534,7 +1537,7 @@ class MarketDataGateway:
             limitations=_unique(
                 (
                     *final_batch.limitations,
-                    *acquisition.limitations,
+                    *acquisition.data_limitations,
                 )
             ),
         )
@@ -1702,7 +1705,7 @@ class MarketDataGateway:
             persistence=persistence,
             candidate_rejections=final_batch.rejections,
             limitations=_unique(
-                (*final_batch.limitations, *acquisition.limitations)
+                (*final_batch.limitations, *acquisition.data_limitations)
             ),
         )
 
@@ -1867,7 +1870,7 @@ class MarketDataGateway:
             persistence=persistence,
             candidate_rejections=final_batch.rejections,
             limitations=_unique(
-                (*final_batch.limitations, *acquisition.limitations)
+                (*final_batch.limitations, *acquisition.data_limitations)
             ),
         )
 

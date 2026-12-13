@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -813,6 +813,11 @@ def fetch_binance_ohlcv(
         instrument_type=SPOT,
         resource="ohlcv",
     )
+    # The daily bar is labelled by its opening midnight, even if the first
+    # trade after a rename occurs later. The cursor is exclusive.
+    if (before is not None and instrument.provider_symbol_since is not None
+            and before <= instrument.provider_symbol_since and instrument.previous_provider_symbol):
+        instrument = replace(instrument, provider_symbol=instrument.previous_provider_symbol)
     normalized_interval = _binance_interval(interval)
     params = {"symbol": instrument.provider_symbol, "interval": normalized_interval, "limit": min(max(int(limit), 1), 1000)}
     if before is not None:

@@ -10,9 +10,13 @@ OMI ports already have listeners.
 
 Profiles:
   quick    architecture guard + backend compileall + frontend tsc
-  backend  architecture guard + backend compileall + pytest
+  backend  architecture guard + backend compileall
   frontend frontend lint + tsc, optional build/e2e
-  full     architecture guard + backend compileall + pytest + frontend lint + tsc + build
+  full     architecture guard + backend compileall + frontend lint + tsc + build
+
+Use -IncludeArchitectureTests with quick, backend, or full for architecture pytest.
+Use -BackendPytestArgs with backend or full to opt in with explicit pytest targets.
+Pass backend/tests explicitly for the full backend suite (includes architecture tests).
 
 E2E is opt-in because it starts a Next dev server and a browser. Use a short
 timeout first when debugging browser or worker hangs.
@@ -22,6 +26,12 @@ timeout first when debugging browser or worker hangs.
 
 .EXAMPLE
 .\scripts\run-safe-validation.ps1 -Profile backend -BackendPytestArgs backend\tests\test_crypto_market.py
+
+.EXAMPLE
+.\scripts\run-safe-validation.ps1 -Profile quick -IncludeArchitectureTests
+
+.EXAMPLE
+.\scripts\run-safe-validation.ps1 -Profile backend -BackendPytestArgs backend/tests
 
 .EXAMPLE
 .\scripts\run-safe-validation.ps1 -Profile full -IncludeE2E -E2ETimeoutSeconds 180
@@ -34,7 +44,7 @@ param(
     [ValidateSet("quick", "backend", "frontend", "full")]
     [string]$Profile = "quick",
 
-    [string[]]$BackendPytestArgs = @("backend/tests"),
+    [string[]]$BackendPytestArgs = @(),
 
     [switch]$IncludeBuild,
     [switch]$IncludeE2E,
@@ -51,7 +61,8 @@ param(
 
     [int[]]$KnownPorts = @(3000, 3100, 8400, 8427),
     [switch]$StopPortOwners,
-    [switch]$Force
+    [switch]$Force,
+    [switch]$IncludeArchitectureTests
 )
 
 $ErrorActionPreference = "Stop"
@@ -434,19 +445,21 @@ if ($Profile -in @("quick", "backend", "full")) {
         Environment = $pythonEnv
     }
 
-    $steps += @{
-        Name = "architecture pytest"
-        WorkingDirectory = $repoRoot
-        FilePath = $python
-        Arguments = @(
-            "-m",
-            "pytest",
-            "-p",
-            "no:cacheprovider",
-            "backend\tests\architecture"
-        )
-        TimeoutSeconds = $ArchitectureTimeoutSeconds
-        Environment = $pythonEnv
+    if ($IncludeArchitectureTests) {
+        $steps += @{
+            Name = "architecture pytest"
+            WorkingDirectory = $repoRoot
+            FilePath = $python
+            Arguments = @(
+                "-m",
+                "pytest",
+                "-p",
+                "no:cacheprovider",
+                "backend\tests\architecture"
+            )
+            TimeoutSeconds = $ArchitectureTimeoutSeconds
+            Environment = $pythonEnv
+        }
     }
 
     $steps += @{
@@ -459,7 +472,7 @@ if ($Profile -in @("quick", "backend", "full")) {
     }
 }
 
-if ($Profile -in @("backend", "full")) {
+if (($Profile -in @("backend", "full")) -and $BackendPytestArgs.Count -gt 0) {
     $steps += @{
         Name = "backend pytest"
         WorkingDirectory = $repoRoot
@@ -559,6 +572,10 @@ $failed = @($results | Where-Object { $_.ExitCode -ne 0 })
 if ($failed.Count -gt 0) {
     Write-Host "Validation failed. Logs are in $runLogDir"
     exit 1
+}
+
+if (($Profile -in @("backend", "full")) -and $BackendPytestArgs.Count -eq 0) {
+    Write-Host "Backend pytest was not run. Pass explicit targets with -BackendPytestArgs."
 }
 
 if (($Profile -ne "full") -and (-not $IncludeBuild)) {

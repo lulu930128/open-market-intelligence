@@ -236,7 +236,7 @@ def test_revision_invalidates_distribution_and_recomputes_chart_technical_truth(
     from app.us_market.sector_distribution import read_us_sector_distribution
     from app.us_market.daily_ohlcv_chart import read_us_daily_ohlcv_chart
     from app.us_market.research_service import build_us_market_research
-    from app.market_data.eod_coverage import persist_eod_coverage
+    from app.db.eod_checkpoint import persist_eod_coverage
     from app.us_market.intraday_read_model_cache import (
         us_intraday_cache_generation, get_us_intraday_read_cache, set_us_intraday_read_cache,
     )

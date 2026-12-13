@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import base64
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 import hashlib
 import inspect
@@ -999,17 +999,19 @@ def test_non_trading_day_reads_previous_session_without_false_today_promotion(
 
 def _publish_official_close(
     db: Session, symbol: str, close: float, at: datetime, *,
-    ohl: tuple[float, float, float] | None = None,
+    ohl: tuple[float, float, float] | None = None, volume: int = 1000000,
+    trade_date: date | None = None,
 ) -> None:
+    trade_date = trade_date or at.date()
     template = FIXTURE_PATH.with_name("twse_mi_index_allbut0999_excerpt_20260827.json")
     wire = json.loads(template.read_text(encoding="utf-8"))["payload"]
-    wire["date"] = at.strftime("%Y%m%d")
+    wire["date"] = trade_date.strftime("%Y%m%d")
     table = wire["tables"][0]
     table["title"] = "每日收盤行情"
     opening, high, low = ohl or (close, close, close)
     row = {
-        "證券代號": symbol, "證券名稱": symbol, "成交股數": "1000000",
-        "成交筆數": "1000", "成交金額": str(close * 1000000),
+        "證券代號": symbol, "證券名稱": symbol, "成交股數": str(volume),
+        "成交筆數": "1000", "成交金額": str(close * volume),
         "開盤價": str(opening), "最高價": str(high), "最低價": str(low), "收盤價": str(close),
     }
     table["data"] = [[row.get(field, "--") for field in table["fields"]]]
@@ -1019,10 +1021,10 @@ def _publish_official_close(
         fetchers={TWSE_RWD_DAILY_RESOURCE_ID: lambda _route: response}, clock=lambda: at,
     )
     result = refresh_taiwan_official_daily_venue(
-        db, venue="TWSE", trade_date=at.date(), requested_at=at, acquisition=acquisition, max_external_calls=1,
+        db, venue="TWSE", trade_date=trade_date, requested_at=at, acquisition=acquisition, max_external_calls=1,
     )
     assert result["parsed_count"] == 1
-    assert result["replaced_trade_dates"] == [at.date()]
+    assert result["replaced_trade_dates"] == [trade_date]
 
 
 def test_official_daily_reconciles_session_close_and_wins_on_mismatch(

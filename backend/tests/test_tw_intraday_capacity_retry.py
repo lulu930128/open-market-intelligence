@@ -2,7 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 import json
-from threading import Barrier, Event
+from threading import Barrier, BoundedSemaphore, Event
 from time import monotonic, sleep
 from types import SimpleNamespace
 
@@ -114,6 +114,34 @@ def test_one_blocked_background_task_does_not_stop_another_selected_stock(env):
         assert env.acquisitions == ["2409"]
         # The original bound remains two; this is not unbounded fan-out.
         assert jobs.MARKET_BACKGROUND_MAX_IN_FLIGHT == 2
+    finally:
+        release.set()
+
+
+def test_residual_repair_does_not_start_episode_until_capacity_is_available(env):
+    release = env.fill("market_background")
+    with env.factory() as db:
+        assert scheduler._background_slots(db) == 0
+        assert scheduler._background_slots(db, now=NOW) > 0  # Current-session work retains priority.
+    release.set()
+    wait_for(lambda: jobs.available_background_slots() == 2)
+
+
+def test_production_capacity_schedules_tw_while_both_us_jobs_are_pending(env, monkeypatch):
+    tw, workers = jobs._background_capacity(postgres=True, taiwan=3)
+    monkeypatch.setattr(jobs, "_BACKGROUND_WORKERS", workers)
+    monkeypatch.setattr(scheduler, "MARKET_BACKGROUND_MAX_IN_FLIGHT", tw)
+    monkeypatch.setitem(jobs._materialization_slots, "market_background", BoundedSemaphore(workers))
+    release = env.fill("market_background")
+    try:
+        with env.factory() as db:
+            assert scheduler._background_slots(db) == 3
+        job_id = enqueue(env, stock_id="2409", consumer="completed_session_repair")
+        def finished():
+            with env.factory() as db:
+                return db.get(JobRun, job_id).status == "success"
+        wait_for(finished)
+        assert env.acquisitions == ["2409"] and not release.is_set()
     finally:
         release.set()
 

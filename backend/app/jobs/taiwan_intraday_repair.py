@@ -4,6 +4,8 @@ Acquisition/persistence remain exclusively with the canonical materialization jo
 """
 from __future__ import annotations
 
+from contextlib import closing
+from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 import json
 import hashlib
@@ -14,16 +16,25 @@ from time import monotonic
 from sqlalchemy import case, func, or_, update
 from sqlalchemy.exc import IntegrityError, OperationalError
 
+from app.db.query_expressions import count_value, json_integer
 from app.config import settings
 from app.db.models import JobRun, StockMaster, TaiwanIntradayRepairItem, TaiwanIntradaySchedulerState
 from app.jobs.taiwan_intraday_demand import JOB_TYPE, PREFIX, materialization_request, completed_lane_backoff
-from app.market.trading_calendar import TAIWAN_TZ, latest_completed_taiwan_session_date, previous_taiwan_trading_day
-from app.market.tw_instrument import resolve_taiwan_instrument
-from app.market.tw_intraday_platform import completed_taiwan_intraday_repair_eligibility
-from app.market_data.contracts import InstrumentType
+from app.market.exchange_calendar_cache import exchange_calendar_read_scope
+from app.market.trading_calendar import (
+    TAIWAN_TZ, TAIWAN_EMERGENCY_MARKET_CLOSURES, latest_completed_taiwan_session_date, next_taiwan_trading_day,
+    previous_taiwan_trading_day, taiwan_presentation_session,
+)
+from app.market.tw_instrument import project_taiwan_instrument, resolve_taiwan_instrument
+from app.market.tw_intraday_capabilities import minute_materialization_target
+from app.market.tw_intraday_platform import (
+    COMPLETED_SESSIONS_PER_PAGE, completed_taiwan_intraday_repair_eligibility,
+)
+from app.market_data.contracts import InstrumentKey, InstrumentType
 
 logger = logging.getLogger(__name__)
 AUDIT_PREFIX = "tw-coverage-audit:"
+_WAITING_EVIDENCE = "WAITING_FOR_NEW_MINUTE_EVIDENCE"
 SLICE_SIZE = 32
 AUDIT_HISTORY_PAGE = 16
 FREEZE_SLICE_SIZE = 128
@@ -37,9 +48,21 @@ class _AuditYield(Exception):
 
 
 class AuditSlice:
-    def __init__(self, should_pause=lambda: False):
+    def __init__(self, should_pause=lambda: False, *, submit_read=None):
+        self.submit_read = submit_read
         self.should_pause = should_pause
-        self.deadline = monotonic() + AUDIT_SLICE_SECONDS
+        self.started = monotonic()
+        self.deadline = self.started + AUDIT_SLICE_SECONDS
+        self.metrics = {}
+
+    def record(self, operation, started):
+        entry = self.metrics.setdefault(operation, {"count": 0, "ms": 0})
+        entry["count"] += 1
+        entry["ms"] += round((monotonic() - started) * 1000)
+
+    def report(self, now):
+        return {"at": now.isoformat(), "elapsed_ms": round((monotonic() - self.started) * 1000),
+                "steps": self.metrics, "yield_reason": self.yield_reason()}
 
     def yield_reason(self) -> str | None:
         """Observe cooperative yield without raising across a dispatch boundary."""
@@ -57,6 +80,10 @@ class AuditSlice:
 
 def _aware(value: datetime) -> datetime:
     return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value
+
+
+def _scheduler_time(value: datetime) -> datetime:
+    return value.replace(tzinfo=TAIWAN_TZ) if value.tzinfo is None else value.astimezone(TAIWAN_TZ)
 
 
 def checkpoint(db, key: str, *, initial: dict | None = None):
@@ -81,15 +108,19 @@ def save_checkpoint(db, row, state, now):
     db.commit()
 
 
-def _eligible(db, symbol: str) -> bool:
-    master = db.query(StockMaster).filter(StockMaster.stock_id == symbol).first()
+def _eligible(db, symbol: str) -> InstrumentKey | None:
+    master = db.query(StockMaster).filter(StockMaster.stock_id == symbol).one_or_none()
+    return _eligible_master(symbol, master)
+
+
+def _eligible_master(symbol, master) -> InstrumentKey | None:
     if master is None or not master.is_active:
-        return False
+        return None
     try:
-        instrument = resolve_taiwan_instrument(db, symbol)
+        instrument = project_taiwan_instrument(symbol, master)
     except ValueError:
-        return False
-    return instrument.instrument_type in {InstrumentType.STOCK, InstrumentType.ETF}
+        return None
+    return instrument if instrument.instrument_type in {InstrumentType.STOCK, InstrumentType.ETF} else None
 
 
 def _cycle_budget(db, now):
@@ -115,7 +146,8 @@ def _reserve(db, now) -> bool:
     """Conservative, durable admission reservation, including crash uncertainty."""
     for _ in range(4):
         row, state = _cycle_budget(db, now)
-        if state.get("reserved", 0) >= settings.scheduler_taiwan_intraday_repair_max_symbols_per_window:
+        limit = settings.scheduler_taiwan_intraday_repair_max_symbols_per_window
+        if limit is not None and state.get("reserved", 0) >= limit:
             return False
         revision = row.revision
         state["reserved"] = int(state.get("reserved", 0)) + 1
@@ -131,7 +163,7 @@ def _reserve(db, now) -> bool:
     return False
 
 
-def _observe(db, item, now, reread, frozen=None) -> bool:
+def _observe(db, item, now, reread, frozen=None, *, masters=None) -> bool:
     """Every resolution, including horizon expiry, first checks canonical truth."""
     # Canonical reads may be expensive. Never flush an attached new item or
     # dirty status before reading: that would retain SQLite's writer lock across
@@ -139,11 +171,12 @@ def _observe(db, item, now, reread, frozen=None) -> bool:
     error = None
     coverage = None
     with db.no_autoflush:
-        eligible = _eligible(db, item.stock_id)
+        instrument = (_eligible(db, item.stock_id) if masters is None
+                      else _eligible_master(item.stock_id, masters.get(item.stock_id)))
+        eligible = instrument is not None
         identity_changed = False
         expected = (frozen or {}).get(item.stock_id)
         if eligible and expected:
-            instrument = resolve_taiwan_instrument(db, item.stock_id)
             identity_changed = (instrument.venue != expected["venue"]
                                 or instrument.instrument_type.value != expected["instrument_type"])
             eligible = not identity_changed
@@ -168,6 +201,13 @@ def _observe(db, item, now, reread, frozen=None) -> bool:
         logger.warning("TW repair reread failed %s %s: %s", item.stock_id, item.trade_date, error)
         return False
     item.coverage_json = json.dumps(coverage)
+    status_proof = (expected or {}).get("suspension") or (expected or {}).get("departure")
+    if (status_proof and coverage.get("reread_trade_date") == item.trade_date.isoformat()
+            and coverage.get("current_session_bar_count") == 0):
+        item.coverage_json = json.dumps({**coverage, "instrument_status_evidence": status_proof})
+        item.status = "not_applicable"
+        item.last_reason = status_proof["reason"]
+        return False
     if coverage.get("reread_ready") and coverage.get("reread_trade_date") == item.trade_date.isoformat():
         item.status = "complete"
         item.last_reason = "CANONICAL_COVERAGE_READY"
@@ -179,6 +219,17 @@ def _observe(db, item, now, reread, frozen=None) -> bool:
         return False
     item.status = "pending"
     item.last_reason = "CANONICAL_COVERAGE_INCOMPLETE"
+    if item.acquisition_lane == "repair" and coverage.get("current_session_bar_count") and coverage.get("missing_ranges"):
+        from app.market.intraday_repository import TaiwanIntradayBarRepository
+        sample = TaiwanIntradayBarRepository(db).completed_repair_sample(
+            instrument, item.trade_date, now)
+        if sample:
+            recheck, receipt_ids = sample
+            item.next_check_at = recheck
+            item.last_reason = _WAITING_EVIDENCE
+            item.coverage_json = json.dumps({**coverage, "sampled_raw_result_ids": receipt_ids,
+                                             "next_release_check_at": recheck.isoformat()})
+            return False
     return True
 
 
@@ -211,8 +262,8 @@ def _freeze(db, row, state, target, now, budget=None):
                     save_checkpoint(db, row, state, now)
                 raise
             with db.no_autoflush:
-                if _eligible(db, symbol):
-                    instrument = resolve_taiwan_instrument(db, symbol)
+                instrument = _eligible(db, symbol)
+                if instrument is not None:
                     universe.append({"stock_id": symbol, "venue": instrument.venue,
                                      "instrument_type": instrument.instrument_type.value})
                     item = db.get(TaiwanIntradayRepairItem, (target, symbol))
@@ -256,7 +307,7 @@ def _handoff(item, now, reason, job=None):
         item.last_job_id = job.id
         retry = json.loads(job.result_json or "{}").get("retry_not_before_at")
         if retry:
-            item.next_check_at = max(item.next_check_at, _aware(datetime.fromisoformat(retry)))
+            item.next_check_at = max(item.next_check_at, _aware(datetime.fromisoformat(retry))).astimezone(TAIWAN_TZ)
 
 
 def _normal_slots(db):
@@ -281,13 +332,19 @@ def _scan_normal_members(db, query, now, reread, frozen, budget, batch):
             if previous_status == "active" and item.status not in {"complete", "not_applicable"}:
                 item.status = "active"
             if previous_due is not None:
-                item.next_check_at = max(_aware(previous_due), _aware(item.next_check_at))
+                item.next_check_at = max(_scheduler_time(previous_due), _scheduler_time(item.next_check_at))
         item.scanned_at = now
         db.commit()
 
 
 def _normal_materialization(db, target, now, reread, enqueuer, frozen, budget):
     budget.check()
+    item = TaiwanIntradayRepairItem
+    if db.query(item.stock_id).filter(item.trade_date == target, or_(
+        item.scanned_at.is_(None),
+        (item.acquisition_lane == "normal") & item.status.in_(("pending", "active")),
+    )).first() is None:
+        return
     batch = settings.scheduler_taiwan_completed_materialization_batch_size
     query = db.query(TaiwanIntradayRepairItem).filter(TaiwanIntradayRepairItem.trade_date == target,
         TaiwanIntradayRepairItem.stock_id.in_(list(frozen)))
@@ -342,7 +399,7 @@ def _normal_materialization(db, target, now, reread, enqueuer, frozen, budget):
             TaiwanIntradayRepairItem.stock_id).limit(min(slots, batch)).all()
     for item in items:
         budget.check()
-        if item.scanned_at.replace(tzinfo=None) != now.replace(tzinfo=None) and not _observe(db, item, now, reread, frozen):
+        if _scheduler_time(item.scanned_at) != _scheduler_time(now) and not _observe(db, item, now, reread, frozen):
             db.commit()
             continue
         job = _latest_job(db, item)
@@ -383,7 +440,7 @@ def _normal_materialization(db, target, now, reread, enqueuer, frozen, budget):
 
 def _latest_job(db, item):
     # Recover admission that committed before the backlog could store its id.
-    targets = [f"{PREFIX}TW:{venue}:{item.stock_id}:{item.trade_date}:tw.intraday.1m:1m"
+    targets = [minute_materialization_target(venue, item.stock_id, item.trade_date)
                for venue in ("TWSE", "TPEX")]
     with db.no_autoflush:
         # IN (..., ...) ORDER BY id can make SQLite walk the entire type index
@@ -391,8 +448,281 @@ def _latest_job(db, item):
         ids = [db.query(func.max(JobRun.id)).filter_by(job_type=JOB_TYPE, target=target).scalar()
                for target in targets]
         newest = max((value for value in ids if value is not None), default=None)
+        if item.last_job_id is not None and (newest is None or item.last_job_id > newest):
+            shared = db.get(JobRun, item.last_job_id, populate_existing=True)
+            request = materialization_request(shared) if shared is not None else None
+            if (request and request["stock_id"] == item.stock_id
+                    and item.trade_date.isoformat() in request.get("repair_days", ())):
+                return shared
         job = db.get(JobRun, newest) if newest is not None else None
     return job if job is not None and materialization_request(job) else None
+
+
+@exchange_calendar_read_scope()
+def _history_page(db, item, frozen, now):
+    """Group consecutive, due, audited obligations of the same frozen listing."""
+    from app.market.tw_intraday_capabilities import FUGLE_MINUTE_HISTORY_START
+
+    day, symbol = item.trade_date, item.stock_id
+    presentation = taiwan_presentation_session(now)["trade_date"]
+    if not settings.fugle_api_key or not FUGLE_MINUTE_HISTORY_START <= day < presentation or symbol not in frozen:
+        return ()
+    identity = {key: frozen[symbol][key] for key in ("stock_id", "instrument_type", "venue")}
+    candidates = set()
+    before = after = day
+    for _ in range(COMPLETED_SESSIONS_PER_PAGE - 1):
+        before = previous_taiwan_trading_day(before, include_value=False)
+        after = next_taiwan_trading_day(after)
+        if before >= FUGLE_MINUTE_HISTORY_START:
+            candidates.add(before)
+        if after < presentation:
+            candidates.add(after)
+    row = TaiwanIntradayRepairItem
+    due = {d for (d,) in db.query(row.trade_date).filter(
+        row.stock_id == symbol, row.trade_date.in_(candidates), row.acquisition_lane == "repair",
+        row.status == "pending", row.scanned_at.is_not(None),
+        row.last_reason.in_(("REOPENED_DATED_ROUTE_AVAILABLE", "CANONICAL_COVERAGE_INCOMPLETE")),
+        or_(row.next_check_at.is_(None), row.next_check_at <= now),
+    )}
+    if not due:
+        return ()
+    from app.market.intraday_repository import TaiwanIntradayBarRepository
+    due -= TaiwanIntradayBarRepository(db).historical_report_days(resolve_taiwan_instrument(db, symbol), due)
+    if not due:
+        return ()
+    owner = TaiwanIntradaySchedulerState
+    keys = {f"{AUDIT_PREFIX}{d}": d for d in due}
+    states = db.query(owner).filter(owner.key.in_(keys))
+    if db.get_bind().dialect.name == "postgresql":
+        from sqlalchemy import cast
+        from sqlalchemy.dialects.postgresql import JSONB
+        doc = cast(owner.state_json, JSONB)
+        due = {keys[key] for (key,) in states.with_entities(owner.key).filter(
+            doc["universe_revision"].astext.is_not(None), doc["universe"].contains([identity]))}
+    else:
+        due = {keys[s.key] for s in states if (state := json.loads(s.state_json)).get("universe_revision")
+               and any(all(member.get(k) == v for k, v in identity.items()) for member in state["universe"])}
+    targets = {minute_materialization_target(identity["venue"], symbol, d): d for d in due}
+    for (target,) in db.query(JobRun.target).filter(
+            JobRun.job_type == JOB_TYPE, JobRun.target.in_(targets), JobRun.status.in_(("queued", "running"))):
+        due.discard(targets[target])
+    # A missing target, terminal answer, identity change or active job ends a page.
+    page = [day]
+    while len(page) < COMPLETED_SESSIONS_PER_PAGE and (after := next_taiwan_trading_day(page[-1])) in due:
+        page.append(after)
+    while (len(page) < COMPLETED_SESSIONS_PER_PAGE
+           and (before := previous_taiwan_trading_day(page[0], include_value=False)) in due):
+        page.insert(0, before)
+    return tuple(page) if len(page) > 1 else ()
+
+
+def _share_receipt_window(db, item, job, page, now):
+    """Link still-pending neighbours to the admitted operation, never mark them ready."""
+    request = materialization_request(job)
+    if not request or request.get("repair_days") != [d.isoformat() for d in page]:
+        return
+    row = TaiwanIntradayRepairItem
+    db.execute(update(row).where(row.stock_id == item.stock_id, row.trade_date.in_(set(page) - {item.trade_date}),
+        row.acquisition_lane == "repair", row.status == "pending",
+        or_(row.next_check_at.is_(None), row.next_check_at <= now),
+    ).values(status="active", last_job_id=job.id, updated_at=now, next_check_at=now,
+             last_reason="SHARED_RECEIPT_PENDING_REREAD", attempt_count=row.attempt_count + 1),
+        execution_options={"synchronize_session": False})
+
+
+def _coverage_revision(db, stock_id):
+    from app.db.models import TaiwanTechnicalInputRevision as Revision
+    from app.market.exchange_calendar_cache import exchange_calendar_semantic_revision
+
+    row = db.query(Revision.generation, Revision.intraday_generation).filter_by(stock_id=stock_id).one_or_none()
+    return tuple(row or (0, 0)), exchange_calendar_semantic_revision("tw")
+
+
+def _read_completed_coverage(publication, symbol, target, now):
+    from app.jobs.postgres_readers import snapshot_session
+    from app.jobs.taiwan_intraday_demand import _reread
+
+    request = {"stock_id": symbol, "trade_date": target.isoformat(), "realtime_policy": "prefer_live"}
+    with snapshot_session(publication) as db:
+        revision = _coverage_revision(db, symbol)
+        coverage = _reread(db, request, now)
+        if revision != _coverage_revision(db, symbol):
+            return None
+        return request, now, revision, coverage
+
+
+def _coverage_result(task):
+    try:
+        return task.result()
+    except Exception as exc:
+        logger.warning("TW audit snapshot unavailable: %s", type(exc).__name__)
+        return None
+
+
+def _matches_coverage(result, request, now, revision):
+    return (result and result[0] == request and result[1] == now
+            and result[3].get("reread_trade_date") == request["trade_date"]
+            and result[2] == revision)
+
+
+def _consume_coverage(task, db, request, now, reread, budget=None):
+    started = monotonic()
+    result = _coverage_result(task)
+    if result and _matches_coverage(result, request, now, _coverage_revision(db, request["stock_id"])):
+        if budget:
+            budget.record("snapshot_wait_and_validate", started)
+        return result[3]
+    if budget:
+        budget.record("snapshot_invalidated", started)
+    return reread(db, request, now)
+
+
+@dataclass(frozen=True)
+class _ReadyPage:
+    """Terminal jobs with positive snapshot reads. No item has been changed yet."""
+    rows: tuple
+
+
+def _repair_identity(item):
+    return item.stock_id, item.trade_date, item.status, item.last_job_id, item.updated_at
+
+
+def _owes_reread(item):
+    # The due-time filter has already run. These members have a previous
+    # receipt and can become complete without any provider capacity.
+    return item.status == "active" or item.last_reason == _WAITING_EVIDENCE
+
+
+def _settle_ready_page(db, page, target, now, frozen, budget):
+    """Revalidate the bounded page in one query after all canonical readers return."""
+    from app.db.models import TaiwanTechnicalInputRevision as Revision
+    from app.market.exchange_calendar_cache import exchange_calendar_semantic_revision
+
+    if budget.should_pause():
+        raise _AuditYield("scheduler_pause")
+    started = monotonic()
+    item = TaiwanIntradayRepairItem
+    results = dict(page.rows)
+    calendar = exchange_calendar_semantic_revision("tw")
+    rows = db.query(item, StockMaster, Revision.generation, Revision.intraday_generation).join(
+        JobRun, JobRun.id == item.last_job_id
+    ).outerjoin(StockMaster, StockMaster.stock_id == item.stock_id).outerjoin(
+        Revision, Revision.stock_id == item.stock_id
+    ).filter(
+        item.trade_date == target, item.stock_id.in_([key[0] for key in results]),
+        item.acquisition_lane == "repair",
+        or_(item.status == "active", (item.status == "pending")
+            & (item.last_reason == _WAITING_EVIDENCE) & (item.next_check_at <= now)),
+        JobRun.job_type == JOB_TYPE, JobRun.status.in_(("success", "error")), JobRun.ended_at <= now,
+    ).order_by(item.stock_id).populate_existing().with_for_update(of=item, skip_locked=True).all()
+    masters = {row.stock_id: master for row, master, *_ in rows}
+    for row, _, generation, intraday in rows:
+        result = results.get(_repair_identity(row))
+        request = {"stock_id": row.stock_id, "trade_date": target.isoformat(), "realtime_policy": "prefer_live"}
+        revision = ((generation or 0, intraday or 0), calendar)
+        if not _matches_coverage(result, request, now, revision) or not result[3].get("reread_ready"):
+            # Leave the active obligation due for a fresh read. Never settle a changed snapshot.
+            continue
+        _observe(db, row, now, lambda *_: result[3], frozen, masters=masters)
+    db.commit()
+    budget.record("active_page", started)
+
+
+def _ordered_repair_reads(db, items, slots, now, budget, reread):
+    """Overlap the existing canonical reads only. No reservations or writes in readers."""
+    from concurrent.futures import wait
+    from functools import partial
+
+    submit = getattr(budget, "submit_read", None)
+    width = settings.taiwan_completed_coverage_read_workers
+    if (not submit or width <= 1 or not items or not settings.postgres_publication_id
+            or db.get_bind().dialect.name != "postgresql"):
+        yield from ((item, reread) for item in items)
+        return
+
+    active = {i.last_job_id for i in items if _owes_reread(i) and i.last_job_id}
+    finished = {j for j, in db.query(JobRun.id).filter(
+        JobRun.id.in_(active), JobRun.job_type == JOB_TYPE,
+        JobRun.status.in_(("success", "error")), JobRun.ended_at <= now)}
+    plan = {}
+    receipts = set()
+    for pos, item in enumerate(items):
+        if _owes_reread(item):
+            if item.last_job_id not in finished:
+                continue
+            receipts.add(pos)
+        elif slots <= 0:
+            continue
+        plan[pos] = _repair_identity(item)
+    pending = {}
+    ready = []
+
+    def dispatch(index):
+        nonlocal submit
+        if not submit or budget.yield_reason() or index in pending:
+            return
+        symbol, day, *_ = plan[index]
+        try:
+            task = submit(_read_completed_coverage, settings.postgres_publication_id, symbol, day, now)
+        except Exception as exc:
+            logger.warning("TW audit reader unavailable: %s", type(exc).__name__)
+            task = None
+        if task is None:
+            submit = None
+        else:
+            pending[index] = task
+
+    try:
+        # Terminal receipts owe a read even when all acquisition slots are in
+        # use. Queue this bounded page together on the existing reader pool.
+        # Unclaimed work still follows the available slots and lookahead.
+        for index in plan:
+            if index in receipts:
+                dispatch(index)
+        for i, item in enumerate(items):
+            if budget.yield_reason():
+                # Include completed positive results in the same guarded
+                # transaction. Never wait for more work past the slice.
+                if not budget.should_pause():
+                    for index, task in pending.items():
+                        if index < i or index not in receipts or not task.done():
+                            continue
+                        result = _coverage_result(task)
+                        if result and result[3].get("reread_ready"):
+                            ready.append((plan[index], result))
+                if ready:
+                    yield _ReadyPage(tuple(ready))
+                    ready.clear()
+                budget.check()
+            for index in range(i, min(len(items), i + width)):
+                if index in plan:
+                    dispatch(index)
+            if i in pending:
+                task = pending[i]
+                if i in receipts:
+                    started = monotonic()
+                    result = _coverage_result(task)
+                    budget.record("active_snapshot_wait", started)
+                    if result and result[3].get("reread_ready"):
+                        ready.append((plan[i], result))
+                        continue
+            if ready:
+                yield _ReadyPage(tuple(ready))
+                ready.clear()
+            if i in pending:
+                db.refresh(item)
+                if plan[i] != _repair_identity(item):
+                    continue
+                yield item, partial(_consume_coverage, task, reread=reread, budget=budget)
+            else:
+                yield item, reread
+        if ready:
+            yield _ReadyPage(tuple(ready))
+    finally:
+        # No active read may outlive the scheduler's quiescence receipt.
+        for task in pending.values():
+            task.cancel()
+        wait([task for task in pending.values() if not task.done()])
 
 
 def _process_backlog(db, target, now, reread, enqueuer, background_slots, frozen, budget):
@@ -402,14 +732,43 @@ def _process_backlog(db, target, now, reread, enqueuer, background_slots, frozen
         TaiwanIntradayRepairItem.acquisition_lane == "repair",
         TaiwanIntradayRepairItem.status.in_(("pending", "active")),
         or_(TaiwanIntradayRepairItem.next_check_at.is_(None), TaiwanIntradayRepairItem.next_check_at <= now),
-    ).order_by(case((TaiwanIntradayRepairItem.status == "active", 0), else_=1),
+    ).order_by(case((TaiwanIntradayRepairItem.status == "active", 0),
+                    (TaiwanIntradayRepairItem.last_reason == _WAITING_EVIDENCE, 1), else_=2),
                TaiwanIntradayRepairItem.attempt_count, TaiwanIntradayRepairItem.updated_at,
                TaiwanIntradayRepairItem.stock_id).limit(SLICE_SIZE).all()
     slots = background_slots(db)
-    for item in items:
+    with closing(_ordered_repair_reads(db, items, slots, now, budget, reread)) as reads:
+        _settle_backlog(db, target, now, reread, enqueuer, slots, frozen, budget, reads)
+
+
+def _settle_backlog(db, target, now, reread, enqueuer, slots, frozen, budget, reads):
+    for entry in reads:
+        if isinstance(entry, _ReadyPage):
+            _settle_ready_page(db, entry, target, now, frozen, budget)
+            continue
+        item, canonical_read = entry
         budget.check()
         was_active = item.status == "active"
-        repairable = _observe(db, item, now, reread, frozen)
+        if was_active and item.last_job_id is not None:
+            current = db.get(JobRun, item.last_job_id, populate_existing=True)
+            if current is not None and current.status in {"queued", "running"}:
+                request = materialization_request(current)
+                if (request and request["stock_id"] == item.stock_id
+                        and (request["trade_date"] == target.isoformat()
+                             or target.isoformat() in request.get("repair_days", ()))
+                        and now < _aware(datetime.fromisoformat(request["expires_at"]))):
+                    # The job owns its reread and provider transaction. A
+                    # second projection of all minutes here cannot advance it.
+                    continue
+        # Pending rows are already observed. Do not spend the rest of a
+        # dispatch slice repeatedly reading them with no available worker.
+        # Expired obligations still require one last canonical read.
+        if (not _owes_reread(item) and slots <= 0 and item.scanned_at is not None
+                and completed_taiwan_intraday_repair_eligibility(str(target), now=now)["eligible"]):
+            break
+        started = monotonic()
+        repairable = _observe(db, item, now, canonical_read, frozen)
+        budget.record("active_observation" if was_active else "pending_observation", started)
         job = _latest_job(db, item) if item.status not in {"complete", "not_applicable"} else None
         if job is not None:
             item.last_job_id = job.id
@@ -418,6 +777,7 @@ def _process_backlog(db, target, now, reread, enqueuer, background_slots, frozen
             # episode or close an obligation while that owner still has it.
             if job.status in {"queued", "running"}:
                 item.status = "active"
+                item.next_check_at = now + timedelta(seconds=settings.scheduler_taiwan_intraday_repair_interval_seconds)
                 db.commit()
                 continue
             result = json.loads(job.result_json or "{}")
@@ -437,19 +797,27 @@ def _process_backlog(db, target, now, reread, enqueuer, background_slots, frozen
         if (not repairable or slots <= 0 or (backoff and now < backoff)
                 or not _reserve(db, now)):
             continue
+        started = monotonic()
+        page = _history_page(db, item, frozen, now)
+        budget.record("history_page", started)
         # Save attempted admission before invoking the independently committing
         # Job owner. A crash never loses the coverage obligation or its budget.
         item.attempt_count += 1
         db.commit()
+        started = monotonic()
         try:
             job, created = enqueuer(db, stock_id=item.stock_id, trade_date=target.isoformat(),
                 requested_at=now, consumer="completed_session_repair", timeout_seconds=120,
-                max_external_calls=2)
+                max_external_calls=1 if page else 2, observed_repair=item,
+                **({"repair_days": page} if page else {}))
             if job is not None:
                 item.last_job_id = job.id
+                if created and page:
+                    _share_receipt_window(db, item, job, page, now)
                 item.status = "active" if job.status in {"queued", "running"} else "pending"
                 if item.status == "active":
                     slots -= 1
+                    item.next_check_at = now + timedelta(seconds=settings.scheduler_taiwan_intraday_repair_interval_seconds)
                 # Even a terminal success must pass an exact-date reread.
                 elif job.status == "success":
                     _observe(db, item, now, reread, frozen)
@@ -459,9 +827,42 @@ def _process_backlog(db, target, now, reread, enqueuer, background_slots, frozen
             item.status = "pending"
             logger.warning("TW repair admission failed %s %s: %s", item.stock_id, target, type(exc).__name__)
         db.commit()
+        budget.record("admission", started)
 
 
-def _summary(db, row, state, target, now):
+def _provider_metrics(db, target):
+    # Keep the source/time/target predicates ahead of JSON decoding. The same
+    # large receipt supplies four measures and must be decoded only once.
+    from sqlalchemy import select
+    from app.db.query_expressions import parsed_json_document, json_count_field
+
+    scoped = (select(JobRun.request_json, JobRun.result_json)
+        .where(JobRun.job_type == JOB_TYPE, JobRun.target.like(f"{PREFIX}%:{target}:tw.intraday.1m:1m"),
+               JobRun.created_at >= datetime.combine(target, time.min, TAIWAN_TZ).astimezone(timezone.utc))
+        .cte("daily_demands").prefix_with("MATERIALIZED", dialect="postgresql"))
+    requests = (select(parsed_json_document(db, scoped.c.request_json).label("request"), scoped.c.result_json)
+                .cte("requests").prefix_with("MATERIALIZED", dialect="postgresql"))
+
+    def request_field(key):
+        if db.get_bind().dialect.name == "postgresql":
+            return requests.c.request[key].astext
+        return func.json_extract(requests.c.request, "$." + key)
+
+    reports = (select(parsed_json_document(db, requests.c.result_json).label("document"))
+               .where(request_field("trade_date") == target.isoformat(),
+                      request_field("consumer").in_(("completed_session", "completed_session_repair")))
+               .cte("reports").prefix_with("MATERIALIZED", dialect="postgresql"))
+    failure, backoff, attempts = (json_count_field(db, reports.c.document, field) for field in
+                                  ("provider_failure_count", "provider_backoff_count", "attempt_count"))
+    failures, backoffs, retries, unknown = db.execute(select(
+        func.coalesce(func.sum(failure), 0), func.coalesce(func.sum(backoff), 0),
+        func.coalesce(func.sum(case((attempts > 1, attempts - 1), else_=0)), 0),
+        func.count() - func.count(failure))).one()
+    return dict(provider_failure_count=count_value(failures), provider_backoff_count=count_value(backoffs),
+                provider_retry_count=count_value(retries), provider_metrics_unknown_jobs=count_value(unknown))
+
+
+def _summary(db, row, state, target, now, *, sample_providers=True):
     members = [item["stock_id"] for item in state.get("universe", [])]
     query = db.query(TaiwanIntradayRepairItem).filter(
         TaiwanIntradayRepairItem.trade_date == target)
@@ -483,7 +884,7 @@ def _summary(db, row, state, target, now):
         if lane == "repair":
             repair_counts[status] = repair_counts.get(status, 0) + count
             normal_failed += normal_count
-            repair_retry += attempts or 0
+            repair_retry += count_value(attempts)
         elif status == "complete":
             normal_succeeded += normal_count
     pending = counts.get("pending", 0)
@@ -500,18 +901,12 @@ def _summary(db, row, state, target, now):
         item.status == "active", JobRun.status == "queued").count()
     complete = counts.get("complete", 0)
     terminal = unfillable + counts.get("not_applicable", 0)
-    result_json = func.coalesce(func.nullif(JobRun.result_json, ""), "{}")
-    metric = lambda key: func.coalesce(func.json_extract(result_json, "$." + key), 0)
-    failures, backoffs, retries, unknown = db.query(
-        func.coalesce(func.sum(metric("provider_failure_count")), 0),
-        func.coalesce(func.sum(metric("provider_backoff_count")), 0),
-        func.coalesce(func.sum(func.max(0, metric("attempt_count") - 1)), 0),
-        func.count(case((func.json_type(result_json, "$.provider_failure_count").is_(None), 1))),
-    ).filter(
-        JobRun.job_type == JOB_TYPE, JobRun.target.like(PREFIX + "%"),
-        func.json_extract(JobRun.request_json, "$.trade_date") == target.isoformat(),
-        func.json_extract(JobRun.request_json, "$.consumer").in_(("completed_session", "completed_session_repair")),
-    ).one()
+    # Provider diagnostics are historical counters. Sample once per execution
+    # window and at closure. Coverage, active and terminal counts are live.
+    sampled = state.get("provider_metrics_as_of")
+    needs_sample = not sampled or datetime.fromisoformat(sampled) < datetime.fromisoformat(budget["window_start"])
+    if (sample_providers and needs_sample) or (closed and not state.get("lifecycle_complete")):
+        state.update(_provider_metrics(db, target), provider_metrics_as_of=now.isoformat())
     if complete and not state.get("first_completion_at"):
         state["first_completion_at"] = now.isoformat()
     if closed and not state.get("lifecycle_completed_at"):
@@ -525,8 +920,6 @@ def _summary(db, row, state, target, now):
         terminal_count=terminal, remaining_count=pending + active,
         normal_submitted_count=normal_submitted, normal_succeeded_count=normal_succeeded,
         normal_failed_count=normal_failed, repair_retry_count=repair_retry,
-        provider_failure_count=failures, provider_backoff_count=backoffs,
-        provider_retry_count=retries, provider_metrics_unknown_jobs=unknown,
         completion_ratio=complete / sum(counts.values()) if counts else 0,
         terminal_ratio=terminal / sum(counts.values()) if counts else 0,
         duration_seconds=duration, throughput_symbols_per_minute=complete * 60 / duration if duration else 0,
@@ -535,11 +928,13 @@ def _summary(db, row, state, target, now):
         completed_repair_count=repair_counts.get("complete", 0), unfillable_count=unfillable,
         not_applicable_count=counts.get("not_applicable", 0),
         repair_backlog_empty=repair_counts.get("pending", 0) + repair_counts.get("active", 0) == 0, lifecycle_complete=closed,
-        repair_complete=closed and unfillable == 0, data_complete=closed and unfillable == 0,
+        repair_complete=closed and unfillable == 0,
+        data_complete=closed and unfillable == 0 and not state.get("market_closure"),
         admission_window_start=budget["window_start"], admission_window_end=budget["window_end"],
         admissions_reserved=budget.get("reserved", 0),
         admission_limit=settings.scheduler_taiwan_intraday_repair_max_symbols_per_window,
-        repair_budget_exhausted=budget.get("reserved", 0) >= settings.scheduler_taiwan_intraday_repair_max_symbols_per_window)
+        repair_budget_exhausted=(settings.scheduler_taiwan_intraday_repair_max_symbols_per_window is not None
+            and budget.get("reserved", 0) >= settings.scheduler_taiwan_intraday_repair_max_symbols_per_window))
     save_checkpoint(db, row, state, now)
     return state
 
@@ -551,10 +946,27 @@ def _audit_session_turn(db, newest, now):
     turn = db.get(model, "tw-coverage-turn")
     cursor = json.loads(turn.state_json) if turn is not None else {}
     after = cursor.get("after_key", AUDIT_PREFIX)
-    query = db.query(model.key, func.json_extract(model.state_json, "$.lifecycle_complete"),
-                     func.json_type(model.state_json, "$.universe_revision")).filter(
-        model.key < newest.key,
-    ).order_by(model.key)
+    # The second slot after today's turn can settle a finished page. Never
+    # advance the rotation cursor for this shortcut or consume an older-first
+    # turn: an active stream of receipts must not starve untouched sessions.
+    if not cursor.get("older_first"):
+        item = TaiwanIntradayRepairItem
+        ready = db.query(item.trade_date).join(JobRun, JobRun.id == item.last_job_id).filter(
+            item.trade_date < date.fromisoformat(newest.key[len(AUDIT_PREFIX):]),
+            item.status == "active", item.acquisition_lane == "repair",
+            or_(item.next_check_at.is_(None), item.next_check_at <= now),
+            JobRun.status.notin_(("queued", "running")),
+        ).order_by(item.updated_at, item.trade_date).first()
+        if ready:
+            due = db.get(model, f"{AUDIT_PREFIX}{ready.trade_date}")
+            if due is not None:
+                if turn is None:
+                    turn, _ = checkpoint(db, "tw-coverage-turn")
+                save_checkpoint(db, turn, dict(cursor, older_first=True), now)
+                return [newest, due]
+    # Inspect the frozen JSON only up to the first open session. Parsing the
+    # whole page three times on PostgreSQL dominated a short dispatch slice.
+    query = db.query(model.key).filter(model.key < newest.key).order_by(model.key)
     page = query.filter(model.key > after).limit(AUDIT_HISTORY_PAGE).all()
     if not page and after != AUDIT_PREFIX:
         # The empty probe examined no JSON. Wrap so small backlogs retain cadence.
@@ -562,7 +974,18 @@ def _audit_session_turn(db, newest, now):
     selected = [newest]
     if not page and not cursor:
         return selected
-    older_key = next((key for key, closed, revision in page if closed != 1 or revision is None), None)
+    older_key = None
+    for (key,) in page:
+        candidate = db.get(model, key)
+        if candidate is None:
+            continue
+        state = json.loads(candidate.state_json)
+        if (state.get("lifecycle_complete") != 1 or state.get("universe_revision") is None
+                or (state.get("unfillable_count") and (
+                    date.fromisoformat(key[len(AUDIT_PREFIX):]) in TAIWAN_EMERGENCY_MARKET_CLOSURES
+                    or completed_taiwan_intraday_repair_eligibility(key[len(AUDIT_PREFIX):], now=now)["eligible"]))):
+            older_key = key
+            break
     next_cursor = dict(cursor)
     if older_key is None:
         next_cursor["after_key"] = page[-1].key if len(page) == AUDIT_HISTORY_PAGE else AUDIT_PREFIX
@@ -581,6 +1004,88 @@ def _audit_session_turn(db, newest, now):
     return selected
 
 
+def _reopen_reachable(db, row, state, target, now):
+    """Reconsider horizon exits under current dated routes and verified closures."""
+    closure = TAIWAN_EMERGENCY_MARKET_CLOSURES.get(target)
+    if closure is not None:
+        from app.market.intraday_repository import TaiwanIntradayBarRepository
+
+        # A calendar correction may explain a wholly missing session. Never
+        # discard or reclassify a recorded positive or still-running obligation.
+        item = TaiwanIntradayRepairItem
+        session = db.query(item).filter(item.trade_date == target)
+        if (session.filter(item.status.in_(("active", "complete"))).first()
+                or TaiwanIntradayBarRepository(db).has_stored_session_bars(target)):
+            return
+        changed = session.filter(
+            item.status == "unfillable", item.last_reason == "OUT_OF_REPAIR_HORIZON",
+            json_integer(item.coverage_json, "$.current_session_bar_count") == 0,
+            func.json_extract(item.coverage_json, "$.reread_trade_date") == str(target),
+        ).update({item.status: "not_applicable", item.last_reason: closure.reason_code,
+                  item.updated_at: now}, synchronize_session=False)
+        if changed:
+            state["market_closure"] = dict(at=now.isoformat(), trade_date=str(target), source=closure.source,
+                reason_code=closure.reason_code, name=closure.name, reclassified=changed,
+                previous_reason="OUT_OF_REPAIR_HORIZON", previous_unfillable_count=state.get("unfillable_count"))
+            state.update(unfillable_count=state.get("unfillable_count", changed) - changed, data_complete=False)
+            save_checkpoint(db, row, state, now)
+        else:
+            db.rollback()
+        return
+    if not completed_taiwan_intraday_repair_eligibility(str(target), now=now)["eligible"]:
+        return
+    item = TaiwanIntradayRepairItem
+    changed = db.execute(update(item).where(item.trade_date == target, item.status == "unfillable",
+        item.last_reason.in_(("OUT_OF_REPAIR_HORIZON", "OUT_OF_REPAIR_HORIZON_WITH_READ_FAILURE")),
+    ).values(status="pending", acquisition_lane="repair", next_check_at=now,
+        last_reason="REOPENED_DATED_ROUTE_AVAILABLE", updated_at=now),
+        execution_options={"synchronize_session": False}).rowcount
+    if changed:
+        state.setdefault("horizon_recoveries", []).append(dict(at=now.isoformat(), reopened=changed,
+            previous_closed_at=state.pop("lifecycle_completed_at", None)))
+        state.update(lifecycle_complete=False, repair_complete=False, data_complete=False,
+                     repair_backlog_empty=False, next_repair_cycle_at=now.isoformat())
+        save_checkpoint(db, row, state, now)
+    else:
+        db.rollback()
+
+
+def _wake_regular_activity(db, row, state, target, frozen, now):
+    """A new venue receipt makes a previously sampled gap worth rereading.
+
+    Wake only the original dated obligations. Successful, running, expired
+    and provider-backoff work retain their state and ownership.
+    """
+    from app.market.daily_price_repository import TaiwanOfficialDailyBarRepository
+    from app.market.taiwan_rules import taiwan_daily_price_release_at
+
+    if now < taiwan_daily_price_release_at(target):
+        return
+    candidates = {s for s, ref in frozen.items()
+                  if ref.get("venue") == "TPEX" and ref.get("instrument_type") == "stock"}
+    if not candidates:
+        return
+    item = TaiwanIntradayRepairItem
+    waiting = (
+        item.trade_date == target, item.acquisition_lane == "repair", item.status == "pending",
+        item.last_reason == _WAITING_EVIDENCE, item.next_check_at > now,
+    )
+    if not db.query(item.stock_id).filter(*waiting).first():
+        return
+    report = TaiwanOfficialDailyBarRepository(db).tpex_regular_activity(target, as_of=now)
+    if not report or state.get("tpex_regular_receipt", {}).get("id") == report[0]:
+        return
+    covered = sorted(candidates.intersection(report[2]))
+    count = db.execute(update(item).where(*waiting, item.stock_id.in_(covered)).values(
+        next_check_at=now, updated_at=now), execution_options={"synchronize_session": "fetch"}).rowcount
+    state["tpex_regular_receipt"] = {
+        "id": report[0], "sha256": report[1], "at": now.isoformat(), "rechecks": count,
+    }
+    if count:
+        state["next_repair_cycle_at"] = now.isoformat()
+    save_checkpoint(db, row, state, now)
+
+
 def audit_completed_sessions(db, *, now, reread, enqueuer, background_slots, budget=None):
     if not _pass_lock.acquire(blocking=False):
         return {"status": "skipped", "reason": "coverage_audit_in_flight"}
@@ -592,27 +1097,76 @@ def audit_completed_sessions(db, *, now, reread, enqueuer, background_slots, bud
             latest = previous_taiwan_trading_day(latest, include_value=False)
         newest, _ = checkpoint(db, f"{AUDIT_PREFIX}{latest}", initial={"trade_date": latest.isoformat()})
         selected = _audit_session_turn(db, newest, now)
+        # A prior session's current-date endpoints can disappear on the next
+        # open. Prioritize the first repair pass while those receipts are
+        # reachable. Previously attempted days still take their audit turns.
+        if (selected[0].key != newest.key and db.query(TaiwanIntradayRepairItem.stock_id).filter(
+                TaiwanIntradayRepairItem.trade_date == latest,
+                TaiwanIntradayRepairItem.status == "pending",
+                TaiwanIntradayRepairItem.acquisition_lane == "repair",
+                TaiwanIntradayRepairItem.attempt_count == 0,
+                or_(TaiwanIntradayRepairItem.next_check_at.is_(None),
+                    TaiwanIntradayRepairItem.next_check_at <= now)).first() is not None):
+            selected.reverse()
         summaries = []
         for row in selected:
             budget.check()
             state = json.loads(row.state_json)
             target = date.fromisoformat(row.key[len(AUDIT_PREFIX):])
             _freeze(db, row, state, target, now, budget)
+            if state.get("unfillable_count"):
+                _reopen_reachable(db, row, state, target, now)
             budget.check()
-            frozen = {item["stock_id"]: item for item in state.get("universe", [])}
-            _normal_materialization(db, target, now, reread, enqueuer, frozen, budget)
-            due = state.get("next_repair_cycle_at")
-            if due is None or now >= datetime.fromisoformat(due):
-                _process_backlog(db, target, now, reread, enqueuer, background_slots, frozen, budget)
-                state["next_repair_cycle_at"] = (now + timedelta(
-                    seconds=settings.scheduler_taiwan_intraday_repair_interval_seconds)).isoformat()
-            budget.check()
+            # Once this frozen inventory has no remaining obligation, keep
+            # the live counts without reloading its venue/event evidence on
+            # every historical turn. Reopened rows still use the normal path.
+            if state.get("lifecycle_complete") and state.get("universe_revision"):
+                item = TaiwanIntradayRepairItem
+                open_item = db.query(item.stock_id).filter(item.trade_date == target, or_(
+                    item.scanned_at.is_(None), item.status.in_(("pending", "active")))).first()
+                if not open_item:
+                    summaries.append(_summary(db, row, state, target, now))
+                    continue
+            # The frozen inventory is immutable. Evaluate newly published
+            # whole-session suspension receipts separately, once per date.
+            from app.market.tw_corporate_events import taiwan_session_suspensions
+            from app.market.tw_universe import effective_venue_departure_evidence
+            started = monotonic()
+            frozen = {item["stock_id"]: dict(item) for item in state.get("universe", [])}
+            venues = {key: value["venue"] for key, value in frozen.items()}
+            for symbol, proof in taiwan_session_suspensions(venues, target, available_at=now).items():
+                frozen[symbol]["suspension"] = proof
+            for symbol, proof in effective_venue_departure_evidence(
+                    db, venues, trade_date=target, available_at=now).items():
+                frozen[symbol]["departure"] = proof
+            _wake_regular_activity(db, row, state, target, frozen, now)
+            budget.record("status_evidence", started)
+            try:
+                _normal_materialization(db, target, now, reread, enqueuer, frozen, budget)
+                due = state.get("next_repair_cycle_at")
+                if due is None or now >= datetime.fromisoformat(due):
+                    _process_backlog(db, target, now, reread, enqueuer, background_slots, frozen, budget)
+                    budget.check()
+                    state["next_repair_cycle_at"] = (now + timedelta(
+                        seconds=settings.scheduler_taiwan_intraday_repair_interval_seconds)).isoformat()
+                budget.check()
+            except _AuditYield as exc:
+                if str(exc) == "slice_budget" and not budget.should_pause():
+                    # Publish only durable progress. A busy date can exhaust
+                    # every turn. Do not postpone its counts until a quiet day.
+                    db.rollback()
+                    persisted = json.loads(row.state_json)
+                    if not budget.should_pause():
+                        persisted["last_audit_slice"] = budget.report(now)
+                        _summary(db, row, persisted, target, now, sample_providers=False)
+                raise
+            state["last_audit_slice"] = budget.report(now)
             summaries.append(_summary(db, row, state, target, now))
         latest_summary = next(item for item in summaries if item["trade_date"] == latest.isoformat())
         return {**latest_summary, "sessions": summaries}
     except _AuditYield as exc:
-        # Previous per-item commits remain durable. Do not run an expensive
-        # summary or advance the repair-cycle deadline on an unfinished slice.
+        # Previous per-item commits remain durable. Never advance the
+        # repair-cycle deadline on an unfinished slice.
         db.rollback()
         return {"status": "partial", "reason": str(exc),
                 "coverage_scan_complete": False, "lifecycle_complete": False,

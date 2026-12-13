@@ -44,6 +44,8 @@ def upsert_us_sec_fact_records(
     updated_count = 0
 
     try:
+        from app.db.postgres_coordination import reserve_market_writes
+        reserve_market_writes(db, {f"us-sec-companyfacts:{row.cik}" for row in records})
         # Companyfacts contains tens of thousands of facts. Read bounded key
         # batches before mutating so SELECT/autoflush is not repeated per fact.
         # Keep input order and the old duplicate-key update/count semantics.
@@ -245,16 +247,21 @@ def _us_sec_metric_to_dict(metric: str, fact: USSecCompanyFact) -> dict:
     }
 
 
+PROFILE_WRITE_KEY = "us.company_profile"
+
+
 def upsert_us_company_profile_records(
     db: Session,
     records: list[USCompanyProfileRecord],
 ) -> dict:
+    from app.db.postgres_coordination import reserve_market_writes
+    reserve_market_writes(db, [PROFILE_WRITE_KEY])
     inserted_count = 0
     updated_count = 0
 
     for record in records:
         existing = (
-            db.query(USCompanyProfile)
+            db.query(USCompanyProfile).populate_existing()
             .filter(USCompanyProfile.provider == record.provider)
             .filter(USCompanyProfile.symbol == record.symbol)
             .first()

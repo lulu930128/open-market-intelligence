@@ -13,9 +13,8 @@ from app.db.models import (
 )
 from app.market.market_chips import expected_market_chip_date
 from app.market.taiwan_rules import expected_institutional_trade_date
-from app.resource_market.fx_freshness import evaluate_fx_freshness, fx_daily_data_date
+from app.resource_market.fx_freshness import completed_fx_data_date, evaluate_fx_freshness, fx_daily_data_date
 
-FX_HISTORY_QUERY_LIMIT = 80
 FLOW_WINDOWS = (1, 5, 20)
 FX_NEUTRAL_BAND_5D_PCT = 0.15
 FX_NEUTRAL_BAND_20D_PCT = 0.30
@@ -146,7 +145,7 @@ def build_fx_flow_context(
 
 
 def _build_fx_trend(db: Session, *, now: datetime) -> dict[str, Any]:
-    observed_points = _latest_fx_daily_points(db)
+    observed_points = _latest_fx_daily_points(db, now=now)
     observed_latest = observed_points[0] if observed_points else None
     expected_probe = evaluate_fx_freshness(
         purpose="daily_trend",
@@ -158,8 +157,8 @@ def _build_fx_trend(db: Session, *, now: datetime) -> dict[str, Any]:
     points = [
         point
         for point in observed_points
-        if expected_probe.expected_data_date is None
-        or point["data_date"] <= expected_probe.expected_data_date
+        if point["released"] and (expected_probe.expected_data_date is None
+                                  or point["data_date"] <= expected_probe.expected_data_date)
     ]
     latest = points[0] if points else None
     usd_twd_change_1d = _fx_change(points, days=1, inverse=False)
@@ -212,46 +211,51 @@ def _build_fx_trend(db: Session, *, now: datetime) -> dict[str, Any]:
     }
 
 
-def _latest_fx_daily_points(db: Session) -> list[dict[str, Any]]:
+def _latest_fx_daily_points(db: Session, *, now: datetime) -> list[dict[str, Any]]:
     for symbol in ("USD-TWD", "TWD-USD"):
         rows = (
             db.query(ResourceOhlcvBar)
             .filter(
                 ResourceOhlcvBar.symbol == symbol,
                 ResourceOhlcvBar.interval == "1d",
+                ResourceOhlcvBar.fetched_at <= now,
+                ResourceOhlcvBar.bar_time <= now,
             )
             .order_by(
                 ResourceOhlcvBar.bar_time.desc(),
                 ResourceOhlcvBar.fetched_at.desc(),
                 ResourceOhlcvBar.id.desc(),
             )
-            .limit(FX_HISTORY_QUERY_LIMIT)
-            .all()
+            .yield_per(max(FLOW_WINDOWS) + 1)
         )
-        points: list[dict[str, Any]] = []
-        seen_dates: set[date] = set()
+        by_date = {}
+        qualified = 0
         for row in rows:
             if not _positive(row.close_price):
                 continue
             data_date = fx_daily_data_date(row.bar_time, row.raw_payload_json)
             if data_date is None:
                 continue
-            if data_date in seen_dates:
+            released = completed_fx_data_date(row.bar_time, row.raw_payload_json, row.fetched_at) is not None
+            prior = by_date.get(data_date)
+            if prior and (prior["released"], prior["fetched_at"]) >= (released, row.fetched_at):
                 continue
+            if released and not (prior and prior["released"]):
+                qualified += 1
             close = float(row.close_price)
-            points.append(
-                {
-                    "source_symbol": symbol,
-                    "provider": row.provider,
-                    "usd_twd": close if symbol == "USD-TWD" else 1 / close,
-                    "data_date": data_date,
-                    "as_of": row.bar_time,
-                    "fetched_at": row.fetched_at,
-                }
-            )
-            seen_dates.add(data_date)
-        if points:
-            return points
+            by_date[data_date] = {
+                "released": released,
+                "source_symbol": symbol,
+                "provider": row.provider,
+                "usd_twd": close if symbol == "USD-TWD" else 1 / close,
+                "data_date": data_date,
+                "as_of": row.bar_time,
+                "fetched_at": row.fetched_at,
+            }
+            if qualified > max(FLOW_WINDOWS):
+                break
+        if by_date:
+            return [by_date[key] for key in sorted(by_date, reverse=True)]
     return []
 
 

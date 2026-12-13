@@ -9,7 +9,7 @@ from app.db.session import get_db
 from app.jobs import service as job_service
 from app.jobs.eod_coverage import enqueue_eod_coverage_reconcile
 from app.jobs.schemas import JobRunRead
-from app.market_data.eod_coverage import cached_eod_coverage_projection
+from app.db.eod_checkpoint import cached_eod_coverage_projection
 from app.market_data.eod_coverage_schemas import (
     EODCoverageListRead,
     EODCoverageReconcileRequest,
