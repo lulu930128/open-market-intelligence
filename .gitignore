@@ -26,6 +26,14 @@ tmp/
 data/*
 !data/.gitkeep
 
+# PostgreSQL maintenance and protected release inputs
+pg-maintenance-*/
+omi-pg-20??????-*/
+*.dpapi
+.omi-primary-publication
+.omi-pg-freeze
+*.dump
+
 # Generated reports
 reports/*
 !reports/.gitkeep

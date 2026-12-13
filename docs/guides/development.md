@@ -108,3 +108,9 @@ These documents describe current implementation and contribution contracts. They
 ## Local-only engineering material
 
 Codex configuration, agent instructions, individual agent runs, and one-off execution plans are local workflow material. They are ignored by Git and should not be added to releases or public documentation.
+
+Use a task directory in `tmp/` or `.tmp/` for disposable test and engineering output. Keep migrations, backups, acceptance evidence, and recovery files in the owner's existing location under `data/`. PostgreSQL maintenance uses `data/pg-maintenance-<publication>/`. Restrict access before writing protected material. Keep local settings, credentials, data copies, and large artifacts out of Git and release packages.
+
+Use another disk when space, performance, or data volume warrants it. Record the task, owner, purpose, absolute path, and cleanup point in the existing execution plan. At closeout, check live dependencies, return the evidence and recovery resources to the project, and update operational references. Verify hashes, access controls, and consumer reads before removing the temporary workspace. Preserve original paths in historical receipts.
+
+Keep permanent external storage outside temporary cleanup. Its owner maintains the configured path and documents the location, purpose, and recovery procedure in the existing operations guide.
