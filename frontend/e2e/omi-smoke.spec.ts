@@ -9730,6 +9730,37 @@ test.describe("OMI dashboard smoke", () => {
     expect(uncachedRadarRequests()).toHaveLength(0);
   });
 
+  test("regional daily refresh resumes a partial job after poll interruption", async ({ page }) => {
+    let submitted = 0;
+    let reads = 0;
+    await mockOmiApi(page, {
+      usWatchlistTree: seededUsWatchlistTree(),
+      usWatchlistItems: seededUsWatchlistItems(),
+      usRankingRows: seededUsRankingRows(),
+      apiResponder: ({ method, path }) => {
+        if (method === "POST" && path.endsWith("/us-market/watchlists/groups/17/refresh-daily")) {
+          submitted += 1;
+          return { body: { ...completedRefreshJob(), id: 79, status: "running" } };
+        }
+        if (path.endsWith("/jobs/79")) {
+          reads += 1;
+          return reads === 1
+            ? { status: 503, body: { detail: "poll interrupted" } }
+            : { body: { ...completedRefreshJob(), id: 79, public_status: "partial" } };
+        }
+        return null;
+      },
+    });
+    await page.goto("/?market=us&group_id=17", { waitUntil: "domcontentloaded" });
+    const daily = page.getByTestId("watchlist-ranking-refresh-daily");
+    await daily.click();
+    await expect(daily).toHaveText(/繼續查進度|Check progress|進捗を再確認/);
+    await daily.click();
+    await expect(daily.locator("..").getByRole("status")).toContainText(/#79 .*部分|#79 .*artial/);
+    expect(submitted).toBe(1);
+    expect(reads).toBe(2);
+  });
+
   test("regional stale refresh can be retried after a failed job", async ({ page }) => {
     const apiRequests: NonNullable<MockOmiApiOptions["apiRequests"]> = [];
     const rankingRows = seededUsRankingRows();
@@ -9798,9 +9829,31 @@ test.describe("OMI dashboard smoke", () => {
           /\/us-market\/watchlists\/groups\/\d+\/refresh-daily$/.test(request.path)
       );
 
-    await expect.poll(() => refreshRequests().length).toBe(1);
-    await page.getByTestId("watchlist-ranking-reload").click();
-    await expect.poll(() => refreshRequests().length).toBe(2);
+    const daily = page.getByTestId("watchlist-ranking-refresh-daily");
+    const reload = page.getByTestId("watchlist-ranking-reload");
+    await expect(daily).toBeVisible();
+    await expect(reload).toBeEnabled();
+    await reload.click();
+    await expect(reload).toBeEnabled();
+    expect(refreshRequests()).toHaveLength(0);
+
+    await daily.click();
+    await expect(daily.locator("..").getByRole("status")).toContainText("temporary provider failure");
+    expect(refreshRequests()).toHaveLength(1);
+    await reload.click();
+    await expect(reload).toBeEnabled();
+    expect(refreshRequests()).toHaveLength(1);
+
+    await daily.click();
+    await expect(daily.locator("..").getByRole("status")).toContainText("Playwright refresh fixture completed");
+    expect(refreshRequests()).toHaveLength(2);
+    await expect(daily).toBeEnabled();
+    await daily.click();
+    await expect.poll(() => refreshRequests().length).toBe(3);
+    for (const request of refreshRequests()) {
+      expect(new URLSearchParams(request.search).has("provider")).toBe(false);
+      expect(new URLSearchParams(request.search).has("sleep_seconds")).toBe(false);
+    }
   });
 
   test("edit a scoped short with unknown cost and read back its revision", async ({ page }) => {

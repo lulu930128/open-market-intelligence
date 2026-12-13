@@ -304,6 +304,7 @@ export type WatchlistGroupBackfillResult = {
 export type JobRunRead = {
   id: number;
   job_type: string;
+  public_status?: string | null;
   status: "queued" | "running" | "success" | "error" | string;
   target: string | null;
   progress_current: number;
@@ -1473,6 +1474,8 @@ export type TaiwanFuturesDailyBar = TaiwanFuturesVolume & {
 
 export type TaiwanFuturesDailyRefresh = {
   status: "success" | "partial" | "failed";
+  postcondition_met: boolean;
+  coverage: { expected_count: number; covered_count: number; missing_dates: Record<string, string[]> };
   symbol: string;
   requested_end_date: string;
   effective_end_date: string;

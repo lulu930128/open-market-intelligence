@@ -5,11 +5,7 @@ import {
   mergeRankingBatchRows,
 } from "@/components/market-dashboard/watchlistRankingRows";
 import { fetchJson } from "@/lib/api";
-import { requestBackfillJob } from "@/lib/jobs";
-import {
-  getRefreshExecutionSeconds,
-  type RefreshExecutionSettingsRead,
-} from "@/lib/refreshExecutionSettings";
+import { useRankingDailyRefresh } from "./useRankingDailyRefresh";
 import {
   TAIWAN_INTRADAY_REFRESH_MS,
   getTaiwanMarketRefreshState,
@@ -35,7 +31,6 @@ type UseTaiwanRankingStateOptions = {
   active: boolean;
   groupId: number | null;
   initialRanking: RankingResponse | null;
-  refreshExecutionSettings: RefreshExecutionSettingsRead | null;
   onError: (
     kind: TaiwanRankingErrorKind,
     error: unknown,
@@ -78,7 +73,6 @@ export function useTaiwanRankingState({
   active,
   groupId,
   initialRanking,
-  refreshExecutionSettings,
   onError,
 }: UseTaiwanRankingStateOptions) {
   const [rankBy, setRankBy] = useState<TaiwanRankBy>("none");
@@ -91,18 +85,15 @@ export function useTaiwanRankingState({
   const requestSeqRef = useRef(0);
   const trendTimerRef = useRef<number | undefined>(undefined);
   const finalRefreshDateRef = useRef<string | null>(null);
-  const freshnessRequestKeysRef = useRef(new Set<string>());
   const activeGroupIdRef = useRef(groupId);
   const rankByRef = useRef(rankBy);
-  const refreshExecutionSettingsRef = useRef(refreshExecutionSettings);
   const onErrorRef = useRef(onError);
 
   useEffect(() => {
     activeGroupIdRef.current = groupId;
     rankByRef.current = rankBy;
-    refreshExecutionSettingsRef.current = refreshExecutionSettings;
     onErrorRef.current = onError;
-  }, [groupId, onError, rankBy, refreshExecutionSettings]);
+  }, [groupId, onError, rankBy]);
 
   const clearTrendTimer = useCallback(() => {
     if (trendTimerRef.current === undefined) return;
@@ -275,51 +266,11 @@ export function useTaiwanRankingState({
     [clearTrendTimer, scheduleTrendData]
   );
 
-  const refreshDailyPrices = useCallback(
-    async (currentGroupId: number, currentRankBy = rankByRef.current) => {
-      const marketState = getTaiwanMarketRefreshState();
-      const includeToday = marketState.isDailyPriceReleased;
-      const requestKey = `${currentGroupId}:${marketState.dateKey}:${
-        includeToday ? "today" : "latest"
-      }`;
-
-      if (freshnessRequestKeysRef.current.has(requestKey)) return;
-      freshnessRequestKeysRef.current.add(requestKey);
-
-      try {
-        await requestBackfillJob(
-          `/api/watchlists/groups/${currentGroupId}/refresh-latest`,
-          { method: "POST" },
-          {
-            lookback_days: 14,
-            include_today: includeToday,
-            include_children: true,
-            enabled_only: true,
-            sleep_seconds: getRefreshExecutionSeconds(
-              refreshExecutionSettingsRef.current,
-              "tw",
-              "observed_stock_refresh_interval_seconds",
-              0.3
-            ),
-            skip_existing_months: true,
-          },
-          {
-            intervalMs: 1500,
-            timeoutMs: 600_000,
-          }
-        );
-
-        if (activeGroupIdRef.current === currentGroupId) {
-          await load(currentGroupId, currentRankBy, {
-            silent: true,
-          });
-        }
-      } catch (error) {
-        freshnessRequestKeysRef.current.delete(requestKey);
-        onErrorRef.current("daily-refresh", error, currentGroupId);
-      }
-    },
-    [load]
+  const { refreshDailyPrices, dailyRefresh } = useRankingDailyRefresh(
+    groupId,
+    (id) => `/api/watchlists/groups/${id}/refresh-latest`,
+    (id) => load(id, rankByRef.current, { silent: true }),
+    (error, id) => onErrorRef.current("daily-refresh", error, id)
   );
 
   const changeRankBy = useCallback(
@@ -413,6 +364,7 @@ export function useTaiwanRankingState({
 
   return {
     state: {
+      dailyRefresh,
       rankBy,
       ranking,
       loadState,

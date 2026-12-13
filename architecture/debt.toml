@@ -16,26 +16,6 @@ closure_gate = "Move bounded compatibility projections to focused modules, prove
 new_occurrences_allowed = false
 
 [[debt]]
-id = "frontend-kr-stock-refresh-provider"
-rule = "frontend_provider_selection"
-path = "frontend/src/components/KRMarketPanel.tsx"
-occurrence = 'requestJson:request:/api/kr-market/daily/${encodeURIComponent(selectedStock.symbol)}/refresh:provider:"auto"'
-reason = "Legacy KR refresh request still exposes provider selection from the production frontend."
-owner = "KR market API and frontend owners"
-closure_gate = "Backend policy owns selection and the production request no longer sends provider."
-new_occurrences_allowed = false
-
-[[debt]]
-id = "frontend-kr-ranking-refresh-provider"
-rule = "frontend_provider_selection"
-path = "frontend/src/components/market-dashboard/ranking/useKrRankingState.ts"
-occurrence = 'requestBackfillJob:request:/api/kr-market/watchlists/groups/${currentGroupId}/refresh-daily:provider:"auto"'
-reason = "Legacy KR ranking refresh still sends provider=auto from a production consumer."
-owner = "KR market API and frontend owners"
-closure_gate = "Backend policy owns selection and the production request no longer sends provider."
-new_occurrences_allowed = false
-
-[[debt]]
 id = "shared-eod-db-models"
 rule = "shared_market_data_database_dependency"
 path = "backend/app/market_data/eod_coverage.py"

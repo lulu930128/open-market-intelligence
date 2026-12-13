@@ -1,11 +1,7 @@
 "use client";
 
 import { fetchJson } from "@/lib/api";
-import { requestBackfillJob } from "@/lib/jobs";
-import {
-  getRefreshExecutionSeconds,
-  type RefreshExecutionSettingsRead,
-} from "@/lib/refreshExecutionSettings";
+import { useRankingDailyRefresh } from "./useRankingDailyRefresh";
 import {
   US_INTRADAY_REFRESH_MS,
   getUsMarketRefreshState,
@@ -20,7 +16,6 @@ export type UsRankingLoadState = "idle" | "loading" | "success" | "error";
 type UseUsRankingStateOptions = {
   active: boolean;
   groupId: number | null;
-  refreshExecutionSettings: RefreshExecutionSettingsRead | null;
   startCompanionLoad: (input: { groupId: number; silent: boolean }) => void;
   onError: (kind: UsRankingErrorKind, error: unknown, groupId: number) => void;
 };
@@ -49,7 +44,6 @@ function formatDashboardTime(value: Date) {
 export function useUsRankingState({
   active,
   groupId,
-  refreshExecutionSettings,
   startCompanionLoad,
   onError,
 }: UseUsRankingStateOptions) {
@@ -57,26 +51,20 @@ export function useUsRankingState({
   const [ranking, setRanking] = useState<USWatchlistRankingRead | null>(null);
   const [loadState, setLoadState] = useState<UsRankingLoadState>("idle");
   const [lastUpdatedAt, setLastUpdatedAt] = useState<string | null>(null);
-  const [rankingRevision, setRankingRevision] = useState(0);
   const [watchlistVersion, setWatchlistVersion] = useState(0);
   const requestSeqRef = useRef(0);
   const requestAbortRef = useRef<AbortController | null>(null);
   const finalRefreshDateRef = useRef<string | null>(null);
-  const freshnessRequestKeysRef = useRef(new Set<string>());
   const initialPreloadQueuedRef = useRef(false);
-  const selectedGroupIdRef = useRef(groupId);
   const rankByRef = useRef(rankBy);
-  const refreshExecutionSettingsRef = useRef(refreshExecutionSettings);
   const startCompanionLoadRef = useRef(startCompanionLoad);
   const onErrorRef = useRef(onError);
 
   useEffect(() => {
-    selectedGroupIdRef.current = groupId;
     rankByRef.current = rankBy;
-    refreshExecutionSettingsRef.current = refreshExecutionSettings;
     startCompanionLoadRef.current = startCompanionLoad;
     onErrorRef.current = onError;
-  }, [groupId, onError, rankBy, refreshExecutionSettings, startCompanionLoad]);
+  }, [groupId, onError, rankBy, startCompanionLoad]);
 
   const load = useCallback(
     async (
@@ -119,7 +107,6 @@ export function useUsRankingState({
         setRanking(rankingData);
         setLastUpdatedAt(formatDashboardTime(new Date()));
         setLoadState("success");
-        setRankingRevision((revision) => revision + 1);
         return rankingData;
       } catch (error) {
         if (requestSeqRef.current !== requestSeq) return null;
@@ -137,48 +124,11 @@ export function useUsRankingState({
     []
   );
 
-  const refreshDailyPrices = useCallback(
-    async (
-      currentGroupId: number,
-      currentRankBy = rankByRef.current,
-      targetTradeDate: string | null
-    ) => {
-      const requestKey = `${currentGroupId}:${targetTradeDate ?? "unknown"}:daily`;
-
-      if (freshnessRequestKeysRef.current.has(requestKey)) return;
-      freshnessRequestKeysRef.current.add(requestKey);
-
-      try {
-        await requestBackfillJob(
-          `/api/us-market/watchlists/groups/${currentGroupId}/refresh-daily`,
-          { method: "POST" },
-          {
-            include_children: true,
-            enabled_only: true,
-            outputsize: "compact",
-            adjusted: false,
-            sleep_seconds: getRefreshExecutionSeconds(
-              refreshExecutionSettingsRef.current,
-              "us",
-              "observed_stock_refresh_interval_seconds",
-              12
-            ),
-          },
-          {
-            intervalMs: 1500,
-            timeoutMs: 1_800_000,
-          }
-        );
-
-        if (selectedGroupIdRef.current === currentGroupId) {
-          await load(currentGroupId, currentRankBy, { silent: true });
-        }
-      } catch (error) {
-        freshnessRequestKeysRef.current.delete(requestKey);
-        onErrorRef.current("daily-refresh", error, currentGroupId);
-      }
-    },
-    [load]
+  const { refreshDailyPrices, dailyRefresh } = useRankingDailyRefresh(
+    groupId,
+    (id) => `/api/us-market/watchlists/groups/${id}/refresh-daily`,
+    (id) => load(id, rankByRef.current, { silent: true }),
+    (error, id) => onErrorRef.current("daily-refresh", error, id)
   );
 
   const changeRankBy = useCallback((value: UsRankBy) => {
@@ -283,36 +233,9 @@ export function useUsRankingState({
     };
   }, [active, groupId, load, rankBy, watchlistVersion]);
 
-  useEffect(() => {
-    if (
-      !active ||
-      groupId === null ||
-      loadState !== "success" ||
-      ranking?.is_current !== false
-    ) {
-      return;
-    }
-
-    const refreshTimer = window.setTimeout(() => {
-      void refreshDailyPrices(groupId, rankBy, ranking.target_trade_date);
-    }, 0);
-
-    return () => {
-      window.clearTimeout(refreshTimer);
-    };
-  }, [
-    active,
-    groupId,
-    loadState,
-    rankBy,
-    rankingRevision,
-    ranking?.is_current,
-    ranking?.target_trade_date,
-    refreshDailyPrices,
-  ]);
-
   return {
     state: {
+      dailyRefresh,
       rankBy,
       ranking,
       loadState,

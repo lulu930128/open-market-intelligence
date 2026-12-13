@@ -1151,7 +1151,7 @@ export default function KRMarketPanel({
       const refreshResult = await requestJson<KRDailyPriceRefreshResultRead>(
         `/api/kr-market/daily/${encodeURIComponent(selectedStock.symbol)}/refresh`,
         { method: "POST" },
-        { outputsize: "compact", provider: "auto" }
+        { outputsize: "compact" }
       );
       publishStatus({
         type: isRefreshSuccess(refreshResult.status) ? "success" : "warning",

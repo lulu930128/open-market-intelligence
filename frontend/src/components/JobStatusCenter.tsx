@@ -9,12 +9,12 @@ import {
   type DataStatusEvent,
   type DataStatusLevel,
 } from "@/lib/dataStatusEvents";
-import { formatJobStatus } from "@/lib/jobs";
+import { formatJobStatus, getJobResultStatus } from "@/lib/jobs";
 import { useT, type TranslationFunction } from "@/i18n";
 import type { JobRunRead } from "@/types/market";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-const ACTIVE_STATUSES = new Set(["queued", "running"]);
+const ACTIVE_STATUSES = new Set(["queued", "running", "paused"]);
 
 type JobMarketFilter = "all" | "tw" | "us" | "jp" | "kr" | "crypto";
 
@@ -171,7 +171,7 @@ function hasResultErrors(job: JobRunRead) {
 }
 
 function getEffectiveStatus(job: JobRunRead) {
-  const resultStatus = getResultObject(job)?.status;
+  const resultStatus = getJobResultStatus(job);
 
   if (job.status === "success" && typeof resultStatus === "string") {
     if (resultStatus === "partial") return "partial_success";

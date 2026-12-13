@@ -23,6 +23,11 @@ function getJobResultObject(job: JobRunRead) {
 }
 
 export function getJobResultStatus(job: JobRunRead) {
+  if (job.status === "success") {
+    if (job.public_status === "partial") return "partial_success";
+    if (["failed", "expired", "cancelled"].includes(job.public_status ?? "")) return "error";
+    if (job.public_status === "completed") return "success";
+  }
   const status = getJobResultObject(job)?.status;
 
   return typeof status === "string" ? status : null;
@@ -72,6 +77,7 @@ export function formatJobStatus(job: JobRunRead, t?: TranslationFunction) {
     t?.(`jobs.status.${effectiveStatus}`) ??
     {
       queued: "Queued",
+      paused: "Waiting to resume",
       running: "Backfilling",
       success: "Backfill complete",
       partial_success: "Partially complete",
@@ -84,19 +90,23 @@ export function formatJobStatus(job: JobRunRead, t?: TranslationFunction) {
   return `${label} (${current}/${total})${message ? `：${message}` : ""}`;
 }
 
-export async function pollJobUntilComplete(
-  jobId: number,
-  options?: {
-    intervalMs?: number;
-    timeoutMs?: number;
-    onUpdate?: (job: JobRunRead) => void;
-  }
-) {
-  const intervalMs = options?.intervalMs ?? 1000;
-  const timeoutMs = options?.timeoutMs ?? 600000;
-  const deadline = Date.now() + timeoutMs;
+type JobPollOptions = {
+  intervalMs?: number;
+  onUpdate?: (job: JobRunRead) => void;
+} & (
+  | { timeoutMs?: number; signal?: AbortSignal }
+  | { timeoutMs: null; signal: AbortSignal }
+);
 
-  let job = await fetchJson<JobRunRead>(`/api/jobs/${jobId}`);
+export async function pollJobUntilComplete(jobId: number, options?: JobPollOptions) {
+  const intervalMs = options?.intervalMs ?? 1000;
+  const deadline = options?.timeoutMs === null ? Infinity : Date.now() + (options?.timeoutMs ?? 600000);
+  const read = () => {
+    options?.signal?.throwIfAborted();
+    return fetchJson<JobRunRead>(`/api/jobs/${jobId}`, undefined, { signal: options?.signal });
+  };
+
+  let job = await read();
   options?.onUpdate?.(job);
 
   while (!isJobTerminal(job)) {
@@ -105,11 +115,11 @@ export async function pollJobUntilComplete(
     }
 
     await sleep(intervalMs);
-    job = await fetchJson<JobRunRead>(`/api/jobs/${jobId}`);
+    job = await read();
     options?.onUpdate?.(job);
   }
 
-  if (job.status === "error") {
+  if (job.status === "error" || getJobResultStatus(job) === "error") {
     throw new Error(job.error_message || job.message || `Backfill job ${jobId} failed.`);
   }
 
@@ -120,11 +130,7 @@ export async function requestBackfillJob(
   path: string,
   options: RequestInit,
   params?: Record<string, string | number | boolean>,
-  pollOptions?: {
-    intervalMs?: number;
-    timeoutMs?: number;
-    onUpdate?: (job: JobRunRead) => void;
-  }
+  pollOptions?: JobPollOptions
 ) {
   const queuedJob = await requestJson<JobRunRead>(path, options, params);
   pollOptions?.onUpdate?.(queuedJob);

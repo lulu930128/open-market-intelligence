@@ -22,6 +22,7 @@ import USWatchlistSidebar from "@/components/USWatchlistSidebar";
 import WatchlistRadarPanel from "@/components/WatchlistRadarPanel";
 import {
   RankingCellSkeleton,
+  RankingDailyRefresh,
   RankingLoadingRows,
   WatchlistRankingPanel,
   type RankingDisplayRow,
@@ -104,7 +105,6 @@ import {
   type DataStatusMarket,
 } from "@/lib/dataStatusEvents";
 import { fetchJson } from "@/lib/api";
-import { useRefreshExecutionSettings } from "@/lib/refreshExecutionSettings";
 import { getUsMarketIndexConfig } from "@/lib/usMarketIndices";
 import { getJpMarketIndexConfig } from "@/lib/jpMarketIndices";
 import { usAssetTypeLabel, useT } from "@/i18n";
@@ -265,7 +265,6 @@ export default function MarketDashboardClient({
   formBackendIssueCode,
 }: Props) {
   const t = useT();
-  const refreshExecutionSettings = useRefreshExecutionSettings();
   const [watchlistTree, setWatchlistTree] = useState<WatchlistGroupNode[]>(initialTree);
   const [watchlistItems, setWatchlistItems] = useState<WatchlistItemRead[]>(initialItems);
   const [usWatchlistTree, setUsWatchlistTree] =
@@ -505,6 +504,7 @@ export default function MarketDashboardClient({
   });
   const {
     state: {
+      dailyRefresh: taiwanDailyRefresh,
       rankBy,
       ranking,
       loadState,
@@ -516,12 +516,12 @@ export default function MarketDashboardClient({
     active: activeMarket === "tw",
     groupId: activeGroupId,
     initialRanking: initialRankingData,
-    refreshExecutionSettings,
     onError: handleTaiwanRankingError,
   });
   const loadDashboard = taiwanRankingActions.load;
   const {
     state: {
+      dailyRefresh: usDailyRefresh,
       rankBy: usRankBy,
       ranking: usRanking,
       loadState: usLoadState,
@@ -531,13 +531,13 @@ export default function MarketDashboardClient({
   } = useUsRankingState({
     active: activeMarket === "us",
     groupId: selectedUsGroupId,
-    refreshExecutionSettings,
     startCompanionLoad: usRadarActions.startCompanionLoad,
     onError: handleUsRankingError,
   });
   const loadUsDashboard = usRankingActions.load;
   const {
     state: {
+      dailyRefresh: jpDailyRefresh,
       rankBy: jpRankBy,
       ranking: jpRanking,
       loadState: jpLoadState,
@@ -548,13 +548,13 @@ export default function MarketDashboardClient({
   } = useJpRankingState({
     active: activeMarket === "jp",
     groupId: selectedJpGroupId,
-    refreshExecutionSettings,
     startCompanionLoad: jpRadarActions.startCompanionLoad,
     onError: handleJpRankingError,
   });
   const loadJpDashboard = jpRankingActions.load;
   const {
     state: {
+      dailyRefresh: krDailyRefresh,
       rankBy: krRankBy,
       ranking: krRanking,
       loadState: krLoadState,
@@ -565,7 +565,6 @@ export default function MarketDashboardClient({
   } = useKrRankingState({
     active: activeMarket === "kr",
     groupId: selectedKrGroupId,
-    refreshExecutionSettings,
     startCompanionLoad: krRadarActions.startCompanionLoad,
     onError: handleKrRankingError,
   });
@@ -1321,7 +1320,7 @@ export default function MarketDashboardClient({
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <select
             value={rankBy}
             onChange={(event) => handleRankByChange(event.target.value as RankBy)}
@@ -1336,6 +1335,11 @@ export default function MarketDashboardClient({
               {t("rank.marginBalanceChangePct")}
             </option>
           </select>
+          <RankingDailyRefresh
+            state={taiwanDailyRefresh}
+            onRefresh={taiwanRankingActions.refreshDailyPrices}
+            disabled={activeGroupId === null}
+          />
           <button
             type="button"
             data-testid="watchlist-ranking-reload"
@@ -1561,6 +1565,13 @@ export default function MarketDashboardClient({
         onReload={() => {
           if (selectedUsGroupId !== null) void loadUsDashboard(selectedUsGroupId);
         }}
+        secondaryAction={
+          <RankingDailyRefresh
+            state={usDailyRefresh}
+            onRefresh={usRankingActions.refreshDailyPrices}
+            disabled={selectedUsGroupId === null}
+          />
+        }
         reloadDisabled={selectedUsGroupId === null || usLoadState === "loading"}
         loadState={usRankingLoadState}
         loadingLabel={usRankingPendingLabel}
@@ -1656,6 +1667,13 @@ export default function MarketDashboardClient({
         onReload={() => {
           if (selectedJpGroupId !== null) void loadJpDashboard(selectedJpGroupId);
         }}
+        secondaryAction={
+          <RankingDailyRefresh
+            state={jpDailyRefresh}
+            onRefresh={jpRankingActions.refreshDailyPrices}
+            disabled={selectedJpGroupId === null}
+          />
+        }
         reloadDisabled={selectedJpGroupId === null || jpLoadState === "loading"}
         loadState={jpRankingLoadState}
         loadingLabel={jpRankingPendingLabel}
@@ -1750,6 +1768,13 @@ export default function MarketDashboardClient({
         onReload={() => {
           if (selectedKrGroupId !== null) void loadKrDashboard(selectedKrGroupId);
         }}
+        secondaryAction={
+          <RankingDailyRefresh
+            state={krDailyRefresh}
+            onRefresh={krRankingActions.refreshDailyPrices}
+            disabled={selectedKrGroupId === null}
+          />
+        }
         reloadDisabled={selectedKrGroupId === null || krLoadState === "loading"}
         loadState={krRankingLoadState}
         loadingLabel={krRankingPendingLabel}

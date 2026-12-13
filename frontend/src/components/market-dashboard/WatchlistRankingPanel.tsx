@@ -6,7 +6,42 @@ import {
 } from "@/components/LoadingPlaceholders";
 import PriceUpdatePulse from "@/components/PriceUpdatePulse";
 import { rankByLabel, useT } from "@/i18n";
+import { formatJobStatus, isJobTerminal } from "@/lib/jobs";
+import type { JobRunRead } from "@/types/market";
 import type { ReactNode } from "react";
+
+export function RankingDailyRefresh({
+  state,
+  onRefresh,
+  disabled,
+}: {
+  state?: { pending: boolean; job?: JobRunRead };
+  onRefresh: () => Promise<void>;
+  disabled: boolean;
+}) {
+  const t = useT();
+  const job = state?.job;
+  const disconnected = job && !isJobTerminal(job) && !state?.pending;
+  return (
+    <div className="flex flex-col items-start gap-1">
+      <button
+        type="button"
+        data-testid="watchlist-ranking-refresh-daily"
+        className="h-9 border border-omi-border bg-omi-surface px-3 text-sm font-semibold text-omi-text-muted hover:border-omi-accent disabled:opacity-60"
+        disabled={disabled || state?.pending}
+        aria-busy={state?.pending}
+        onClick={() => void onRefresh()}
+      >
+        {disconnected ? t("dashboard.ranking.resumeJob") : t("dashboard.ranking.refreshDaily")}
+      </button>
+      {job && (
+        <span role="status" className="max-w-44 truncate text-xs text-omi-text-muted" title={formatJobStatus(job, t)}>
+          #{job.id} {formatJobStatus(job, t)}
+        </span>
+      )}
+    </div>
+  );
+}
 
 export type RankingDisplayRow = {
   key: string;
@@ -155,7 +190,7 @@ export function WatchlistRankingPanel({
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <select
               value={rankBy}
               onChange={(event) => onRankByChange(event.target.value)}

@@ -577,8 +577,9 @@ export default function TaiwanFuturesDetailPanel({
   const t = useT();
   const tRef = useRef(t);
   const [quotes, setQuotes] = useState<TaiwanFuturesQuote[]>([]);
-  const [dailyBars, setDailyBars] = useState<TaiwanFuturesDailyBar[]>([]);
-  const [bars, setBars] = useState<TaiwanFuturesIntradayBar[]>([]);
+  const [dailyRows, setDailyBars] = useState<TaiwanFuturesDailyBar[]>([]);
+  const [minuteRows, setBars] = useState<TaiwanFuturesIntradayBar[]>([]);
+  const refreshChart = useRef<((intraday: boolean) => void) | null>(null);
   const [quoteState, setQuoteState] = useState<LoadState>("idle");
   const [dailyState, setDailyState] = useState<LoadState>("idle");
   const [barsState, setBarsState] = useState<LoadState>("idle");
@@ -623,6 +624,10 @@ export default function TaiwanFuturesDetailPanel({
   }, [onChartFocusModeChange]);
 
   const normalizedSymbol = useMemo(() => symbol?.trim().toUpperCase() || null, [symbol]);
+  const dailyBars = useMemo(() => dailyRows.filter((row) => row.symbol === normalizedSymbol),
+    [dailyRows, normalizedSymbol]);
+  const bars = useMemo(() => minuteRows.filter((row) => row.symbol === normalizedSymbol),
+    [minuteRows, normalizedSymbol]);
   const quotesBySymbol = useMemo(() => {
     return new Map(quotes.map((quote) => [quote.symbol, quote]));
   }, [quotes]);
@@ -697,6 +702,8 @@ export default function TaiwanFuturesDetailPanel({
 
     const symbolKey = normalizedSymbol;
     let cancelled = false;
+    let refreshing = false;
+    let minuteRequest = 0;
 
     async function loadQuotes(silent = false): Promise<TaiwanFuturesQuote[] | null> {
       if (!silent) {
@@ -724,6 +731,7 @@ export default function TaiwanFuturesDetailPanel({
     }
 
     async function loadBars(silent = false, refresh = false) {
+      const request = ++minuteRequest;
       if (!silent) {
         setBarsState("loading");
       }
@@ -742,13 +750,11 @@ export default function TaiwanFuturesDetailPanel({
               refresh: false,
               session: "auto",
             });
-        if (cancelled) return;
-
+        if (cancelled || request !== minuteRequest) return;
         setBars(nextBars);
         setBarsState("success");
       } catch (error) {
-        if (cancelled) return;
-
+        if (cancelled || request !== minuteRequest) return;
         if (refresh) {
           try {
             const cachedBars = await fetchJson<TaiwanFuturesIntradayBar[]>(
@@ -773,7 +779,6 @@ export default function TaiwanFuturesDetailPanel({
           }
         }
 
-        setBars([]);
         setBarsState("error");
         publishFuturesDataStatus({
           title: "台指期盤中資料讀取失敗",
@@ -783,96 +788,62 @@ export default function TaiwanFuturesDetailPanel({
       }
     }
 
-    async function loadDailyBars() {
+    async function loadDailyBars(refresh = false) {
       setDailyState("loading");
-
+      const path = `/api/market/tw-futures/${encodeURIComponent(symbolKey)}/daily`;
       try {
-        const cachedDailyBars = await fetchJson<TaiwanFuturesDailyBar[]>(
-          `/api/market/tw-futures/${encodeURIComponent(symbolKey)}/daily`,
-          { limit: 180, refresh: false, active_only: true }
-        );
-        if (cancelled) return;
-
-        if (cachedDailyBars.length > 0) {
-          setDailyBars(cachedDailyBars);
+        if (refresh) {
+          const result = await requestJson<TaiwanFuturesDailyRefresh>(
+            `${path}/refresh`, { method: "POST" }, { limit: 180, active_only: true, refresh_latest: true }
+          );
+          if (cancelled) return;
+          if (result.rows.length) setDailyBars(result.rows);
+          if (!result.postcondition_met || result.warning) {
+            publishFuturesDataStatus({
+              title: tRef.current("futures.dailyCoverage"),
+              message: result.warning || `${result.coverage.covered_count} / ${result.coverage.expected_count}`,
+              source: "TAIFEX",
+              level: "warning",
+            });
+          }
+        } else {
+          const saved = await fetchJson<TaiwanFuturesDailyBar[]>(path, { limit: 180, active_only: true });
+          if (cancelled) return;
+          setDailyBars(saved);
         }
-
-        const refreshResult = await requestJson<TaiwanFuturesDailyRefresh>(
-          `/api/market/tw-futures/${encodeURIComponent(symbolKey)}/daily/refresh`,
-          { method: "POST" },
-          { limit: 180, lookback_days: 90, active_only: true }
-        );
-        if (cancelled) return;
-
-        if (refreshResult.warning) {
-          publishFuturesDataStatus({
-            title: "期貨日 K 更新範圍受限",
-            message: refreshResult.warning,
-            source: "TAIFEX 日成交行情",
-            level: "warning",
-          });
-        }
-
-        setDailyBars(refreshResult.rows.length > 0 ? refreshResult.rows : cachedDailyBars);
         setDailyState("success");
       } catch (error) {
         if (cancelled) return;
-
-        try {
-          const fallbackDailyBars = await fetchJson<TaiwanFuturesDailyBar[]>(
-            `/api/market/tw-futures/${encodeURIComponent(symbolKey)}/daily`,
-            { limit: 180, refresh: false, active_only: true }
-          );
-          if (cancelled) return;
-
-          if (fallbackDailyBars.length > 0) {
-            setDailyBars(fallbackDailyBars);
-            setDailyState("success");
-            return;
-          }
-        } catch {
-          // Keep the primary fetch error below; the fallback only prevents clearing useful cache.
-        }
-
+        // Retain the last confirmed series. A failed command must stay visible.
         setDailyState("error");
-        const message =
-          error instanceof Error
-            ? error.message
-            : tRef.current("futures.errors.dailyBackfillFailed");
         publishFuturesDataStatus({
-          title: tRef.current("futures.errors.dailyBackfillFailed"),
-          message,
-          source: "台指期日 K",
+          title: tRef.current(refresh ? "futures.errors.dailyBackfillFailed" : "futures.dailyK"),
+          message: error instanceof Error ? error.message : String(error),
+          source: "TAIFEX",
         });
       }
     }
 
-    async function loadInitialData() {
-      const nextQuotes = await loadQuotes();
-      if (cancelled) return;
-
-      const selectedQuote = nextQuotes?.find((item) => item.symbol === symbolKey) ?? null;
-      const shouldRefreshIntraday =
-        selectedQuote?.freshness.market_status?.is_open ?? false;
-      await loadBars(false, shouldRefreshIntraday);
-    }
-
-    void loadInitialData();
+    refreshChart.current = (intraday) => {
+      if (cancelled || refreshing) return;
+      refreshing = true;
+      const operation = intraday ? loadBars(false, true) : loadDailyBars(true);
+      void operation.finally(() => { refreshing = false; });
+    };
+    void loadQuotes();
+    void loadBars();
     void loadDailyBars();
     const liveRefreshTimer = window.setInterval(() => {
-      void (async () => {
-        const nextQuotes = await loadQuotes(true);
-        if (cancelled) return;
-
-        const selectedQuote = nextQuotes?.find((item) => item.symbol === symbolKey) ?? null;
-        if (selectedQuote?.freshness.market_status?.is_open) {
-          await loadBars(true, true);
-        }
-      })();
+      void loadQuotes(true).then((nextQuotes) => {
+        if (cancelled || refreshing) return;
+        const selected = nextQuotes?.find((item) => item.symbol === symbolKey);
+        if (selected?.freshness.market_status?.is_open) void loadBars(true);
+      });
     }, FUTURES_INTRADAY_REFRESH_MS);
 
     return () => {
       cancelled = true;
+      refreshChart.current = null;
       window.clearInterval(liveRefreshTimer);
     };
   }, [normalizedSymbol, publishFuturesDataStatus]);
@@ -1456,6 +1427,14 @@ export default function TaiwanFuturesDetailPanel({
                 <div className="flex flex-col items-end gap-2">
                   {renderTimeframeButtons("normal")}
                   <div className="flex justify-end gap-2">
+                    <button
+                      type="button"
+                      disabled={chartLoading}
+                      onClick={() => refreshChart.current?.(chartTimeframe === "today")}
+                      className="h-8 border border-omi-border bg-omi-surface px-3 text-sm font-semibold text-omi-text hover:border-omi-control disabled:opacity-50"
+                    >
+                      {t(chartTimeframe === "today" ? "futures.refreshIntraday" : "futures.refreshDaily")}
+                    </button>
                     <button
                       type="button"
                       onClick={() => setShowChartIndicators((value) => !value)}
