@@ -8,7 +8,8 @@ from app.stocks.instruments import (
     TAIWAN_INSTRUMENT_ETF,
     normalize_taiwan_instrument_type,
 )
-from app.stocks.schemas import StockMasterUpdate
+from app.stocks.schemas import StockMasterUpdate, StockProfileRead
+from app.market.tw_company_profile import listing_source, supplemental_listings
 
 
 class StockNotFoundError(Exception):
@@ -349,13 +350,25 @@ def update_stock(
     return stock
 
 
+def _profile_reads(db, profiles):
+    listings = supplemental_listings(db, profiles)
+    result = []
+    for profile in profiles:
+        item = StockProfileRead.model_validate(profile)
+        if listing := listings.get(profile.stock_id):
+            item.listed_date = listing.listed_date
+            item.listing_source = listing_source(listing)
+        result.append(item)
+    return result
+
+
 def list_stock_profiles(
     db: Session,
     market: str | None = None,
     industry: str | None = None,
     limit: int = 100,
     offset: int = 0,
-) -> list[StockProfile]:
+) -> list[StockProfileRead]:
     query = db.query(StockProfile)
 
     if market is not None:
@@ -364,21 +377,17 @@ def list_stock_profiles(
     if industry is not None:
         query = query.filter(StockProfile.industry == industry)
 
-    return (
-        query.order_by(StockProfile.stock_id.asc())
-        .offset(offset)
-        .limit(limit)
-        .all()
-    )
+    profiles = query.order_by(StockProfile.stock_id.asc()).offset(offset).limit(limit).all()
+    return _profile_reads(db, profiles)
 
 
-def get_stock_profile(db: Session, stock_id: str) -> StockProfile:
+def get_stock_profile(db: Session, stock_id: str) -> StockProfileRead:
     profile = db.query(StockProfile).filter(StockProfile.stock_id == stock_id).first()
 
     if profile is None:
         raise StockProfileNotFoundError(f"Stock profile for stock_id='{stock_id}' not found.")
 
-    return profile
+    return _profile_reads(db, [profile])[0]
 
 
 def get_latest_stock_market_cap(db: Session, stock_id: str) -> dict:

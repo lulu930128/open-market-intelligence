@@ -29,6 +29,7 @@ from app.parsers.twse_daily import parse_twse_daily_raw
 from app.parsers.twse_institutional_trade import parse_twse_institutional_trade_raw
 from app.parsers.twse_margin_trading import parse_twse_margin_trading_raw
 from app.parsers.tpex_company_profile import (
+    LISTING_VERSION, parse_listing_dates,
     PARSER_VERSION as TPEX_COMPANY_PROFILE_PARSER_VERSION,
     parse_tpex_company_profile_raw,
 )
@@ -284,6 +285,18 @@ def parse_twse_company_profile_raw_result(db: Session, raw_result_id: int) -> di
         "updated_master_count": updated_master_count,
         "message": "TWSE company profile raw result parsed successfully.",
     }
+
+
+def parse_tpex_listing_raw_result(db: Session, raw_result_id: int) -> dict:
+    # The directory owns the profile and its industry. Preserve separate provenance
+    # for listing dates, even when a later directory refresh replaces its rows.
+    raw = get_raw_result(db, raw_result_id)
+    listings = parse_listing_dates(raw)
+    raw.parser_version = LISTING_VERSION
+    result = {"raw_result_id": raw.id, "source_id": raw.source_id, "parser_type": "tpex_company_listing",
+              "status": "success", "parsed_count": len(listings), "skipped_count": 0, "inserted_count": 0}
+    db.commit()
+    return result
 
 
 def parse_tpex_company_profile_raw_result(db: Session, raw_result_id: int) -> dict:
@@ -680,6 +693,7 @@ PARSER_REGISTRY: dict[str, ParserFunction] = {
     "twse_margin_trading": parse_twse_margin_trading_raw_result,
     "tpex_daily_quotes": parse_tpex_daily_quotes_raw_result,
     "tpex_company_profile": parse_tpex_company_profile_raw_result,
+    "tpex_company_listing": parse_tpex_listing_raw_result,
     "tpex_institutional_trade": parse_tpex_institutional_trade_raw_result,
     "tpex_margin_trading": parse_tpex_margin_trading_raw_result,
     "tdcc_shareholding_distribution": parse_shareholding_distribution_raw_result,

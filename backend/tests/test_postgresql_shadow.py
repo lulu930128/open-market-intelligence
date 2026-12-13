@@ -1260,6 +1260,14 @@ def test_pg_trading_cessation_receipt_cutoff_and_replay(postgres, monkeypatch):
         test_preopen_cessation_requires_exact_dated_issuer_and_replays_raw(db, monkeypatch)
 
 
+def test_pg_tpex_listing_as_of_and_receipts(migrated_pg):
+    from test_tw_company_profile_refresh import check_tpex_listing_boundary
+    with migrated_pg.connect() as connection:
+        connection.begin()
+        with Session(connection, join_transaction_mode="create_savepoint") as db:
+            check_tpex_listing_boundary(db)
+
+
 def test_pg_earnings_revision_and_replay(migrated_pg):
     from test_us_corporate_events import check_calendar_revision_at_cutoff, check_calendar_escaped_symbol_and_revocation
     with migrated_pg.connect() as connection:

@@ -5,6 +5,8 @@ from app.db.models import SourceRegistry
 from app.db.session import SessionLocal, init_db
 from app.sources.defaults import (
     TPEX_DAILY_QUOTES_SOURCE_NAME,
+    TPEX_LISTING_SOURCE_NAME,
+    TPEX_LISTING_URL,
     TWSE_DAILY_TRADING_SOURCE_NAME,
 )
 
@@ -300,6 +302,18 @@ DEFAULT_SOURCES = [
         "parser_type": "gdelt_doc",
         "auth_type": "none",
         "reliability_level": "open_data",
+    },
+    {
+        "source_name": TPEX_LISTING_SOURCE_NAME,
+        "source_type": "api",
+        "category": "company_profile",
+        "endpoint_url": TPEX_LISTING_URL,
+        "enabled": True,
+        "fetch_interval_minutes": 1440,
+        "priority": 47,
+        "parser_type": "tpex_company_listing",
+        "auth_type": "none",
+        "reliability_level": "official",
     },
 ]
 

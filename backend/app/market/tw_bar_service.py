@@ -1713,15 +1713,8 @@ class TaiwanBarService:
         # aggregated period's missing-session count, including historical PIT.
         @cache
         def verified_listing():
-            from app.market.tw_company_profile import read_taiwan_company_profile
-            profile = read_taiwan_company_profile(self._db, instrument.symbol)
-            if not profile or not profile.lineage_complete or profile.market != instrument.venue or not profile.listed_date:
-                return None
-            fetched = profile.fetched_at
-            if fetched is None:
-                return None
-            fetched = fetched if fetched.tzinfo else fetched.replace(tzinfo=timezone.utc)
-            return profile if fetched <= now else None
+            from app.market.tw_company_profile import read_taiwan_listing
+            return read_taiwan_listing(self._db, instrument, now)
 
         prefix = None
         listing_limitations = []

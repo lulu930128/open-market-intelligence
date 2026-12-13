@@ -559,16 +559,12 @@ def _validate_repair_dates(repair_dates, *, start_date, end_date, skip_existing_
 
 def _historical_listing_boundary(db, *, instrument, cutoff):
     """Use the original profile owner with the canonical receipt visibility."""
-    from app.market.tw_company_profile import read_taiwan_company_profile
-    profile = read_taiwan_company_profile(db, instrument.symbol)
-    fetched = profile.fetched_at if profile else None
-    if fetched is not None and fetched.tzinfo is None:
-        fetched = fetched.replace(tzinfo=timezone.utc)
-    if (profile is None or not profile.lineage_complete or not profile.listed_date
-            or profile.market != instrument.venue or fetched is None or fetched > cutoff):
+    from app.market.tw_company_profile import read_taiwan_listing
+    listing = read_taiwan_listing(db, instrument, cutoff)
+    if listing is None:
         return None
-    return {"listed_date": profile.listed_date.isoformat(), "raw_result_id": profile.raw_result_id,
-            "fetched_at": fetched.isoformat(), "source_name": profile.source_name}
+    return {"listed_date": listing.listed_date.isoformat(), "raw_result_id": listing.raw_result_id,
+            "fetched_at": listing.fetched_at.isoformat(), "source_name": listing.source_name}
 
 
 def _missing_price_plan(db, stock_id, start, end, repair_dates=None):

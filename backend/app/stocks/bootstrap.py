@@ -13,11 +13,14 @@ from app.db.models import RawFetchResult, SourceRegistry, StockMaster, StockProf
 from app.db.session import SessionLocal
 from app.jobs import service as job_service
 from app.pipelines.fetch_pipeline import refresh_source
+from app.parsers.tpex_company_profile import LISTING_VERSION
 from app.scripts.seed_sources import DEFAULT_SOURCES
 from app.sources.defaults import (
     TPEX_DAILY_QUOTES_SOURCE_NAME,
     TPEX_DOMESTIC_COMPANY_PROFILE_SOURCE_NAME,
     TPEX_FOREIGN_COMPANY_PROFILE_SOURCE_NAME,
+    TPEX_LISTING_SOURCE_NAME,
+    TPEX_LISTING_URL,
     TWSE_COMPANY_PROFILE_SOURCE_NAME,
     TWSE_DAILY_TRADING_SOURCE_NAME,
 )
@@ -198,7 +201,7 @@ def bootstrap_stock_master(
 
 
 def refresh_stock_master_profiles(db: Session, *, expected_date: date) -> dict[str, Any]:
-    """Refresh at most the three existing official profile sources, once per day.
+    """Refresh official directories and their independent listing evidence once per day.
 
     Receipt acquisition freshness is separate from the profile's report date.
     Only successfully parsed, persisted profile lineage can satisfy the readback.
@@ -209,7 +212,7 @@ def refresh_stock_master_profiles(db: Session, *, expected_date: date) -> dict[s
     if start > end:
         raise ValueError("Company profile refresh cannot target a future date")
     names = (TWSE_COMPANY_PROFILE_SOURCE_NAME, TPEX_DOMESTIC_COMPANY_PROFILE_SOURCE_NAME,
-             TPEX_FOREIGN_COMPANY_PROFILE_SOURCE_NAME)
+             TPEX_FOREIGN_COMPANY_PROFILE_SOURCE_NAME, TPEX_LISTING_SOURCE_NAME)
     results = []
     coverage = []
     for name in names:
@@ -217,6 +220,13 @@ def refresh_stock_master_profiles(db: Session, *, expected_date: date) -> dict[s
         def observed_receipt():
             if source is None:
                 return None
+            if name == TPEX_LISTING_SOURCE_NAME:
+                return (db.query(RawFetchResult.id)
+                        .filter(RawFetchResult.source_id == source.id, RawFetchResult.url == TPEX_LISTING_URL,
+                                RawFetchResult.fetched_at >= start, RawFetchResult.fetched_at <= datetime.now(timezone.utc),
+                                RawFetchResult.content_hash.is_not(None), RawFetchResult.status_code == 200,
+                                RawFetchResult.parser_version == LISTING_VERSION)
+                        .order_by(RawFetchResult.fetched_at.desc(), RawFetchResult.id.desc()).first())
             return (db.query(RawFetchResult.id).join(StockProfile,
                     StockProfile.raw_result_id == RawFetchResult.id)
                 .filter(StockProfile.source_id == source.id, RawFetchResult.source_id == source.id,

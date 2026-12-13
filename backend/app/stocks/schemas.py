@@ -69,6 +69,7 @@ class StockProfileRead(BaseModel):
     industry: str | None = None
 
     listed_date: date | None = None
+    listing_source: dict[str, str | int | None] | None = None
     established_date: date | None = None
 
     paid_in_capital: int | None = None

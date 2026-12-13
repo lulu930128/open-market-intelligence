@@ -191,6 +191,11 @@ def _bounds(
     )
 
 
+# Four stock profile reports plus one delisting, ETF directory and trading-unit
+# report for each venue. A warm receipt can reduce this cold-refresh count.
+_COMPANY_PROFILE_BOUNDS = _bounds(4 + 2 * 3, 120, 1, 1)
+
+
 TW_DATASET_OPERATIONS = (
     TaiwanDatasetOperationSpec(
         operation_id="tw.acquire_public_last_trade_quote",
@@ -336,7 +341,7 @@ TW_DATASET_OPERATIONS = (
         callable_path="app.market.taiwan_fundamental_snapshot_refresh.refresh_taiwan_fundamental_snapshot",
         external_io=True,
         writes_storage=True,
-        bounds=_bounds(3, 120, 1, 1),
+        bounds=_COMPANY_PROFILE_BOUNDS,
     ),
     TaiwanDatasetOperationSpec(
         operation_id="tw.refresh_corporate_events",
@@ -933,9 +938,9 @@ TW_DATASET_CONTRACTS = (
         expected=TaiwanExpectedStatePolicy.LATEST_PUBLISHED_PERIOD,
         eligibility="listed_instrument",
         refresh_operation="tw.refresh_company_profile",
-        refresh_bounds=_bounds(3, 120, 1, 1),
+        refresh_bounds=_COMPANY_PROFILE_BOUNDS,
         repairable=True,
-        postcondition="Latest profile row rereads with source/raw/report-date lineage.",
+        postcondition="Profile rereads with source/raw/report-date lineage and separate TPEx listing evidence when available.",
         lineage=TaiwanDatasetLineageStatus.SOURCE_RAW_COMPATIBILITY,
         lineage_fields=_CANONICAL_LINEAGE,
         convergence=TaiwanDatasetConvergenceStatus.COMPATIBILITY,
