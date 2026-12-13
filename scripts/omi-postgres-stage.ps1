@@ -3,7 +3,7 @@
 param(
     [Parameter(Mandatory)][ValidateSet('Create','Check','Prepare','Import','Resume','Audit','CutoverAudit','Compare','CompareTyped','VerifyTyped','RehearseWrite','Status','DeltaRehearsal','CaptureDelta','ApplyDelta','Materialize')][string]$Action,
     [Parameter(Mandatory)][string]$Workspace,
-    [string]$Python = (Join-Path $PSScriptRoot '..\.venv\Scripts\python.exe'),
+    [string]$Python,
     [string]$VerifyTable,
     [int]$Workers = 2
 )
@@ -68,6 +68,9 @@ $system = Invoke-StageDocker exec -u postgres $record.container psql -XAt -c 'SE
 if ($record.system -ne $system) { throw 'Stage cluster mismatch' }
 Write-Output "PostgreSQL staging cluster $system, loopback port $port"
 if ($Action -in @('Prepare','Import','Resume','Audit','CutoverAudit','Compare','CompareTyped','VerifyTyped','RehearseWrite','Status','DeltaRehearsal','CaptureDelta','ApplyDelta','Materialize')) {
+    # Windows PowerShell can bind default parameters before PSScriptRoot is set.
+    # Check only needs Docker, and the other actions still accept an explicit interpreter.
+    if (-not $Python) { $Python = Join-Path $PSScriptRoot '..\.venv\Scripts\python.exe' }
     $options = @()
     if ($Action -eq 'Status') { $options = @('--status') }
     if ($Action -eq 'Compare') { $options = @('--compare') }
