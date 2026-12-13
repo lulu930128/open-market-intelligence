@@ -101,21 +101,12 @@ def read_resolved_us_daily_bars_for_symbols(
             if (value := normalize_us_symbol(symbol))
         )
     )
-    if len(normalized) > 500:
-        raise ValueError("symbols must contain at most 500 canonical symbols")
     resolved_now = now or datetime.now(timezone.utc)
     if resolved_now.tzinfo is None or resolved_now.utcoffset() is None:
         raise ValueError("now must be timezone-aware")
-    return {
-        symbol: _read(
-            db,
-            symbol=symbol,
-            bars=bars,
-            now=resolved_now,
-            expected_trade_date=expected_trade_date,
-        )
-        for symbol in normalized
-    }
+    return USDailyOhlcvPlatform(db).read_many(
+        symbols=normalized, bars=bars, now=resolved_now, to_date=expected_trade_date,
+    )
 
 
 __all__ = [

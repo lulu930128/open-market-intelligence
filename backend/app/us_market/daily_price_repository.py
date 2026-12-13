@@ -7,7 +7,6 @@ from decimal import Decimal
 from zoneinfo import ZoneInfo
 
 from pydantic import ValidationError
-from sqlalchemy import or_
 from sqlalchemy.orm import Load, Session
 
 from app.db.models import RawFetchResult, SourceRegistry, USDailyPrice
@@ -45,93 +44,18 @@ def _aware_utc(value: datetime) -> datetime:
     return value.astimezone(timezone.utc)
 
 
-def _fair_budgets(total_rows: int, lane_count: int) -> tuple[int, ...]:
-    if lane_count < 1:
-        return ()
-    quotient, remainder = divmod(total_rows, lane_count)
-    return tuple(
-        quotient + (1 if index < remainder else 0)
-        for index in range(lane_count)
-    )
+def _load_bounded_candidate_rows(rows_query, *, max_rows: int):
+    """Return every candidate or reject overflow, without one query per provider.
 
-
-def _load_bounded_candidate_rows(rows_query, *, max_rows: int, priorities):
-    """Read fairly across registered providers plus one rejection lane."""
-
-    registered = tuple(priorities)
-    lanes = tuple((provider, USDailyPrice.provider == provider) for provider in registered)
-    lanes += (
-        (
-            "__unregistered__",
-            or_(
-                USDailyPrice.provider.is_(None),
-                ~USDailyPrice.provider.in_(registered),
-            ),
-        ),
-    )
-
-    def fetch(predicate, *, offset: int, limit: int):
-        if limit <= 0:
-            return []
-        return (
-            rows_query.filter(predicate)
-            .order_by(
-                USDailyPrice.provider.asc(),
-                USDailyPrice.trade_date.asc(),
-                USDailyPrice.id.asc(),
-            )
-            .offset(offset)
-            .limit(limit)
-            .all()
-        )
-
-    rows_by_lane: dict[str, list] = {}
-    overflow: list[tuple[str, object]] = []
-    spare = 0
-    for (lane, predicate), budget in zip(lanes, _fair_budgets(max_rows, len(lanes))):
-        fetched = fetch(predicate, offset=0, limit=budget + 1)
-        rows_by_lane[lane] = fetched[:budget]
-        if len(fetched) > budget:
-            overflow.append((lane, predicate))
-        else:
-            spare += budget - len(fetched)
-
-    while spare > 0 and overflow:
-        next_overflow: list[tuple[str, object]] = []
-        appended = 0
-        for (lane, predicate), extra_budget in zip(
-            overflow,
-            _fair_budgets(spare, len(overflow)),
-        ):
-            already_read = len(rows_by_lane[lane])
-            fetched = fetch(
-                predicate,
-                offset=already_read,
-                limit=extra_budget + 1,
-            )
-            accepted = fetched[:extra_budget]
-            rows_by_lane[lane].extend(accepted)
-            appended += len(accepted)
-            if len(fetched) > extra_budget:
-                next_overflow.append((lane, predicate))
-        spare -= appended
-        if appended == 0:
-            overflow = next_overflow
-            break
-        overflow = next_overflow
-
-    if overflow:
+    The fetch order cannot affect provider selection. The gateway receives
+    the same sorted set only after the complete request fits its row bound.
+    """
+    rows = rows_query.limit(max_rows + 1).all()
+    if len(rows) > max_rows:
         raise CandidateReadLimitExceeded(
             "US daily candidate read exceeded max_rows; narrow the requested range"
         )
-    rows = [row for lane_rows in rows_by_lane.values() for row in lane_rows]
-    rows.sort(
-        key=lambda item: (
-            str(item[0].provider or ""),
-            item[0].trade_date,
-            item[0].id,
-        )
-    )
+    rows.sort(key=lambda item: (str(item[0].provider or ""), item[0].trade_date, item[0].id))
     return rows
 
 
@@ -181,17 +105,48 @@ class USDailyBarRepository:
         """), dict(at=available_at, lo=start, symbols=aliases, basis=end))
         return [list(row) for row in rows]
 
+    def _candidate_rows(self):
+        return (
+            self._db.query(USDailyPrice, RawFetchResult, SourceRegistry)
+            .options(
+                # Eligibility and lineage need receipt metadata, not the payload
+                # repeated by every joined Daily row. Reject deferred IO here.
+                Load(RawFetchResult).load_only(
+                    RawFetchResult.id,
+                    RawFetchResult.source_id,
+                    RawFetchResult.fetched_at,
+                    RawFetchResult.parser_version,
+                    RawFetchResult.content_hash,
+                    raiseload=True,
+                )
+            )
+            .outerjoin(RawFetchResult, RawFetchResult.id == USDailyPrice.raw_result_id)
+            .outerjoin(SourceRegistry, SourceRegistry.id == USDailyPrice.source_id)
+        )
+
+    def preload_daily_window(self, *, symbols, start_date, end_date, available_at, max_rows):
+        """Pin a common observation cutoff; keep every alias and rejection in each symbol's envelope."""
+        keys = {symbol: us_symbol_storage_candidates(symbol) for symbol in symbols}
+        aliases = {key for group in keys.values() for key in group}
+        query = (self._candidate_rows()
+                 .filter(USDailyPrice.symbol.in_(aliases),
+                         USDailyPrice.trade_date.between(start_date, end_date),
+                         us_daily_visible_receipt_filter(available_at)))
+        rows = _load_bounded_candidate_rows(query, max_rows=max_rows * len(keys))
+        # The query returned a stable order. Coalesce legacy aliases into that
+        # same order before passing the complete per-instrument set to the reader.
+        canonical = {key: symbol for symbol, candidates in keys.items() for key in candidates}
+        self._preloaded = {symbol: [] for symbol in keys}
+        for item in rows:
+            self._preloaded[canonical[item[0].symbol]].append(item)
+
     def preload_market_pair(self, *, start_date, end_date, available_at, member_symbols=None):
         """One bounded two-session join; never duplicate large raw payload text."""
         from app.db.models import USStockMaster
         from app.us_market.catalog_store import us_common_stock_universe_filters
 
-        query = (self._db.query(USDailyPrice, RawFetchResult, SourceRegistry)
-            .options(Load(RawFetchResult).load_only(RawFetchResult.id, RawFetchResult.source_id,
-                RawFetchResult.fetched_at, RawFetchResult.parser_version, RawFetchResult.content_hash, raiseload=True))
+        query = (self._candidate_rows()
             .outerjoin(USStockMaster, USStockMaster.symbol == USDailyPrice.symbol)
-            .outerjoin(RawFetchResult, RawFetchResult.id == USDailyPrice.raw_result_id)
-            .outerjoin(SourceRegistry, SourceRegistry.id == USDailyPrice.source_id)
             .filter(USDailyPrice.trade_date.in_((start_date, end_date)))
             .filter(us_daily_visible_receipt_filter(available_at, include_unlinked=True))
             .order_by(USDailyPrice.symbol, USDailyPrice.provider, USDailyPrice.trade_date, USDailyPrice.id))
@@ -272,24 +227,11 @@ class USDailyBarRepository:
             rows = [item for item in self._preloaded.get(instrument.symbol, ())
                     if query.start_date <= item[0].trade_date <= query.end_date
                     and (at is None or item[1] is None or _aware_utc(item[1].fetched_at) <= at)]
+            if len(rows) > query.max_rows:
+                raise CandidateReadLimitExceeded("US daily candidate read exceeded max_rows; narrow the requested range")
             return self._decode_rows(query, rows)
         symbols = us_symbol_storage_candidates(instrument.symbol)
-        rows_query = (
-            self._db.query(USDailyPrice, RawFetchResult, SourceRegistry)
-            .options(
-                # Eligibility and lineage need receipt metadata, not the payload
-                # repeated by every joined Daily row. Reject deferred IO here.
-                Load(RawFetchResult).load_only(
-                    RawFetchResult.id,
-                    RawFetchResult.source_id,
-                    RawFetchResult.fetched_at,
-                    RawFetchResult.parser_version,
-                    RawFetchResult.content_hash,
-                    raiseload=True,
-                )
-            )
-            .outerjoin(RawFetchResult, RawFetchResult.id == USDailyPrice.raw_result_id)
-            .outerjoin(SourceRegistry, SourceRegistry.id == USDailyPrice.source_id)
+        rows_query = (self._candidate_rows()
             .filter(USDailyPrice.symbol.in_(symbols))
             .filter(USDailyPrice.trade_date >= query.start_date)
             .filter(USDailyPrice.trade_date <= query.end_date)
@@ -299,7 +241,6 @@ class USDailyBarRepository:
         rows = _load_bounded_candidate_rows(
             rows_query,
             max_rows=query.max_rows,
-            priorities=self._priorities,
         )
 
         return self._decode_rows(query, rows)

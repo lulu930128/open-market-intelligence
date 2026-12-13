@@ -290,6 +290,50 @@ def test_us_coverage_and_preloaded_pair_respect_original_receipt_cutoff(db):
         assert pair == USDailyBarRepository(db).load_daily_bars(q)
         assert pair.rows_examined == expected
 
+    from app.us_market.resolved_reads import (
+        read_resolved_us_daily_bars_for_symbol, read_resolved_us_daily_bars_for_symbols,
+    )
+    db.add(USStockMaster(symbol="CUTETF", exchange="NYSE", asset_type="etf", is_etf=True, is_active=True))
+    store("CUTETF", EXPECTED, cutoff)
+    store("SPX", EXPECTED, cutoff)
+    db.flush()
+    symbols = ["CUTX", "CUTA", "CUTY", "CUTZ", "CUTETF", "^GSPC"]
+    for at in (cutoff, future):
+        params = dict(bars=2, now=at, expected_trade_date=EXPECTED)
+        got = read_resolved_us_daily_bars_for_symbols(db, symbols=symbols + ["spx", "NYSE:CUTA"], **params)
+        assert list(got) == symbols
+        assert got == {s: read_resolved_us_daily_bars_for_symbol(db, symbol=s, **params) for s in symbols}
+    with pytest.raises(ValueError, match="NOT_TRADING_SESSION"):
+        read_resolved_us_daily_bars_for_symbols(db, symbols=symbols, bars=2, now=future,
+                                               expected_trade_date=EXPECTED + timedelta(days=1))
+
+
+def test_us_daily_batch_continues_after_first_page_without_per_symbol_queries(db):
+    from sqlalchemy import event
+    from app.us_market.resolved_reads import read_resolved_us_daily_bars_for_symbols
+    symbols = [f"PG{i:04}" for i in range(501)]
+    db.add_all(USStockMaster(symbol=s, exchange="NYSE", asset_type="stock", is_active=True) for s in symbols)
+    # Supply the full requested pair so an IPO boundary check is not required.
+    for day in (STALE, EXPECTED):
+        db.add(_us_daily_row(db, symbol=symbols[-1], trade_date=day, close_price=110))
+    db.flush()
+    reads = []
+    connection = db.connection()
+
+    def record(conn, cursor, statement, *args):
+        if "us_daily_price" in statement or "us_stock_master" in statement:
+            reads.append(statement)
+
+    event.listen(connection, "before_cursor_execute", record)
+    try:
+        got = read_resolved_us_daily_bars_for_symbols(db, symbols=symbols, bars=2,
+            now=datetime(2026, 8, 22, 5, tzinfo=timezone.utc), expected_trade_date=EXPECTED)
+    finally:
+        event.remove(connection, "before_cursor_execute", record)
+    assert list(got) == symbols
+    assert got[symbols[-1]]["bars"] and not got[symbols[0]]["bars"]
+    assert len(reads) == 4
+
 
 def test_us_coverage_excludes_incompatible_daily_parser_lineage(db: Session) -> None:
     db.add(USStockMaster(symbol="A", exchange="NYSE", asset_type="stock", is_active=True))

@@ -74,6 +74,14 @@ def resolve_us_instrument_identity(db: Session, symbol: str) -> USInstrumentIden
     return us_stock_identity(stock, normalized)
 
 
+def resolve_us_instrument_identities(db: Session, symbols: tuple[str, ...]) -> dict[str, USInstrumentIdentity]:
+    """Resolve an already-normalized collection with the same stock, ETF and index rules."""
+    stocks = {row.symbol: row for row in db.query(USStockMaster)
+              .filter(USStockMaster.symbol.in_(symbols))}
+    return {symbol: (resolve_us_instrument_identity(db, symbol) if symbol in US_INDEX_SYMBOLS
+                     else us_stock_identity(stocks.get(symbol), symbol)) for symbol in symbols}
+
+
 def us_stock_identity(stock, normalized: str) -> USInstrumentIdentity:
     venue = str(getattr(stock, "exchange", None) or "").strip().upper()
     if stock is None or not venue:

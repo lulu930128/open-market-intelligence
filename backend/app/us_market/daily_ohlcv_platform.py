@@ -28,6 +28,7 @@ from app.us_market.daily_market_state import (
     USInstrumentIdentity,
     expected_us_completed_daily_state,
     resolve_us_instrument_identity,
+    resolve_us_instrument_identities,
     requested_us_completed_daily_state,
 )
 from app.us_market.daily_ohlcv_acquisition import USDailyOhlcvAcquisitionExecutor
@@ -281,6 +282,48 @@ class USDailyOhlcvPlatform:
             coverage_postcondition_satisfied=coverage_postcondition,
         )
 
+    @staticmethod
+    def _validate_read_date(to_date: date | None, now: datetime) -> None:
+        if to_date is not None:
+            requested = requested_us_completed_daily_state(trade_date=to_date, now=now)
+            if not requested.eligible:
+                # Never substitute an older cached bar for an unreleased exact session.
+                raise ValueError(requested.reason_code)
+
+    @exchange_calendar_read_scope()
+    def read_many(self, *, symbols: tuple[str, ...], bars: int, now: datetime, to_date: date | None) -> dict:
+        """Read the same gateway requirement as a single chart for each normalized symbol."""
+        if not symbols:
+            return {}
+        self._validate_read_date(to_date, now)
+        expected = to_date or expected_us_completed_daily_state(now=now).expected_trade_date
+        # Keep individual PG/SQLite joins at the scale of a single ranking read.
+        # Longer chart windows reduce batch size, never truncate membership.
+        result = {}
+        page_size = 500
+        for offset in range(0, len(symbols), page_size):
+            group = symbols[offset:offset + page_size]
+            identities = resolve_us_instrument_identities(self._db, group)
+            requirement = self._requirement(identity=identities[group[0]], expected_date=expected,
+                bars=bars, requested_at=now, allow_acquisition=False, max_provider_calls=0,
+                require_history_coverage=False)
+            max_rows = requirement.bounds.max_rows
+            # One 500-member ranking page at the minimum per-instrument row bound.
+            batch_size = max(1, page_size * 30 // max_rows)
+            for start in range(0, len(group), batch_size):
+                batch = group[start:start + batch_size]
+                repository = USDailyBarRepository(self._db)
+                repository.preload_daily_window(symbols=batch,
+                    start_date=requirement.request.start_at.astimezone(US_EASTERN).date(),
+                    end_date=expected, available_at=now, max_rows=max_rows)
+                platform = USDailyOhlcvPlatform(self._db, gateway=self._gateway, descriptors=self._descriptors,
+                                                rollout_state=self._rollout_state)
+                platform._reader = USCompletedDailyCandidateReader(repository)
+                for symbol in batch:
+                    result[symbol] = platform._run(symbol=symbol, identity=identities[symbol],
+                        bars=bars, now=now, to_date=to_date, allow_acquisition=False).projection
+        return result
+
     def read_market_pair(self, *, expected_date: date, now: datetime, members=None) -> dict:
         """Batch IO, unchanged candidate reader and Gateway selection per identity."""
         from app.db.models import USStockMaster
@@ -319,14 +362,7 @@ class USDailyOhlcvPlatform:
         to_date: date | None = None,
     ) -> USDailyPlatformResult:
         resolved_now = now or datetime.now(timezone.utc)
-        if to_date is not None:
-            requested = requested_us_completed_daily_state(
-                trade_date=to_date, now=resolved_now,
-            )
-            if not requested.eligible:
-                # An exact unreleased session cannot use older cached bars as
-                # its payload, even when the resolver permits stale facts.
-                raise ValueError(requested.reason_code)
+        self._validate_read_date(to_date, resolved_now)
         return self._run(
             symbol=symbol,
             bars=bars,
