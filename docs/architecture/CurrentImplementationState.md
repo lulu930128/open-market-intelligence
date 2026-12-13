@@ -1,12 +1,24 @@
 # Current Implementation State
 
+本頁保存各 surface 最後已記錄的驗證與歷史 checkpoint，不是即時健康狀態。先查相應日期、Source／Runtime／Live／Product 證據；舊段落的「最新」、「本輪」與部署身分只在該次驗證語境有效。產品目標見 [Product Vision](../product/ProductVision.md)，不得由目標推定已完成。
+
+## 2026-12-14 資料恢復與台美股監控
+
+Launcher 已採用本次 Backend、Frontend 及分市 Execution 變更。正式 PostgreSQL 主庫維持 `pg_0118`。已驗證自然排程接續原研究工作、台股分鐘資料分日補齊，以及 API、OMI_search 與網頁讀回。台股原市場掃描、美股分類自選股掃描及兩市獨立固定研究各依原範圍執行。截至 12 月 11 日，逐一核對採用起的凍結名單與正式報告，包含未達方向條件的成員。美股歷史企業事件未取得完整的當時證據。部分研究與分鐘缺口仍由原排程處理。部分 Host 的固定研究工具尚未顯示市場參數。
+
+兩市 Execution 的來源身分、獨立 Journal 重播與原授權已在盤外核對。手動買入監控、即時成交資格、已授權出場、斷線和跨日恢復仍需在交易時段對照券商回報。最初整組程序退出原因仍未知，後續停止流程已有獨立收據。運行中的狀態須向 Launcher 及各自的 owner 讀回。
+
+## 2026-12-12 PostgreSQL 正式主庫
+
+Launcher 已採用 `pg_0118`，正式連線與發布身分核對成功。停寫時的 171 表完成對帳，切換後已驗證自然排程寫入、API、OMI_search MCP 與研究頁讀取。仍有台股分鐘資料涵蓋不足及來源取得失敗。週末驗收未涵蓋盤中自然工作或獨立 Kuro 使用端。應用回退與資料還原的邊界見 [後端架構](BackendArchitecture.md#本機主庫發布與回退)。
+
 ## 2026-12-11 台美股 Native 分程序
 
-常駐入口、分市生命週期、既有身分路由與停機復原已更新。此項限 Source 與隔離測試，正式載入及券商行為待驗。見 [執行架構](LiveExecutionRuntime.md)、[驗證與版本](../exec-plans/active/native-market-processes-20261211/Evidence.md)。
+常駐入口、分市生命週期、既有身分路由與停機復原已更新。此項限 Source 與隔離測試，正式載入及券商行為待驗。見 [執行架構](LiveExecutionRuntime.md)。驗證與版本保存在本機計畫 `native-market-processes-20261211`。
 
 ## 2026-12-04 台股交易生命週期
 
-Native、行情寫排程、Portfolio 與工作台的實作及正式讀回見 [分層驗收](../exec-plans/active/broker-owned-trade-lifecycle-20261204/Evidence.md)。真實下單 L01 未驗。
+Native、行情寫排程、Portfolio 與工作台的實作及正式讀回保存在本機計畫 `broker-owned-trade-lifecycle-20261204` 的分層驗收紀錄。真實下單 L01 未驗。
 
 <!-- phase4-post-adoption -->
 ## 最新狀態：WP6–WP9 Runtime adopted／Product PARTIAL（20:18:50唯讀收斂）

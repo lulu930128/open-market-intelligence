@@ -61,6 +61,8 @@ Thumbs.db
 docs/agent-runs/
 docs/exec-plans/
 docs/archive/
+# Local audit includes private production receipts and recovery evidence
+/docs/research/omi-data-audit-20261212/
 
 # Node / Next.js future frontend
 node_modules/

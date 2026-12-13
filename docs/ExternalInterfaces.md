@@ -23,21 +23,21 @@
 | 一般市場問答、個股證據、跨市場 context | `POST /api/ai/ask` | 統一 target resolution、freshness、bounded refresh、evidence 與回答契約 |
 | UI 或 Kuro 顯示處理進度 | `POST /api/ai/ask/stream` | SSE 提供 `status`、`evidence`、`tool_run`、`delta`、`final`、`done` |
 | 本機支援完整 OMI contract 的 MCP client | repo 內 MCP：`omi.ask`、`omi.ask_stream`、`omi.read_refresh_status` | thin adapter，能力最接近 Backend AI contract |
-| ChatGPT 網頁或只需要安全讀取的外部 MCP | `OMI_search` 的七個 public read tools | 固定不呼叫 LLM、不寫 report；可安全查詢 background refresh status |
+| ChatGPT 網頁及外部 MCP | `OMI_search` 的正式 `tools/list` | 市場研究沿 v4；明示刷新／補齊與授權管理使用各自 owner、schema 及可見性契約 |
 | 特定圖表、資料表或維運工具 | `/api/market/*` 等專用 HTTP routes | 適合明確知道 schema 的 OMI 自家 UI，不建議當成單一跨市場 public contract |
 
 ### 目前可以做到
 
 - 以同一個 AI contract 查詢台股市場、台股個股、自選群組、指數、期貨，以及美股、日股、韓股、Crypto、資源商品、FRED macro、portfolio、source health 與 capability status。
 - 回傳 deterministic `data_only` evidence、可讀的 `brief`、完整 evidence `full`，以及在受信任條件下的部分 LLM `analysis` / persisted `report`。
-- 先讀本機資料與 freshness，再由受信任的 backend 在預算內做 stale-first 外部刷新；失敗時保留 cached、stale、partial、missing 與 provider warning。
+- 先讀本機資料與 freshness；AI 可自行發出已授權刷新／補齊需求，由既有 Backend owner 取得並經正式 Consumer 讀回。失敗保留 cached、stale、partial、missing、provider warning 及可續作缺口。
 - 透過 `evidence.quality`、manifest、slots、source refs 與 readiness 告訴
   consumer 每個 capability 的資料能信到什麼程度。
 - 使用 Frontend `/omi-data` proxy、stdio MCP，或本機 `OMI_search` HTTP MCP 將外部 consumer 保持在 Backend contract 之外。
 
 ### 目前不能做到
 
-- 不能下單、改單、刪單、操作券商帳戶或執行自動交易。
+- 市場資料與 AI decision 路徑不具有交易授權。交易／管理另走既有 Execution Runtime 與 MCP 的正式可見性、授權入口；已授權策略可自動出場，研究結果不自動授權新倉。
 - 沒有券商或授權行情 API 時，不能保證每一市場、每一檔股票都有逐筆、完整五檔或交易所等級即時資料。
 - 尚未連接一般新聞事件、美股 options flow / earnings provider、JP TDnet、KR OpenDART 與港股市場 contract。
 - 不是所有 target 都有 dedicated LLM decision/report path；目前 dedicated path 主要是台股個股、台股自選群組與美股個股。
@@ -62,7 +62,7 @@ Frontend / Kuro / MCP / ChatGPT / local scripts
 硬性邊界：
 
 - Backend 是市場資料語意、freshness、provider fallback、tool orchestration、AI reasoning 與回答 contract 的真相來源。
-- Frontend、Kuro 與 MCP adapter 只能傳送需求、呈現結果，不應直接讀 OMI SQLite，也不應自行重做市場判斷。
+- Frontend、Kuro 與 MCP adapter 傳送需求、呈現正式結果，不直接讀 OMI 主庫或 Execution Journal，也不自行重做市場判斷。
 - MCP adapter 不持有 provider secret，不把 OpenAI API key 傳給 consumer。
 - `caller_profile` 只是 log/response label，不是授權憑證。
 - 任何 `stale`、`partial`、`missing`、`blocked` 或 provider failure 都必須對 consumer 可見，不能轉成 0 或假裝 current/live。
@@ -422,7 +422,7 @@ Consumer 規則：
 
 位置：`C:\GPT_MCPtool\OMI_search`
 
-`tools/list` 只公開七個 tools：
+以下為既有七個市場讀取工具的早期紀錄，不是現行完整 inventory；實際以 `tools/list` 與 OMI_search 的 PublicContract／RuntimeControl／McpUserTradingContract 為準：
 
 - `omi.ask`
 - `omi.read_refresh_status`

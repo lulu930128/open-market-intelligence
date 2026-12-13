@@ -24,7 +24,7 @@
 .\scripts\run-safe-validation.ps1 -Profile frontend
 ```
 
-只有需要真實 browser/runtime 證據時才執行 E2E 或啟動長駐服務。
+pytest 按需執行，透過 `-BackendPytestArgs` 指定受影響的檔案或 node ID。架構測試與明示全套用法見[安全驗證指南](docs/guides/development.md#safe-validation)。只有需要真實 browser/runtime 證據時才執行 E2E 或啟動長駐服務。
 
 ## Pull request
 

@@ -1,10 +1,10 @@
 # 原生 KGI headless 操作
 
-2026-11-06 MCP 接線：使用者可在 AI 提名建立待送單，再從 MCP 前端送出；盤後自動須先轉 AI 提名。`desk-submit` 沿原 Native session 一次派送，`desk-cancel` 精確撤單，`desk-protection` 修改該單出場規則。每單停損、多段停利與比例可調；出場依實際成交量、本機行情與限價 ROD 執行，並非券商原生託管。此舊版使用同一登入。2026-12-11 常駐 Source 預設由 TW、US 獨立登入及恢復規則，明確 US=false override 與 simulation 保留。完整採用證據見 [MCP 接線進度](../docs/exec-plans/active/mcp-research-execution-20261106/Progress.md)。
+2026-11-06 MCP 接線：使用者可在 AI 提名建立待送單，再從 MCP 前端送出；盤後自動須先轉 AI 提名。`desk-submit` 沿原 Native session 一次派送，`desk-cancel` 精確撤單，`desk-protection` 修改該單出場規則。每單停損、多段停利與比例可調；出場依實際成交量、本機行情與限價 ROD 執行，並非券商原生託管。此舊版使用同一登入。2026-12-11 常駐 Source 預設由 TW、US 獨立登入及恢復規則，明確 US=false override 與 simulation 保留。完整採用證據保存在本機計畫 `mcp-research-execution-20261106`。
 
 ## 分市程序切換
 
-2026-12-11 常駐 Source。正式採用要另驗 Launcher、gateway 及各市場實際載入版本。[本次隔離證據與來源](../docs/exec-plans/active/native-market-processes-20261211/Evidence.md)。
+2026-12-11 常駐 Source。正式採用要另驗 Launcher、gateway 及各市場實際載入版本。本次隔離證據與來源保存在本機計畫 `native-market-processes-20261211`。
 
 - Launcher 和 launch supervisor 繼續持有原控制鏈與全域防雙開。原 public pipe 的 PID 指 gateway。gateway 不登入、不持有交易帳本寫者，分派執行緒不共用 SDK 操作鎖。市場子程序先加入 Windows Job Object 並核對父 PID、來源指紋，才取得該市 lease、重播及依需求登入。每個市場保留自己的 SDK session、回調、行情訂閱、優先停損、對帳與 foreground admission。SDK 本身的 login、帳戶清單與事件介面仍各自初始化。TW 只選證券帳戶，US 只綁複委託。維護用前景 stdin 與 probe 限 TW。US 操作走常駐 control。
 - 正式台股沿用 production.sqlite，美股沿用 production.us.sqlite，台股模擬沿用 simulation.sqlite。沒有遷移或合併。US disabled 不啟動美股子程序。台北日與 US UTC 送單日分開，紐約時窗依當地時區。視窗沒有交易日曆保證。US 庫存經 US readback 讀 StockPositionReport，保留未驗完整性與數量語意。原 inventory-snapshot/refresh 是台股 Portfolio 契約。

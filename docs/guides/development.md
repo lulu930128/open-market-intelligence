@@ -43,6 +43,14 @@ The repository includes a validation wrapper with timeouts, centralized logs, an
 .\scripts\run-safe-validation.ps1 -Profile full
 ~~~
 
+The quick, backend, and full profiles run the architecture checker. Pytest is opt-in. Use explicit files or node IDs for affected backend tests, and add architecture pytest when the affected boundary calls for it. An explicit `backend/tests` target runs the full backend suite, including architecture tests.
+
+~~~powershell
+.\scripts\run-safe-validation.ps1 -Profile backend -BackendPytestArgs @("backend/tests/test_crypto_market.py")
+.\scripts\run-safe-validation.ps1 -Profile quick -IncludeArchitectureTests
+.\scripts\run-safe-validation.ps1 -Profile backend -BackendPytestArgs backend/tests
+~~~
+
 Choose the smallest profile that covers the changed area. The default profiles do not start a long-running runtime, run Playwright, or clear a port owner. Add <code>-IncludeE2E</code> only when actual browser evidence is required.
 
 ## README screenshots

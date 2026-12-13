@@ -2,6 +2,8 @@
 
 ## 盤後固定研究股
 
+一般市場掃描與特殊固定觀察名單是不同研究需求。固定成員逐有效交易日完整研究，不因一般流動性、交易資格或無進場訊號省略；缺資料由原 owner 補齊並接續同一義務。完成以正式研究結果讀回為準，見 [Quality Bar](../product/QualityBar.md)。
+
 固定名單由 observation-screening 的 `fixed-stocks` 子資源管理，使用原 AppSetting store。策略 revision 與名單 revision 各自保存。PUT 需帶讀取時的名單 revision，並以 StockMaster 的 active TWSE／TPEx 普通股驗證新增及啟用項目。空名單持久有效。名單按台北日期保存變更，同一交易日已執行的研究保留。
 
 原 swing scheduler 在完成日、官方發布、執行窗口及 admission 檢查後，按交易日與代號建立每檔啟用股票的義務，提交至 JobService，再於同一 tick 執行一般輪巡。JobService 依可用 worker 續取下一檔，各自開啟 DB session。逐日設定與逐股結果由 migration 0109 的資料表保存，原全市場 checkpoint 持續使用原游標與策略 revision。停機期間按名單時間線及可驗證日曆補建，跨日重建保留當次 knowledge cutoff。

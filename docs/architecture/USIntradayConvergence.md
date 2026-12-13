@@ -4,13 +4,11 @@
 
 盤後 reconciliation 屬於既有 `intraday_materializer`／scheduler owner，acquisition、provider selection、persistence、canonical reread 沿用 `USIntradayMarketPlatform` 與 Shared Gateway。GET 不會啟動 repair、排程或 provider IO。
 
-`reconcile_us_intraday_session` 接受明示股票／ETF symbols 與已完成 regular trade date；最多兩檔、每 run 合計兩次 reservation，每 attempt 最多一次 provider call。超過設定容量或含 index 的 scope 整輪 fail closed，回報 `invalid_configuration`，不會默默截取前兩檔。相同 symbol／NY trade date／regular／1m 的義務保存在既有 `JobRun`，job type 為 `us.intraday_eod_obligation`。不建立第二份 coverage table；result 是附 checked_at 的最近 canonical reread 診斷，不是市場資料 truth。
+`reconcile_us_intraday_session` 接受明示股票／ETF symbols、已完成 NY trade date 與 all／regular scope。每一筆義務由既有 `JobRun` 的 symbol、trade date、scope、1m 組合識別。有效名單包含設定值和已啟用的動態需求，排程依最新已完成交易日、原帳本未完成日期與漏跑空檔規劃工作。傳入上限時分批執行，每次實際取得只預約一個合法 route。未明設上限時依工作項目數量規劃。每 15 分鐘觸發，遇同一程序已有執行中的工作則合併等待，啟動後亦會接續。
 
-G2 SQLite migration `20261009_0092` 以 scoped partial unique index 保護所有狀態的 target identity。短 `BEGIN IMMEDIATE` transaction 內驗證 index 欄位與完整 predicate、建立義務、檢查 attempts／cooldown 並預留額度；commit 後才允許 IO。每 target lifetime 最多三次；保存唯一 reservation ID、unknown outcome 與 15 分鐘 next_retry_at。失敗、空資料及 crash 均不退款，job success 不重置額度。缺少 migration、錯誤 index 或非 SQLite backend 時 fail closed。
+正式 PostgreSQL 以 scoped unique index、工作域 advisory lock 及短交易保護 enrollment 和 reservation。SQLite 開發環境使用相同業務鍵、檔案鎖與 `BEGIN IMMEDIATE`。原 worker 持有 lease，出網前提交預約並結束交易。只有取得 lease 的 worker 可以回收 orphan。完成時逐一核對 running、attempt count 及 reservation ID。競爭者不得改寫原 worker 結果。缺少必要 index、預約身分或受支援儲存時停止取得。
 
-每個本機 SQLite DB 使用一個相鄰 `.us-eod.lock` advisory lock，僅既有 EOD worker 持有，不持有跨 IO 的 DB transaction。活著的 worker 不以 timeout 被搶占；OS 在 worker process 死亡時釋放 lock，下一 tick 可回收殘留 running，仍遵守原 cooldown／attempt budget。Thread unwinding 同樣釋放 lock。無法取得／建立 lock 時不 acquisition；不支援 network-filesystem／distributed DB。Finish 需 current running status、attempt count 及 reservation ID 均相符，過期 worker 不得覆寫新 reservation。既有 lifecycle `mark_interrupted_jobs` 保留 request ledger；即使它改變 status，OS lock 仍阻止並行 provider IO。
-
-排程 opt-in 預設關閉、symbols 預設空值。僅接受明示設定的有限 symbols，不讀取或展開整份 watchlist。每 15 分鐘先檢查最新 completed date，再檢查 NY 今日至五個日曆日前的 completed sessions，共享同一 run 的兩次 call budget。沿用 backend holiday／DST／early-close，保留五分鐘 settlement buffer。各日期 obligations 可由 JobRun 恢復；complete 不 acquisition。過期義務每 symbol 以 index range seek 讀最近六筆，最多 12 筆；未完成者保存 `retention_expired`，不宣稱可補齊，不刪 bars 或 ledger。更早的紀錄保留歷史結果，但超過五日一律不重新 admission。
+`requested_at` 和 `read_cutoff` 說明資料可知時間。作業時間在取得寫入權後逐次取 UTC，包含建立、預約、完成和下次可重試時間。純讀回仍有明確終態，標記為 `canonical_check`。最近一次檢查由結果描述，先前取得證據、路由及完成時刻由 `request_json.attempts` 留存。切換到 clock_version 2 前的舊時間保留在 `prior_clock`，禁止用後續重查時間推算當初的取得結果。
 
 Complete 必須 canonical reread 有完整分鐘 identity／順序、無缺口、所有 bars finalized／corrected 且 facts usable。診斷分開呈現 complete／partial／missing／error、corrected count、coverage、reason、unfillable reason、next_retry_at 及 reservation。Acquisition 成功、daily current 或 worker 完成不等於 intraday complete。不補造 no-trade／zero-volume bars。此 obligation 的 JobRun 只有 complete 才標 success；partial／missing／provider error 保持 error。
 
@@ -18,43 +16,29 @@ Canonical bar transaction 在 commit 後、Gateway post-processing 前失效化�
 
 既有 GET health 的 `runtime.us_intraday_reconciliation` 顯示有效 process settings、symbols／invalid scope、scheduler registration、limits 與背景 snapshot。`last_decision_in_process_only=true` 明示本程序執行紀錄；scheduler 註冊及每輪完成時讀取 `persisted_jobs_snapshot`，每 symbol 以 index range seek 讀最近六筆，共最多 12 筆 JobRun，恢復 attempts／backoff／coverage 診斷。Snapshot 有來源及 loaded_at，coverage 是最後紀錄而非 GET 當下 audit。Health 不開 DB、不 IO、不 enqueue；無 snapshot 時明示 unavailable，不能把 source defaults 宣稱為正式 effective runtime evidence。
 
-以上為 source contract。G2 只在隔離 SQLite／fixture 驗證，未執行正式 migration、啟用設定、restart、provider call 或 runtime／live／product 驗收。
-
 Completed regular read 先把交易日的 regular 邊界交給既有 US platform，再由 Shared Resolver 對整份單一來源做 eligibility／finalization／coverage 選擇。明示 `BarCoverageRequirement.allow_partial_fallback` 的 completed single-source cache read 可選完整來源，或無完整來源時選可用 finalized 分鐘數較多的來源；相同／足夠 coverage 維持既有 freshness 與 provider priority。預設 request 不啟用此行為，不跨來源拼接。沒有 finalized 候選時仍可顯示原有 provisional factual fallback，但不可標 completed。Historical 與 EOD canonical reread 共用此入口。
 
-OHLCV 相同不代表 bar evidence 相同：finalization 變更必須保存 lineage 並失效 read cache；較舊 receipt 不可將相同 OHLCV 的較新 finalization 倒退。Twelve Data 被選取時保留 `PARTIAL_US_MARKET_VOLUME`／`PERSONAL_INTERNAL_USE_ONLY`，完成分鐘 coverage 不代表 consolidated SIP volume，歷史每棒 `volume_based_decision_usable=false`。上述修正只有 Source／隔離測試與正式資料唯讀重播證據；running release adoption 仍由 R1 Gate 阻擋。
+OHLCV 相同不代表 bar evidence 相同：finalization 變更必須保存 lineage 並失效 read cache；較舊 receipt 不可將相同 OHLCV 的較新 finalization 倒退。Twelve Data 被選取時保留 `PARTIAL_US_MARKET_VOLUME`／`PERSONAL_INTERNAL_USE_ONLY`，完成分鐘 coverage 不代表 consolidated SIP volume，歷史每棒 `volume_based_decision_usable=false`。
 
 ## G-B 跨排程候選路由（Source contract）
 
-Completed acquisition 明示 typed `acquisition_window=dated`；CURRENT 維持 `relative`。
-既有 Yahoo／Twelve intraday descriptors 宣告 bounded dated support／五日 lookback，Shared Planner
-仍檢查 market、instrument、interval、date、health/entitlement 與 budget。Descriptor 的 unknown-health
-policy 未改：unknown/stale health 只在 descriptor 允許時帶 caveat admission，不代表已驗證真實 quota
-或 plan entitlement；已知 disabled/auth/plan/rate-limit 則按 Shared policy 拒絕。
+Completed acquisition 明示 typed `acquisition_window=dated`，CURRENT 使用 `relative`。歷史可達範圍取決於當下合法的 provider descriptor、market、instrument、interval、date、health、entitlement 與工作授權。無法從一條 route 的 lookback 推導其他來源的期限。
 
 同一原 JobRun 先做無 reservation 的 `route_pending` 檢查，再由 Gateway 選出單一合法 route。
 Gateway 的 `before_acquire` callback 將 typed planned resource 交回原 JobRun owner；owner 重讀 canonical，
-在短 BEGIN IMMEDIATE 內重查 migration、attempts、cooldown、run budget 與 provider history，commit 後
+在短交易內重查 migration、attempts、cooldown、run budget 與 provider history，commit 後
 才允許 acquire。Callback 僅適用單 fetch route、max_provider_attempts=1、max_external_calls=1、零 subscription；
 Gateway 不持有 DB transaction。原 OS lease 橫跨 plan/admit/IO/finish，scheduler 不選 provider 或 coverage。
 
 `request_json.attempts[].planned_resource` 保存 Shared plan 的完整 route identity／bounds／limitations；
 finish 保存實際 reported `selected_resources`，不把 canonical selected provider 當成此次呼叫的 provider。
-所有已預留的 provider，包括 unknown／失敗，傳給 Shared Planner 的 `excluded_providers`，以
-`PROVIDER_ALREADY_RESERVED` 排除其所有 resource；只剩合法次來源時下次 admission 才選它。不把單次
-budget 提升為 2。兩來源已消耗而仍不完整則回報 `acquisition_plan_unfillable`，最多三次是上限，
-不是保證可以重送三次。未 reserve 的分支不重寫原 request_json；原三次耗盡維持 `retry_budget_exhausted`。
+先排除已預約的來源。只有尚未預約、未出網且第一個 plan 無法滿足時，才可針對已知完成一次合法取數並提交、仍有缺口的來源重新規劃。失敗或未知仍保留已耗用的預約。同一回執且無新寫入時，跨交易日可再檢查一次遲到更正，之後等候實際 coverage revision 變動。重試間隔與排程週期相同，不能用總嘗試次數認定完整。無合法路由會保留 `acquisition_plan_unfillable` 及理由。
 
 舊 attempts 缺少可識別 planned_resource 時回報 `legacy_route_history_unknown`，不從排序、結果或
 現行 catalog 回填。原 ledger 不退款、不重置；restart/orphan 繼續消耗 prior reservation。
 無 eligible route 保存 Planner 的精確 skip reasons；timeout 加上 `INTRADAY_PROVIDER_TIMEOUT`，未取得
 可靠 acquisition summary 的中斷標 `PROVIDER_OUTCOME_UNKNOWN`／external_call_count_unknown。
 Canonical coverage／quality 仍完全沿用既有 single-source Resolver，不因分鐘完整提升 volume/decision usability。
-
-部署前與耗盡 SSO 的人工處理規格位於
-[本輪 operator runbook](../exec-plans/completed/us-gb-durable-routes-20261010/OperatorRunbook.md)。
-這是 Source／離線 fixtures 工作，未部署、未讀正式 SQLite、未呼叫 Provider；原 exhausted SSO 不會被自動重試。
-
 
 ## Finalized Daily 與 provisional display
 

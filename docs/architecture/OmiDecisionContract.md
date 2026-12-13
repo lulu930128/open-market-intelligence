@@ -433,7 +433,9 @@ continuation 表達，不靜默回傳完整大包。
 
 ## Capability 與補資料
 
-Registry 目前涵蓋：
+AI 可依研究需求自主發起既有授權的 refresh／fill／continuation，不必逐次詢問。正常市場刷新取得來源所能提供的最新有效證據；歷史補齊涵蓋 Consumer 所需日期與指標視窗。單次 budget／action count 是請求邊界，不是整體需求上限；可恢復缺口由原 owner 接續，完成後正式讀回。確實不可取得時回報原因與終態，保留原有 trust 與 cache-only 契約。
+
+下列為 capability 語意示例，實際清單以 executable registry／runtime schema 為準：
 
 - 共用：target identity、quote snapshot、intraday bars、daily OHLCV、
   technical structure、source health、data freshness。

@@ -12,9 +12,9 @@
 
 Open Market Intelligence (OMI) is a local-first workspace for researching markets and individual companies. It brings prices, charts, market structure, watchlists, technical context, company data, and data-source status into one place—so you can inspect the evidence before deciding what to do.
 
-Taiwan is OMI's reference market, and US stocks have a first-class research workflow. Japan, Korea, Hong Kong, futures, commodities, and crypto can provide additional context where reliable data is available.
+Taiwan and US stocks are the core research and trade-management markets. FX, crypto, and commodities prioritize on-demand data and essential daily history. Japan and Korea provide major-index context; other existing market capabilities remain available where supported.
 
-OMI is a research tool. It does not place trades automatically, hide uncertainty, or promise investment returns.
+OMI combines research with trade-management tooling. Its product goal is to monitor actual Taiwan and US holdings and automate exits only under explicitly authorized rules. Research does not authorize new positions, and documented goals do not establish live execution readiness. See [Product Vision](docs/product/ProductVision.md) and [current evidence](docs/architecture/CurrentImplementationState.md).
 
 ![OMI dashboard with market breadth, groups, watchlists, and Radar](docs/assets/readme/omi-v4-dashboard-radar-2k.png)
 
@@ -164,7 +164,7 @@ For first-time source installation, requirements, dynamic ports, and troubleshoo
 
 ## Disclaimer
 
-OMI is for research and information only. It is not investment advice, a performance guarantee, or an autonomous trading system. Verify important information with primary sources and assess suitability and risk independently.
+OMI provides research, information, and user-authorized trade-management tooling. It is not investment advice or a performance guarantee; it does not independently authorize trades. Verify important information with primary sources and assess suitability and risk independently.
 
 ## License
 

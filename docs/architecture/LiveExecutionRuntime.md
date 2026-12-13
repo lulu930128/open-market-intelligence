@@ -1,8 +1,16 @@
-# 每單人工執行接線（2026-11-06 current source）
+# 台美股執行與持倉監控
 
-## 2026-12-10 台股 ROD 日效力（Source，尚未正式採用）
+**產品目標（非驗收聲明）：** 台美股全部實際持倉（含手動成交）納入即時成交監控。只有已授權出場可由原 Runtime 自動執行 SL／TP、續掛與恢復；未授權部位只監控。以正式 Runtime、行情資格、實際券商回報及策略恢復驗收，不新增重複授權。見 [Product Vision](../product/ProductVision.md) 與 [Current Implementation State](CurrentImplementationState.md)。
 
-TW Command 的固定 ROD 映射沿原 KGI sender。原 session 的台北民用日期晚於委託日即結束工作效力，斷線或假日不使它復活。新單仍查當日市場窗口、價格與原授權。舊回報與成交留在原 Journal。共用占用量保留已成交及具體未解風險，同日未知仍保留。只有原本已授權的計畫或保護可依自身規則續掛。晚到成交回原日期身分，超額透過當日委託撤銷及對帳收斂。歷史 claim 驗證只採該次日期與寫入前證據。此節取代舊文一律等待昨日終態的描述。詳見[交易計畫證據](../exec-plans/active/broker-owned-trade-lifecycle-20261204/Evidence.md)。
+## 行情需求與交易授權
+
+台美股沿現有 Native session 的券商庫存收據產生行情需求，手動買入也納入。美股分開揭露餘額、當日買入和前次觀測。台股彙總表漏列或與獨立小計衝突時，僅採同帳戶、交易日、連線世代、取得時間在該次收據內，且原始封包和投影唯一相符的正餘額小計。Inventory(M) 涵蓋現股與信用，M1 只補信用監看。D 與 D1 明細不相加。數量不明、成本不明及可委託量分開判定。
+
+訂閱成功只代表有登記。當前世代、交易日、單位、行情時間、成交進度都合格，監控才可顯示可用即時成交。部分回報的缺列只保留同一範圍的前次觀測。監看不建立新部位、可賣量或交易授權。出場仍由原計畫、庫存分配、券商回報及 Journal 共同約束，未知委託先對帳。正式載入與盤中驗證見 [Current Implementation State](CurrentImplementationState.md)。
+
+## 台股 ROD 日效力（2026-12-10）
+
+TW Command 的固定 ROD 映射沿原 KGI sender。原 session 的台北民用日期晚於委託日即結束工作效力，斷線或假日不使它復活。新單仍查當日市場窗口、價格與原授權。舊回報與成交留在原 Journal。共用占用量保留已成交及具體未解風險，同日未知仍保留。只有原本已授權的計畫或保護可依自身規則續掛。晚到成交回原日期身分，超額透過當日委託撤銷及對帳收斂。歷史 claim 驗證只採該次日期與寫入前證據。此節取代舊文一律等待昨日終態的描述。交易計畫證據保存在本機計畫 `broker-owned-trade-lifecycle-20261204`。
 
 ## 2026-12-09 受限修訂
 
@@ -12,11 +20,11 @@ Backend 只在 Native status 宣告 `omi.draft-revisions.v1` 時轉送兩個固�
 
 ## 2026-12-04 美股行情觀察與 STOP 價格契約
 
-Native 的 `us-quote-observe` 沿同一 KGI session 的 USQuote v1 觀察公開欄位。每個 generation 共用回呼，觀察需求不加入策略訂閱集合。只清理由觀察建立且仍屬本次的訂閱。收據分列原始報價、量增、時間資格與未知盤別。觀察沒有交易權限。美股現股 STOP 的絕對底價、通道限制及剩餘量契約見[活躍規格](../exec-plans/active/us-stop-quote-evidence-20261204/Plan.md)。尚無新 US 計畫派單 consumer。原有手動路徑不變。
+Native 的 `us-quote-observe` 沿同一 KGI session 的 USQuote v1 觀察公開欄位。每個 generation 共用回呼，觀察需求不加入策略訂閱集合。只清理由觀察建立且仍屬本次的訂閱。收據分列原始報價、量增、時間資格與未知盤別。觀察沒有交易權限。美股現股 STOP 的絕對底價、通道限制及剩餘量契約保存在本機計畫 `us-stop-quote-evidence-20261204`。尚無新 US 計畫派單 consumer。原有手動路徑不變。
 
 ## 2026-12-04 台股限價與庫存
 
-`ExecutionRuntime` 的 TradeLifecycle 沿原 SDK lane、Journal、reducer、price callback 與 pump 處理明確授權。前端與 MCP 讀取 [同一契約](../exec-plans/active/broker-owned-trade-lifecycle-20261204/Consumer.md)。GET 不刷新、不喚醒。TRADE_PLAN 保存規格、控制、價限、觸發與 claim，POSITION_ALLOCATION 保存帳戶、標的、方向的分配上下界、退場及待涵蓋量。EXIT_PLAN_FLAT 記錄舊持倉已平。原成交流水保留。缺列不推零。
+`ExecutionRuntime` 的 TradeLifecycle 沿原 SDK lane、Journal、reducer、price callback 與 pump 處理明確授權。前端與 MCP 讀取 [同一契約](HeldStockExitPlans.md)。GET 不刷新、不喚醒。TRADE_PLAN 保存規格、控制、價限、觸發與 claim，POSITION_ALLOCATION 保存帳戶、標的、方向的分配上下界、退場及待涵蓋量。EXIT_PLAN_FLAT 記錄舊持倉已平。原成交流水保留。缺列不推零。
 
 InventorySum(B) 同列兩種股數有重疊疑義時查核同帳戶 Inventory(M) 股票與交易類別小計 RQTY，或以當日完整零股餘額等式及去重成交佐證。信用量沿原小計驗證，出售與可委託量另核單位。Portfolio 投影沿原 receipt，晚於手動修正開始的合格庫存可接回數量。來源無 as-of 仍標未知。
 
@@ -51,7 +59,7 @@ Native 驗證策略 revision、position digest、研究參數、日線時序與�
 
 正式 Native 常駐入口預設啟動 TW 與 US 兩個市場程序，各自恢復已保存的規則。保留明確 `KGI_SUPERPY_US_ENABLED=false` override，simulation 不綁定美股。US 帳戶或介面不可用時沿既有 binding reason 回報，不妨礙 TW 原連線。
 
-`StrategyRules.enabled` 是使用者選定的每單出場規則；預設 false 保持既有策略不自動啟用。Research stage 明確攜帶 enabled=true 與各 TP price/fraction/limit、stop trigger/limit。使用者可在原 execution 修改規則，不重送進場；已派送子單不回溯改寫。每筆委託依自身成交與預留退出數量協調，整股／小股數不提前把 TP2 比例交給 TP1。
+`StrategyRules.enabled` 是使用者選定的每單出場授權；預設 false 保持未授權策略不自動啟用，並不要求已正式採用的監控或已授權保護功能另行停用。Research stage 明確攜帶 enabled=true 與各 TP price/fraction/limit、stop trigger/limit。使用者可在原 execution 修改規則，不重送進場；已派送子單不回溯改寫。每筆委託依自身成交與預留退出數量協調，整股／小股數不提前把 TP2 比例交給 TP1。
 
 明確採用的每單規則按該單實際成交數派送，券商判定可賣／信用資格，不新增帳戶估算庫存門檻；舊 global 策略的現有 capacity path 保留。TW SHORT_SELLING 回補為 Buy/SHORT_SELLING；現先賣回補為 Buy/CASH（SDK 禁止 Buy/CASH_SELLING）。US Sell 仍是現股賣出，不能宣稱裸放空已支援。
 

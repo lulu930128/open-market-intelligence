@@ -1,5 +1,19 @@
 # OMI Backend Architecture
 
+產品方向、資源原則與驗收標準見 [Operating Model](../product/OperatingModel.md)、[Quality Bar](../product/QualityBar.md)。正式主庫發布與回退見[本機主庫發布與回退](#本機主庫發布與回退)；各段歷史採用狀態以 [Current Implementation State](CurrentImplementationState.md) 及實際證據判定。單次 acquisition、lease 或 Job 切片的限制不得被當成整體研究的完成範圍。
+
+## 台股公司名錄與上櫃日
+
+公司資料沿現有 `tw.refresh_company_profile` 與每日公司快照排程取得。櫃買中心兩份名錄保留公司與產業，掛牌日另取[櫃買中心公開資料](https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap03_O)的 `DateOfListing`。既有安裝透過 SourceRegistry 登記預設來源 `TPEx Listed Company Dates`，停用狀態由設定持有者決定。來源與完整原文各自存證，名錄更新不覆蓋掛牌收據。
+
+`tw_company_profile` 僅採截止時間以前、同市場、代號與簡稱一致、雜湊及日期驗證通過的掛牌資料。清單、單股與 MCP 以 `listing_source` 說明補充欄位來源。日線補缺與週期聚合使用同一掛牌邊界，掛牌前不列為可補的交易日。缺日期或公司身分不符時保留未知，短歷史不足的研究仍標示限制。
+
+## 美股分類與事件的讀取邊界
+
+分類排行由既有美股日線 Resolver 與報價讀取路徑批次處理。成員、報價、原始收據、有效日線與前收共用查詢截止時間。前收採上一個實際交易日。缺報價或無交易資格要逐筆保留原因。全市場資料仍供市場廣度、指數及比較研究使用，一般掃描成員由分類自選股決定。
+
+`us_market.corporate_events` 負責財報日曆的取得、驗證、版本與查詢。成功回應保存原始收據，沿 PostgreSQL 交易序列化同來源的發布。空白或無效日曆不得取代有效資料，排程重啟沿最近一次來源觀測安排下一輪。明示刷新沿原命令。公司行動由 `corporate_action_history` 先找出可能相關的查詢範圍，再依截止時間選對應的完整版本，包含空頁撤回。固定研究依[美股研究契約](USWatchlistResearch.md)保留當時可知的證據。
+
 ## 美股 daily 修訂的下游一致性
 
 Watchlist metrics、Portfolio valuation 與 legacy Volume Pace daily totals 經既有
@@ -1023,7 +1037,7 @@ Migration 20260908_0082 為 additive nullable companion 欄位。Current reposit
 
 ### 台股單股 intraday consumer demand
 
-明示 viewer／AI command 共用 `jobs/taiwan_intraday_demand.py` 的 consumer episode，materialization 沿用既有 bootstrap JobRun type。AI 委派後不另包 generic refresh job。SQLite 專用的 active demand partial index 保證新單股 identity 的 concurrent admission；其他 dialect 不建立此索引，consumer demand 保持 unavailable。Migration 可接受 baseline 已建立的索引。Retry dispatch 使用 DB compare-and-swap。索引尚未採用時 command fail closed，純讀不修復 schema。舊 multi-stock operator target 不納入此去重或 consumer status allowlist。
+明示 viewer／AI command 共用 `jobs/taiwan_intraday_demand.py` 的 consumer episode，materialization 沿用既有 bootstrap JobRun type。AI 委派後不另包 generic refresh job。SQLite 的 active demand partial index 保證新單股 identity 的 concurrent admission。PostgreSQL 隔離驗證使用同條件唯一索引。`_require_index` 在 PostgreSQL 另檢查實體索引是否有效、唯一、可立即執行且符合欄序與條件。無法辨認的索引或 dialect 保持 unavailable。Migration 可接受 baseline 已建立的索引。Retry dispatch 使用 DB compare-and-swap。索引尚未採用時 command fail closed，純讀不修復 schema。舊 multi-stock operator target 不納入此去重或 consumer status allowlist。
 
 Viewer retry 只由有效 heartbeat 觸發，caller deadline／external-call budget 不因背景執行而增加。Provider backoff 保存在 episode；實際 IO／寫入量與保守 budget reservation 分開，未知量為 null。Materialization outcome 必須重讀原 symbol/date 的 canonical Bar snapshot；partial coverage 不推導 live 或 decision readiness。Status GET 只做 redacted projection，continuation 使用原日期與 cache-only reader。
 
@@ -1047,6 +1061,30 @@ Current breadth 與 completed breadth projection 都保留 typed `trade_value_is
 
 `us_market.classification` 與既有 full-market EOD coverage 共用 catalog 的 active 普通股 Universe filter，排除明示 ETF、test 與 inactive。分類在同一 Universe 中按 fetched_at、provider、id 決定每個 symbol 的單一 profile；保留 provider 原始文字與時間，空值／unknown 不偽裝一般分類，生效日期未知，也不宣稱 GICS／SIC 授權。
 
-`us_market.sector_distribution` 是讀取聚合，不是新的 provider、cache 或 producer。每次依既有 lifecycle 的 expected completed session 重算 canonical inventory；歷史 durable checkpoint 不代表當日覆蓋。價格只經既有 `USDailyOhlcvPlatform`／Gateway，對已分類且有當日候選的 symbols 作有上限的 cache-only read，超額回報 not_covered。全 Universe、已評估樣本與可比較價格交集分開計數；缺值、跨日缺口、provisional 或 lineage 不相容不能當 0。公開 lineage 僅保留有限的來源、時間與狀態。
+美股 EOD 排程透過 `USDailyOhlcvPlatform` 與 Gateway 解析同來源、相鄰交易日的已完成日線，由 `us_market.sector_distribution` 產出市場廣度、分類、成交量與價格變動證據。覆蓋率與分布由同一個 EOD checkpoint 發布。名錄須有對應交易日的證據，當前 catalog 只能當代理樣本。成交價、供應商報零成交、全日停牌與開盤前停止交易分開計算。停止交易須有證券與交易所身分、生效日和可回放的公告原文。價格缺口已交代仍可能缺少分類、可比前收或公司行動證據，不能據此推定完整或可交易。
 
-既有 `market.sectors`、`market.hot_groups`、`market.breadth` 由 target market dispatcher 選用 US projection 與 tagged schema，TW 原有語意及 schema 保留。US derived aggregation 不虛構 provider contract ID，不產生 refresh action；API、`omi.decision.v4` 與 MCP 共用同一讀取結果。Frontend 只呈現後端統計，mount／明確重整才讀取 EOD，不掛 quote poller。此階段為 `eod_sample`，零交集為 unavailable，非零仍 partial／sample-only，不能宣稱完整市場或 decision usable；intraday 另待既有 canonical 資料足以驗證後才開放。
+API、`omi.decision.v4`、MCP 與 Dashboard 經既有市場 dispatcher 讀取相同發布結果。GET 不重掃整個市場。缺少快照回 unavailable，逾期、需要修訂複查或驗證政策不明則保留原日期與 stale 原因。全市場資料用於市場脈絡。美股一般研究沿啟用的分類自選股，固定名單另依當日凍結集合完成研究。排行依同一截止時間批讀證券身分與日線候選，分頁只限單次讀取規模，逐檔仍由原 Gateway 判定資格與來源。
+
+### 主資料庫遷移的隔離邊界
+
+正式主庫由 Launcher 啟動的 Backend 根據本機發布設定採用 PostgreSQL；2026-12-12 的已記錄採用證據見 [Current Implementation State](CurrentImplementationState.md)。未發布的開發環境沿用 SQLite。PostgreSQL 的 Alembic 版本鏈由 `backend/postgres/` 管理，使用私有 `omi` schema 與獨立版本表。載入工具只接收已發布的一致 SQLite 備份，驗證後將原始欄位複製至 `stage`。暫存、應用結構、正式採用是三個分開的狀態，任何暫存收據都不能授權 API 啟動。Execution Journal 獨立維持原有儲存。
+
+PostgreSQL 交易測試以 READ COMMITTED 及有時限的 advisory lock 保護排程、研究與美股行情寫入。業務交易仍由既有 owner 提交或回滾。SQL 表達式與版本化函式保留舊有文字 JSON 的查詢方式，欄位原文與證據雜湊不因讀取重寫。Journal 在目標預設拒絕維護 permit。這些過渡介面由 DB owner 負責，待正式儲存、消費端、歷史還原與回退均驗收後，才可移除 SQLite 相容路徑。
+
+遷移工具可在未發布的應用結構內逐批載入已驗證的歷史資料。批次收據與資料同交易提交，舊快照之後的新增、更新與刪除另與停寫來源對帳。PostgreSQL 發布收據由維護 owner 持有，記錄停寫來源、對帳與回退演練指紋。應用連線以 Launcher 設定的發布識別核對 cluster、database、schema、版本與登入角色。研究 Journal 的保留工作沿既有排程使用專屬登入，交易內的 permit 僅涵蓋指定列與操作。建立 schema 或驗證歷史批次均不開放正式 writer。
+
+PostgreSQL 啟動時會先核對排程維護身分。封裝版的 SQLite 路徑沿用 Launcher 的使用者資料目錄。若設定 PostgreSQL 發布 UUID，Backend 會檢查資料庫 driver 與實際連線身分。原 Launcher 的 PREPARE 可由獨立連線取得 PostgreSQL 的原生交易鎖，逐一確認業務表及序號已鎖定，持有到原程序結束或取消。這項能力已在隔離資料庫驗證，正式採用狀態見遷移執行紀錄。
+
+### 本機主庫發布與回退
+
+`scripts/omi-postgres-release.ps1` 使用遷移 owner 驗明的 Docker Desktop 叢集、loopback 映射與本機 DPAPI。Rehearse 封存應用來源與雜湊，另建驗證庫測試唯讀、兩種登入、重啟鎖、跨程序寫入與讀回。PublishReadOnly 要求來源仍持有寫入鎖、最終對帳及回退收據相符，並從停寫副本與 PostgreSQL 分別呼叫既有業務讀取路徑。發布 UUID 與保護檔由同一 Windows 帳號保管。啟動時按原容器 ID 查詢實際連接埠，無法讀取已發布的設定或驗明角色時拒絕啟動。切換標記存在但缺少發布 UUID 時拒絕回到原 SQLite。EnableWrites 再驗讀後才授予業務及保留排程所需權限。正式連線不具 stage 權限。
+
+報價的歷史時鐘若缺少唯一時區證據，保留原列、關聯及原始文字，captured_at 留空。消費端不得推定新鮮度、以排程時間補擷取時間或用於時間敏感決策。研究 Journal 維護仍受資料庫 trigger 與專屬角色約束。
+
+2026-12-12 的遷移收據與回退版本由原發布 owner 保管。從專案根目錄驗明 `data/.omi-primary-publication` 與 `omi_release.main_publication` 一致，再定位 `data/pg-maintenance-<publication>/migration-20261212/`。同層的 `backup/` 留存還原測試收據。封存清冊 `inventory.json` 記錄原路徑、SHA-256 與搬移去向，歷史快照的輸出路徑只記錄當時作業。`stage.json` 與 `release.dpapi` 只供同帳號維護使用，維持私有 ACL。檢查 Docker 身分可用 `scripts/omi-postgres-stage.ps1 -Action Check -Workspace <封存目錄絕對路徑>`。不得重跑發布或開寫步驟來驗證封存。若另做 RestoreTest，依 owner 要求另給空的私有備份目錄。
+
+應用回退時，從該發布的 `rollback_rehearsal_sha256` 比對封存根下的 `rollback-*.json` 檔案雜湊，依收據的 `bundle` 及 `manifest_sha256` 驗證 `recovery-*/manifest.json` 與其每個相對檔案。先在隔離位置驗證版本、相依套件、現行 schema 與讀取路徑。`evidence/previous-rehearsals/` 僅供查核。演練設定已移除，正式的 `data/.omi-*`、環境設定及獨立 Execution Journal 保持原位。
+
+開寫後若有問題，由 Launcher 停寫並確認退出，保留 PostgreSQL 及受保護的發布設定。逐檔核對回退版本 manifest，僅以可讀取現行 schema 的已驗應用版本換版，不覆蓋工作樹其他修改、不把演練庫設定帶入正式環境。先檢查發布身分，再由 Launcher 啟動並比對業務資料與排程。若版本不相容則保持停寫。原 SQLite 只在遷移驗收期間保留，禁止把新寫入的精確小數降精度回寫。
+
+RestoreTest 將同一個 PostgreSQL snapshot 的業務、版本與發布資料備份到專用私有目錄，還原至另一個資料庫並核對各表筆數、發布指紋與約束。還原庫 OID 不同，不能直接拿舊發布收據冒充原主庫。驗收後若依授權移除所有副本，收據只能證明曾經還原成功。主庫損壞時無法用收據或相容應用重建資料。清理 stage 的歷史列仍保留權限隔離、遷移收據及 omi_release 中的時間證據。獨立 Execution Journal 不屬於主庫清理範圍。
