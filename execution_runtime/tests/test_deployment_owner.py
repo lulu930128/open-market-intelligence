@@ -103,6 +103,24 @@ class DeploymentOwnerTests(unittest.TestCase):
         value = self.request(owner, 'Status')
         return value if value['state'] == 'RUNNING' else None
 
+    def test_closed_window_retains_native_without_broker_login(self):
+        with TemporaryDirectory(dir=ROOT / '.tmp') as directory:
+            root = Path(directory)
+            process, owner = self.owner(root)
+            try:
+                (root / 'state/weekend').touch()
+                self.request(owner, 'Start')
+                current = eventually(lambda: self.running(owner))
+                self.assertEqual(current['startup_status'], 'WAITING_WINDOW')
+                self.assertTrue(current['lineage_attested'])
+                self.assertGreater(current['native_pid'], 0)
+                self.assertEqual(current['broker_connection'], 'CHECK_NATIVE_STATUS')
+                self.assertFalse((root / 'state/fake-logins.txt').exists())
+                self.request(owner, 'Stop')
+                eventually(lambda: self.request(owner, 'Status')['state'] == 'STOPPED')
+            finally:
+                self.close(process)
+
     def test_client_exit_idempotent_stop_persist_restart_and_normal_owner_exit(self):
         with TemporaryDirectory(dir=ROOT / '.tmp') as directory:
             root = Path(directory)

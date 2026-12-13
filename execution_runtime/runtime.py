@@ -1,6 +1,6 @@
 """One execution transaction/session owner, independent of the OMI app lifecycle."""
 
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import closing, contextmanager
 from collections import deque
 from copy import deepcopy
 from dataclasses import asdict, replace
@@ -28,6 +28,7 @@ from .exit_plan import (VERSION as EXIT_PLAN_VERSION, plan_from as exit_plan_fro
 from .trade_runtime import TradeLifecycle, pending
 from .read_projection import deal_echo_key
 from .position import scope, exit_side
+from .inventory import us_monitor_receipt
 from .candidate import validate_binding
 from .strategy import (CONSENT_POLICY, STRATEGY_VERSION, SourceSnapshot, StrategyRules, price_trigger, managed_trigger, exit_unit, holding_status,
                        exit_command, quantities, replay as replay_strategies, source_payload)
@@ -125,6 +126,7 @@ class ExecutionRuntime(TradeLifecycle):
         self._subscription_failures = []
         self._price_strategies = ()  # immutable projection from the canonical journal; no tick IO
         self._cash_inventory = None  # last read evidence only; never a position ledger
+        self._us_inventory = None  # observation only, not sellable or allocated shares
         self._strategy_query_markets = set()
         self._protection_pending = Event()
         self._protection_waiting = False
@@ -1338,7 +1340,7 @@ class ExecutionRuntime(TradeLifecycle):
                 reason=exc.code if isinstance(exc, ExecutionRejected) else "SDK_READ_FAILED"),))
         source = "SubAccount.StockPositionReport"
         try:
-            items, diagnostics, count = self.session.us_positions()
+            items, diagnostics, count = self._quote_owner.us_positions()
             holdings = SourceRead(source, "PARTIAL", count)
         except Exception as exc:
             items, diagnostics = None, []
@@ -1376,6 +1378,7 @@ class ExecutionRuntime(TradeLifecycle):
         return {"contract": "omi.execution-desk.v1", "market": "US", "trade_date": self.trade_date,
             "session_generation": self.session.generation, "queried_at": started, "received_at": received,
             "quality": "PARTIAL" if any(s["status"] != "UNAVAILABLE" for s in sources) else "UNKNOWN",
+            "holding_monitor": self.holding_monitor(details=True),
             "sources": sources, "reviews": self.list_reviews(), "broker_orders": orders, "fills": [],
             "fill_history_complete": False, "inventory": {"cash": asdict(part), "margin": asdict(unavailable),
             "short_selling": asdict(unavailable)}, "unparsed_reports": [asdict(d) for d in batch.diagnostics
@@ -1455,7 +1458,7 @@ class ExecutionRuntime(TradeLifecycle):
         if transport_failed and self._managed:
             self.session.disconnected.set()
         self._record_broker_read(result.quality, batch.sources, failure_kind="TRANSPORT" if transport_failed else None)
-        return asdict(result)
+        return {**asdict(result), "holding_monitor": self.holding_monitor(details=True)}
 
     @staticmethod
     def _strategy_records(con):
@@ -1964,6 +1967,36 @@ class ExecutionRuntime(TradeLifecycle):
             owner._strategy_idle.clear()
             owner._strategy_wake.set()
 
+    @property
+    def _quote_owner(self):
+        return self.session.owner if isinstance(self.session, UsSessionView) else self.session
+
+    @property
+    def _quote_window(self):
+        return self._quote_owner.us_quote_window if self.market == "US" else self.session.tw_quote_window
+
+    def _refresh_us_monitor(self):
+        """Heartbeat only. Never acquire positions from status, a callback or the order fast path."""
+        generation, day = self.session.generation, self.trade_date
+        error = None
+        try:
+            items, diagnostics, _ = self._quote_owner.us_positions()
+        except Exception as exc:
+            items, diagnostics = [], []
+            error = exc.code if isinstance(exc, ExecutionRejected) else "US_POSITION_REPORT_UNAVAILABLE"
+        if (self.session.generation, self.trade_date) != (generation, day) or not self.session.connected:
+            return
+        self._us_inventory = us_monitor_receipt(account_id=self.account_id, generation=generation, day=day,
+            received_at=self._now().isoformat(), items=items, diagnostics=diagnostics,
+            previous=self._us_inventory, error=error)
+
+    def _monitor_inventory(self):
+        inv = self.session.inventory_receipt if self.market == "TW" else self._us_inventory
+        if (inv and inv["session_generation"] == self.session.generation
+                and inv["trade_date"] == self.trade_date and self.session.connected and self.session.date_matches()):
+            return inv
+        return None
+
     def _watch_strategy_prices(self):
         if not self.native_prices or self._protection_pending.is_set():
             return
@@ -1992,14 +2025,11 @@ class ExecutionRuntime(TradeLifecycle):
                         entry_quotes.append(key)
                 elif exposed:
                     reasons.setdefault((t.key[0], t.spec["lot"] == "Odd"), []).append("strategy_position")
-            inventory = self.session.inventory_receipt if self.market == "TW" else None
-            demands = ()
-            if (inventory and inventory["session_generation"] == self.session.generation
-                    and inventory["trade_date"] == self.trade_date):
-                demands = inventory["price_demands"]
+            inventory = self._monitor_inventory()
+            demands = inventory["price_demands"] if inventory else ()
             for item in demands:
-                if item["reason"] == "actual_held":
-                    reasons.setdefault((item["symbol"], item["odd_lot"]), []).append("actual_held")
+                if item["reason"] in ("actual_held", "reported_buy"):
+                    reasons.setdefault((item["symbol"], item["odd_lot"]), []).append(item["reason"])
             for strategy, quantities_now in active:
                 key = strategy.entry.symbol, strategy.entry.lot == "Odd"
                 reasons.setdefault(key, []).append("strategy_position" if quantities_now["effective_position"] else "strategy")
@@ -2017,38 +2047,36 @@ class ExecutionRuntime(TradeLifecycle):
                     reasons.setdefault((item["symbol"], item["odd_lot"]), []).append("last_observed")
             symbols = list(reasons)
         try:
+            previous_failures = self._subscription_failures
             if self.market == "TW":
-                self._subscription_view = (None, None, ())
-                previous_failures = self._subscription_failures
                 self._subscription_failures = self.session.sync_prices(symbols) if symbols or self.session._price_symbols else []
-                failures = {(item["symbol"], item["odd_lot"]): item["reason"] for item in self._subscription_failures}
-                self._subscription_view = self.session.generation, self.trade_date, tuple(
-                    {"symbol": key[0], "odd_lot": key[1], "priority": index, "failure": failures.get(key),
-                     "reasons": list(dict.fromkeys(reasons[key])), "subscribed": key in self.session._price_symbols,
-                     "snapshot_id": inventory["snapshot_id"] if inventory else None}
-                    for index, key in enumerate(symbols, 1))
-                if self._subscription_failures:
-                    self._price_error = self._subscription_failures[0]["reason"]
-                elif any(item["reason"] == self._price_error for item in previous_failures):
-                    self._price_error = None
+                registered = self.session._price_symbols
             else:
-                for symbol, odd in symbols:
-                    self.session.watch_price(symbol, odd)
+                self._subscription_failures, registered = self._quote_owner.sync_us_prices(symbols)
+            failures = {(item["symbol"], item["odd_lot"]): item["reason"] for item in self._subscription_failures}
+            self._subscription_view = self.session.generation, self.trade_date, tuple(
+                {"symbol": key[0], "odd_lot": key[1], "priority": index, "failure": failures.get(key),
+                 "reasons": list(dict.fromkeys(reasons[key])), "subscribed": key in registered,
+                 "snapshot_id": inventory["snapshot_id"] if inventory else None}
+                for index, key in enumerate(symbols, 1))
+            if self._subscription_failures:
+                self._price_error = self._subscription_failures[0]["reason"]
+            elif any(item["reason"] == self._price_error for item in previous_failures):
+                self._price_error = None
         except Exception as exc:
+            self._subscription_view = (None, None, ())
             self._price_error = exc.code if isinstance(exc, ExecutionRejected) else "NATIVE_PRICE_SOURCE_UNAVAILABLE"
         if self.us_runtime is not None:
             self.us_runtime._watch_strategy_prices()
 
     def _same_price_session(self, tick):
-        if self.market != "TW":
-            return True
         if not tick:
             return False
         prior, meta = self._tick_provenance.get((tick["symbol"], tick["odd_lot"]), (None, {}))
-        quote_epoch, _, eligible = self.session.tw_quote_window
+        quote_epoch, _, eligible = self._quote_window
         return (self._prices.get((tick["symbol"], tick["odd_lot"])) is tick
                 and prior is tick and meta.get("same_session_progress") and self.session.connected
-                and eligible and meta.get("quote_epoch", 0) == quote_epoch
+                and eligible and meta.get("quote_epoch", 0) == quote_epoch and self.session.date_matches()
                 and meta.get("session_generation") == self.session.generation and meta.get("trade_date") == self.trade_date)
 
     def _fresh_native_trade(self, tick, now):
@@ -2086,6 +2114,46 @@ class ExecutionRuntime(TradeLifecycle):
                     "last_qualified_trade": trade,
                     "qualified_within_5s": bool(self.native_prices and self._fresh_native_trade(live, now))}
 
+    def holding_monitor(self, *, details=False):
+        """Per-demand observation, independent of any strategy or execution authority."""
+        inventory = self._monitor_inventory()
+        generation, day, rows = self._subscription_view
+        scope = inventory and (generation, day) == (self.session.generation, self.trade_date)
+        # A new report can replace the prior snapshot while a label remains
+        # registered in the same session. Only report keys in current demand.
+        indexed = {(r["symbol"], r["odd_lot"]): r for r in rows if scope}
+        now = self._now()
+        demands = {}
+        for item in (inventory or {}).get("price_demands", ()):
+            key = item["symbol"], item["odd_lot"]
+            row = indexed.get(key)
+            if self.market == "TW" and row:
+                failure = self._tw_subscription_evidence(key, row=row)["failure"]
+            elif self.market == "US" and row:
+                failure = self._quote_owner.us_subscription_replay() or row.get("failure")
+            else:
+                failure = (row or {}).get("failure")
+            registered = bool(row and row["subscribed"] and not failure)
+            tick = self._prices.get(key)
+            fresh = registered and self._fresh_native_trade(tick, now)
+            view = demands.setdefault(key, {"symbol": key[0], "odd_lot": key[1], "reasons": [],
+                "subscribed": registered, "failure": failure, "qualified": fresh,
+                "observed_at": tick["observed_at"] if fresh else None,
+                "price": tick["price"] if fresh else None})
+            if item["reason"] not in view["reasons"]:
+                view["reasons"].append(item["reason"])
+        held = [v for v in demands.values() if "actual_held" in v["reasons"]]
+        return {"market": self.market, "inventory_status": (inventory or {}).get("status", "unavailable"),
+                "inventory_received_at": (inventory or {}).get("received_at"),
+                "inventory_complete": bool(inventory and inventory.get("complete")),
+                "inventory_error": (inventory or {}).get("error"),
+                "observed_held_quote_count": len(held), "monitored_quote_count": len(demands),
+                "registered_held_quote_count": sum(v["subscribed"] for v in held),
+                "qualified_held_quote_count": sum(v["qualified"] for v in held),
+                "reported_buy_quote_count": sum("reported_buy" in v["reasons"] for v in demands.values()),
+                "last_observed_quote_count": sum("last_observed" in v["reasons"] for v in demands.values()),
+                "as_of": now.isoformat(), **({"quotes": list(demands.values())} if details else {})}
+
     def price_source_status(self, symbol=None, odd_lot=None):
         if not self.native_prices:
             return {"status": "EXPLICIT_SOURCE_OBSERVATIONS", "native_qualified": False}
@@ -2096,7 +2164,8 @@ class ExecutionRuntime(TradeLifecycle):
         latest = max(fresh, key=lambda p: p["received_at"], default=None)
         waiting = "WAITING_TRADE_PROGRESS" if values and not any(p.get("trade_progress") for p in values) else "STALE" if values else "WAITING_NATIVE_TRADE"
         return {"status": "FRESH" if fresh else self._price_error or waiting,
-                **({"quote_transport": self.session.tw_quote_event} if self.market == "TW" else {}),
+                "quote_transport": self.session.tw_quote_event if self.market == "TW" else self._quote_owner.us_quote_event,
+                **({"holding_monitor": self.holding_monitor()} if not symbol else {}),
                 "native_qualified": bool(fresh), "protection_effects_enabled": self.strategy_effects or any(s.rules.enabled for s in self._price_strategies if symbol is None or s.entry.symbol == symbol),
                 "source": "KGI.USQuote.set_cb_all" if self.market == "US" else "KGI.Quote.set_cb_all", "max_age_seconds": 5,
                 "rejections": dict(self._price_rejections), "last_rejected_time": self._last_rejected_time,
@@ -2144,8 +2213,8 @@ class ExecutionRuntime(TradeLifecycle):
 
     def _native_price(self, raw, generation, *, original_receipt=None):
         received_at = self._now()
-        quote_window = self.session.tw_quote_window if self.market == "TW" else None
-        if quote_window is not None and not quote_window[2]:
+        quote_window = self._quote_window
+        if not quote_window[2]:
             return
         if original_receipt is None and self._deferred_ticks:
             self._release_due_ticks()
@@ -2170,24 +2239,28 @@ class ExecutionRuntime(TradeLifecycle):
                         self._price_session_flags[flags["symbol"]] = {
                             **flags, "generation": generation, "quote_epoch": quote_window[0]}
             evidence = price_observation(raw, received_at, market=self.market)
+            if self.market == "US":
+                require(evidence["time_basis"] == "SOURCE_TIMESTAMP", "SOURCE_TIME_ZONE_UNPROVEN")
+                barrier = quote_window[1]
+                if barrier is not None and (received_at <= barrier or stamp(evidence["observed_at"]) <= barrier):
+                    return
             if original_receipt is not None:
                 evidence.update(received_at=original_receipt.isoformat(), qualified_at=received_at.isoformat(),
                                 age_seconds=(original_receipt - stamp(evidence["observed_at"])).total_seconds(),
                                 time_qualification="RECHECKED_AT_SOURCE_SECOND")
             with self._mutex:
-                with (self.session.tw_quote_lock if self.market == "TW" else nullcontext()):
-                    if generation != self.session.generation:
+                with self._quote_owner.tw_quote_lock:
+                    if generation != self.session.generation or quote_window != self._quote_window:
                         return
                     key = (evidence["symbol"], evidence["odd_lot"])
                     previous = self._prices.get(key)
                     if self.market == "TW":
-                        if quote_window != self.session.tw_quote_window:
-                            return
                         observed_day = stamp(evidence["observed_at"]).astimezone(timezone(timedelta(hours=8))).date().isoformat()
                         require(observed_day == self.trade_date, "PRICE_SESSION_DATE_MISMATCH")
-                        lineage = self._tick_provenance.get(key, (None, {}))[1]
-                        if (lineage.get("session_generation"), lineage.get("trade_date")) != (generation, self.trade_date):
-                            previous = None
+                    prior, lineage = self._tick_provenance.get(key, (None, {}))
+                    if ((lineage.get("session_generation"), lineage.get("trade_date")) != (generation, self.trade_date)
+                            or self.market == "US" and lineage.get("quote_epoch") != quote_window[0]):
+                        previous = None
                     # subscribe_all includes depth updates. Cumulative trade volume
                     # must advance before a retained close can be called a new trade.
                     if previous and evidence["total_volume"] <= previous["total_volume"]:
@@ -2197,6 +2270,10 @@ class ExecutionRuntime(TradeLifecycle):
                     evidence["trade_progress"] = previous is not None
                     self._prices[key] = evidence
                     self._price_error = None
+                    if self.market == "US":
+                        self._tick_provenance[key] = (evidence, {
+                            "market": "us", "trade_date": self.trade_date, "session_generation": generation,
+                            "quote_epoch": quote_window[0], "same_session_progress": previous is not None and prior is previous})
                     if self.market == "TW":
                         observed = datetime.fromisoformat(evidence["observed_at"])
                         trade_date = observed.astimezone(timezone(timedelta(hours=8))).date().isoformat()
@@ -3200,6 +3277,10 @@ class ExecutionRuntime(TradeLifecycle):
     def reconcile(self, *, include_us=True):
         # Explicit broker read. Constructor/status never acquires broker evidence.
         result = self.query()
+        if (self.market == "US" and self.native_prices and self.session.connected
+                and self.session.date_matches() and result.get("failure_kind") != "TRANSPORT"):
+            self._refresh_us_monitor()
+            self._wake_strategies()
         if include_us and self.us_runtime is not None:
             self.us_runtime.reconcile()
         with self._transaction() as con:

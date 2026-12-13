@@ -34,7 +34,7 @@ class BoundaryTests(unittest.TestCase):
                         name = f"{module}.{item.name}" if module else item.name
                         if name.split(".")[0] == prefix:
                             yield name
-        self.assertLessEqual(set(imports("execution_runtime/kgi_tw_quote.py", "importlib")),
+        self.assertLessEqual(set(imports("execution_runtime/kgi_quote.py", "importlib")),
                              {"importlib.metadata.version"})
         self.assertLessEqual(set(imports("scripts/observe_us_quote.py", "execution_runtime")), {
             "execution_runtime.control.request_control", "execution_runtime.ipc.ROOT",

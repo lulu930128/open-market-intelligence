@@ -14,7 +14,7 @@ from execution.validation import identifier, require
 from .contracts import BrokerKey, Command, Observation, QueryBatch, ReportDiagnostic, SourceRead, day, decimal, parse_stamp
 from .contracts import CancelNotSent, CANCEL_NOT_SENT_REASONS, SUBMIT_NOT_SENT_REASONS, TW_UNALLOCATED_ORDER_IDS, SessionTransportError
 from .us_contracts import UsAccountBinding, UsCommand, us_symbol
-from . import kgi_tw_quote, kgi_us
+from . import kgi_quote, kgi_us
 from .inventory import (apply_cash_subtotals, resolve_cash_overlap, compare_inventory_lots, credit_inventory_evidence, fill_issue, inventory_evidence,
                         inventory_fill_evidence, inventory_price_demands, inventory_request_evidence,
                         selected_account_ref, sdk_identity)
@@ -110,7 +110,9 @@ def price_session_flags(raw, received_at):
 
 def price_observation(raw, received_at, *, market="TW"):
     """Only fresh formal trades can trigger; never substitute receipt for TW time."""
-    require((market == "US" or get(raw, "simtrade") in (0, "0", False)) and get(raw, "suspend") in (0, "0", False),
+    formal = (get(raw, "simtrade") in (None, 0, "0", False, "False") if market == "US"
+              else get(raw, "simtrade") in (0, "0", False))
+    require(formal and get(raw, "suspend") in (0, "0", False),
             "PRICE_NOT_FORMAL_TRADE")
     require(0 <= decimal(get(raw, "delay_time")) <= 5 and decimal(get(raw, "volume")) > 0,
             "PRICE_DELAYED_OR_NO_TRADE")
@@ -382,6 +384,11 @@ class KgiSessionOwner:
         self.tw_quote_event = {"state": "UNOBSERVED", "last_event_at": None, "event_count": 0,
                                "sdk_auto_reconnect": False}
         self._us_price_symbols = set()
+        self._us_owned_labels = set()
+        self._us_replay_status = None
+        self._us_audited_replay = 0
+        self.us_quote_window = (0, None, True)
+        self.us_quote_event = {"state": "UNOBSERVED", "last_event_at": None, "event_count": 0}
         self._us_observers = {}
         self._us_quote_generation = None
         self._us_on_price = None
@@ -533,6 +540,8 @@ class KgiSessionOwner:
                     self.generation += 1
                     if self._tw_quote_generation is not None:
                         self._tw_quote_status_event({"event_code": "MANUAL_DISCONNECT"}, self.generation)
+                    if self._us_quote_generation is not None:
+                        self._quote_status_event({"event_code": "MANUAL_DISCONNECT"}, self.generation, us=True)
                 self.disconnect_callback_registered = False
                 self.order_callback_registered = False
                 self.us_callback_registered = False
@@ -736,6 +745,13 @@ class KgiSessionOwner:
                     require(row["currency"] == "USD", "US_POSITION_CURRENCY_UNVERIFIED")
                     items.append({"symbol": symbol, "currency": "USD", "reported_quantity": str(quantity),
                                   "quantity_basis": "StockPositionReport.Qty", "sellable_shares": None})
+                    if row.get("buyqty") is not None:
+                        # The SDK labels this as today's buys. Do not add it to Qty.
+                        try:
+                            items[-1]["same_day_buy_observed"] = decimal(row["buyqty"]) > 0
+                        except ValueError:
+                            diagnostics.append({"source": "SubAccount.StockPositionReport", "row_index": index,
+                                                "reason": "INVALID_US_BUY_QUANTITY"})
                 except (TypeError, ValueError) as exc:
                     diagnostics.append({"source": "SubAccount.StockPositionReport", "row_index": index,
                         "reason": exc.code if isinstance(exc, ExecutionRejected) else "INVALID_US_POSITION"})
@@ -1116,42 +1132,120 @@ class KgiSessionOwner:
         return self._tw_subscription_transport(serial, state) or self._tw_replay_audit[1].get(key)
 
     def _tw_subscription_transport(self, serial, state, *, audited=True):
-        if state == "PENDING" or (audited and state == "COMPLETE" and serial != self._tw_replay_audit[0]):
+        return self._subscription_transport(serial, state, self.tw_quote_window,
+                                            self._tw_replay_audit[0] if audited else serial)
+
+    @staticmethod
+    def _subscription_transport(serial, state, window, audited_serial):
+        if state == "PENDING" or (state == "COMPLETE" and serial != audited_serial):
             return "NATIVE_SUBSCRIPTION_REPLAY_PENDING"
         if state in {"FAILED", "STOPPED"}:
             return ("NATIVE_SUBSCRIPTION_REPLAY_FAILED" if state == "FAILED"
                     else "NATIVE_SUBSCRIPTION_TRANSPORT_STOPPED")
         if state == "REJECTED":
             return "NATIVE_SUBSCRIPTION_TRANSPORT_REJECTED"
-        if state == "DISCONNECTED" or not self.tw_quote_window[2]:
+        if state == "DISCONNECTED" or not window[2]:
             return "NATIVE_SUBSCRIPTION_TRANSPORT_DISCONNECTED"
         return None
 
+    def us_subscription_replay(self):
+        if self._us_replay_status is None:
+            return None if self.us_quote_window[2] else "NATIVE_SUBSCRIPTION_TRANSPORT_DISCONNECTED"
+        serial, state = self._us_replay_status()
+        return self._subscription_transport(serial, state, self.us_quote_window, self._us_audited_replay)
+
     def watch_us_price(self, symbol):
         us_symbol(symbol)
+        from .us_quote_observation import matches
         with self._lock:
             binding = self._us_active()
             quote = getattr(binding.api, "USQuote", None)
             require(self._us_on_price is not None and callable(getattr(quote, "subscribe_all", None))
                     and callable(getattr(quote, "set_cb_all", None)), "NATIVE_US_PRICE_SOURCE_UNAVAILABLE")
             key = (self.generation, symbol)
-            if key not in self._us_price_symbols:
-                self._attach_us_quotes(quote)
-                self._us_price_symbols.add(key)
-                try:
-                    if key in self._us_observers:
-                        from .us_quote_observation import matches
-                        if any(matches(x, symbol) for x in quote.get_subscriptions()):
-                            return
-                    quote.subscribe_all(symbol)
-                except Exception:
+            self._attach_us_quotes(quote)
+            if self._us_replay_status is not None:
+                serial, state = self._us_replay_status()
+                reason = self._subscription_transport(serial, state, self.us_quote_window, serial)
+                if reason and (self._us_price_symbols or state in {"PENDING", "FAILED", "REJECTED"}):
+                    raise ExecutionRejected(reason)
+            labels = getattr(quote, "get_subscriptions", None)
+            if callable(labels):
+                if any(matches(x, symbol) for x in labels()):
+                    self._us_price_symbols.add(key)
+                    return
+            elif key in self._us_price_symbols:
+                return
+            # Only route callbacks for demanded symbols. A returned subscribe
+            # can be a silent rejection, so verify local labels when available.
+            self._us_price_symbols.add(key)
+            try:
+                quote.subscribe_all(symbol)
+                if callable(labels):
+                    owned = {x for x in labels() if matches(x, symbol)}
+                    require(owned, "NATIVE_US_SUBSCRIPTION_UNVERIFIED")
+                    self._us_owned_labels.update(owned)
+            except Exception:
+                self._us_price_symbols.discard(key)
+                raise
+
+    def sync_us_prices(self, symbols):
+        """Reconcile this generation's US demand without displacing live observers."""
+        from .us_quote_observation import matches
+        failures = []
+        with self._lock:
+            required = {(self.generation, symbol) for symbol, _ in symbols}
+            for key in self._us_price_symbols.copy():
+                if key[0] != self.generation:
                     self._us_price_symbols.discard(key)
-                    raise
+            # The SDK's RECONNECTED event precedes the replay of local labels.
+            # Do not race unsubscribe or duplicate a subscribe during replay.
+            check = self._us_replay_status if self._us_quote_generation == self.generation else None
+            serial, state = check() if check else (0, "IDLE")
+            window = self.us_quote_window
+            reason = self._subscription_transport(serial, state, window, serial)
+            if reason and (self._us_price_symbols or state in {"PENDING", "FAILED", "REJECTED"}):
+                return [{"symbol": s, "odd_lot": odd, "reason": reason} for s, odd in symbols], set()
+            for key in self._us_price_symbols.copy() - required:
+                generation, symbol = key
+                if key in self._us_observers:
+                    continue
+                if generation == self.generation:
+                    try:
+                        quote = self._us_active().api.USQuote
+                        for name in self._us_owned_labels.copy():
+                            if matches(name, symbol):
+                                if name in quote.get_subscriptions():
+                                    quote.unsubscribe(name)
+                                self._us_owned_labels.discard(name)
+                    except Exception:
+                        failures.append({"symbol": symbol, "odd_lot": False, "reason": "NATIVE_US_RELEASE_UNVERIFIED"})
+                        continue
+                self._us_price_symbols.discard(key)
+            for symbol, odd in symbols:
+                try:
+                    self.watch_us_price(symbol)
+                except Exception as exc:
+                    failures.append({"symbol": symbol, "odd_lot": odd,
+                                     "reason": exc.code if isinstance(exc, ExecutionRejected)
+                                     else "NATIVE_US_PRICE_SOURCE_UNAVAILABLE"})
+            if check and (check() != (serial, state) or self.us_quote_window != window):
+                return [{"symbol": s, "odd_lot": odd, "reason": "NATIVE_SUBSCRIPTION_REPLAY_PENDING"}
+                        for s, odd in symbols], set()
+            self._us_audited_replay = serial
+            registered = {(s, False) for g, s in self._us_price_symbols if g == self.generation}
+            return failures, registered
 
     def _attach_us_quotes(self, quote):
         generation = self.generation
         if self._us_quote_generation == generation:
             return
+        self._us_replay_status = kgi_quote.enable_reconnect(quote, market="US") or None
+        self._us_audited_replay = 0
+        self._us_owned_labels.clear()
+        self.us_quote_window = (self.us_quote_window[0] + 1, None, True)
+        self.us_quote_event = {"state": "UNOBSERVED", "last_event_at": None, "event_count": 0,
+                               "sdk_auto_reconnect": self._us_replay_status is not None}
 
         def tick(batch):
             if generation != self.generation:
@@ -1168,6 +1262,7 @@ class KgiSessionOwner:
 
         def status(event):
             if generation == self.generation:
+                self._quote_status_event(event, generation, us=True)
                 for (g, _), observer in self._us_observers.copy().items():
                     if g == generation:
                         observer.event(event)
@@ -1180,7 +1275,7 @@ class KgiSessionOwner:
     def _bind_tw_quote(self, quote, generation):
         if self._tw_quote_generation == generation:
             return
-        self._tw_replay_status = kgi_tw_quote.enable_reconnect(quote) or None
+        self._tw_replay_status = kgi_quote.enable_reconnect(quote) or None
         self._tw_replay_audit = (0, {})
         self.tw_quote_window = (self.tw_quote_window[0] + 1, None, True)
         self.tw_quote_event = {"state": "UNOBSERVED", "last_event_at": None, "event_count": 0,
@@ -1191,6 +1286,9 @@ class KgiSessionOwner:
         self._tw_quote_generation = generation
 
     def _tw_quote_status_event(self, event, generation):
+        self._quote_status_event(event, generation, us=False)
+
+    def _quote_status_event(self, event, generation, *, us):
         kind = label(get(event, "event_code")).removeprefix("EVENT_")
         if kind not in {"CONNECTING", "CONNECTED", "DISCONNECTED", "MANUAL_DISCONNECT",
                         "RECONNECTING", "RECONNECTED", "RECONNECT_FAILED", "RECONNECT_MAX_REACHED"}:
@@ -1199,16 +1297,21 @@ class KgiSessionOwner:
             if generation != self.generation:
                 return
             now = self._quote_clock()
-            epoch = self.tw_quote_window[0]
+            window = self.us_quote_window if us else self.tw_quote_window
+            current = self.us_quote_event if us else self.tw_quote_event
+            epoch = window[0]
             if kind in {"DISCONNECTED", "MANUAL_DISCONNECT", "RECONNECTING",
                         "RECONNECT_FAILED", "RECONNECT_MAX_REACHED"}:
-                self.tw_quote_window = (epoch + 1, now, False)
-            elif kind == "RECONNECTED" or kind == "CONNECTED" and not self.tw_quote_window[2]:
+                window = (epoch + 1, now, False)
+            elif kind == "RECONNECTED" or kind == "CONNECTED" and not window[2]:
                 # KGI emits this before replaying subscriptions.
-                self.tw_quote_window = (epoch + 1, now, True)
-            self.tw_quote_event = {**self.tw_quote_event, "state": kind,
-                                   "last_event_at": now.isoformat(),
-                                   "event_count": self.tw_quote_event["event_count"] + 1}
+                window = (epoch + 1, now, True)
+            event = {**current, "state": kind, "last_event_at": now.isoformat(),
+                     "event_count": current["event_count"] + 1}
+            if us:
+                self.us_quote_window, self.us_quote_event = window, event
+            else:
+                self.tw_quote_window, self.tw_quote_event = window, event
 
     def _attach_prices(self, quote, generation):
         require(callable(getattr(quote, "set_cb_all", None)) and callable(getattr(quote, "subscribe_all", None)),

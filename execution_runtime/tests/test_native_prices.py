@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from execution_runtime.application import ExecutionApplication
-from execution_runtime.kgi_tw_quote import enable_reconnect
+from execution_runtime.kgi_quote import enable_reconnect
 from execution_runtime.kgi import price_observation
 from execution_runtime.runtime import ExecutionRuntime
 from .fake_sdk import ACCOUNT, DAY, NOW, FakeSession
@@ -48,7 +48,7 @@ class NativePriceTests(unittest.TestCase):
             with ExecutionRuntime(Path(directory) / "test.sqlite", account_id=ACCOUNT, trade_date=DAY,
                     session_factory=sdk.binding, clock=lambda: NOW, native_prices=True) as runtime:
                 owner = runtime.session
-                with patch("execution_runtime.kgi.kgi_tw_quote.enable_reconnect", return_value=lambda: replay[0]):
+                with patch("execution_runtime.kgi.kgi_quote.enable_reconnect", return_value=lambda: replay[0]):
                     self.assertEqual(owner.sync_prices(desired), [])
                 reads.clear()
                 replay[0] = (1, "PENDING")
@@ -83,6 +83,22 @@ class NativePriceTests(unittest.TestCase):
                 self.assertIsNone(owner.tw_subscription_replay(desired[0]))
                 self.assertEqual(owner.sync_prices(desired), [])
                 self.assertEqual(requests, [*desired, desired[0]])
+
+    def test_installed_us_client_accepts_reconnect_before_first_socket(self):
+        with patch("socket.socket.connect", side_effect=AssertionError("SDK test attempted network")), \
+                patch("socket.socket.connect_ex", side_effect=AssertionError("SDK test attempted network")):
+            from kgisuperpy.Quote import _USQuote, _USQuoteManager
+            from kgisuperpy.marketdata.quote import USStockMarketDataClient
+            client = USStockMarketDataClient(NS(), "ws://127.0.0.1:1", NS(token=None), "offline",
+                                             auto_reconnect_when_disconnected=False)
+            stock = NS(Contracts={}, set_cb_event=lambda _: None, _marketdata_client=client)
+            facade = _USQuoteManager([_USQuote(NS(USQuote=stock))])
+            socket = client._MarketDataClient__wsclient
+            self.assertIsNone(socket._ws_app)
+            replay = enable_reconnect(facade, market="US")
+            self.assertTrue(client._auto_reconnect_when_disconnected)
+            self.assertEqual(replay(), (0, "DISCONNECTED"))
+            self.assertIsNone(socket._ws_app)
 
     def test_installed_tw_client_accepts_reconnect_before_first_socket(self):
         with patch("socket.socket.connect", side_effect=AssertionError("SDK test attempted network")), \

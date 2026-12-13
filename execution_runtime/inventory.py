@@ -1,4 +1,4 @@
-"""Sanitized research evidence from the selected TW InventorySum(B) call."""
+"""Sanitized inventory evidence and observation-only quote demand."""
 
 from collections import Counter
 from datetime import datetime
@@ -345,19 +345,50 @@ def inventory_price_demands(receipt, previous):
     if previous and all(previous[key] == receipt[key] for key in ("account_ref", "session_generation", "trade_date")):
         for item in previous.get("price_demands", ()):
             needs[item["symbol"], item["position_type"]] = {**item, "reason": "last_observed"}
+    observed = set()
     for row in receipt["positions"]:
         key = row["symbol"], row["position_type"]
-        if row["account_verified"] and row["positive_observed"]:
+        us = receipt.get("market") == "us"
+        activity = us and row.get("same_day_buy_observed")
+        if row["account_verified"] and (row["positive_observed"] or activity):
+            if key in observed and not row["positive_observed"]:
+                continue
+            observed.add(key)
             # Keep the existing small-cash quote lane preference. This is
             # subscription routing only, never a conversion of reported units.
-            small_cash = (row["position_type"] == "cash" and row["quantity_verified"]
+            small_cash = (not us and row["position_type"] == "cash" and row["quantity_verified"]
                           and 0 < row["quantity"] < (row["lot_size"] or 1000))
             needs[key] = {"symbol": row["symbol"], "position_type": row["position_type"],
-                          "odd_lot": row["odd_lot_only"] or small_cash, "reason": "actual_held",
+                          "odd_lot": row["odd_lot_only"] or small_cash,
+                          "reason": "actual_held" if row["positive_observed"] else "reported_buy",
                           "snapshot_id": receipt["snapshot_id"]}
-        elif row["quantity_verified"] and row["quantity"] == 0:
+        elif key not in observed and row["account_verified"] and row["quantity_verified"] and row["quantity"] == 0:
             needs.pop(key, None)
     return list(needs.values())
+
+
+def us_monitor_receipt(*, account_id, generation, day, received_at, items, diagnostics, previous, error):
+    """StockPositionReport has no as-of/completion guarantee or sellable quantity.
+
+    A non-zero reported balance (including a negative balance) needs observation.
+    A reported same-day purchase merits a quote even with a zero balance, but
+    does not establish a holding. Neither input is an execution allocation.
+    """
+    ref = digest(["KGI", "US", account_id])
+    receipt = {"market": "us", "source": "SubAccount.StockPositionReport", "account_ref": ref,
+               "session_generation": generation, "trade_date": day, "received_at": received_at,
+               "snapshot_id": digest([ref, generation, day, received_at, items, error]),
+               "status": "unavailable" if error else "partial", "complete": False,
+               "error": error, "rejected_rows": len(diagnostics), "positions": []}
+    for item in items:
+        balance = Decimal(item["reported_quantity"])
+        receipt["positions"].append({
+            "symbol": item["symbol"], "position_type": "cash", "account_verified": True,
+            "positive_observed": bool(balance), "quantity_verified": True, "quantity": balance,
+            "odd_lot_only": False, "same_day_buy_observed": item.get("same_day_buy_observed", False),
+        })
+    receipt["price_demands"] = inventory_price_demands(receipt, previous)
+    return receipt
 
 
 def fill_issue(reason, symbol=None, condition=None):

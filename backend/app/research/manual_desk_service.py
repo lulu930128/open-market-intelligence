@@ -80,6 +80,7 @@ class ManualDeskService:
     def inventory(self, market=None):
         value = self.readback(market)
         return {**({"market": value["market"]} if "market" in value else {}),
+            **({"holding_monitor": value["holding_monitor"]} if "holding_monitor" in value else {}),
             **{key: value[key] for key in ("contract", "trade_date", "session_generation", "queried_at",
             "received_at", "quality", "inventory")}}
 

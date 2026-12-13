@@ -1,4 +1,4 @@
-"""Compatibility seam for the TW WebSocket client in KGI SuperPy 2.1.0."""
+"""Compatibility seam for the TW/US WebSocket clients in KGI SuperPy 2.1.0."""
 
 from importlib.metadata import version
 from threading import RLock
@@ -10,25 +10,26 @@ class _ReconnectStopped(BaseException):
     """Unwind the vendor retry loop through its finally block on manual stop."""
 
 
-def enable_reconnect(quote):
+def enable_reconnect(quote, *, market="TW"):
     # The public facade hardcodes False for the shared PRoboQuoteAPI. Configure
-    # only its already-owned TW client, before the first subscription.
+    # only the already-owned client for this market before first subscription.
     if not type(quote).__module__.startswith("kgisuperpy."):
         return False
-    require(version("kgisuperpy") == "2.1.0", "KGI_TW_QUOTE_RECONNECT_SDK_UNSUPPORTED")
+    require(market in {"TW", "US"}, "KGI_QUOTE_MARKET_UNSUPPORTED")
+    require(version("kgisuperpy") == "2.1.0", f"KGI_{market}_QUOTE_RECONNECT_SDK_UNSUPPORTED")
     client = getattr(getattr(quote, "_api", None), "_marketdata_client", None)
     client_type = type(client)
-    # The installed Cython module exports this concrete TW subclass as "quote".
-    require((client_type.__module__, client_type.__name__) == ("quote", "TWStockMarketDataClient")
+    # The installed Cython module exports both concrete subclasses as "quote".
+    require((client_type.__module__, client_type.__name__) == ("quote", market + "StockMarketDataClient")
             and any((base.__module__, base.__name__) ==
                     ("kgisuperpy.marketdata.quote_data.basic_quote", "MarketDataClient")
-                    for base in client_type.__mro__[1:]), "KGI_TW_QUOTE_RECONNECT_LAYOUT_UNSUPPORTED")
+                    for base in client_type.__mro__[1:]), f"KGI_{market}_QUOTE_RECONNECT_LAYOUT_UNSUPPORTED")
     socket = getattr(client, "_MarketDataClient__wsclient", None)
     require(hasattr(client, "_auto_reconnect_when_disconnected")
             and hasattr(socket, "_ws_app")
             and all(callable(getattr(socket, name, None))
                     for name in ("reconnect", "disconnect", "_on_open", "_on_message")),
-            "KGI_TW_QUOTE_RECONNECT_LAYOUT_UNSUPPORTED")
+            f"KGI_{market}_QUOTE_RECONNECT_LAYOUT_UNSUPPORTED")
 
     disconnect = client.disconnect
     reconnect = socket.reconnect

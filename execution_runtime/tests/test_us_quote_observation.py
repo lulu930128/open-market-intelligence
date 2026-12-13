@@ -55,6 +55,32 @@ def row(total, **extra):
                      best_ask_price="101", account="private"), **extra)
 
 
+def test_us_sdk_replay_before_subscription_audit_and_transport_loss():
+    rt, q, _ = setup()
+    replay = [(0, "IDLE")]
+    with patch("execution_runtime.kgi.kgi_quote.enable_reconnect", return_value=lambda: replay[0]) as attach:
+        desired = [("NVDA", False)]
+        assert rt.session.sync_us_prices(desired) == ([], set(desired))
+        attach.assert_called_once_with(q, market="US")
+        q.event(NS(event_code="EVENT_DISCONNECTED"))
+        replay[0] = (1, "PENDING")
+        q.event(NS(event_code="EVENT_RECONNECTED"))
+        assert rt.session.us_subscription_replay() == "NATIVE_SUBSCRIPTION_REPLAY_PENDING"
+        q.labels.remove("qtAllv1.US.NVDA")
+        failures, registered = rt.session.sync_us_prices(desired)
+        assert not registered and failures[0]["reason"] == "NATIVE_SUBSCRIPTION_REPLAY_PENDING"
+        assert q.sent == ["NVDA"]
+        q.labels.add("qtAllv1.US.NVDA")
+        replay[0] = (1, "COMPLETE")
+        assert rt.session.us_subscription_replay() == "NATIVE_SUBSCRIPTION_REPLAY_PENDING"
+        assert rt.session.sync_us_prices(desired) == ([], set(desired))
+        assert rt.session.us_subscription_replay() is None
+        replay[0] = (2, "REJECTED")
+        failures, registered = rt.session.sync_us_prices(desired)
+        assert not registered and failures[0]["reason"] == "NATIVE_SUBSCRIPTION_TRANSPORT_REJECTED"
+        assert q.sent == ["NVDA"] and not q.removed
+
+
 def test_mixed_batch_inflight_promotion_and_lock():
     rt, q, delivered = setup()
     rt.session.watch_us_price("AAPL")

@@ -107,7 +107,11 @@ Supervisor 異常退出後，原 Launcher 的交接可以讀取同一世代的�
 
 ## 台股 Native 行情重連
 
-Native 在第一次台股訂閱前，透過 `kgi_tw_quote.py` 核對 SuperPy 2.1.0 與 TW `MarketDataClient` 形狀，啟用該 instance 的 SDK 既有重連及訂閱重播。SDK 升版須重新驗證這個相容層。人工關閉沿原 logout，並阻止已排程的行情重試把連線復活。
+Native 在各市場第一次訂閱前，透過 `kgi_quote.py` 核對 SuperPy 2.1.0 及該市場專屬的 TW／US `MarketDataClient`，各自啟用 SDK 既有重連及訂閱重播。SDK 升版須重新驗證這個相容層。人工關閉沿原 logout，並阻止已排程的行情重試把連線復活。
+
+兩市依當前帳戶、交易日、連線世代的券商庫存建立個別行情需求，含手動持倉。重複或待核對的列、買進回報與上次可觀察庫存分別保留，不能推論可賣數量或空倉。US StockPositionReport 沿心跳取得，不在狀態查詢、交易快路徑或回呼中查庫存。行情觀察及原策略共用同一世代訂閱，僅移除本 owner 已取得且沒有使用者的 label。
+
+`price_source.holding_monitor` 分列持倉需求、訂閱、合格成交與庫存完整性。RECONNECTED 可以早於 SDK 重播完成。先核對本機訂閱，再以來源時間及同市場成交進展判定行情，US 時區未知不能冒充來源時間。監控不新增、啟用或修改出場授權。來源狀態、實際連線和盤中驗證分別留證。
 
 Native `status.price_source.quote_transport` 與 `inventory-snapshot.quote_transport` 回報 SDK 事件類別、觀測時間、計數及重連設定。庫存 receipt 的 immutable payload 排除這些瞬時資訊。SDK `RECONNECTED` 先於訂閱重播。原 owner 的 sync 在重播結束後逐輪核對本地 labels，讓晚到的拒絕也能反映在訂閱狀態。缺少 labels 回報 failure，保留原 owner 的 replay 識別。存在本地 label 僅代表 SDK 本地記錄。
 

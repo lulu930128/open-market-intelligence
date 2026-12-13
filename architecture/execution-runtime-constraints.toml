@@ -15,7 +15,7 @@ id = "execution_no_dynamic_imports"
 kind = "python_forbidden_import"
 description = "Only the pinned TW adapter may read installed package metadata. The exact import is checked by test_boundaries."
 roots = ["execution_runtime"]
-exclude_path_prefixes = ["execution_runtime/tests", "execution_runtime/kgi_tw_quote.py"]
+exclude_path_prefixes = ["execution_runtime/tests", "execution_runtime/kgi_quote.py"]
 extensions = [".py"]
 forbidden_prefixes = ["importlib"]
 

@@ -1,5 +1,6 @@
 """Independent market composition. Every SDK, credential and journal is synthetic."""
 from contextlib import ExitStack
+from datetime import timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
@@ -32,7 +33,7 @@ class MarketRuntimeTests(unittest.TestCase):
         self.root = Path(self.stack.enter_context(TemporaryDirectory()))
         self.day = {"TW": DAY, "US": DAY}
 
-    def compose(self, market, windows, *, slow=None, broker=None, rejected=False):
+    def compose(self, market, windows, *, slow=None, broker=None, rejected=False, quotes=None, clock=lambda: NOW):
         lease = OwnerLease(self.root / ("native-" + market))
         lease.acquire()
         self.stack.callback(lease.release)
@@ -43,6 +44,8 @@ class MarketRuntimeTests(unittest.TestCase):
             del api.Order, api.Account, api.set_Account
             broker = broker or FakeUs()
             api.SubAccount = api.SubOrder = broker
+            if quotes is not None:
+                api.USQuote = quotes
             api.show_account.return_value = [{"account_flag": "複委託", "account": US_ACCOUNT}]
             api.set_SubAccount = Mock(side_effect=slow)
             sdk.Currency = US_SDK.Currency
@@ -53,10 +56,76 @@ class MarketRuntimeTests(unittest.TestCase):
         settings = NativeSettings(False, "fixture", "fixture", us_enabled=True)
         rt, factory = market_runtime(settings, market, self.root, lease, strategy_effects=False,
             exit_plan_effects=False, startup_id="1"*32, sdk_loader=lambda: sdk,
-            current_day=lambda: self.day[market], clock=lambda: NOW, connection_windows=windows)
+            current_day=lambda: self.day[market], clock=clock, connection_windows=windows)
         rt.start_managed(retry_base=0.01, retry_cap=0.01, heartbeat=0.05)
         self.stack.callback(rt.close)
         return rt, sdk, api, broker
+
+    def test_manual_us_holdings_subscribe_individually_without_execution_or_empty_inference(self):
+        from .test_us_quote_observation import Quote, row
+        class SelectiveQuote(Quote):
+            def subscribe_all(self, symbol):
+                if symbol == "BAD":
+                    raise ValueError("private SDK text")
+                if symbol != "IGNORED":
+                    super().subscribe_all(symbol)
+        quote = SelectiveQuote()
+        now = [NOW]
+        broker = FakeUs()
+        cols = {"symbol", "currency", "Qty", "buyqty"}
+        def positions(*rows):
+            return Frame([{"currency": "USD", "Qty": "5", **r} for r in rows], cols)
+        broker.StockPositionReport = Mock(return_value=positions(
+            {"symbol": "BAD"}, {"symbol": "IGNORED"}, {"symbol": "NVDA"}, {"symbol": "NVDA", "Qty": 0},
+            {"symbol": "SHORT", "Qty": "-1"}, {"symbol": "MANUAL", "Qty": 0, "buyqty": "2"},
+            {"symbol": "OTHER", "customer_id": "different-account"}, {"symbol": "MISSING", "Qty": "NaN"}))
+        us, _, _, _ = self.compose("US", Windows("US"), broker=broker, quotes=quote, clock=lambda: now[0])
+        def monitor():
+            return us.holding_monitor(details=True)
+        eventually(lambda: monitor()["registered_held_quote_count"] == 2)
+        self.assertEqual(set(quote.sent), {"NVDA", "SHORT", "MANUAL"})
+        self.assertEqual(monitor()["observed_held_quote_count"], 4)
+        self.assertEqual(monitor()["reported_buy_quote_count"], 1)
+        self.assertFalse(monitor()["inventory_complete"])
+        self.assertNotIn("private", str(monitor()))
+        def tick(n, **kwargs):
+            quote.tick([row(n, **{"datetime": now[0], **kwargs})])
+        with us.operation("fixture"):
+            calls = broker.StockPositionReport.call_count
+            tick(1)
+            tick(2, simtrade=1)
+            tick(3, datetime=now[0].replace(tzinfo=None))
+            tick(4, delay_time=900)
+            self.assertFalse(us.price_source_status()["native_qualified"])
+            tick(5)
+            self.assertEqual(monitor()["qualified_held_quote_count"], 1)
+            status = us.price_source_status()
+            self.assertEqual(status["holding_monitor"]["observed_held_quote_count"], 4)
+            self.assertNotIn("quotes", status["holding_monitor"])
+            self.assertFalse(status["protection_effects_enabled"])
+            self.assertEqual(broker.StockPositionReport.call_count, calls)
+            quote.event(NS(event_code="EVENT_DISCONNECTED"))
+            self.assertFalse(us.price_source_status()["native_qualified"])
+            quote.event(NS(event_code="EVENT_RECONNECTED"))
+            tick(6)  # at reconnect barrier
+            now[0] += timedelta(seconds=1)
+            tick(7)
+            self.assertFalse(us.price_source_status()["native_qualified"])
+            tick(8)
+            self.assertTrue(us.price_source_status()["native_qualified"])
+            quote.labels.remove("qtAllv1.US.NVDA")
+        eventually(lambda: quote.sent.count("NVDA") == 2)
+        broker.StockPositionReport.side_effect = TimeoutError()
+        eventually(lambda: monitor()["inventory_status"] == "unavailable")
+        self.assertEqual(monitor()["last_observed_quote_count"], 5)
+        broker.StockPositionReport.side_effect = None
+        broker.StockPositionReport.return_value = positions({"symbol": "NVDA", "Qty": 0})
+        eventually(lambda: "qtAllv1.US.NVDA" in quote.removed)
+        self.assertEqual(monitor()["last_observed_quote_count"], 4)
+        self.assertFalse(monitor()["inventory_complete"])
+        self.assertEqual(broker.attempts, [])
+        self.assertEqual(broker.cancels, [])
+        self.assertTrue(us.verify())
 
     def test_slow_us_start_cannot_delay_tw_query_and_us_date_cannot_reconnect_tw(self):
         waiting, release = Event(), Event()

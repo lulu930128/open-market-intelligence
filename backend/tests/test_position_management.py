@@ -2,7 +2,7 @@
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from types import SimpleNamespace as NS
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 import json
 import pytest
 
@@ -45,6 +45,18 @@ def enter(setup, *, filled=True, policy_changes=None, symbol="TEST"):
         exit_limit_price="76.6", enabled=True, research_management=management(), targets=[
             dict(price="95.8", fraction="0.5", limit_price="95.8"), dict(price="110.5", fraction="0.5", limit_price="110.5")]))
     raw["protection"]["research_management"]["screening_management"].update(policy_changes or {})
+    policy = raw["protection"]["research_management"]
+    raw["research_proposal"] = {key: policy[key] for key in ("creation_id", "revision_id")}
+    version = NS(symbol=symbol, market="TW", deleted_at=None, calendar_verified=True,
+        workflow_origin="AI_NOMINATION", revision_id=policy["revision_id"],
+        mid_swing=NS(entry_validity_sessions=policy["entry_validity_sessions"]),
+        planned_trade_dates=tuple(map(date.fromisoformat, policy["planned_trade_dates"])))
+    # Supply the independent Research port; keep real revision, calendar and admission checks.
+    with patch("app.research.trade_journal.list_versions", return_value=[version]):
+        return send_entry(setup, raw, filled)
+
+
+def send_entry(setup, raw, filled):
     row = invoke(setup, "create", raw, owner_id="MCP", manual_stage=True)
     with setup[0]() as db:
         service = setup[1](db)
@@ -66,7 +78,8 @@ def observe(setup, stage_id, control, data=None):
             evidence=lambda *a: (data or bar(), ()), clock=setup[2]._clock).observe(stage_id)
 
 
-def test_real_target_fill_daily_trailing_receipt_and_journal_replay(setup):
+@pytest.mark.parametrize("overlap", [False, True])
+def test_real_target_fill_daily_trailing_receipt_and_journal_replay(setup, overlap):
     stage_id, sid, control = enter(setup)
     runtime, sdk = setup[2:4]
     runtime.protection_market(sid, protection_market())
@@ -113,7 +126,7 @@ def test_real_target_fill_daily_trailing_receipt_and_journal_replay(setup):
     runtime.close()
     tomorrow = FakeSession()
     with ExecutionRuntime(path, account_id=ACCOUNT, trade_date="2026-10-30",
-        session_factory=inventory_session(tomorrow, {"total": 500, "odd": 500}, day="2026-10-30"),
+        session_factory=inventory_session(tomorrow, {"total": 500 if overlap else 0, "odd": 500}, day="2026-10-30"),
         clock=lambda: NOW + timedelta(days=1), native_prices=True, strategy_effects=False) as reopened:
         reopened.protection_market(sid, protection_market(NOW + timedelta(days=1)))
         idle(reopened)
@@ -121,6 +134,13 @@ def test_real_target_fill_daily_trailing_receipt_and_journal_replay(setup):
             reopened._native_price(dict(symbol="TEST", close="89" if volume == 1 else "88", total_volume=volume, datetime=NOW + timedelta(days=1),
                 delay_time="0.001", volume=1, suspend=False, simtrade=False, odd_lot=False), reopened.session.generation)
             idle(reopened)
+        if overlap:
+            view = reopened.strategy_status(sid)
+            assert view["exit_reason"] == "STOP" and view["effective_position"] is None
+            assert view["state"] == "RECONCILING"
+            assert tomorrow.broker.attempts == tomorrow.broker.cancels == []
+            assert reopened.verify()
+            return
         assert [(x["action"], x["qty"], x["odd_lot"]) for x in tomorrow.broker.attempts] == [("Sell", 500, "Odd"), ("Sell", 500, "Odd")], {k:v for k,v in reopened.strategy_status(sid).items() if k in {"state", "strategy_error", "price_source_status", "target_position", "cash_inventory", "exits", "exit_reason"}}
         assert tomorrow.broker.cancels == ["O0001"]
         assert reopened.verify()

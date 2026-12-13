@@ -30,8 +30,9 @@ def compose(market, state, lease, **options):
         def close_unclaimed(self):
             pass
     factory = Factory()
+    now = NOW.replace(month=11, day=1) if (state / 'weekend').is_file() else NOW
     runtime = ExecutionRuntime(state / 'simulation.sqlite', account_id=None, trade_date=DAY,
-        session_factory=factory, native_prices=True, market=market, clock=lambda: NOW, **options)
+        session_factory=factory, native_prices=True, market=market, clock=lambda: now, **options)
     return runtime, factory
 
 

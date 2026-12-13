@@ -221,6 +221,7 @@ def observe(runtime, symbol, seconds, *, wait=sleep):
                             result["release"] = "SESSION_DISCONNECTED"
                         elif key in owner._us_price_symbols:
                             result["release"] = "RETAINED_FOR_STRATEGY"
+                            owner._us_owned_labels.update(x for x in quote.get_subscriptions() if matches(x, symbol))
                         else:
                             labels = [x for x in quote.get_subscriptions() if matches(x, symbol)]
                             for label in labels:
