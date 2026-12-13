@@ -5,6 +5,7 @@ param(
     [Parameter(Mandatory = $true)][string]$FilePath,
     [Parameter(Mandatory = $true)][string]$ArgumentsJsonBase64,
     [int]$LauncherPid = 0,
+    [long]$LauncherCreated = 0,
     [switch]$OwnedShutdownChannel,
     [ValidateRange(0, 20)][int]$MaxRestartAttempts = 3,
     [string]$RestartBackoffSecondsCsv = "2,10,30",
@@ -117,7 +118,8 @@ function Write-ServiceLog {
         }
         catch [System.IO.IOException] {
             if ($attempt -ge $maxWriteAttempts) {
-                throw
+                [Diagnostics.Trace]::TraceError("OMI runner log unavailable")
+                return
             }
 
             # The child process appends to the same log through cmd.exe. On
@@ -192,7 +194,21 @@ function Test-LauncherAlive {
         return $true
     }
 
-    return $null -ne (Get-Process -Id $LauncherPid -ErrorAction SilentlyContinue)
+    # Retain the actual parent handle. A recycled PID cannot revive a runner.
+    if ($null -eq $script:LauncherHandle) {
+        $owner = Get-Process -Id $LauncherPid -ErrorAction SilentlyContinue
+        if ($null -eq $owner -or $owner.HasExited) { return $false }
+        $null = $owner.Handle
+        $created = $owner.StartTime.ToFileTimeUtc()
+        if (($LauncherCreated -gt 0 -and $created -ne $LauncherCreated) -or
+            ($LauncherCreated -le 0 -and $ServiceName -ceq 'frontend')) {
+            $owner.Dispose()
+            Write-ServiceLog "Launcher identity mismatch. pid=$LauncherPid" "WARN"
+            return $false
+        }
+        $script:LauncherHandle = $owner
+    }
+    return -not $script:LauncherHandle.HasExited
 }
 
 function ConvertTo-RestartBackoffSeconds {
@@ -328,10 +344,12 @@ try {
         $startedAt = Get-Date
 
         [void]$process.Start()
-        Write-ServiceLog "Service child started. child_pid=$($process.Id) instance_id=$instanceId restart_attempt=$restartAttempt" "SYSTEM"
+        $null = $process.Handle
+        Write-ServiceLog "Service child started. child_pid=$($process.Id) instance_id=$instanceId restart_attempt=$restartAttempt runner_pid=$PID launcher_created=$LauncherCreated child_created=$($process.StartTime.ToFileTimeUtc())" "SYSTEM"
         while (-not $process.HasExited) {
             if (-not (Test-LauncherAlive)) {
-                Stop-ServiceProcessTree -ProcessId $process.Id -Reason "launcher process exited"
+                Write-ServiceLog "LAUNCHER_LOSS_OBSERVED launcher_pid=$LauncherPid launcher_created=$LauncherCreated runner_pid=$PID child_pid=$($process.Id) utc=$([DateTime]::UtcNow.ToString('o'))" 'WARN'
+                if (-not $process.HasExited) { Stop-ServiceProcessTree -ProcessId $process.Id -Reason "launcher process exited" }
                 Write-ServiceLog "Service runner exiting because launcher process is gone. launcher_pid=$LauncherPid instance_id=$instanceId" "WARN"
                 exit 0
             }

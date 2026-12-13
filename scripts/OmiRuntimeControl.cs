@@ -128,7 +128,12 @@ namespace Omi.RuntimeControl {
                     }
                     var status = Text(value, "status");
                     supervisor = Retain(supervisor, Int32.Parse(Text(value, "supervisor_pid")), process, python);
-                    if (status == "READY") {
+                    // A retained gateway can be serving the Desk between sessions.
+                    // Broker readiness is a separate, market-specific observation.
+                    bool serving = status == "READY" || (status == "WAITING_WINDOW" &&
+                        value.ContainsKey("service_ready") && Object.Equals(value["service_ready"], true) &&
+                        value.ContainsKey("broker_ready") && Object.Equals(value["broker_ready"], false));
+                    if (serving) {
                         var nativePython = Path.Combine(repo, ".venv-kgi", "Scripts", "python.exe");
                         nativeShim = Retain(nativeShim, Int32.Parse(Text(value, "child_launcher_pid")), supervisor, nativePython);
                         native = Retain(native, Int32.Parse(Text(value, "pid")), nativeShim, nativePython);
@@ -136,7 +141,7 @@ namespace Omi.RuntimeControl {
                     }
                     result["lineage_attested"] = true;
                     result["state"] = desired == "OFFLINE" ? "STOPPING" :
-                        status == "READY" ? "RUNNING" : status == "RECOVERING" ? "RECOVERING" :
+                        serving ? "RUNNING" : status == "RECOVERING" ? "RECOVERING" :
                         status == "BLOCKED" ? "BLOCKED" : "STARTING";
                     result["reason"] = "SUPERVISOR_OBSERVED";
                     // This is process/startup evidence, not current broker ONLINE.

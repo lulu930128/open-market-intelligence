@@ -81,6 +81,22 @@ def test_service_runner_classifies_backend_bind_failure_without_retry(tmp_path: 
     assert "Service restart scheduled." not in log_text
 
 
+def test_frontend_runner_requires_retained_launcher_creation_before_launch(tmp_path: Path) -> None:
+    import os
+    child = tmp_path / "must_never_start.py"
+    child.write_text("from pathlib import Path\nPath('unexpected').touch()\n", encoding="utf-8")
+    encoded = base64.b64encode(json.dumps([str(child)]).encode()).decode()
+    result = subprocess.run(
+        [_powershell(), "-NoProfile", "-File", str(SERVICE_RUNNER), "-ServiceName", "frontend",
+         "-RepoRoot", str(tmp_path), "-WorkingDirectory", str(tmp_path), "-FilePath", sys.executable,
+         "-ArgumentsJsonBase64", encoded, "-LauncherPid", str(os.getpid()), "-LauncherCreated", "1"],
+        capture_output=True, text=True, timeout=20, check=True,
+    )
+    assert not (tmp_path / "unexpected").exists(), result.stderr
+    log = next((tmp_path / "logs" / "frontend").glob("*/frontend.log")).read_text(encoding="utf-8-sig")
+    assert "Launcher identity mismatch." in log and "Service child started" not in log
+
+
 def test_launcher_rebuilds_frontend_after_bounded_backend_port_reselection() -> None:
     launcher_text = LAUNCHER.read_text(encoding="utf-8-sig")
 
@@ -160,7 +176,10 @@ def test_launcher_separates_run_from_activation_and_preserves_control_priority()
     )
     assert 'Invoke-ServiceStartRequest -Reason "secondary-run"' in timer
     activation = timer.split("$script:ActivationEvent.WaitOne(0)) {", 1)[1]
-    assert activation.strip() == 'Restore-TrayIcon -Reason "secondary-launch"\n    }'
+    body, on_error = activation.rsplit("} catch {", 1)
+    assert body.split() == ['Restore-TrayIcon', '-Reason', '"secondary-launch"', '}']
+    assert on_error.strip().startswith("Write-OmiLauncherObservation 'CONTROL_TICK_ERROR'")
+    assert "Start-" not in on_error and "Restart-" not in on_error
     # Activate without an owner must also remain free of service startup.
     assert 'if ($LauncherAction -in @("Activate", "Exit", "RestartServices", "RestartBackend"))' in source
     assert '[string]$LauncherAction = "Run"' in source

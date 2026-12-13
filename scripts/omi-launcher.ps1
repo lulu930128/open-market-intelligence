@@ -136,6 +136,15 @@ public sealed class OmiTaskbarCreatedListener : NativeWindow, IDisposable
         get { return taskbarCreatedMessage; }
     }
 
+    [DllImport("kernel32.dll", SetLastError=true)]
+    private static extern bool IsProcessInJob(IntPtr process, IntPtr job, out bool membership);
+
+    public static string JobMembership(IntPtr process)
+    {
+        bool member;
+        return IsProcessInJob(process, IntPtr.Zero, out member) ? member.ToString() : "Unknown";
+    }
+
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern uint RegisterWindowMessage(string message);
 
@@ -287,7 +296,29 @@ function Write-LauncherLog {
     )
 
     $line = "{0} [{1}] {2}" -f (Get-Date -Format "yyyy-MM-dd HH:mm:ss"), $Level, $Message
-    Add-Content -LiteralPath (Get-DailyLogPath "launcher" "launcher.log") -Value $line -Encoding UTF8
+    try {
+        Add-Content -LiteralPath (Get-DailyLogPath "launcher" "launcher.log") -Value $line -Encoding UTF8
+    } catch {
+        # A log reader or rotation must not tear down the tray control loop.
+        # This fallback conveys no authority over any process.
+        try {
+            [IO.File]::AppendAllText((Join-Path $script:LogRoot "launcher-$PID.log"), $line + [Environment]::NewLine)
+        } catch { [Diagnostics.Trace]::TraceError("OMI launcher log unavailable") }
+    }
+}
+
+function Write-OmiLauncherObservation {
+    param([string]$Event, [string]$Level = 'INFO', [string]$Detail = '')
+    try {
+        $utc=[DateTime]::UtcNow.ToString('o')
+        $owner=$script:LoadedRuntimeControllerOwnerId
+        $backend=$script:OwnedBackendSession
+        $backendRunner=$script:BackendProcess
+        $frontend=$script:FrontendProcess
+        $running="runner=$($backendRunner.Id) backend=$($backend.ChildPid) frontend_runner=$($frontend.Id)"
+        $intent="stopping=$($script:ServiceStopInProgress) expected=$($script:BackendStopExpected) exit=$($script:LauncherExitReady)"
+        Write-LauncherLog "LIFECYCLE $Event utc=$utc pid=$PID owner=$owner $running $intent $Detail" $Level
+    } catch { Write-LauncherLog "LIFECYCLE $Event pid=$PID evidence=UNAVAILABLE" 'WARN' }
 }
 
 function Show-Message {
@@ -398,6 +429,13 @@ $script:RestartBackendEvent = New-Object System.Threading.EventWaitHandle(
     $script:RestartBackendEventName
 )
 
+$script:LauncherHeartbeat = [Diagnostics.Stopwatch]::StartNew()
+try {
+    $me = [Diagnostics.Process]::GetCurrentProcess()
+    $parent = (Get-CimInstance Win32_Process -Filter "ProcessId=$PID" -Property ParentProcessId -OperationTimeoutSec 2 -ErrorAction Stop).ParentProcessId
+    $member = [OmiTaskbarCreatedListener]::JobMembership($me.Handle)
+    Write-OmiLauncherObservation 'START' -Detail "created=$($me.StartTime.ToUniversalTime().ToString('o')) parent=$parent in_job=$member"
+} catch { Write-OmiLauncherObservation 'START' 'WARN' 'parent_or_job=UNKNOWN' }
 Write-LauncherLog "Launcher started. repo_root=$($script:RepoRoot)"
 Write-LauncherLog "Logs root: $($script:LogRoot). Daily folders: backend, frontend, launcher."
 Write-LauncherLog "Packaged release mode: $($script:IsPackagedRelease). app_data_root=$($script:AppDataRoot)"
@@ -1516,7 +1554,8 @@ function Start-LoggedService {
         "-WorkingDirectory `"$WorkingDirectory`"",
         "-FilePath `"$FilePath`"",
         "-ArgumentsJsonBase64 $argumentsJsonBase64",
-        "-LauncherPid $PID"
+        "-LauncherPid $PID",
+        "-LauncherCreated $([Diagnostics.Process]::GetCurrentProcess().StartTime.ToFileTimeUtc())"
     ) -join " "
 
     $process = Start-Process `
@@ -3316,135 +3355,148 @@ $script:NotifyIcon.add_DoubleClick({ Open-Url $script:DashboardUrl })
 $script:Timer = New-Object System.Windows.Forms.Timer
 $script:Timer.Interval = 5000
 $script:Timer.add_Tick({
-    if ($script:IsShuttingDown -or $script:ServiceStartRequestInProgress -or $script:ServiceStopInProgress) {
-        return
-    }
-    $backendRunnerExitCode = Get-ExitedProcessCode $script:BackendProcess
-    if ($backendRunnerExitCode -eq $script:BackendBindFailureExitCode -and
-        (-not $script:SafeStopAttempted) -and (-not $script:OwnedBackendStartAttempted) -and
-        (-not $script:BackendStopExpected)) {
-        $script:BackendProcess = $null
-        if (Invoke-BackendBindFailureRecovery) {
+    try {
+        # Observe from the existing UI timer. A missing pulse is not an exit.
+        if ($script:LauncherHeartbeat -and $script:LauncherHeartbeat.Elapsed.TotalMinutes -ge 1) {
+            Write-OmiLauncherObservation 'PULSE'
+            $script:LauncherHeartbeat.Restart()
+        }
+        if ($script:IsShuttingDown -or $script:ServiceStartRequestInProgress -or $script:ServiceStopInProgress) {
             return
         }
-    }
-
-    $backendHttp = Test-HttpOk $script:BackendReadyUrl
-    if ($null -ne $script:OwnedBackendSession) {
-        $backendHttp = $backendHttp -and -not $script:LastBackendStartError -and
-            -not $script:OwnedBackendSession.StartupFailure -and -not $script:OwnedBackendSession.Terminal -and
-            $null -ne (Get-OmiOwnedBackendIdentity)
-    }
-    $frontendHttp = Test-FrontendOk
-    $backendProc = Test-ProcessRunning $script:BackendProcess
-    $frontendProc = Test-ProcessRunning $script:FrontendProcess
-
-    if ($frontendHttp) {
-        $script:FrontendHealthUnhealthySinceUtc = $null
-        if ($null -eq $script:FrontendHealthHealthySinceUtc) {
-            $script:FrontendHealthHealthySinceUtc = [DateTime]::UtcNow
-        }
-        if ($script:FrontendHealthRecoveryAttempts -gt 0 -and
-            (-not $script:FrontendHealthRecoveryAdoptedLogged)) {
-            Write-LauncherLog "Frontend health recovery adopted. attempts=$($script:FrontendHealthRecoveryAttempts) selected=$($script:DashboardUrl)"
-            $script:FrontendHealthRecoveryAdoptedLogged = $true
-        }
-        $healthySeconds = ([DateTime]::UtcNow - $script:FrontendHealthHealthySinceUtc).TotalSeconds
-        if ($script:FrontendHealthRecoveryAttempts -gt 0 -and
-            $healthySeconds -ge $script:FrontendHealthStableResetSeconds) {
-            Write-LauncherLog "Frontend remained healthy past the stable reset threshold; clearing prior recovery count. healthy_seconds=$([int]$healthySeconds) threshold_seconds=$($script:FrontendHealthStableResetSeconds)"
-            $script:FrontendHealthRecoveryAttempts = 0
-            $script:FrontendHealthRecoveryExhaustedLogged = $false
-            $script:FrontendHealthRecoveryAdoptedLogged = $false
-        }
-    }
-    elseif ($frontendProc -and (-not $script:IsPackagedRelease)) {
-        $script:FrontendHealthHealthySinceUtc = $null
-        $script:FrontendHealthRecoveryAdoptedLogged = $false
-        if ($null -eq $script:FrontendHealthUnhealthySinceUtc) {
-            $script:FrontendHealthUnhealthySinceUtc = [DateTime]::UtcNow
-        }
-        $unhealthySeconds = ([DateTime]::UtcNow - $script:FrontendHealthUnhealthySinceUtc).TotalSeconds
-        if ($unhealthySeconds -ge $script:FrontendHealthRecoveryGraceSeconds) {
-            if (Invoke-FrontendHealthRecovery) {
+        $backendRunnerExitCode = Get-ExitedProcessCode $script:BackendProcess
+        if ($backendRunnerExitCode -eq $script:BackendBindFailureExitCode -and
+            (-not $script:SafeStopAttempted) -and (-not $script:OwnedBackendStartAttempted) -and
+            (-not $script:BackendStopExpected)) {
+            $script:BackendProcess = $null
+            if (Invoke-BackendBindFailureRecovery) {
                 return
             }
         }
-    }
-    else {
-        $script:FrontendHealthUnhealthySinceUtc = $null
-        $script:FrontendHealthHealthySinceUtc = $null
-        $script:FrontendHealthRecoveryAdoptedLogged = $false
-    }
 
-    $backendState = if ($backendHttp) { "API OK" } elseif ($backendProc) { "API starting" } else { "API stopped" }
-    if ($script:LastBackendStartError) { $backendState = "API start unconfirmed" }
-    $frontendState = if ($frontendHttp) { "UI OK" } elseif ($frontendProc) { "UI starting" } else { "UI stopped" }
-    $statusText = "$backendState; $frontendState"
-    if ($script:LastServiceStopError) { $statusText = "Safe stop: $($script:LastServiceStopError)" }
-
-    if ($backendHttp -and $script:BackendPortRecoveryAttempts -gt 0) {
-        Write-LauncherLog "Backend bind recovery adopted. selected=$($script:BackendBaseUrl) attempts=$($script:BackendPortRecoveryAttempts)"
-        $script:BackendPortRecoveryAttempts = 0
-    }
-
-    $script:StatusItem.Text = "Status: $statusText"
-    $script:NotifyIcon.Text = ("$($script:AppDisplayName): $statusText").Substring(0, [Math]::Min(63, "$($script:AppDisplayName): $statusText".Length))
-
-    if ($script:LastStatusText -ne $statusText) {
-        Write-LauncherLog "Status changed: $statusText"
-        if ($null -ne $script:LastStatusText -and
-            $backendState -eq "API stopped" -and
-            (-not $script:BackendStopExpected) -and
-            (-not $script:LastStatusText.StartsWith("API stopped"))) {
-            $script:NotifyIcon.ShowBalloonTip(
-                5000,
-                $script:AppDisplayName,
-                "Backend recovery stopped. Open launcher logs for crash details, then use Restart Services.",
-                [System.Windows.Forms.ToolTipIcon]::Warning
-            )
+        $backendHttp = Test-HttpOk $script:BackendReadyUrl
+        if ($null -ne $script:OwnedBackendSession) {
+            $backendHttp = $backendHttp -and -not $script:LastBackendStartError -and
+                -not $script:OwnedBackendSession.StartupFailure -and -not $script:OwnedBackendSession.Terminal -and
+                $null -ne (Get-OmiOwnedBackendIdentity)
         }
-        $script:LastStatusText = $statusText
-    }
+        $frontendHttp = Test-FrontendOk
+        $backendProc = Test-ProcessRunning $script:BackendProcess
+        $frontendProc = Test-ProcessRunning $script:FrontendProcess
 
-    if ($script:IsPackagedRelease -and
-        (-not $script:DashboardAutoOpened) -and
-        $backendHttp -and
-        $frontendHttp) {
-        $script:DashboardAutoOpened = $true
-        Open-Url $script:DashboardUrl
+        if ($frontendHttp) {
+            $script:FrontendHealthUnhealthySinceUtc = $null
+            if ($null -eq $script:FrontendHealthHealthySinceUtc) {
+                $script:FrontendHealthHealthySinceUtc = [DateTime]::UtcNow
+            }
+            if ($script:FrontendHealthRecoveryAttempts -gt 0 -and
+                (-not $script:FrontendHealthRecoveryAdoptedLogged)) {
+                Write-LauncherLog "Frontend health recovery adopted. attempts=$($script:FrontendHealthRecoveryAttempts) selected=$($script:DashboardUrl)"
+                $script:FrontendHealthRecoveryAdoptedLogged = $true
+            }
+            $healthySeconds = ([DateTime]::UtcNow - $script:FrontendHealthHealthySinceUtc).TotalSeconds
+            if ($script:FrontendHealthRecoveryAttempts -gt 0 -and
+                $healthySeconds -ge $script:FrontendHealthStableResetSeconds) {
+                Write-LauncherLog "Frontend remained healthy past the stable reset threshold; clearing prior recovery count. healthy_seconds=$([int]$healthySeconds) threshold_seconds=$($script:FrontendHealthStableResetSeconds)"
+                $script:FrontendHealthRecoveryAttempts = 0
+                $script:FrontendHealthRecoveryExhaustedLogged = $false
+                $script:FrontendHealthRecoveryAdoptedLogged = $false
+            }
+        }
+        elseif ($frontendProc -and (-not $script:IsPackagedRelease)) {
+            $script:FrontendHealthHealthySinceUtc = $null
+            $script:FrontendHealthRecoveryAdoptedLogged = $false
+            if ($null -eq $script:FrontendHealthUnhealthySinceUtc) {
+                $script:FrontendHealthUnhealthySinceUtc = [DateTime]::UtcNow
+            }
+            $unhealthySeconds = ([DateTime]::UtcNow - $script:FrontendHealthUnhealthySinceUtc).TotalSeconds
+            if ($unhealthySeconds -ge $script:FrontendHealthRecoveryGraceSeconds) {
+                if (Invoke-FrontendHealthRecovery) {
+                    return
+                }
+            }
+        }
+        else {
+            $script:FrontendHealthUnhealthySinceUtc = $null
+            $script:FrontendHealthHealthySinceUtc = $null
+            $script:FrontendHealthRecoveryAdoptedLogged = $false
+        }
+
+        $backendState = if ($backendHttp) { "API OK" } elseif ($backendProc) { "API starting" } else { "API stopped" }
+        if ($script:LastBackendStartError) { $backendState = "API start unconfirmed" }
+        $frontendState = if ($frontendHttp) { "UI OK" } elseif ($frontendProc) { "UI starting" } else { "UI stopped" }
+        $statusText = "$backendState; $frontendState"
+        if ($script:LastServiceStopError) { $statusText = "Safe stop: $($script:LastServiceStopError)" }
+
+        if ($backendHttp -and $script:BackendPortRecoveryAttempts -gt 0) {
+            Write-LauncherLog "Backend bind recovery adopted. selected=$($script:BackendBaseUrl) attempts=$($script:BackendPortRecoveryAttempts)"
+            $script:BackendPortRecoveryAttempts = 0
+        }
+
+        $script:StatusItem.Text = "Status: $statusText"
+        $script:NotifyIcon.Text = ("$($script:AppDisplayName): $statusText").Substring(0, [Math]::Min(63, "$($script:AppDisplayName): $statusText".Length))
+
+        if ($script:LastStatusText -ne $statusText) {
+            Write-LauncherLog "Status changed: $statusText"
+            if ($null -ne $script:LastStatusText -and
+                $backendState -eq "API stopped" -and
+                (-not $script:BackendStopExpected) -and
+                (-not $script:LastStatusText.StartsWith("API stopped"))) {
+                $script:NotifyIcon.ShowBalloonTip(
+                    5000,
+                    $script:AppDisplayName,
+                    "Backend recovery stopped. Open launcher logs for crash details, then use Restart Services.",
+                    [System.Windows.Forms.ToolTipIcon]::Warning
+                )
+            }
+            $script:LastStatusText = $statusText
+        }
+
+        if ($script:IsPackagedRelease -and
+            (-not $script:DashboardAutoOpened) -and
+            $backendHttp -and
+            $frontendHttp) {
+            $script:DashboardAutoOpened = $true
+            Open-Url $script:DashboardUrl
+        }
+    } catch {
+        Write-OmiLauncherObservation 'HEALTH_TICK_ERROR' 'ERROR' "type=$($_.Exception.GetType().Name) line=$($_.InvocationInfo.ScriptLineNumber)"
     }
 })
 
 $script:ActivationTimer = New-Object System.Windows.Forms.Timer
 $script:ActivationTimer.Interval = 250
 $script:ActivationTimer.add_Tick({
-    if ($script:RuntimeControlInProgress -or $script:ServiceStartRequestInProgress -or $script:ServiceStopInProgress -or $script:IsShuttingDown) { return }
-    if (-not $script:RuntimeControlInProgress) {
-        $script:RuntimeControlInProgress = $true
-        try { Invoke-OmiRuntimeControlTick }
-        finally { $script:RuntimeControlInProgress = $false }
-    }
-    if ($null -ne $script:ExitEvent -and $script:ExitEvent.WaitOne(0)) {
-        Exit-Launcher -Reason "command-event"
-        return
-    }
-    if ($null -ne $script:RestartEvent -and $script:RestartEvent.WaitOne(0)) {
-        try { Restart-Services } catch { Show-Message $_.Exception.Message }
-        return
-    }
-    if ($null -ne $script:RestartBackendEvent -and $script:RestartBackendEvent.WaitOne(0)) {
-        try { Invoke-OwnedBackendRestart -RequestId ([Guid]::NewGuid().ToString('D')) }
-        catch { Write-LauncherLog "Backend restart request failed. error=$($_.Exception.Message)" 'WARN' }
-        return
-    }
-    if ($null -ne $script:RunEvent -and $script:RunEvent.WaitOne(0)) {
-        Write-LauncherLog "Secondary Run received by existing tray owner."
-        Invoke-ServiceStartRequest -Reason "secondary-run"
-        return
-    }
-    if ($null -ne $script:ActivationEvent -and $script:ActivationEvent.WaitOne(0)) {
-        Restore-TrayIcon -Reason "secondary-launch"
+    try {
+        if ($script:RuntimeControlInProgress -or $script:ServiceStartRequestInProgress -or $script:ServiceStopInProgress -or $script:IsShuttingDown) { return }
+        if (-not $script:RuntimeControlInProgress) {
+            $script:RuntimeControlInProgress = $true
+            try { Invoke-OmiRuntimeControlTick }
+            finally { $script:RuntimeControlInProgress = $false }
+        }
+        if ($null -ne $script:ExitEvent -and $script:ExitEvent.WaitOne(0)) {
+            Exit-Launcher -Reason "command-event"
+            return
+        }
+        if ($null -ne $script:RestartEvent -and $script:RestartEvent.WaitOne(0)) {
+            try { Restart-Services } catch { Show-Message $_.Exception.Message }
+            return
+        }
+        if ($null -ne $script:RestartBackendEvent -and $script:RestartBackendEvent.WaitOne(0)) {
+            try { Invoke-OwnedBackendRestart -RequestId ([Guid]::NewGuid().ToString('D')) }
+            catch { Write-LauncherLog "Backend restart request failed. error=$($_.Exception.Message)" 'WARN' }
+            return
+        }
+        if ($null -ne $script:RunEvent -and $script:RunEvent.WaitOne(0)) {
+            Write-LauncherLog "Secondary Run received by existing tray owner."
+            Invoke-ServiceStartRequest -Reason "secondary-run"
+            return
+        }
+        if ($null -ne $script:ActivationEvent -and $script:ActivationEvent.WaitOne(0)) {
+            Restore-TrayIcon -Reason "secondary-launch"
+        }
+    } catch {
+        Write-OmiLauncherObservation 'CONTROL_TICK_ERROR' 'ERROR' "type=$($_.Exception.GetType().Name) line=$($_.InvocationInfo.ScriptLineNumber)"
     }
 })
 
@@ -3487,15 +3539,23 @@ $script:ActivationTimer.add_Tick({
     } else { Write-LauncherLog "Launcher stopped." }
 })
 
-. (Join-Path $PSScriptRoot 'omi-runtime-control.ps1')
-. (Join-Path $PSScriptRoot 'apply-omi-update.ps1')
-Initialize-OmiRuntimeControl
-Initialize-OmiExecutionComponent
-if ($UpdateRequestId) {Invoke-OmiUpdateStartup -RequestId $UpdateRequestId}
-else {Start-Services}
-$script:Timer.Start()
-$script:ActivationTimer.Start()
-Write-LauncherLog "Tray recovery initialized. run_event=$($script:RunEventName) activation_event=$($script:ActivationEventName) exit_event=$($script:ExitEventName) restart_event=$($script:RestartEventName) taskbar_message=$($script:TaskbarListener.TaskbarCreatedMessage)"
-$script:NotifyIcon.ShowBalloonTip(3000, $script:AppDisplayName, "$($script:AppDisplayName) tray controls are available. Check Status for API/UI health.", [System.Windows.Forms.ToolTipIcon]::Info)
+try {
+    . (Join-Path $PSScriptRoot 'omi-runtime-control.ps1')
+    . (Join-Path $PSScriptRoot 'apply-omi-update.ps1')
+    Initialize-OmiRuntimeControl
+    Initialize-OmiExecutionComponent
+    if ($UpdateRequestId) {Invoke-OmiUpdateStartup -RequestId $UpdateRequestId}
+    else {Start-Services}
+    $script:Timer.Start()
+    $script:ActivationTimer.Start()
+    Write-LauncherLog "Tray recovery initialized. run_event=$($script:RunEventName) activation_event=$($script:ActivationEventName) exit_event=$($script:ExitEventName) restart_event=$($script:RestartEventName) taskbar_message=$($script:TaskbarListener.TaskbarCreatedMessage)"
+    $script:NotifyIcon.ShowBalloonTip(3000, $script:AppDisplayName, "$($script:AppDisplayName) tray controls are available. Check Status for API/UI health.", [System.Windows.Forms.ToolTipIcon]::Info)
 
-[System.Windows.Forms.Application]::Run()
+    Write-OmiLauncherObservation 'RUN' -Detail "lifecycle=$($script:LoadedLifecycleSourceId)"
+    [System.Windows.Forms.Application]::Run()
+} catch {
+    Write-OmiLauncherObservation 'FAILED' 'ERROR' "type=$($_.Exception.GetType().Name) line=$($_.InvocationInfo.ScriptLineNumber)"
+    throw
+} finally {
+    Write-OmiLauncherObservation 'RETURN'
+}

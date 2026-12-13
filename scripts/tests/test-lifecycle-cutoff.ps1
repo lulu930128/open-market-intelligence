@@ -10,7 +10,9 @@ $deadlineType=[Omi.OwnedShutdown.LifecycleDeadline]
 $ctor=$deadlineType.GetConstructor($flags,$null,[type[]]@([int]),$null)
 $python=@(Get-Content -Encoding UTF8 (Join-Path $repo '.venv/pyvenv.cfg') | Where-Object {$_ -like 'executable = *'})[0].Substring(13)
 foreach($mode in @('graceful','rearmed','hang','child-exited','runner-exited','owner-mismatch','expired')){
-    $root=Join-Path $OutputRoot $mode; $null=New-Item -ItemType Directory -Path $root
+    $root=[IO.Path]::GetFullPath([IO.Path]::Combine($OutputRoot,$mode))
+    # Real READY has no journal path. The Launcher pins its private boot directory.
+    $null=$type.Assembly.GetType('Omi.OwnedShutdown.Wire').GetMethod('PrivateDirectory').Invoke($null,@($root,$true))
     $info=[Diagnostics.ProcessStartInfo]::new($python,('"{0}" {1}' -f (Join-Path $PSScriptRoot 'cutoff-fixture.py'),$mode))
     $info.UseShellExecute=$false; $info.CreateNoWindow=$true
     $info.RedirectStandardInput=$true; $info.RedirectStandardOutput=$true
@@ -26,10 +28,10 @@ foreach($mode in @('graceful','rearmed','hang','child-exited','runner-exited','o
             $identity[$pair[0]+'_created']=[string]$pair[1].StartTime.ToUniversalTime().ToFileTimeUtc()
         }
         $identity['instance']=[guid]::NewGuid().ToString(); $identity['nonce']='fixture-only'
-        $identity['journal']=$root; $identity['restart_abort_protocol']='1'
+        $identity['restart_abort_protocol']='1'
         if($mode -eq 'owner-mismatch'){$identity['launcher_created']='1'}
         $session=[Runtime.Serialization.FormatterServices]::GetUninitializedObject($type)
-        foreach($pair in @(@('runner',$runner),@('child',$child),@('identity',$identity),@('stopGate',[object]::new()),
+        foreach($pair in @(@('runner',$runner),@('child',$child),@('identity',$identity),@('sessionDirectory',$root),@('stopGate',[object]::new()),
             @('stops',[Collections.Generic.Dictionary[string,Omi.OwnedShutdown.ProductionSession+StopEvidence]]::new()))){
             $type.GetField($pair[0],$flags).SetValue($session,$pair[1])
         }
@@ -53,6 +55,20 @@ foreach($mode in @('graceful','rearmed','hang','child-exited','runner-exited','o
             Assert ($result.ElapsedMilliseconds -ge 800) 'EARLY_CUTOFF'
             Assert ($child.HasExited -and $runner.HasExited -and $session.CanStartAfterStop) 'RETAINED_EXIT_UNPROVEN'
             $saved=Get-Content -Raw -Encoding UTF8 (Join-Path $root "hard-cutoff-$id.json") | ConvertFrom-Json
+            if($mode -eq 'child-exited') {
+                $observer=[Omi.OwnedShutdown.Runner].GetMethod('ObserveLoss',[Reflection.BindingFlags]'Static,NonPublic')
+                $identity['release_id']='fixture-release'
+                $null=$observer.Invoke($null,@($root,$identity,$owner,$child,'CHILD_EXIT_OBSERVED',$true))
+                $observed=[IO.File]::ReadAllText((Join-Path $root 'child-exit-observation.json'))
+                $receipt=$observed | ConvertFrom-Json
+                Assert ($receipt.authority -eq 'observation_only' -and $receipt.exit_code -eq $child.ExitCode -and
+                    $receipt.child_created -eq $identity['child_created'] -and $observed -notmatch 'fixture-only|nonce|journal') 'CHILD_OBSERVATION_INVALID'
+                $writer=[IO.StringWriter]::new()
+                $writer.Dispose()
+                $null=[Omi.OwnedShutdown.Runner].GetMethod('AppendObservation',[Reflection.BindingFlags]'Static,NonPublic').Invoke(
+                    $null,@($writer,[object]::new(),'disposed-stream'))
+            }
+            Assert ($result.ReceiptPersistence -eq 'WRITTEN' -and $saved.ReceiptPersistence -eq 'WRITTEN') 'UNCONFIRMED_RECEIPT'
             Assert ($saved.ProcessGeneration -eq $identity['instance'] -and $saved.BeforePid -eq $child.Id -and -not $saved.ExactExit) 'DURABLE_RECEIPT_MISMATCH'
             if($mode -eq 'expired'){Assert ($watch.ElapsedMilliseconds -lt 2000) 'NESTED_DEADLINE_RESET'}
             if($mode -eq 'rearmed'){Assert ($result.GracefulReason -eq 'PREFLIGHT_REARMED') 'REARM_DIAGNOSTIC_LOST'}

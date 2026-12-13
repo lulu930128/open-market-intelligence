@@ -116,6 +116,9 @@ namespace Omi.OwnedShutdown {
         readonly Process child;
         readonly Dictionary<string,string> identity;
         readonly string repo;
+        // The trusted Launcher created this directory. READY intentionally
+        // carries no filesystem authority and replaces the boot frame.
+        readonly string sessionDirectory;
         readonly string release;
         readonly string host;
         readonly int port;
@@ -213,6 +216,7 @@ namespace Omi.OwnedShutdown {
             if (expectedRelease != null && release != expectedRelease) throw new IOException("RESTART_SOURCE_CHANGED");
             var root = Path.Combine(store, "sessions", Guid.NewGuid().ToString("N"));
             Wire.PrivateDirectory(root, true);
+            sessionDirectory = root;
             var boot = new Dictionary<string,string> { {"scope", "PRODUCTION"}, {"instance", Guid.NewGuid().ToString()},
                 {"nonce", Wire.Nonce()}, {"launcher_pid", owner.Id.ToString()}, {"launcher_created", Wire.Created(owner)},
                 {"journal", root}, {"host", host}, {"port", port.ToString()}, {"release_id", release} };
@@ -734,8 +738,10 @@ namespace Omi.OwnedShutdown {
         }
         void SaveCutoff(StopEvidence evidence) {
             var serializer = new JavaScriptSerializer();
-            File.WriteAllText(Path.Combine(identity["journal"], "hard-cutoff-" + evidence.RequestId + ".json"),
-                serializer.Serialize(evidence), new UTF8Encoding(false));
+            var snapshot = serializer.Deserialize<Dictionary<string,object>>(serializer.Serialize(evidence));
+            snapshot["ReceiptPersistence"] = "WRITTEN";
+            Runner.PersistBytes(sessionDirectory, "hard-cutoff-" + evidence.RequestId + ".json",
+                Encoding.UTF8.GetBytes(serializer.Serialize(snapshot)));
         }
         StopEvidence ForceRetainedStop(string requestId, LifecycleDeadline deadline, StopEvidence graceful) {
             cutoffStarted = true; terminal = true;
@@ -919,11 +925,35 @@ namespace Omi.OwnedShutdown {
     }
 
     public static class Runner {
+        // Log IO or an asynchronous stderr callback racing stream disposal
+        // must never terminate the owner of a serving backend.
+        internal static void AppendObservation(TextWriter log, object gate, string line) {
+            try { lock (gate) { log.WriteLine(line); log.Flush(); } }
+            catch (IOException) { }
+            catch (ObjectDisposedException) { }
+        }
+        static void ObserveLoss(string root, Dictionary<string,string> identity, Process owner,
+                                Process child, string reason, bool afterExit) {
+            try {
+                var receipt = new Dictionary<string,string> {
+                    {"event", reason}, {"observed_at", DateTime.UtcNow.ToString("o")},
+                    {"launcher_exited", owner.HasExited.ToString()}, {"child_exited", child.HasExited.ToString()},
+                    {"authority", "observation_only"} };
+                foreach (var key in new [] { "instance", "launcher_pid", "launcher_created", "runner_pid",
+                                             "runner_created", "child_pid", "child_created", "release_id" })
+                    receipt.Add(key, identity[key]);
+                if (child.HasExited) receipt.Add("exit_code", child.ExitCode.ToString());
+                Persist(root, afterExit ? "child-exit-observation.json" : "channel-loss-observation.json", receipt);
+            } catch { /* diagnostic loss cannot change stop authority or trigger a replay */ }
+        }
         internal static void Persist(string root, string name, Dictionary<string,string> value) {
+            PersistBytes(root, name, Encoding.UTF8.GetBytes(Wire.Encode(value)));
+        }
+        internal static void PersistBytes(string root, string name, byte[] bytes) {
             Wire.PrivateDirectory(root, false);
             // Fresh directory + CreateNew, write-through, fsync before delivery.
             using (var file = new FileStream(Path.Combine(root, name), FileMode.CreateNew, FileAccess.Write, FileShare.Read, 4096, FileOptions.WriteThrough)) {
-                var bytes = Encoding.UTF8.GetBytes(Wire.Encode(value)); file.Write(bytes, 0, bytes.Length); file.Flush(true);
+                file.Write(bytes, 0, bytes.Length); file.Flush(true);
             }
         }
         public static int Run(string repo, string python, int launcherPid) {
@@ -1048,7 +1078,7 @@ namespace Omi.OwnedShutdown {
                     starting["child_pid"] = child.Id.ToString(); starting["child_created"] = Wire.Created(child);
                     Console.WriteLine(Wire.Encode(starting)); Console.Out.Flush();
                     var logGate = new object();
-                    child.ErrorDataReceived += (sender, args) => { if (args.Data != null) lock (logGate) { log.WriteLine(args.Data); log.Flush(); } };
+                    child.ErrorDataReceived += (sender, args) => { if (args.Data != null) AppendObservation(log, logGate, args.Data); };
                     child.BeginErrorReadLine();
                     Persist(root, "child-observation.json", new Dictionary<string,string> { {"child_pid", child.Id.ToString()}, {"child_created", Wire.Created(child)} });
                     Wire.Send(child.StandardInput, boot);
@@ -1066,8 +1096,14 @@ namespace Omi.OwnedShutdown {
                     if (!input.IsCompleted || input.Result == null || owner.HasExited || child.HasExited) {
                         // EOF revokes only reversible PREPARE; it does not stop
                         // the serving child. Keep its original handle until exit.
+                        var lost = child.HasExited ? "CHILD_EXIT_OBSERVED" :
+                            owner.HasExited ? "LAUNCHER_EXIT_OBSERVED" : "CONTROL_EOF_OBSERVED";
+                        ObserveLoss(root, identity, owner, child, lost, false);
+                        AppendObservation(log, logGate, DateTime.UtcNow.ToString("o") + " " + lost);
                         try { child.StandardInput.Close(); } catch { }
-                        child.WaitForExit(); return 79;
+                        child.WaitForExit();
+                        ObserveLoss(root, identity, owner, child, lost, true);
+                        return 79;
                     }
                     var request = Wire.Decode(input.Result);
                     // Successor pin belongs only to Launcher -> Runner; do not
@@ -1158,8 +1194,10 @@ namespace Omi.OwnedShutdown {
                     } catch {
                         // Handshake/pipe/journal failure cannot orphan an owned
                         // child or authorize respawn. Keep the original handle.
+                        if (readyPublished) ObserveLoss(root, starting, owner, child, "CONTROL_FAILURE_OBSERVED", false);
                         try { child.StandardInput.Close(); } catch { }
                         child.WaitForExit();
+                        if (readyPublished) ObserveLoss(root, starting, owner, child, "CONTROL_FAILURE_OBSERVED", true);
                         if (!readyPublished && starting.ContainsKey("child_created")) {
                             var failure = Wire.Copy(starting, "START_FAILED");
                             failure["reason"] = "OWNED_START_EXIT_CONFIRMED";
