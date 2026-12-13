@@ -45,7 +45,7 @@ from app.us_market.schemas import (
     USSecFinancialContractRead,
     USSecFundamentalSummaryRead,
 )
-from app.us_market.service import (
+from app.us_market.sec_reports import (
     get_us_sec_financial_contract,
     get_us_sec_fundamental_summary,
     refresh_us_sec_companyfacts,
@@ -283,8 +283,8 @@ class USSecFundamentalEngineStage0Tests(unittest.TestCase):
         upsert_us_sec_fact_records(self.db, self._fixture_records())
 
         with (
-            patch("app.us_market.service.fetch_sec_companyfacts_payload") as facts_fetch,
-            patch("app.us_market.service.fetch_sec_submissions_payload") as submissions_fetch,
+            patch("app.us_market.sec_reports.fetch_sec_companyfacts_payload") as facts_fetch,
+            patch("app.us_market.sec_reports.fetch_sec_submissions_payload") as submissions_fetch,
         ):
             contract = get_us_sec_financial_contract(
                 self.db,
@@ -347,15 +347,15 @@ class USSecFundamentalEngineStage0Tests(unittest.TestCase):
 
         with (
             patch(
-                "app.us_market.service.fetch_sec_submissions_payload",
+                "app.us_market.sec_reports.fetch_sec_submissions_payload",
                 return_value=(
                     json.loads(SUBMISSIONS_FIXTURE_PATH.read_text(encoding="utf-8")),
                     SUBMISSIONS_SOURCE_URL,
                 ),
             ),
-            patch("app.us_market.service.fetch_sec_companyfacts_payload") as facts_fetch,
+            patch("app.us_market.sec_reports.fetch_sec_companyfacts_payload") as facts_fetch,
             patch(
-                "app.us_market.service.settings.us_sec_user_agent",
+                "app.config.settings.us_sec_user_agent",
                 "OMI test contact@example.com",
             ),
         ):

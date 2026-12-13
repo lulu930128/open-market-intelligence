@@ -16,6 +16,13 @@ US_SYMBOL_ALIASES = {
 US_INDEX_SYMBOLS = frozenset(US_SYMBOL_ALIASES.values())
 
 
+def normalize_fred_series_id(value: str) -> str:
+    normalized = value.strip().upper() if isinstance(value, str) else ""
+    if not re.fullmatch(r"[A-Z0-9._-]{1,80}", normalized):
+        raise ValueError("FRED series_id must be a valid series identifier.")
+    return normalized
+
+
 def normalize_us_symbol(value: str | None) -> str:
     if value is None:
         return ""

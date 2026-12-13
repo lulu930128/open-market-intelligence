@@ -1,5 +1,6 @@
 """Opt-in only. Use a new local Docker container, never a caller-supplied DB."""
 
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import secrets
@@ -1029,11 +1030,18 @@ def _check_post_migration_consumer_queries(db, moment):
 
 @pytest.fixture(scope="module")
 def migrated_pg(postgres):
-    """Independent disposable DB for tests that need real committed transactions."""
+    with _disposable_migrated_database(postgres) as engine:
+        yield engine
+
+
+@contextmanager
+def _disposable_migrated_database(postgres):
+    """Separate databases for scenarios that need to commit and re-open a snapshot."""
     from postgres.catalog import upgrade_catalog
+    database = "omi_test_consumers_" + secrets.token_hex(6)
     with postgres.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
-        connection.exec_driver_sql("CREATE DATABASE omi_test_consumers")
-    engine = create_engine(postgres.url.set(database="omi_test_consumers"), connect_args={
+        connection.exec_driver_sql(f"CREATE DATABASE {database}")
+    engine = create_engine(postgres.url.set(database=database), connect_args={
         "options": "-c search_path=omi,pg_catalog -c timezone=UTC -c statement_timeout=15000 -c lock_timeout=5000"})
     try:
         with engine.begin() as connection:
@@ -1243,6 +1251,13 @@ def test_pg_priority_audit_reuses_only_unchanged_full_receipts(migrated_pg, monk
             assert revalidate() is None
             db.rollback()
             assert snapshot() == before
+
+
+def test_pg_trading_cessation_receipt_cutoff_and_replay(postgres, monkeypatch):
+    from test_us_grouped_eod import test_preopen_cessation_requires_exact_dated_issuer_and_replays_raw
+    # Publication starts its own read-only snapshot and separate writer transaction.
+    with _disposable_migrated_database(postgres) as isolated, Session(isolated) as db:
+        test_preopen_cessation_requires_exact_dated_issuer_and_replays_raw(db, monkeypatch)
 
 
 def test_pg_eligibility_matches_stock_directory_and_dated_action_proofs(migrated_pg):

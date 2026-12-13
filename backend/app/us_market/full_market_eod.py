@@ -29,8 +29,11 @@ from app.market_data.eod_coverage import (
     _universe_hash,
 )
 from app.us_market.daily_market_state import expected_us_completed_daily_state
-from app.us_market.catalog_store import (DIRECTORY_WRITE_KEY, HALT_WRITE_KEY, directory_receipts,
-    eod_listing_universe, read_eod_halts, us_common_stock_universe_filters)
+from app.us_market.catalog_store import (
+    CESSATION_WRITE_KEY, DIRECTORY_WRITE_KEY, HALT_WRITE_KEY, directory_receipts,
+    eod_collection_dispositions, eod_listing_universe, read_eod_trading_evidence,
+    us_common_stock_universe_filters,
+)
 from app.us_market.daily_ohlcv_platform import USDailyOhlcvPlatform
 from app.us_market.daily_price_eligibility import (
     us_daily_sql_eligibility_filters, us_daily_expected_receipt_filter, us_daily_visible_receipt_filter,
@@ -72,7 +75,7 @@ def _latest_visible_history(canonical, symbols, before: date) -> dict[str, date]
 
 class USFullMarketEodLifecycle:
     def refresh_listing_directory_if_due(self, db: Session, *, now: datetime) -> dict:
-        from app.us_market.service import sync_us_symbol_master, sync_us_sec_company_data
+        from app.us_market.catalog_sync import sync_us_sec_company_data, sync_us_symbol_master
         from app.us_market.errors import USMarketConfigurationError, USMarketDataFetchError
         from app.us_market.trading_calendar import US_MARKET_TIMEZONE
         last = db.query(func.min(USStockMaster.last_seen_at)).filter(
@@ -129,6 +132,8 @@ class USFullMarketEodLifecycle:
             coverage = self.compute_coverage(db, expected_trade_date=day)
             members = []
             for member in coverage.members:
+                if member.symbol in coverage.collection_dispositions:
+                    continue
                 providers = eligible_providers[day].get(member.symbol, set())
                 if (member.venue != "UNKNOWN" and ("alpaca", "raw") not in providers
                         and not providers.intersection(eligible_providers[other].get(member.symbol, set()))):
@@ -333,7 +338,7 @@ class USFullMarketEodLifecycle:
             actions = tuple(db.query(*row_revision_columns(db, proof, proof.checked_at, proof.scope_key,
                                                             proof.status, proof.detail_json))
                 .filter(proof.dataset_id == US_CORPORATE_ACTION_DATASET, proof.checked_at <= now).order_by(proof.id))
-            return membership, profiles, prices, actions, read_eod_halts(db, basis, now)
+            return membership, profiles, prices, actions, read_eod_trading_evidence(db, basis, now)
 
         db.rollback()
         connection = db.connection()
@@ -349,7 +354,7 @@ class USFullMarketEodLifecycle:
         snapshot = build_us_sector_distribution(db, now=now, coverage=coverage)
         def publish():
             reserve_market_writes(db, [eod_write_key("US", basis), PROFILE_WRITE_KEY, DIRECTORY_WRITE_KEY,
-                                       HALT_WRITE_KEY, "source:alpaca.corporate_actions"])
+                                       HALT_WRITE_KEY, CESSATION_WRITE_KEY, "source:alpaca.corporate_actions"])
             if input_revision() != revision:
                 raise RuntimeError("US_EOD_INPUT_REVISED_DURING_PUBLICATION")
             # Keep the strict v2 distribution readable by already-loaded consumers.
@@ -413,6 +418,8 @@ class USFullMarketEodLifecycle:
             usable_expected_symbols=usable_expected_symbols,
             expected_trade_date=expected_trade_date,
         )
+        cutoff = available_at or datetime.now(timezone.utc)
+        halts, cessations = read_eod_trading_evidence(db, expected_trade_date, cutoff)
         return CoverageComputation(
             market="US",
             dataset_id=US_DATASET_ID,
@@ -428,8 +435,10 @@ class USFullMarketEodLifecycle:
             partial_symbols=partial,
             stale_symbols=stale,
             missing_symbols=missing,
+            collection_dispositions=eod_collection_dispositions(members, stale | missing, halts, cessations),
             provider_diagnostics=({"resource": "nasdaq_listing_directory", **directory},
-                {"resource": "nasdaq_trade_halts", **read_eod_halts(db, expected_trade_date, available_at or datetime.now(timezone.utc))}),
+                                  {"resource": "nasdaq_trade_halts", **halts},
+                                  {"resource": "sec_preopen_cessations", "symbols": cessations}),
         )
 
     def refresh_symbol(

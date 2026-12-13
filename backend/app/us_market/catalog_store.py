@@ -5,7 +5,7 @@ import hashlib
 import json
 from xml.etree.ElementTree import ParseError
 
-from sqlalchemy import Boolean, Text, cast, column, func, literal, select
+from sqlalchemy import Boolean, Text, and_, cast, column, func, literal, or_, select
 from sqlalchemy.orm import Session
 
 from app.db.models import FetchLog, RawFetchResult, SourceRegistry, USStockMaster, utc_now
@@ -13,7 +13,7 @@ from app.db.postgres_coordination import reserve_market_writes
 from app.db.query_expressions import json_boolean
 from app.us_market.errors import USStockNotFoundError
 from app.us_market.sources import USSymbolRecord, normalize_us_symbol, parse_symbol_directories
-from app.us_market.providers import nasdaq
+from app.us_market.providers import nasdaq, sec
 
 
 def us_common_stock_universe_filters(table=USStockMaster) -> tuple:
@@ -77,14 +77,14 @@ def _persist_directory(db: Session, evidence: dict) -> dict:
     prior = directory_receipts(db, day)
     if {row.url: row.content_hash for row in prior} == hashes:
         return {"source_date": day.isoformat(), "raw_result_ids": [row.id for row in prior]}
-    ids = _save_nasdaq_files(db, source_name=_DIRECTORY_SOURCE, endpoint=nasdaq.NASDAQ_LISTED_URL,
+    ids = _save_catalog_files(db, source_name=_DIRECTORY_SOURCE, endpoint=nasdaq.NASDAQ_LISTED_URL,
                              job_name=_directory_log_name(day), fetched_at=fetched_at,
                              files=[(url, body, hashes[url]) for url, body, _ in files],
                              version=_DIRECTORY_VERSION, content_type="text/plain")
     return {"source_date": day.isoformat(), "raw_result_ids": ids}
 
 
-def _save_nasdaq_files(db, *, source_name, endpoint, job_name, fetched_at, files, version, content_type):
+def _save_catalog_files(db, *, source_name, endpoint, job_name, fetched_at, files, version, content_type):
     source = db.query(SourceRegistry).filter_by(source_name=source_name).one_or_none()
     if source is None:
         source = SourceRegistry(source_name=source_name, source_type="api", category="market_data",
@@ -126,12 +126,10 @@ def _halt_evidence(body, day, fetched_at):
 
 
 def read_eod_halts(db, day, available_at):
-    row = (db.query(RawFetchResult).join(SourceRegistry).join(FetchLog, FetchLog.id == RawFetchResult.fetch_log_id)
-           .filter(SourceRegistry.source_name == _HALT_SOURCE, FetchLog.status == "success",
-                   FetchLog.job_name == f"us_market.nasdaq_halts.{day}",
-                   RawFetchResult.parser_version == _HALT_VERSION, RawFetchResult.status_code == 200,
-                   RawFetchResult.url == nasdaq.NASDAQ_TRADE_HALTS_URL, RawFetchResult.fetched_at <= available_at)
-           .order_by(RawFetchResult.fetched_at.desc(), RawFetchResult.id.desc()).first())
+    return read_eod_trading_evidence(db, day, available_at)[0]
+
+
+def _project_halt_receipt(row, day):
     if row is None:
         return {"status": "unverified"}
     if not row.raw_text or hashlib.sha256(row.raw_text.encode()).hexdigest() != row.content_hash:
@@ -162,7 +160,7 @@ def refresh_eod_halts(db, day, *, now, timeout_seconds):
         if prior["status"] == "observed":
             db.commit()
             return prior
-        ids = _save_nasdaq_files(db, source_name=_HALT_SOURCE, endpoint=nasdaq.NASDAQ_TRADE_HALTS_URL,
+        ids = _save_catalog_files(db, source_name=_HALT_SOURCE, endpoint=nasdaq.NASDAQ_TRADE_HALTS_URL,
             job_name=f"us_market.nasdaq_halts.{day}", fetched_at=fetched_at, version=_HALT_VERSION,
             content_type="application/rss+xml", files=[(nasdaq.NASDAQ_TRADE_HALTS_URL, body, hashlib.sha256(body.encode()).hexdigest())])
         db.commit()
@@ -170,6 +168,115 @@ def refresh_eod_halts(db, day, *, now, timeout_seconds):
     return {**run_with_sqlite_write_retry(db, persist, reset_session_before_attempt=True,
                                          reserve_writer=db.get_bind().dialect.name == "sqlite"),
             "external_call_count": 1}
+
+
+_CESSATION_SOURCE = "sec_edgar.preopen_trading_cessation"
+CESSATION_WRITE_KEY = "source:" + _CESSATION_SOURCE
+_CESSATION_VERSION = "sec_preopen_trading_cessation.v1"
+
+
+def read_eod_cessations(db: Session, day: date, available_at: datetime) -> dict[str, dict]:
+    """Replay issuer filings at the requested cutoff, independently of the current listing flag."""
+    return read_eod_trading_evidence(db, day, available_at)[1]
+
+
+def read_eod_trading_evidence(db: Session, day: date, available_at: datetime) -> tuple[dict, dict]:
+    """One receipt lookup for the session. A cessation and an exchange halt have separate meanings."""
+    candidates = (db.query(RawFetchResult.id, RawFetchResult.parser_version, RawFetchResult.fetched_at,
+                           RawFetchResult.url, RawFetchResult.raw_text, RawFetchResult.content_hash)
+                  .join(FetchLog, FetchLog.id == RawFetchResult.fetch_log_id)
+                  .join(SourceRegistry, SourceRegistry.id == RawFetchResult.source_id)
+                  .filter(FetchLog.source_id == RawFetchResult.source_id, FetchLog.status == "success",
+                          FetchLog.ended_at <= available_at, RawFetchResult.fetched_at <= available_at,
+                          RawFetchResult.status_code == 200, or_(
+                              and_(FetchLog.job_name == f"us_market.nasdaq_halts.{day}",
+                                   SourceRegistry.source_name == _HALT_SOURCE,
+                                   RawFetchResult.parser_version == _HALT_VERSION,
+                                   RawFetchResult.url == nasdaq.NASDAQ_TRADE_HALTS_URL),
+                              and_(FetchLog.job_name == f"us_market.sec_cessation.{day}",
+                                   SourceRegistry.source_name == _CESSATION_SOURCE,
+                                   RawFetchResult.parser_version == _CESSATION_VERSION)))
+                  .order_by(RawFetchResult.fetched_at, RawFetchResult.id).all())
+    evidence, halt = {}, None
+    for row in candidates:
+        if row.parser_version == _HALT_VERSION:
+            halt = row
+            continue
+        if not row.raw_text or hashlib.sha256(row.raw_text.encode()).hexdigest() != row.content_hash:
+            continue
+        parsed = sec.parse_preopen_cessation(row.raw_text, day, url=row.url or "")
+        if parsed:
+            evidence[parsed["symbol"]] = {**parsed, "raw_result_id": row.id}
+    return _project_halt_receipt(halt, day), evidence
+
+
+def matching_eod_halts(halt_source: dict, venues: dict[str, str]) -> dict[str, dict]:
+    # Different names for the same venue on the halt feed and listing directory.
+    def venue(value):
+        value = (value or "").strip().upper()
+        return "NYSE AMERICAN" if value in {"AMEX", "XASE"} else value
+
+    return {s: record for s, record in halt_source.get("full_session_halts", {}).items()
+            if s in venues and venue(record["venue"]) == venue(venues[s])}
+
+
+def eod_collection_dispositions(members, unpriced, halts: dict, cessations: dict) -> dict[str, dict]:
+    venues = {m.symbol: m.venue for m in members if m.symbol in unpriced}
+    result = {s: {"reason": "OFFICIAL_SUSPENSION", "raw_result_id": halts["raw_result_id"], **record}
+              for s, record in matching_eod_halts(halts, venues).items()}
+    for symbol, proof in cessations.items():
+        if proof["venue"] == venues.get(symbol):
+            result[symbol] = proof
+    return result
+
+
+def refresh_eod_cessations(db: Session, day: date, *, attempts: list[dict], halts: dict,
+                            now: datetime, timeout_seconds: int) -> dict:
+    """Resolve only dated, unpriced omissions already checked by the price owner."""
+    from app.db.write_coordination import run_with_sqlite_write_retry
+    from app.us_market.provider_settings import _require_sec_user_agent
+
+    if db.new or db.dirty or db.deleted:
+        raise ValueError("SEC_CESSATION_REFRESH_REQUIRES_CLEAN_SESSION")
+    unresolved = {a["symbol"] for a in attempts if a.get("source_window_checked")
+                  and day.isoformat() in a.get("dates", ()) and a.get("status") != "complete"}
+    if not unresolved:
+        return {"external_call_count": 0, "verified": []}
+    known = read_eod_cessations(db, day, now)
+    issuers = (db.query(USStockMaster.symbol, USStockMaster.exchange, USStockMaster.cik)
+               .filter(USStockMaster.symbol.in_(unresolved), USStockMaster.cik.isnot(None)).all())
+    halted = matching_eod_halts(halts, {s: v for s, v, _ in issuers})
+    db.rollback()
+    calls, verified, unknown = 0, [], []
+    for symbol, venue, cik in issuers:
+        if symbol in halted or venue not in {"NYSE", "NASDAQ"} or not sec.sec_cik_identity(cik):
+            continue
+        if (symbol in known and known[symbol]["venue"] == venue
+                and known[symbol]["cik"] == sec.sec_cik_identity(cik)):
+            verified.append(symbol)
+            continue
+        report, count = sec.fetch_preopen_cessation(cik=cik, symbol=symbol, venue=venue, day=day,
+            sec_user_agent=_require_sec_user_agent(), timeout_seconds=timeout_seconds)
+        calls += count
+        if not report:
+            unknown.append(symbol)
+            continue
+        url, document = report
+        fetched_at = utc_now()
+
+        def persist():
+            reserve_market_writes(db, [CESSATION_WRITE_KEY])
+            if symbol not in read_eod_cessations(db, day, utc_now()):
+                _save_catalog_files(db, source_name=_CESSATION_SOURCE, endpoint=sec.SEC_ARCHIVES_DOCUMENT_URL_TEMPLATE,
+                    job_name=f"us_market.sec_cessation.{day}", fetched_at=fetched_at, version=_CESSATION_VERSION,
+                    content_type="application/xhtml+xml",
+                    files=[(url, document, hashlib.sha256(document.encode()).hexdigest())])
+            db.commit()
+
+        run_with_sqlite_write_retry(db, persist, reset_session_before_attempt=True,
+                                    reserve_writer=db.get_bind().dialect.name == "sqlite")
+        verified.append(symbol)
+    return {"external_call_count": calls, "verified": verified, "unverified": unknown}
 
 
 def eod_listing_universe(db: Session, day: date, available_at: datetime | None = None):

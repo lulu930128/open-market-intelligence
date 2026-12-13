@@ -1,5 +1,11 @@
 from __future__ import annotations
 
+from app.us_market import (
+    intraday_projection as us_intraday_projection,
+    resource_refresh as us_resource_refresh,
+    sec_reports as us_sec_reports,
+)
+from app.us_market.symbols import normalize_fred_series_id
 from datetime import date
 from queue import Empty, Queue
 from threading import Event, Lock
@@ -28,7 +34,6 @@ from app.market.daily_ohlcv_platform import TaiwanDailyRefreshDateUnavailable, r
 from app.market.taiwan_rules import expected_daily_price_date
 from app.market import stock_selection_refresh
 from app.market.cross_market import refresh as cross_market_refresh
-from app.us_market import service as us_market_service
 from app.us_market.daily_ohlcv_platform import refresh_us_daily_ohlcv
 from app.us_market.daily_rollout import build_us_daily_operation_rollout_state
 from app.market_data.rollout import CapabilityRolloutState
@@ -727,7 +732,7 @@ def _execute_tool(
         ).strip().lower()
         if interval not in {"1m", "5m", "15m", "30m", "1h", "4h"}:
             interval = "1m"
-        return us_market_service.get_us_intraday_trend(
+        return us_intraday_projection.get_us_intraday_trend(
             symbol=symbol,
             **({"trade_date": args["trade_date"]} if args.get("trade_date") else {}),
             session_scope=session_scope,
@@ -737,7 +742,7 @@ def _execute_tool(
         )
 
     if tool_name == "us.refresh_quote":
-        return us_market_service.refresh_us_quote_snapshot(
+        return us_intraday_projection.refresh_us_quote_snapshot(
             db,
             symbol=symbol,
             require_live=bool(args.get("require_live", False)),
@@ -747,7 +752,7 @@ def _execute_tool(
         )
 
     if tool_name == "us.refresh_intraday_bars":
-        refresh_result = us_market_service.refresh_us_intraday_bars(
+        refresh_result = us_intraday_projection.refresh_us_intraday_bars(
             db,
             symbol=symbol,
             **({"trade_date": args["trade_date"], "session_scope": str(args.get("session_scope") or "regular")} if args.get("trade_date") else {}),
@@ -757,7 +762,7 @@ def _execute_tool(
             ),
         )
         return {
-            **us_market_service.get_us_intraday_trend(
+            **us_intraday_projection.get_us_intraday_trend(
                 symbol=symbol,
                 **({"trade_date": args["trade_date"]} if args.get("trade_date") else {}),
                 session_scope=str(args.get("session_scope") or "regular"),
@@ -783,25 +788,25 @@ def _execute_tool(
         )
 
     if tool_name == "us.refresh_company_profile":
-        return us_market_service.refresh_us_company_profile_from_alphavantage(
+        return us_resource_refresh.refresh_us_company_profile_from_alphavantage(
             db=db,
             symbol=symbol,
         )
 
     if tool_name == "us.refresh_sec_facts":
-        return us_market_service.refresh_us_sec_companyfacts(db=db, symbol=symbol)
+        return us_sec_reports.refresh_us_sec_companyfacts(db=db, symbol=symbol)
 
     if tool_name == "us.refresh_macro_series":
-        series_id = us_market_service.normalize_fred_series_id(args.get("series_id"))
+        series_id = normalize_fred_series_id(args.get("series_id"))
         observations = args.get("observations")
         if type(observations) is not int or not 1 <= observations <= 240:
             raise ValueError("FRED observations must be an integer between 1 and 240.")
         if args.get("provider", "fred") != "fred" or args.get("symbol"):
             raise ValueError("FRED refresh requires a series target and the FRED provider.")
-        return us_market_service.refresh_fred_macro_series(db, series_id=series_id, latest_limit=observations)
+        return us_resource_refresh.refresh_fred_macro_series(db, series_id=series_id, latest_limit=observations)
 
     if tool_name == "us.refresh_insider_transactions":
-        return us_market_service.refresh_us_sec_insider_transactions(
+        return us_sec_reports.refresh_us_sec_insider_transactions(
             db=db,
             symbol=symbol,
             max_filings=agentic_common._safe_int(
@@ -814,12 +819,12 @@ def _execute_tool(
 
     if tool_name == "us.read_sec_fundamentals":
         return {
-            "financial_contract": us_market_service.get_us_sec_financial_contract(
+            "financial_contract": us_sec_reports.get_us_sec_financial_contract(
                 db=db,
                 symbol=symbol,
                 periods=8,
             ),
-            "sec_fundamentals": us_market_service.get_us_sec_fundamental_summary(
+            "sec_fundamentals": us_sec_reports.get_us_sec_fundamental_summary(
                 db=db,
                 symbol=symbol,
             ),
@@ -832,7 +837,7 @@ def _execute_tool(
         }
 
     if tool_name == "us.refresh_corporate_actions":
-        return us_market_service.refresh_us_corporate_actions_from_alphavantage(
+        return us_resource_refresh.refresh_us_corporate_actions_from_alphavantage(
             db=db,
             symbol=symbol,
         )

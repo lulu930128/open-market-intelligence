@@ -373,6 +373,78 @@ def test_eod_halt_receipt_requires_full_regular_session_and_matching_venue(db, m
     assert evidence["price_status_accounted_count"] == 2 and not evidence["price_acquisition_complete"]
 
 
+def test_preopen_cessation_requires_exact_dated_issuer_and_replays_raw(db, monkeypatch):
+    from datetime import timedelta
+    from app.us_market import catalog_store as store, provider_settings
+    from app.us_market.providers import sec
+
+    symbol, cik = "XTEST", "0001234567"
+    stock(db, symbol, exchange="NYSE", cik=cik)
+    db.commit()
+    primary = "statement.htm"
+    body = """<html xmlns:ix="urn:ix"><body>
+        <ix:nonNumeric name="dei:EntityCentralIndexKey">0001234567</ix:nonNumeric>
+        <ix:nonNumeric name="dei:DocumentType">8-K</ix:nonNumeric>
+        <ix:nonNumeric name="dei:DocumentPeriodEndDate">October 23, 2026</ix:nonNumeric>
+        <ix:nonNumeric name="dei:Security12bTitle">Common Stock</ix:nonNumeric>
+        <ix:nonNumeric name="dei:TradingSymbol">XTEST</ix:nonNumeric>
+        <ix:nonNumeric name="dei:SecurityExchangeName">NYSE</ix:nonNumeric>
+        Item 3.01. The Company Common Stock ceased trading prior to the opening of the market on
+        October 23, 2026 and will no longer be listed on NYSE.</body></html>"""
+    url = "https://www.sec.gov/Archives/edgar/data/1234567/000123456726001234/statement.htm"
+    assert sec.parse_preopen_cessation(body, DAY, url=url)
+    assert not sec.parse_preopen_cessation(body, PREVIOUS, url=url)
+    assert not sec.parse_preopen_cessation(body, DAY, url=url.replace("1234567/", "888/"))
+    for invalid in ("expects to cease trading", "has not ceased trading", "may cease trading"):
+        assert not sec.parse_preopen_cessation(body.replace("ceased trading", invalid), DAY, url=url)
+    recent = dict(form=["25-NSE", "8-K"], accessionNumber=["0001234567-26-001235", "0001234567-26-001234"],
+                  filingDate=[str(DAY)] * 2, reportDate=["", str(DAY)], primaryDocument=["doc.xml", primary])
+    submission = dict(cik=cik, tickers=[symbol], exchanges=["NYSE"], filings={"recent": recent})
+    index = Mock(return_value=(submission, sec.SEC_SUBMISSIONS_URL_TEMPLATE.format(cik=cik)))
+    document = Mock(return_value=body.encode())
+    monkeypatch.setattr(sec, "fetch_sec_submissions_payload", index)
+    monkeypatch.setattr(sec, "_archive_xml", document)
+    monkeypatch.setattr(store, "utc_now", lambda: NOW)
+    monkeypatch.setattr(provider_settings, "_require_sec_user_agent", lambda: "test-agent")
+    gap = {"symbol": symbol, "dates": [str(DAY)], "source_window_checked": False, "status": "partial"}
+
+    def acquire():
+        return store.refresh_eod_cessations(db, DAY, attempts=[gap], halts={}, now=NOW, timeout_seconds=5)
+
+    assert acquire()["external_call_count"] == 0
+    gap["source_window_checked"] = True
+    recent["form"][0] = "S-8"
+    assert not acquire()["verified"] and not document.called
+    recent["form"][0] = "25-NSE"
+    document.return_value = body.replace("NYSE", "NASDAQ").encode()
+    assert not acquire()["verified"]
+    document.return_value = body.encode()
+    result = acquire()
+    assert result["verified"] == [symbol] and result["external_call_count"] == 2
+    assert acquire()["external_call_count"] == 0
+    assert not store.read_eod_cessations(db, DAY, NOW - timedelta(microseconds=1))
+    assert not store.read_eod_cessations(db, PREVIOUS, NOW)
+    known = store.read_eod_cessations(db, DAY, NOW)
+    coverage = owner.compute_coverage(db, expected_trade_date=DAY, available_at=NOW)
+    assert symbol in coverage.stale_symbols | coverage.missing_symbols
+    assert symbol not in coverage.unresolved_symbols
+    assert coverage.detail()["collection_dispositions"][symbol]["reason"] == "SEC_PREOPEN_TRADING_CESSATION"
+    assert not store.eod_collection_dispositions(coverage.members, set(), {}, known)
+    wrong = {symbol: {**known[symbol], "venue": "NASDAQ"}}
+    assert not store.eod_collection_dispositions(coverage.members, {symbol}, {}, wrong)
+    evidence = owner.publish_distribution(db, trade_date=DAY, now=NOW)["coverage"]
+    assert evidence["cessation_without_price_count"] == 1
+    assert evidence["halt_without_price_count"] == 0
+    assert evidence["preopen_cessations"][symbol] == known[symbol]
+    assert evidence["inventory_current_count"] == len(coverage.current_symbols)
+    assert evidence["price_status_accounted_count"] == evidence["inventory_current_count"] + 1
+    if len(coverage.members) == 1:
+        assert evidence["no_trade_count"] == 0
+    db.get(RawFetchResult, known[symbol]["raw_result_id"]).raw_text += "modified"
+    db.commit()
+    assert symbol in owner.compute_coverage(db, expected_trade_date=DAY, available_at=NOW).unresolved_symbols
+
+
 def test_finra_reuses_only_matching_committed_file_count_and_hash(db):
     import json
     from app.jobs import eod_coverage as jobs

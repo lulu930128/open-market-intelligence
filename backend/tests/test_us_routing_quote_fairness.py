@@ -1,10 +1,10 @@
 """Source acceptance: real v4 orchestration, isolated stores, no external IO."""
+from app.us_market import intraday_projection as us_intraday_projection
 from datetime import timedelta
 
 import pytest
 
 from app.ai.schemas import AiAskV4Request
-from app.us_market import service
 from app.us_market.market_truth import read_us_market_truth_bundle
 from app.market_data.contracts import EvidenceFreshness
 from test_ai_us_symbol_resolution import ask, db, engine  # noqa: F401
@@ -106,9 +106,9 @@ def test_quote_facade_and_ask_keep_independent_evidence(db, monkeypatch, quote_f
     })
     _install_fake_components(monkeypatch, (quote, bars, daily))
     bundle = read_us_market_truth_bundle(db, symbol='AAPL', evaluated_at=EVALUATED_AT, requested_scope='all')
-    monkeypatch.setattr(service, 'read_us_market_truth_bundle', lambda *args, **kwargs: bundle)
-    projection = service._market_truth_compat_intraday_payload(bundle=bundle, session_scope='all', interval='1m')
-    snapshot = service.get_us_quote_snapshot(db, symbol='AAPL', now=EVALUATED_AT)
+    monkeypatch.setattr(us_intraday_projection, 'read_us_market_truth_bundle', lambda *args, **kwargs: bundle)
+    projection = us_intraday_projection._market_truth_compat_intraday_payload(bundle=bundle, session_scope='all', interval='1m')
+    snapshot = us_intraday_projection.get_us_quote_snapshot(db, symbol='AAPL', now=EVALUATED_AT)
     expected = {'fresh': 'current', 'provider_delayed': 'stale'}.get(quote_freshness, quote_freshness)
     assert snapshot['status'] == snapshot['source_status']['status'] == expected
     assert snapshot['research_usable'] == snapshot['source_status']['decision_usable'] == (expected == 'current')

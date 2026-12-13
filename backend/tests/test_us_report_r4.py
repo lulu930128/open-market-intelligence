@@ -1,3 +1,4 @@
+from app.us_market import watchlist_operations as us_watchlist_operations
 from datetime import date,datetime,timedelta,timezone
 from dataclasses import replace
 from types import SimpleNamespace
@@ -5,7 +6,7 @@ import inspect
 import pytest
 
 from test_us_sector_distribution import db,stock,bar
-from app.us_market import service,watchlist_workflows
+from app.us_market import watchlist_workflows
 
 
 @pytest.mark.parametrize('same_day_daily,missing_prior',[(False,False),(True,False),(False,True)])
@@ -21,12 +22,12 @@ def test_quote_change_uses_exact_prior_session_and_keeps_daily_volume_clock(db,m
     quote_time=datetime(2026,10,28,15,tzinfo=timezone.utc)
     projection={'facts_usable':True,'quote':{'last_trade_price':115,'event_at':quote_time.isoformat()},
         'selected_session':'continuous','selected_provider':'twelve_data','selected_source':'twelve.quote'}
-    monkeypatch.setattr(service,'USIntradayMarketPlatform',lambda db:SimpleNamespace(read_quote=lambda **kw:None))
-    monkeypatch.setattr(service,'_project_us_quote_temporal_contract',lambda *a,**k:(projection,{'is_live_window':True,'decision_usable':True}))
-    overlay=service._get_us_current_quote_overlay('AAPL',db=db,now=now)
+    monkeypatch.setattr(us_watchlist_operations,'USIntradayMarketPlatform',lambda db:SimpleNamespace(read_quote=lambda **kw:None))
+    monkeypatch.setattr(us_watchlist_operations,'_project_us_quote_temporal_contract',lambda *a,**k:(projection,{'is_live_window':True,'decision_usable':True}))
+    overlay=us_watchlist_operations._get_us_current_quote_overlay('AAPL',db=db,now=now)
     expected=None if missing_prior else 110
     assert overlay['previous_close']==expected
-    deps=service._us_watchlist_workflow_dependencies()
+    deps=us_watchlist_operations._us_watchlist_workflow_dependencies()
     deps=replace(deps,current_quote_overlay_loader=lambda **kw:overlay,
         resolved_daily_batch_loader=lambda **kw:{'AAPL':{'bars':[
             {'start_at':'2026-10-26T09:30:00-04:00','close_price':100,'volume':100},
@@ -79,7 +80,7 @@ def test_report_labels_formal_current_quote_contract():
 
 
 def test_explicit_missing_daily_never_borrows_quote_date():
-    deps=replace(service._us_watchlist_workflow_dependencies(),expected_daily_price_date=lambda:date(2026,10,28))
+    deps=replace(us_watchlist_operations._us_watchlist_workflow_dependencies(),expected_daily_price_date=lambda:date(2026,10,28))
     result=watchlist_workflows._us_ranking_freshness([dict(daily_trade_date=None,trade_date=date(2026,10,28),
         time='2026-10-28T20:00:00Z')],1,dependencies=deps)
     assert result['is_current'] is False and result['current_symbol_count']==0

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from app.us_market import sec_reports as us_sec_reports
 import unittest
 from unittest.mock import ANY, Mock, patch
 
@@ -3660,12 +3661,12 @@ class AiCapabilityContractTests(unittest.TestCase):
         summary = {"symbol": "AAPL", "metric_count": 7}
         with (
             patch.object(
-                agentic_execution.us_market_service,
+                us_sec_reports,
                 "get_us_sec_financial_contract",
                 return_value=contract,
             ) as read_contract,
             patch.object(
-                agentic_execution.us_market_service,
+                us_sec_reports,
                 "get_us_sec_fundamental_summary",
                 return_value=summary,
             ) as read_summary,

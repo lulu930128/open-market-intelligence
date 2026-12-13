@@ -13,7 +13,10 @@ from app.jobs import backfill_tasks
 from app.market_data.gateway import PostAcquisitionError
 from app.market_data.integration_contracts import AcquisitionSummary
 from app.routers import us_market as router
-from app.us_market import daily_ohlcv_platform as platform_module, service, watchlist_workflows as workflows
+from app.us_market import (
+    daily_ohlcv_platform as platform_module,
+    watchlist_workflows as workflows,
+)
 from app.us_market.daily_rollout import require_us_daily_acquisition_enabled, us_daily_full_market_acquisition_enabled
 from app.us_market.errors import USMarketConfigurationError, USMarketDataFetchError
 from app.us_market.market_data.descriptors import YAHOO_DAILY_DESCRIPTOR, YAHOO_DAILY_RESOURCE_ID

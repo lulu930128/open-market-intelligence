@@ -190,7 +190,7 @@ def _run_us_grouped(db, job_id, day, progress):
     listing = owner.refresh_listing_directory_if_due(db, now=now) if day == owner.expected_trade_date(now=now) else {}
     batch = owner.refresh_batch_daily(db, trade_date=day, progress=progress) if alpaca_available else {}
     fallback = _repair_us_batch_omissions(db, job_id, day, batch.get("gaps", []), now, progress)
-    from app.us_market.catalog_store import refresh_eod_halts
+    from app.us_market.catalog_store import refresh_eod_cessations, refresh_eod_halts
     from requests.exceptions import RequestException
     from xml.etree.ElementTree import ParseError
 
@@ -199,7 +199,15 @@ def _run_us_grouped(db, job_id, day, progress):
     except (RequestException, ValueError, ParseError, SQLAlchemyError) as exc:
         db.rollback()
         halt_source = {"status": "unverified", "reason": type(exc).__name__, "external_call_count": None}
-    from app.us_market.errors import USMarketDataFetchError
+    from app.us_market.errors import USMarketConfigurationError, USMarketDataFetchError
+    from app.observability.provider_http import ProviderHttpError
+    try:
+        cessations = refresh_eod_cessations(db, day, attempts=fallback, halts=halt_source,
+            now=now, timeout_seconds=settings.us_market_http_timeout_seconds)
+    except (RequestException, ProviderHttpError, USMarketConfigurationError, USMarketDataFetchError,
+            ValueError, TimeoutError, SQLAlchemyError) as exc:
+        db.rollback()
+        cessations = {"status": "unverified", "reason": type(exc).__name__, "external_call_count": None}
     actions = {"status": "not_configured", "external_call_count": 0}
     if alpaca_available:
         try:
@@ -210,7 +218,7 @@ def _run_us_grouped(db, job_id, day, progress):
     snapshot = owner.publish_distribution(db, trade_date=day)
     finra = _us_finra_file_state(db, day, now)
     if finra["status"] == "due":
-        from app.us_market.service import refresh_us_short_volume_from_finra
+        from app.us_market.resource_refresh import refresh_us_short_volume_from_finra
         from app.us_market.errors import USMarketDataFetchError
 
         db.rollback()
@@ -223,18 +231,20 @@ def _run_us_grouped(db, job_id, day, progress):
                      "reason": type(exc).__name__, "trade_date": day.isoformat(), "external_call_count": 1}
     coverage = snapshot.get("coverage", {})
     total = coverage.get("universe_count", 0)
-    verified_unavailable = coverage.get("halt_without_price_count", 0)
+    verified_unavailable = coverage.get("halt_without_price_count", 0) + coverage.get("cessation_without_price_count", 0)
     complete = bool(total and coverage.get("listing_directory", {}).get("status") == "source_dated"
                     and coverage.get("inventory_current_count", 0) + verified_unavailable == total
                     and coverage.get("comparable_count", 0) + coverage.get("no_trade_count", 0) + verified_unavailable == total
                     and coverage.get("snapshot_trade_date") == day.isoformat())
     return {**batch, "market": "US", "trade_date": day.isoformat(), "snapshot": snapshot,
             "instrument_fallback": fallback, "finra_short_volume": finra, "trade_halts": halt_source,
-            "corporate_action_interval": actions,
+            "corporate_action_interval": actions, "trading_cessations": cessations,
             "external_call_count": (batch.get("external_call_count", 0) + sum(r["external_call_count"] for r in fallback)
                                     + (0 if prior_id else massive.get("external_call_count", 0))
                                     + finra.get("external_call_count", 0) + halt_source["external_call_count"]
-                                    + actions["external_call_count"] if halt_source["external_call_count"] is not None
+                                    + cessations["external_call_count"] + actions["external_call_count"]
+                                    if halt_source["external_call_count"] is not None
+                                    and cessations["external_call_count"] is not None
                                     and actions["external_call_count"] is not None else None),
             "grouped_acquisition": massive, "prior_grouped_job_id": prior_id, "listing_directory": listing,
             "status": "complete" if complete else "partial", "postcondition_met": complete}

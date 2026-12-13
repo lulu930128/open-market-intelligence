@@ -7,7 +7,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
 from app.db.models import Base, USDailyPrice
-from app.us_market.service import (
+from app.us_market.market_data.legacy_compat import (
     _apply_us_intraday_previous_close_reference,
     list_us_ohlc_chart_data,
     repair_us_ohlc_history,
@@ -68,11 +68,11 @@ def test_spx_overlay_rejects_stale_previous_close_when_completed_sessions_are_mi
 
         with (
             patch(
-                "app.us_market.service.expected_us_daily_price_date",
+                "app.us_market.market_data.legacy_compat.expected_us_daily_price_date",
                 return_value=date(2026, 8, 21),
             ),
             patch(
-                "app.us_market.service.get_us_intraday_trend",
+                "app.us_market.market_data.legacy_compat.get_us_intraday_trend",
                 return_value=_intraday_payload("^GSPC", date(2026, 8, 24), 7646.36),
             ),
         ):
@@ -111,11 +111,11 @@ def test_umc_overlay_uses_exact_august_21_close_as_reference() -> None:
 
         with (
             patch(
-                "app.us_market.service.expected_us_daily_price_date",
+                "app.us_market.market_data.legacy_compat.expected_us_daily_price_date",
                 return_value=date(2026, 8, 21),
             ),
             patch(
-                "app.us_market.service.get_us_intraday_trend",
+                "app.us_market.market_data.legacy_compat.get_us_intraday_trend",
                 return_value=_intraday_payload("UMC", date(2026, 8, 24), 18.83),
             ),
         ):
@@ -151,7 +151,7 @@ def test_intraday_reference_fails_closed_when_cached_daily_close_is_too_old() ->
         )
 
         with patch(
-            "app.us_market.service._us_previous_regular_intraday_close_reference",
+            "app.us_market.market_data.legacy_compat._us_previous_regular_intraday_close_reference",
             return_value=None,
         ):
             result = _apply_us_intraday_previous_close_reference(
@@ -199,7 +199,7 @@ def test_explicit_repair_reloads_cache_and_proves_postcondition() -> None:
                 "updated_count": 0,
             }
 
-        with patch("app.us_market.service.refresh_us_daily_prices", side_effect=refresh):
+        with patch("app.us_market.market_data.legacy_compat.refresh_us_daily_prices", side_effect=refresh):
             result = repair_us_ohlc_history(
                 symbol="UMC",
                 timeframe="daily",
@@ -240,7 +240,7 @@ def test_explicit_repair_does_not_report_success_when_provider_did_not_fill_gap(
         }
 
         with patch(
-            "app.us_market.service.refresh_us_daily_prices",
+            "app.us_market.market_data.legacy_compat.refresh_us_daily_prices",
             return_value=refresh_result,
         ):
             result = repair_us_ohlc_history(

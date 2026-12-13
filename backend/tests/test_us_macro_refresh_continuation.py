@@ -1,3 +1,4 @@
+from app.us_market import resource_refresh as us_resource_refresh
 from datetime import date, datetime, timedelta, timezone
 
 import pytest
@@ -9,7 +10,7 @@ from app.ai.ask import AiAskServerPolicy, ask
 from app.ai.market_context import atlas_intelligence
 from app.ai.schemas import AiAskRequest
 from app.db.models import Base, FetchLog, MacroSeriesObservation
-from app.us_market import fundamentals_store, service
+from app.us_market import fundamentals_store
 
 
 SERIES = ["CPIAUCSL", "UNRATE", "FEDFUNDS"]
@@ -30,9 +31,9 @@ def cold_fred(tmp_path, monkeypatch):
         calls.append((series_id, "series"))
         return {"id": series_id, "title": series_id, "units": "Percent", "frequency": "Monthly",
                 "observation_end": "2026-10-01", "last_updated": "2026-11-10 12:00:00-06"}
-    monkeypatch.setattr(service, "fetch_fred_series_observations_payload", observations)
-    monkeypatch.setattr(service, "fetch_fred_series_metadata", metadata)
-    monkeypatch.setattr(service, "_require_fred_api_key", lambda: "fixture")
+    monkeypatch.setattr(us_resource_refresh, "fetch_fred_series_observations_payload", observations)
+    monkeypatch.setattr(us_resource_refresh, "fetch_fred_series_metadata", metadata)
+    monkeypatch.setattr(us_resource_refresh, "_require_fred_api_key", lambda: "fixture")
     with Session(engine) as db:
         yield db, calls
     engine.dispose()
@@ -62,8 +63,8 @@ def test_historical_range_does_not_attest_a_newer_period(cold_fred, monkeypatch)
     def metadata(**kwargs):
         return {"id": "CPIAUCSL", "observation_end": latest, "last_updated": "2026-11-12 12:00:00-06",
                 "title": "CPI", "units": "Index 1982-1984=100", "frequency": "Monthly"}
-    monkeypatch.setattr(service, "fetch_fred_series_metadata", metadata)
-    service.refresh_fred_macro_series(db, series_id="CPIAUCSL", latest_limit=1)
+    monkeypatch.setattr(us_resource_refresh, "fetch_fred_series_metadata", metadata)
+    us_resource_refresh.refresh_fred_macro_series(db, series_id="CPIAUCSL", latest_limit=1)
     data = agentic_tools.read_us_macro_context(db=db, series_id="CPIAUCSL", market_data_params={})["data"]
     assert not data["freshness"]["is_current"]
     assert data["freshness"]["basis"] == "provider_reports_newer_period"
@@ -72,8 +73,8 @@ def test_historical_range_does_not_attest_a_newer_period(cold_fred, monkeypatch)
     assert not data["freshness_by_capability"]["macro.series"]["is_current"]
     def missing_metadata(**kwargs):
         raise ValueError("fixture: missing metadata")
-    monkeypatch.setattr(service, "fetch_fred_series_metadata", missing_metadata)
-    service.refresh_fred_macro_series(db, series_id="CPIAUCSL", latest_limit=1)
+    monkeypatch.setattr(us_resource_refresh, "fetch_fred_series_metadata", missing_metadata)
+    us_resource_refresh.refresh_fred_macro_series(db, series_id="CPIAUCSL", latest_limit=1)
     row = db.query(MacroSeriesObservation).one()
     assert (row.series_name, row.unit, row.frequency) == ("CPI", "Index 1982-1984=100", "Monthly")
 
@@ -156,8 +157,8 @@ def test_recent_cached_period_remains_readable_but_authorized_live_checks_latest
         calls.append((sid, "series"))
         return {"id":sid, "title":"UNRATE", "units":"Percent", "frequency":"Monthly",
                 "observation_end":"2026-11-01", "last_updated":"2026-11-12 12:00:00-06"}
-    monkeypatch.setattr(service, "fetch_fred_series_observations_payload", observations)
-    monkeypatch.setattr(service, "fetch_fred_series_metadata", metadata)
+    monkeypatch.setattr(us_resource_refresh, "fetch_fred_series_observations_payload", observations)
+    monkeypatch.setattr(us_resource_refresh, "fetch_fred_series_metadata", metadata)
     base = {"question": "UNRATE 最近一期", "contract_version": "omi.decision.v4", "output": "decision_with_evidence",
             "target": {"type": "us_macro", "id": sid, "market":"US"}, "selection": {"include":["macro.observations"]}}
     def run(policy, refresh):

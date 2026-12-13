@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from app.us_market import watchlist_operations as us_watchlist_operations
 from contextlib import contextmanager
 from datetime import datetime
 import unittest
@@ -449,7 +450,7 @@ class DispatchTests(unittest.TestCase):
             ],
         }
         with dispatch_db_session() as db, patch.object(
-            dispatch_templates.us_market_service,
+            us_watchlist_operations,
             "get_us_watchlist_ranking",
             return_value=ranking_payload,
         ):

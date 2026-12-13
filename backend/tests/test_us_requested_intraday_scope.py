@@ -1,3 +1,12 @@
+from app.us_market import (
+    daily_ohlcv_chart as us_daily_ohlcv_chart,
+    fundamentals_store as us_fundamentals_store,
+    intraday_projection as us_intraday_projection,
+    intraday_read_model_cache as us_intraday_read_model_cache,
+    research_service as us_research_service,
+    sec_reports as us_sec_reports,
+    source_health as us_source_health,
+)
 from copy import deepcopy
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -9,7 +18,6 @@ import pytest
 from app.ai import agentic_planning, agentic_tools, ask_execution, capability_contract, decision_envelope
 from app.ai.market_context.us_context import USContextDependencies, read_us_stock_context
 from app.ai.schemas import AiAskRequest
-from app.us_market import service
 from app.us_market.daily_market_state import requested_us_completed_daily_state
 from app.us_market.historical_intraday import (
     USIntradayRequestedScope as Scope,
@@ -80,17 +88,17 @@ def current_cache():
     platform.refresh_intraday_bars(symbol="AAPL", now=NOW, trade_date="2026-10-01", max_provider_calls=1)
     assert len(calls) == 1
     assert calls[0].request.completed_only is False
-    service.invalidate_us_intraday_read_cache("AAPL")
+    us_intraday_read_model_cache.invalidate_us_intraday_read_cache("AAPL")
     yield db
-    service.invalidate_us_intraday_read_cache("AAPL")
+    us_intraday_read_model_cache.invalidate_us_intraday_read_cache("AAPL")
     db.close()
 
 
 def test_explicit_current_reader_uses_same_canonical_evidence(current_cache):
     kwargs = dict(db=current_cache, symbol="AAPL", now=NOW, bypass_read_cache=True)
-    implicit = service.get_us_intraday_trend(**kwargs)
+    implicit = us_intraday_projection.get_us_intraday_trend(**kwargs)
     with patch("app.us_market.market_truth.read_us_historical_intraday_trend", side_effect=AssertionError("historical route")):
-        explicit = service.get_us_intraday_trend(**kwargs, trade_date="2026-10-01")
+        explicit = us_intraday_projection.get_us_intraday_trend(**kwargs, trade_date="2026-10-01")
     assert explicit["points"] == implicit["points"]
     assert explicit["point_count"] == 10
     assert explicit["requested_trade_date"] == "2026-10-01"
@@ -110,13 +118,16 @@ def test_reader_routes_completed_scope_only(clock, scope, historical):
     now = datetime.fromisoformat(clock)
     db = _db()
     try:
-        with patch("app.us_market.market_truth.read_us_historical_intraday_trend", return_value={"historical": True}) as reader:
-            result = service.get_us_intraday_trend(
+        with patch("app.us_market.market_truth.read_us_historical_intraday_trend", return_value={"is_historical": True, "point_count": 0, "points": []}) as reader:
+            result = us_intraday_projection.get_us_intraday_trend(
                 db=db, symbol="AAPL", trade_date=now.date(), now=now,
                 session_scope=scope, bypass_read_cache=True,
             )
         assert reader.called is historical
-        if not historical:
+        if historical:
+            assert result["is_historical"] and result["snapshot_point_count"] == 0
+            assert result["snapshot_revision"]
+        else:
             assert result.get("is_historical") is not True
     finally:
         db.close()
@@ -157,7 +168,17 @@ def test_gap_planner_and_reader_scope_parity(day, scope, now, eligible):
 
 def test_current_context_keeps_quote_and_exact_daily_independent(current_cache):
     dependencies = USContextDependencies(
-        us_market_service=service, latest_profile=MagicMock(),
+        get_us_quote_snapshot=us_intraday_projection.get_us_quote_snapshot,
+        get_us_sec_fundamental_summary=us_sec_reports.get_us_sec_fundamental_summary,
+        get_us_sec_financial_contract=us_sec_reports.get_us_sec_financial_contract,
+        get_us_sec_insider_transactions=us_sec_reports.get_us_sec_insider_transactions,
+        get_us_sec_institutional_holdings=us_sec_reports.get_us_sec_institutional_holdings,
+        list_us_corporate_actions=us_fundamentals_store.list_us_corporate_actions,
+        list_us_short_volumes=us_fundamentals_store.list_us_short_volumes,
+        build_us_source_health=us_source_health.build_us_source_health,
+        get_us_intraday_trend=us_intraday_projection.get_us_intraday_trend,
+        read_us_daily_ohlcv_chart=us_daily_ohlcv_chart.read_us_daily_ohlcv_chart,
+        build_us_market_research=us_research_service.build_us_market_research, latest_profile=MagicMock(),
         scan_us_stock_gaps=agentic_tools.scan_us_stock_gaps, now=lambda: NOW,
     )
     params = {"trade_date": "2026-10-01", "include_intraday": True,

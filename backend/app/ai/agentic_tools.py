@@ -1,5 +1,15 @@
 from __future__ import annotations
 
+from app.us_market import (
+    daily_ohlcv_chart as us_daily_ohlcv_chart,
+    fundamentals_store as us_fundamentals_store,
+    intraday_projection as us_intraday_projection,
+    research_service as us_research_service,
+    sec_reports as us_sec_reports,
+    source_health as us_source_health,
+    watchlist_operations as us_watchlist_operations,
+    watchlist_store as us_watchlist_store,
+)
 from datetime import date, datetime
 from typing import Any
 
@@ -42,7 +52,6 @@ from app.portfolio import service as portfolio_service
 from app.portfolio.valuation import read_portfolio_market_valuation
 from app.resource_market import service as resource_market_service
 from app.resource_market.source_health import build_resource_source_health
-from app.us_market import service as us_market_service
 from app.us_market.daily_ohlcv_platform import USDailyOhlcvPlatform
 from app.us_market.daily_market_state import (
     USInstrumentIdentityUnavailableError,
@@ -115,7 +124,7 @@ def _annotate_timeout_fallback(
 
 
 def _latest_profile(db: Session, symbol: str) -> USCompanyProfile | None:
-    return us_market_service.get_us_company_profile(db=db, symbol=symbol)
+    return us_fundamentals_store.get_us_company_profile(db=db, symbol=symbol)
 
 
 def _sec_metric_count(db: Session, symbol: str) -> int:
@@ -256,7 +265,7 @@ def scan_us_stock_gaps(
         and sec_metric_count > 0
     ):
         try:
-            financial_contract = us_market_service.get_us_sec_financial_contract(
+            financial_contract = us_sec_reports.get_us_sec_financial_contract(
                 db=db,
                 symbol=normalized_symbol,
                 periods=8,
@@ -297,7 +306,7 @@ def scan_us_stock_gaps(
         and "us_sec_insider_transactions" in required_capabilities
     ):
         try:
-            insider_contract = us_market_service.get_us_sec_insider_transactions(
+            insider_contract = us_sec_reports.get_us_sec_insider_transactions(
                 db,
                 symbol=normalized_symbol,
                 limit=1,
@@ -333,7 +342,7 @@ def scan_us_stock_gaps(
 
     if "us_intraday_trend" in required_capabilities:
         try:
-            intraday_contract = us_market_service.get_us_intraday_trend(
+            intraday_contract = us_intraday_projection.get_us_intraday_trend(
                 symbol=normalized_symbol,
                 session_scope=session_scope,
                 interval=intraday_interval,
@@ -1148,7 +1157,17 @@ def read_us_stock_context(
         tool_runs=tool_runs,
         market_data_params=market_data_params,
         dependencies=us_context.USContextDependencies(
-            us_market_service=us_market_service,
+            get_us_quote_snapshot=us_intraday_projection.get_us_quote_snapshot,
+            get_us_sec_fundamental_summary=us_sec_reports.get_us_sec_fundamental_summary,
+            get_us_sec_financial_contract=us_sec_reports.get_us_sec_financial_contract,
+            get_us_sec_insider_transactions=us_sec_reports.get_us_sec_insider_transactions,
+            get_us_sec_institutional_holdings=us_sec_reports.get_us_sec_institutional_holdings,
+            list_us_corporate_actions=us_fundamentals_store.list_us_corporate_actions,
+            list_us_short_volumes=us_fundamentals_store.list_us_short_volumes,
+            build_us_source_health=us_source_health.build_us_source_health,
+            get_us_intraday_trend=us_intraday_projection.get_us_intraday_trend,
+            read_us_daily_ohlcv_chart=us_daily_ohlcv_chart.read_us_daily_ohlcv_chart,
+            build_us_market_research=us_research_service.build_us_market_research,
             latest_profile=_latest_profile,
             scan_us_stock_gaps=scan_us_stock_gaps,
             now=_now,
@@ -1282,7 +1301,8 @@ def read_us_macro_context(
         series_id=series_id,
         market_data_params=market_data_params,
         dependencies=macro_context.MacroContextDependencies(
-            us_market_service=us_market_service,
+            list_macro_series_observations=us_fundamentals_store.list_macro_series_observations,
+            latest_fred_series_receipt=us_fundamentals_store.latest_fred_series_receipt,
             now=_now,
         ),
     )
@@ -1331,7 +1351,9 @@ def read_regional_watchlist_context(
         market_data_params=market_data_params,
         context_limit=context_limit,
         dependencies=regional_watchlist_context.RegionalWatchlistDependencies(
-            us_market_service=us_market_service,
+            get_us_watchlist_group=us_watchlist_store.get_us_watchlist_group,
+            get_us_watchlist_ranking=us_watchlist_operations.get_us_watchlist_ranking,
+            get_us_watchlist_technical_radar=us_watchlist_operations.get_us_watchlist_technical_radar,
             jp_market_service=jp_market_service,
             kr_market_service=kr_market_service,
             now=_now,

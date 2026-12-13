@@ -7,7 +7,10 @@ import pytest
 from app.market_data.contracts import InstrumentType, Quantity, QuantityUnit
 from app.us_market.market_truth import read_us_market_truth_bundle
 from app.us_market.schemas import USIntradayTrendRead
-from app.us_market.service import _market_truth_compat_intraday_payload, _us_intraday_snapshot_revision
+from app.us_market.intraday_projection import (
+    _market_truth_compat_intraday_payload,
+    _us_intraday_snapshot_revision,
+)
 from app.us_market.session_summary import project_us_session_summary, read_us_session_volume_pace
 from test_us_market_truth_snapshot import _bar, _fake_components, _install_fake_components
 

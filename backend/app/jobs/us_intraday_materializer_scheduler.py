@@ -1019,7 +1019,7 @@ def _publish_intraday_consumer_read_model(symbol: str) -> None:
             # SQL here. Serialize construction with the terminal admission fence.
             # Queries, rollback and close must remain outside this short lock.
             db = task.session = SessionLocal()
-        from app.us_market.service import get_us_intraday_trend
+        from app.us_market.intraday_projection import get_us_intraday_trend
 
         get_us_intraday_trend(
             symbol=symbol,

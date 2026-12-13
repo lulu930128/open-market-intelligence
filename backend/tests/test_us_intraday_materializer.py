@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+from app.us_market import (
+    intraday_projection as us_intraday_projection,
+    intraday_read_model_cache as us_intraday_read_model_cache,
+)
 from r1d_test_support import isolated_publisher_lifecycle  # noqa: F401
 
 from datetime import datetime, timedelta, timezone
@@ -12,7 +16,6 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.jobs import us_intraday_materializer_scheduler as us_scheduler
-from app.us_market import service as us_market_service
 from app.db.models import (
     Base,
     MarketIntradayBar,
@@ -361,7 +364,7 @@ def test_recurring_intraday_profile_replaces_unbounded_five_thousand_bar_fetch()
 def test_intraday_materializer_preserves_truthful_read_model_until_publish() -> None:
     db = _FakeDb()
     key = (1, "TSM", "regular", "1m", "regular")
-    us_market_service._set_us_intraday_cache(
+    us_intraday_read_model_cache.set_us_intraday_read_cache(
         key,
         {
             "current_observation": {
@@ -384,7 +387,7 @@ def test_intraday_materializer_preserves_truthful_read_model_until_publish() -> 
     )
 
     assert result["status"] == "success"
-    assert us_market_service._get_us_intraday_cache(key) is not None
+    assert us_intraday_read_model_cache.get_us_intraday_read_cache(key) is not None
 
 
 def test_real_platform_result_integrates_with_materializer_contract() -> None:
@@ -1239,7 +1242,7 @@ def test_read_model_publishers_are_deduplicated_and_bounded(monkeypatch) -> None
     def read(**kwargs):
         entered.set()
         assert release.wait(3)
-    monkeypatch.setattr(us_market_service, "get_us_intraday_trend", read)
+    monkeypatch.setattr(us_intraday_projection, "get_us_intraday_trend", read)
     try:
         assert us_scheduler._schedule_intraday_consumer_read_model("TSM")
         assert entered.wait(2)
@@ -1258,7 +1261,7 @@ def test_read_model_publisher_bypasses_old_projection_without_provider_io(monkey
     db = _FakeDb()
     calls = []
     monkeypatch.setattr(us_scheduler, "SessionLocal", lambda: db)
-    monkeypatch.setattr(us_market_service, "get_us_intraday_trend", lambda **kwargs: calls.append(kwargs))
+    monkeypatch.setattr(us_intraday_projection, "get_us_intraday_trend", lambda **kwargs: calls.append(kwargs))
     assert us_scheduler._schedule_intraday_consumer_read_model("TSM")
     us_scheduler._READ_MODEL_PUBLISH_TASKS["TSM"].thread.join(3)
     assert calls == [{"symbol": "TSM", "session_scope": "regular", "interval": "1m",

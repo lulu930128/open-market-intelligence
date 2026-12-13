@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from app.us_market import fundamentals_store as us_fundamentals_store
 from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 import unittest
@@ -42,7 +43,6 @@ from app.portfolio.valuation import read_portfolio_market_valuation
 from app.portfolio.schemas import PortfolioHoldingCreate, PortfolioHoldingUpdate
 from app.resource_market import service as resource_service
 from app.observability.provider_health import record_provider_event
-from app.us_market import service as us_market_service
 from app.us_market.trading_calendar import US_MARKET_TIMEZONE, us_session_close_time
 from test_us_sector_distribution import bar as us_bar, stock as us_stock
 
@@ -326,7 +326,8 @@ class AiSupplementalContextTests(unittest.TestCase):
             series_id="dgs10",
             market_data_params={"limit": 10},
             dependencies=macro_context.MacroContextDependencies(
-                us_market_service=us_market_service,
+                list_macro_series_observations=us_fundamentals_store.list_macro_series_observations,
+                latest_fred_series_receipt=us_fundamentals_store.latest_fred_series_receipt,
                 now=lambda: NOW,
             ),
         )
@@ -1099,7 +1100,9 @@ class AiSupplementalContextTests(unittest.TestCase):
             market_data_params={},
             context_limit=20,
             dependencies=regional_watchlist_context.RegionalWatchlistDependencies(
-                us_market_service=fake_us,
+                get_us_watchlist_group=fake_us.get_us_watchlist_group,
+                get_us_watchlist_ranking=fake_us.get_us_watchlist_ranking,
+                get_us_watchlist_technical_radar=fake_us.get_us_watchlist_technical_radar,
                 jp_market_service=SimpleNamespace(),
                 kr_market_service=SimpleNamespace(),
                 now=lambda: NOW,

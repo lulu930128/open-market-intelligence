@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import PurePosixPath
 from dataclasses import dataclass
+from datetime import date
 import re
 from typing import Any
 from urllib.parse import urlsplit
@@ -201,6 +202,81 @@ def fetch_sec_filing_instance(cik, filing, *, sec_user_agent, timeout_seconds):
     stem, ext = primary.rsplit(".", 1)
     url = base + f"{stem}_{ext}.xml"
     return _archive_xml(url, "sec_filing_instance", target, sec_user_agent, timeout_seconds), url
+
+
+def parse_preopen_cessation(document: str, day: date, *, url: str) -> dict | None:
+    """Accept an affirmative, dated statement in a single-class issuer's SEC 8-K.
+
+    A merger announcement, Form 25, a missing price or an absent symbol in a
+    newer directory alone cannot establish that trading ended before the open.
+    """
+    from bs4 import BeautifulSoup
+
+    soup = BeautifulSoup(document, "xml")
+    facts: dict[str, list[str]] = {}
+    for tag in soup.find_all("nonNumeric"):
+        facts.setdefault(tag.get("name", ""), []).append(" ".join(tag.stripped_strings))
+
+    def fact(key: str) -> str:
+        values = facts.get("dei:" + key, ())
+        return " ".join(values[0].split()) if len(values) == 1 else ""
+
+    cik = sec_cik_identity(fact("EntityCentralIndexKey"))
+    symbol, venue = fact("TradingSymbol"), fact("SecurityExchangeName")
+    if not cik or not re.fullmatch(r"[A-Z0-9][A-Z0-9.$-]{0,31}", symbol) or venue not in {"NYSE", "NASDAQ"}:
+        return None
+    if not re.fullmatch(rf"https://www\.sec\.gov/Archives/edgar/data/{int(cik)}/[0-9]{{18}}/[\w.-]+\.html?", url):
+        return None
+    months = ("January", "February", "March", "April", "May", "June", "July",
+              "August", "September", "October", "November", "December")
+    date_text = f"{months[day.month - 1]} {day.day}, {day.year}"
+    if (fact("DocumentType") != "8-K" or fact("DocumentPeriodEndDate") != date_text
+            or not fact("Security12bTitle").lower().startswith("common stock")):
+        return None
+    for tag in soup.find_all(["script", "style", "hidden"]):
+        tag.decompose()
+    text = " ".join(soup.get_text(" ", strip=True).split())
+    confirmation = (
+        r"(?:^|[.?!] )The (?:Company(?:['’]s)? )?Common Stock ceased trading (?:prior to|before) "
+        r"(?:the opening of (?:the market|trading)|the market open) on "
+        + re.escape(date_text) + r" and will no longer be listed on (?:the )?" + venue + r"\."
+    )
+    if not re.search(confirmation, text, re.IGNORECASE):
+        return None
+    return {"symbol": symbol, "venue": venue, "cik": cik, "day": day.isoformat(),
+            "reason": "SEC_PREOPEN_TRADING_CESSATION", "source_url": url}
+
+
+def fetch_preopen_cessation(*, cik: str, symbol: str, venue: str, day: date,
+                             sec_user_agent: str, timeout_seconds: int) -> tuple[tuple[str, str] | None, int]:
+    """Look up the primary filing only for a matched issuer with a dated removal filing."""
+    from app.us_market.sec_fundamentals.submissions import parse_sec_submissions
+
+    payload, source = fetch_sec_submissions_payload(
+        cik=cik, sec_user_agent=sec_user_agent, timeout_seconds=timeout_seconds)
+    snapshot = parse_sec_submissions(payload, source_url=source)
+    if (snapshot.cik != sec_cik_identity(cik) or payload.get("tickers") != [symbol]
+            or payload.get("exchanges") != [venue] or not any(
+                f.form == "25-NSE" and f.filing_date == day for f in snapshot.filings)):
+        return None, 1
+    calls = 1
+    for filing in snapshot.filings:
+        if filing.form != "8-K" or filing.report_date != day:
+            continue
+        primary = filing.primary_document or ""
+        if (not re.fullmatch(r"\d{10}-\d{2}-\d{6}", filing.accession_number)
+                or not re.fullmatch(r"[\w.-]+\.html?", primary, re.I)):
+            continue
+        url = SEC_ARCHIVES_DOCUMENT_URL_TEMPLATE.format(issuer_cik=int(cik),
+            accession_compact=filing.accession_number.replace("-", ""), document_name=primary)
+        document = _archive_xml(url, "sec_trading_cessation", f"{cik}:{filing.accession_number}",
+                                sec_user_agent, timeout_seconds).decode("utf-8")
+        calls += 1
+        evidence = parse_preopen_cessation(document, day, url=url)
+        if (evidence and evidence["symbol"] == symbol and evidence["venue"] == venue
+                and evidence["cik"] == snapshot.cik):
+            return (url, document), calls
+    return None, calls
 
 
 def open_sec_dataset_stream(

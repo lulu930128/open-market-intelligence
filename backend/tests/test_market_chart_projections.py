@@ -9,16 +9,10 @@ from app.jp_market import service as jp_service
 from app.kr_market import chart_projection as kr_chart
 from app.kr_market import service as kr_service
 from app.us_market import chart_projection as us_chart
-from app.us_market import service as us_service
 
 
 class MarketChartProjectionTests(unittest.TestCase):
     def test_service_facades_keep_projection_aliases(self) -> None:
-        self.assertIs(us_service._aggregate_us_daily_rows, us_chart.aggregate_daily_rows)
-        self.assertIs(
-            us_service._dedupe_us_daily_rows_by_trade_date,
-            us_chart.dedupe_daily_rows_by_trade_date,
-        )
         self.assertIs(jp_service._aggregate_jp_daily_rows, jp_chart.aggregate_daily_rows)
         self.assertIs(kr_service._aggregate_kr_daily_rows, kr_chart.aggregate_daily_rows)
         self.assertIs(
@@ -51,6 +45,10 @@ class MarketChartProjectionTests(unittest.TestCase):
         rows = us_chart.dedupe_daily_rows_by_trade_date([sparse, complete])
 
         self.assertEqual(rows, [complete])
+        points = us_chart.aggregate_daily_rows(rows, "daily")
+        self.assertEqual(len(points), 1)
+        self.assertEqual(points[0]["close"], complete.close_price)
+        self.assertEqual(points[0]["time"], complete.trade_date)
 
     def test_us_filter_excludes_daily_row_fetched_before_finalization(self) -> None:
         finalized = USDailyPrice(

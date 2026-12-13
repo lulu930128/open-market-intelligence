@@ -15,7 +15,7 @@ from app.market.tw_futures import (
     refresh_taiwan_futures_daily_bars,
     refresh_taiwan_futures_quotes,
 )
-from app.us_market.service import upsert_us_daily_price_records
+from app.us_market.price_store import upsert_us_daily_price_records
 
 
 def _taiwan_index_upsert(db: Session):

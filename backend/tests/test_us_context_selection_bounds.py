@@ -60,7 +60,17 @@ def test_intraday_only_context_skips_unselected_research_resources() -> None:
         return_value={"missing": ["us_intraday_trend"], "warnings": []}
     )
     dependencies = USContextDependencies(
-        us_market_service=service,
+        get_us_quote_snapshot=service.get_us_quote_snapshot,
+        get_us_sec_fundamental_summary=service.get_us_sec_fundamental_summary,
+        get_us_sec_financial_contract=service.get_us_sec_financial_contract,
+        get_us_sec_insider_transactions=service.get_us_sec_insider_transactions,
+        get_us_sec_institutional_holdings=service.get_us_sec_institutional_holdings,
+        list_us_corporate_actions=service.list_us_corporate_actions,
+        list_us_short_volumes=service.list_us_short_volumes,
+        build_us_source_health=service.build_us_source_health,
+        get_us_intraday_trend=service.get_us_intraday_trend,
+        read_us_daily_ohlcv_chart=service.read_us_daily_ohlcv_chart,
+        build_us_market_research=service.build_us_market_research,
         latest_profile=latest_profile,
         scan_us_stock_gaps=gap_scan,
         now=lambda: datetime(2026, 8, 23, 4, 0, tzinfo=timezone.utc),
@@ -150,7 +160,17 @@ def test_quote_only_context_uses_cache_only_resolved_quote_projection() -> None:
     }
     service.build_us_source_health.return_value = {"entries": [], "summary": {}}
     dependencies = USContextDependencies(
-        us_market_service=service,
+        get_us_quote_snapshot=service.get_us_quote_snapshot,
+        get_us_sec_fundamental_summary=service.get_us_sec_fundamental_summary,
+        get_us_sec_financial_contract=service.get_us_sec_financial_contract,
+        get_us_sec_insider_transactions=service.get_us_sec_insider_transactions,
+        get_us_sec_institutional_holdings=service.get_us_sec_institutional_holdings,
+        list_us_corporate_actions=service.list_us_corporate_actions,
+        list_us_short_volumes=service.list_us_short_volumes,
+        build_us_source_health=service.build_us_source_health,
+        get_us_intraday_trend=service.get_us_intraday_trend,
+        read_us_daily_ohlcv_chart=service.read_us_daily_ohlcv_chart,
+        build_us_market_research=service.build_us_market_research,
         latest_profile=MagicMock(),
         scan_us_stock_gaps=MagicMock(return_value={"missing": [], "warnings": []}),
         now=lambda: datetime(2026, 8, 28, 14, 1, tzinfo=timezone.utc),
@@ -274,7 +294,17 @@ def test_us_daily_context_uses_forwarded_selection_bound(symbol: str) -> None:
     service.build_us_source_health.return_value = {"entries": [], "summary": {}}
     gap_scan = MagicMock(return_value={"missing": [], "warnings": []})
     dependencies = USContextDependencies(
-        us_market_service=service,
+        get_us_quote_snapshot=service.get_us_quote_snapshot,
+        get_us_sec_fundamental_summary=service.get_us_sec_fundamental_summary,
+        get_us_sec_financial_contract=service.get_us_sec_financial_contract,
+        get_us_sec_insider_transactions=service.get_us_sec_insider_transactions,
+        get_us_sec_institutional_holdings=service.get_us_sec_institutional_holdings,
+        list_us_corporate_actions=service.list_us_corporate_actions,
+        list_us_short_volumes=service.list_us_short_volumes,
+        build_us_source_health=service.build_us_source_health,
+        get_us_intraday_trend=service.get_us_intraday_trend,
+        read_us_daily_ohlcv_chart=service.read_us_daily_ohlcv_chart,
+        build_us_market_research=service.build_us_market_research,
         latest_profile=MagicMock(),
         scan_us_stock_gaps=gap_scan,
         now=lambda: datetime(2026, 8, 29, 12, 0, tzinfo=timezone.utc),
@@ -341,7 +371,17 @@ def test_technical_indicators_expand_daily_dependency_and_research_reader() -> N
         "technical_indicators": {"status": "missing"}
     }
     dependencies = USContextDependencies(
-        us_market_service=service,
+        get_us_quote_snapshot=service.get_us_quote_snapshot,
+        get_us_sec_fundamental_summary=service.get_us_sec_fundamental_summary,
+        get_us_sec_financial_contract=service.get_us_sec_financial_contract,
+        get_us_sec_insider_transactions=service.get_us_sec_insider_transactions,
+        get_us_sec_institutional_holdings=service.get_us_sec_institutional_holdings,
+        list_us_corporate_actions=service.list_us_corporate_actions,
+        list_us_short_volumes=service.list_us_short_volumes,
+        build_us_source_health=service.build_us_source_health,
+        get_us_intraday_trend=service.get_us_intraday_trend,
+        read_us_daily_ohlcv_chart=service.read_us_daily_ohlcv_chart,
+        build_us_market_research=service.build_us_market_research,
         latest_profile=MagicMock(),
         scan_us_stock_gaps=MagicMock(return_value={"missing": [], "warnings": []}),
         now=lambda: datetime(2026, 9, 4, 12, 0, tzinfo=timezone.utc),

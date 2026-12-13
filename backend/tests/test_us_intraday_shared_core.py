@@ -1,5 +1,12 @@
 from __future__ import annotations
 
+from app.us_market import (
+    intraday_platform as us_intraday_platform,
+    intraday_projection as us_intraday_projection,
+    market_truth as us_market_truth,
+    quote_projection as us_quote_projection,
+    watchlist_operations as us_watchlist_operations,
+)
 from datetime import datetime, time, timedelta
 from decimal import Decimal
 import inspect
@@ -36,7 +43,6 @@ from app.market_data.contracts import (
 from app.market_data.registry import DATASET_REGISTRY
 from app.market_data.integration_contracts import RequestBounds
 from app.market_data.provider_catalog import plan_data_acquisition_v2
-from app.us_market import service as us_market_service
 from app.routers import us_market as us_market_router
 from app.us_market.intraday_acquisition import USIntradayAcquisitionExecutor
 from app.us_market.intraday_platform import (
@@ -222,7 +228,7 @@ def _service_clock(now: datetime):
                 return now.replace(tzinfo=None)
             return now.astimezone(tz)
 
-    return patch("app.us_market.service.datetime", FrozenDateTime)
+    return patch("app.us_market.intraday_projection.datetime", FrozenDateTime)
 
 
 def _twelve_bars_payload(now: datetime, *, count: int) -> dict:
@@ -343,9 +349,9 @@ def test_intraday_response_schema_exposes_separate_current_and_bar_health() -> N
 
 
 def test_legacy_us_intraday_reader_is_cache_only_by_source_contract() -> None:
-    source = inspect.getsource(us_market_service.get_us_intraday_trend)
+    source = inspect.getsource(us_intraday_projection.get_us_intraday_trend)
     previous_close_source = inspect.getsource(
-        us_market_service._read_us_daily_previous_close_reference
+        us_intraday_projection._read_us_daily_previous_close_reference
     )
 
     assert "fetch_yahoo_chart_payload" not in source
@@ -353,7 +359,7 @@ def test_legacy_us_intraday_reader_is_cache_only_by_source_contract() -> None:
     assert "_persist_us_intraday_history" not in source
     assert ".commit(" not in source
     assert "read_us_market_truth_bundle" in source
-    truth_source = inspect.getsource(us_market_service.read_us_market_truth_bundle)
+    truth_source = inspect.getsource(us_market_truth.read_us_market_truth_bundle)
     assert "_read_components" in truth_source
     assert "previous_regular_close_from_history" not in source
     assert "bars=30" in previous_close_source
@@ -365,7 +371,7 @@ def test_legacy_us_intraday_reader_is_cache_only_by_source_contract() -> None:
 
 
 def test_us_quote_get_remains_cache_only_by_source_contract() -> None:
-    service_source = inspect.getsource(us_market_service.get_us_quote_snapshot)
+    service_source = inspect.getsource(us_intraday_projection.get_us_quote_snapshot)
     router_source = inspect.getsource(us_market_router.get_us_quote_snapshot_api)
 
     assert "read_us_market_truth_bundle" in service_source
@@ -380,12 +386,12 @@ def test_us_quote_get_remains_cache_only_by_source_contract() -> None:
 def test_quote_cache_miss_preserves_backend_owned_session_expectedness() -> None:
     db = _db()
 
-    premarket = us_market_service.get_us_quote_snapshot(
+    premarket = us_intraday_projection.get_us_quote_snapshot(
         db,
         symbol="AAPL",
         now=datetime(2026, 8, 28, 8, 1, tzinfo=UTC),
     )
-    premarket_pending = us_market_service.get_us_quote_snapshot(
+    premarket_pending = us_intraday_projection.get_us_quote_snapshot(
         db,
         symbol="AAPL",
         now=datetime(2026, 8, 28, 7, 0, tzinfo=UTC),
@@ -521,7 +527,7 @@ def test_us_quote_projection_exposes_backend_owned_session_date_relation() -> No
     )
     platform.refresh_quote(symbol="AAPL", now=now, max_provider_calls=1)
 
-    projection = us_market_service.get_us_quote_snapshot(
+    projection = us_intraday_projection.get_us_quote_snapshot(
         db,
         symbol="AAPL",
         now=now,
@@ -850,11 +856,11 @@ def test_persisted_quote_is_bound_to_intraday_and_ranking_read_surfaces() -> Non
     ).refresh_quote(symbol="AAPL", now=now, max_provider_calls=1)
 
     with _service_clock(now + timedelta(seconds=30)):
-        trend = us_market_service.get_us_intraday_trend(
+        trend = us_intraday_projection.get_us_intraday_trend(
             symbol="AAPL",
             db=db,
         )
-    overlay = us_market_service._get_us_current_quote_overlay(
+    overlay = us_watchlist_operations._get_us_current_quote_overlay(
         "AAPL", db=db, now=now + timedelta(seconds=30)
     )
 
@@ -915,8 +921,8 @@ def test_quote_current_observation_uses_exact_canonical_daily_previous_close() -
     ).refresh_quote(symbol="AAPL", now=now, max_provider_calls=1)
 
     with _service_clock(now + timedelta(seconds=30)):
-        trend = us_market_service.get_us_intraday_trend(symbol="AAPL", db=db)
-        overlay = us_market_service._get_us_current_quote_overlay(
+        trend = us_intraday_projection.get_us_intraday_trend(symbol="AAPL", db=db)
+        overlay = us_watchlist_operations._get_us_current_quote_overlay(
             "AAPL", db=db, now=now + timedelta(seconds=30)
         )
 
@@ -967,7 +973,7 @@ def test_newer_persisted_bar_wins_over_older_quote_on_current_observation() -> N
     )
 
     with _service_clock(bars_now + timedelta(seconds=30)):
-        trend = us_market_service.get_us_intraday_trend(symbol="AAPL", db=db)
+        trend = us_intraday_projection.get_us_intraday_trend(symbol="AAPL", db=db)
 
     assert trend["current_observation"]["price_semantics"] == "resolved_intraday_bar_close"
     assert trend["current_observation"]["observed_at"] == trend["points"][-1]["time"]
@@ -1018,13 +1024,13 @@ def test_chart_session_scope_does_not_change_headline_or_hide_other_coverage() -
     )
 
     with _service_clock(read_now):
-        regular = us_market_service.get_us_intraday_trend(
+        regular = us_intraday_projection.get_us_intraday_trend(
             symbol="AAPL", session_scope="regular", db=db
         )
-        extended = us_market_service.get_us_intraday_trend(
+        extended = us_intraday_projection.get_us_intraday_trend(
             symbol="AAPL", session_scope="extended", db=db
         )
-        all_sessions = us_market_service.get_us_intraday_trend(
+        all_sessions = us_intraday_projection.get_us_intraday_trend(
             symbol="AAPL", session_scope="all", db=db
         )
         with patch.object(
@@ -1032,7 +1038,7 @@ def test_chart_session_scope_does_not_change_headline_or_hide_other_coverage() -
             "read_intraday_bars_for_trade_date",
             side_effect=AssertionError("unchanged poll rebuilt the intraday series"),
         ):
-            unchanged = us_market_service.get_us_intraday_trend(
+            unchanged = us_intraday_projection.get_us_intraday_trend(
                 symbol="AAPL",
                 session_scope="all",
                 db=db,
@@ -1138,7 +1144,7 @@ def test_active_session_does_not_project_previous_session_cache_as_today() -> No
     )
 
     with _service_clock(read_now):
-        trend = us_market_service.get_us_intraday_trend(
+        trend = us_intraday_projection.get_us_intraday_trend(
             symbol="AAPL", session_scope="all", db=db
         )
 
@@ -1206,7 +1212,7 @@ def test_fresh_quote_headline_is_not_downgraded_by_stale_bar_status() -> None:
     )
 
     with _service_clock(now + timedelta(seconds=30)):
-        trend = us_market_service.get_us_intraday_trend(symbol="AAPL", db=db)
+        trend = us_intraday_projection.get_us_intraday_trend(symbol="AAPL", db=db)
 
     assert trend["current_observation"]["provider"] == "twelve_data"
     assert trend["current_source_status"]["provider"] == "twelve_data"
@@ -1241,7 +1247,7 @@ def test_bar_only_current_observation_keeps_legacy_intraday_behavior() -> None:
     )
 
     with _service_clock(now + timedelta(seconds=30)):
-        trend = us_market_service.get_us_intraday_trend(symbol="AAPL", db=db)
+        trend = us_intraday_projection.get_us_intraday_trend(symbol="AAPL", db=db)
 
     assert trend["quote_snapshot"]["facts_usable"] is False
     assert trend["current_observation"]["provider"] == "yahoo_chart"
@@ -1252,11 +1258,11 @@ def test_bar_only_current_observation_keeps_legacy_intraday_behavior() -> None:
 def test_resolved_current_source_status_preserves_freshness_axes() -> None:
     now = datetime(2026, 8, 28, 14, 35, tzinfo=UTC)
     with patch.object(
-        us_market_service,
+        us_intraday_projection,
         "build_us_calendar_status",
         return_value={"phase": "regular"},
     ):
-        current = us_market_service._build_us_resolved_source_status(
+        current = us_quote_projection._build_us_resolved_source_status(
             provider="twelve_data",
             source="twelve_data.quote",
             resolved_status="selected",
@@ -1272,7 +1278,7 @@ def test_resolved_current_source_status_preserves_freshness_axes() -> None:
             session_scope="regular",
             now=now,
         )
-        delayed = us_market_service._build_us_resolved_source_status(
+        delayed = us_quote_projection._build_us_resolved_source_status(
             provider="yahoo_chart",
             source="yahoo.chart.quote",
             resolved_status="selected",
@@ -1287,7 +1293,7 @@ def test_resolved_current_source_status_preserves_freshness_axes() -> None:
             session_scope="regular",
             now=now,
         )
-        stale = us_market_service._build_us_resolved_source_status(
+        stale = us_quote_projection._build_us_resolved_source_status(
             provider="twelve_data",
             source="twelve_data.time_series.1m",
             resolved_status="stale",
@@ -1318,11 +1324,11 @@ def test_resolved_current_source_status_preserves_freshness_axes() -> None:
 def test_old_trade_does_not_remain_current_when_snapshot_is_fresh() -> None:
     now = datetime(2026, 8, 28, 11, 5, tzinfo=UTC)
     with patch.object(
-        us_market_service,
+        us_intraday_projection,
         "build_us_calendar_status",
         return_value={"phase": "pre_market"},
     ):
-        status = us_market_service._build_us_resolved_source_status(
+        status = us_quote_projection._build_us_resolved_source_status(
             provider="twelve_data",
             source="twelve_data.quote",
             resolved_status="selected",
@@ -1349,11 +1355,11 @@ def test_old_trade_does_not_remain_current_when_snapshot_is_fresh() -> None:
 def test_fresh_transport_does_not_promote_previous_session_quote() -> None:
     now = datetime(2026, 9, 2, 13, 54, tzinfo=UTC)
     with patch.object(
-        us_market_service,
+        us_intraday_projection,
         "build_us_calendar_status",
         return_value={"phase": "regular"},
     ):
-        status = us_market_service._build_us_resolved_source_status(
+        status = us_quote_projection._build_us_resolved_source_status(
             provider="twelve_data",
             source="twelve_data.quote",
             resolved_status="selected",
@@ -1382,11 +1388,11 @@ def test_fresh_transport_does_not_promote_previous_session_quote() -> None:
 def test_fresh_valid_empty_quote_snapshot_is_not_provider_unavailable() -> None:
     now = datetime(2026, 8, 28, 11, 5, tzinfo=UTC)
     with patch.object(
-        us_market_service,
+        us_intraday_projection,
         "build_us_calendar_status",
         return_value={"phase": "pre_market"},
     ):
-        status = us_market_service._build_us_resolved_source_status(
+        status = us_quote_projection._build_us_resolved_source_status(
             provider="twelve_data",
             source="twelve_data.quote",
             resolved_status="empty",
@@ -1418,7 +1424,7 @@ def test_after_hours_change_reference_uses_current_day_regular_close() -> None:
         interval="1m",
         volume=1000,
     )
-    reference = us_market_service._build_us_change_reference(
+    reference = us_intraday_projection._build_us_change_reference(
         previous_close_reference={
             "previous_close": 199.0,
             "previous_close_source": "yahoo.chart.1d",
@@ -1452,7 +1458,7 @@ def test_early_close_change_reference_uses_thirteen_hundred_close() -> None:
         interval="1m",
         volume=1000,
     )
-    reference = us_market_service._build_us_change_reference(
+    reference = us_intraday_projection._build_us_change_reference(
         previous_close_reference={
             "previous_close_status": "missing",
             "prior_regular_close_status": "missing",
@@ -2132,17 +2138,17 @@ def test_quote_refresh_invalidates_intraday_read_cache() -> None:
     refreshed.result.dataset_health = None
     with (
         patch.object(
-            us_market_service.USIntradayMarketPlatform,
+            us_intraday_platform.USIntradayMarketPlatform,
             "refresh_quote",
             return_value=refreshed,
         ),
         patch.object(
-            us_market_service,
+            us_intraday_projection,
             "get_us_quote_snapshot",
             return_value={"symbol": "TSM", "quote": {"last_trade_price": 210.5}},
         ),
     ):
-        result = us_market_service.refresh_us_quote_snapshot(db, symbol="tsm")
+        result = us_intraday_projection.refresh_us_quote_snapshot(db, symbol="tsm")
 
     assert result["quote"]["last_trade_price"] == 210.5
 
@@ -2171,6 +2177,6 @@ def test_intraday_revision_changes_with_canonical_quote_identity() -> None:
         },
     }
 
-    assert us_market_service._us_intraday_snapshot_revision(base) != (
-        us_market_service._us_intraday_snapshot_revision(changed)
+    assert us_intraday_projection._us_intraday_snapshot_revision(base) != (
+        us_intraday_projection._us_intraday_snapshot_revision(changed)
     )

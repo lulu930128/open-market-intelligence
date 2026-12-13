@@ -1,3 +1,7 @@
+from app.us_market import (
+    daily_price_quality as us_daily_price_quality,
+    watchlist_operations as us_watchlist_operations,
+)
 from bisect import bisect_right
 from datetime import date, datetime, timedelta, timezone
 import json
@@ -43,7 +47,6 @@ from app.market.taiwan_fundamental_snapshot_refresh import (
 from app.market.tw_derivatives import (
     refresh_taiwan_derivatives,
 )
-from app.us_market import service as us_market_service
 from app.us_market import ownership_service as us_ownership_service
 from app.us_market.daily_ohlcv_chart import read_us_daily_ohlcv_chart
 from app.us_market.daily_ohlcv_platform import USDailyOhlcvPlatform
@@ -1186,7 +1189,7 @@ def run_us_watchlist_daily_refresh_job(
     def worker(db: Session, progress: ProgressCallback):
         progress(0, 1, "Refreshing US watchlist daily prices.")
         job = db.get(JobRun, job_id)
-        return us_market_service.refresh_us_watchlist_daily_prices(
+        return us_watchlist_operations.refresh_us_watchlist_daily_prices(
             db=db,
             group_id=group_id,
             include_children=include_children,
@@ -1535,7 +1538,7 @@ def run_us_daily_price_quality_repair_job(
 ) -> None:
     def worker(db: Session, progress: ProgressCallback):
         progress(0, 1, "Repairing US daily price quality.")
-        return us_market_service.repair_us_daily_price_quality(
+        return us_daily_price_quality.repair_us_daily_price_quality(
             db=db,
             symbol=symbol,
             dry_run=dry_run,
@@ -1566,7 +1569,7 @@ def run_us_watchlist_resource_refresh_job(
 ) -> None:
     def worker(db: Session, progress: ProgressCallback):
         progress(0, 1, "Refreshing US watchlist resources.")
-        return us_market_service.refresh_us_watchlist_resources(
+        return us_watchlist_operations.refresh_us_watchlist_resources(
             db=db,
             **({"symbols_filter": symbols_filter} if symbols_filter is not None else {}),
             group_id=group_id,

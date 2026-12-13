@@ -169,14 +169,10 @@ def build_us_sector_distribution(db: Session, *, now: datetime | None = None, co
         dated_membership = directory.get("status") == "source_dated"
         halt_source = next((item for item in coverage.provider_diagnostics if item.get("resource") == "nasdaq_trade_halts"), {})
         venues = {member.symbol: member.venue for member in coverage.members}
-        # Nasdaq Trader's halt feed spells NYSE American AMEX. The listing
-        # directory retains its full name and some catalog rows use the MIC.
-        halt_venue_aliases = {"AMEX": "NYSE AMERICAN", "XASE": "NYSE AMERICAN"}
-        def halt_venue(value):
-            value = (value or "").strip().upper()
-            return halt_venue_aliases.get(value, value)
-        halts = {s: record for s, record in halt_source.get("full_session_halts", {}).items()
-                 if s in venues and halt_venue(record["venue"]) == halt_venue(venues[s])}
+        from app.us_market.catalog_store import matching_eod_halts
+        halts = matching_eod_halts(halt_source, venues)
+        cessations = {symbol: item for symbol, item in coverage.collection_dispositions.items()
+                      if item["reason"] == "SEC_PREOPEN_TRADING_CESSATION"}
         classification = read_us_classification(db, now=evaluated_at, member_symbols=[m.symbol for m in coverage.members])
         current = set(coverage.current_symbols)
         stale = set(coverage.stale_symbols)
@@ -214,6 +210,10 @@ def build_us_sector_distribution(db: Session, *, now: datetime | None = None, co
                 "reason": "CURRENT_OR_PREVIOUS_COMPLETED_BAR_MISSING",
                 "price_lineage": [], "reference_trade_date": reference.isoformat(),
             }
+            if symbol in coverage.collection_dispositions:
+                row["reason"] = coverage.collection_dispositions[symbol]["reason"]
+                rows.append(row)
+                continue
             if symbol in selected:
                 try:
                     result = resolved_pairs.get(symbol)
@@ -271,7 +271,9 @@ def build_us_sector_distribution(db: Session, *, now: datetime | None = None, co
                                          else "COMPLETED_SAME_SOURCE_PRICE_RETURN_CORPORATE_ACTION_UNVERIFIED")
             rows.append(row)
     counts, returns = _summarize(rows)
-    halted_without_price = sorted(s for s in halts if s in coverage.missing_symbols or s in coverage.stale_symbols)
+    halted_without_price = sorted(s for s in halts if s not in cessations
+                                  and (s in coverage.missing_symbols or s in coverage.stale_symbols))
+    unavailable = len(halted_without_price) + len(cessations)
     market_mean = float(sum(returns) / len(returns)) if returns else None
     sectors, industries = _groups(rows, "sector"), _groups(rows, "industry")
     for group in [*sectors, *industries]:
@@ -289,10 +291,10 @@ def build_us_sector_distribution(db: Session, *, now: datetime | None = None, co
     if not counts.comparable:
         limits.append("NO_CLASSIFIED_COMPARABLE_PRICE_INTERSECTION")
     total = len(rows)
-    price_accounted = bool(total and dated_membership and counts.observed_price + len(halted_without_price) == total)
+    price_accounted = bool(total and dated_membership and counts.observed_price + unavailable == total)
     classified = all(row["classification"] and row["classification"]["sector"] and row["classification"]["industry"]
                      for row in rows)
-    complete = (price_accounted and counts.comparable + counts.no_trade + len(halted_without_price) == total
+    complete = (price_accounted and counts.comparable + counts.no_trade + unavailable == total
                 and classified and len(action_proofs) == total and counts.comparable > 0)
     ranked = sorted((row for row in rows if row["return_pct"] is not None),
                     key=lambda row: (-row["return_pct"], row["symbol"]))
@@ -337,7 +339,9 @@ def build_us_sector_distribution(db: Session, *, now: datetime | None = None, co
                 "raw_result_id": halt_source.get("raw_result_id"), "published_at": halt_source.get("published_at"),
                 "symbols": halts, "without_session_price": halted_without_price},
             "halt_without_price_count": len(halted_without_price),
-            "price_status_accounted_count": counts.observed_price + len(halted_without_price),
+            "preopen_cessations": cessations,
+            "cessation_without_price_count": len(cessations),
+            "price_status_accounted_count": counts.observed_price + unavailable,
             "price_acquisition_complete": price_accounted,
             "comparable_coverage_ratio": counts.comparable / total if total else None,
             "classified_comparable_count": sum(row["return_pct"] is not None and bool(row["classification"] and row["classification"]["sector"] and row["classification"]["industry"]) for row in rows),

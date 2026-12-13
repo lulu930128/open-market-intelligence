@@ -1,3 +1,4 @@
+from app.us_market import intraday_projection as us_intraday_projection
 from copy import deepcopy
 import ast
 from datetime import date, datetime
@@ -137,11 +138,22 @@ def test_context_and_gap_scan_share_scoped_daily_date(technical, day, close, exp
     result = SimpleNamespace(projection={"bars": [], "limitations": []}, postcondition_satisfied=False)
     with patch("app.ai.market_context.us_context.USDailyOhlcvPlatform") as platform, \
          patch("app.ai.agentic_tools.USDailyOhlcvPlatform") as gap_platform, \
-         patch.object(agentic_tools.us_market_service, "get_us_intraday_trend", return_value={"points": []}):
+         patch.object(us_intraday_projection, "get_us_intraday_trend", return_value={"points": []}):
         platform.return_value.read.return_value = result
         gap_platform.return_value.read.return_value = result
         context = read_us_stock_context(db, symbol="AAPL", market_data_params=params,
-            dependencies=USContextDependencies(us_market_service=service, latest_profile=MagicMock(),
+            dependencies=USContextDependencies(
+        get_us_quote_snapshot=service.get_us_quote_snapshot,
+        get_us_sec_fundamental_summary=service.get_us_sec_fundamental_summary,
+        get_us_sec_financial_contract=service.get_us_sec_financial_contract,
+        get_us_sec_insider_transactions=service.get_us_sec_insider_transactions,
+        get_us_sec_institutional_holdings=service.get_us_sec_institutional_holdings,
+        list_us_corporate_actions=service.list_us_corporate_actions,
+        list_us_short_volumes=service.list_us_short_volumes,
+        build_us_source_health=service.build_us_source_health,
+        get_us_intraday_trend=service.get_us_intraday_trend,
+        read_us_daily_ohlcv_chart=service.read_us_daily_ohlcv_chart,
+        build_us_market_research=service.build_us_market_research, latest_profile=MagicMock(),
                                                scan_us_stock_gaps=agentic_tools.scan_us_stock_gaps, now=lambda: NOW))
     assert platform.return_value.read.call_args.kwargs["to_date"] == expected
     if not close:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from typing import Any
@@ -8,12 +9,13 @@ from sqlalchemy.orm import Session
 
 from app.ai.evidence_passport import build_evidence_passport
 from app.ai.market_payload_contract import bounded_int_param, payload_level, slot_envelope
-from app.us_market.service import normalize_fred_series_id
+from app.us_market.symbols import normalize_fred_series_id
 
 
 @dataclass(frozen=True)
 class MacroContextDependencies:
-    us_market_service: Any
+    list_macro_series_observations: Callable[..., Any]
+    latest_fred_series_receipt: Callable[..., Any]
     now: Any
 
 
@@ -100,7 +102,7 @@ def read_us_macro_context(
         maximum=240,
     )
     level = payload_level(market_data_params)
-    rows = dependencies.us_market_service.list_macro_series_observations(
+    rows = dependencies.list_macro_series_observations(
         db,
         series_id=normalized_series_id,
         limit=row_limit,
@@ -124,7 +126,7 @@ def read_us_macro_context(
     now_date = now_value.date() if isinstance(now_value, datetime) else datetime.now(timezone.utc).date()
     age_days = (now_date - latest.observation_date).days if latest else None
     threshold_days = _freshness_threshold_days(latest.frequency if latest else None)
-    receipt = dependencies.us_market_service.latest_fred_series_receipt(db, normalized_series_id) if latest else {}
+    receipt = dependencies.latest_fred_series_receipt(db, normalized_series_id) if latest else {}
     checked_at = receipt.get("checked_at")
     if checked_at and checked_at.tzinfo is None:
         checked_at = checked_at.replace(tzinfo=timezone.utc)

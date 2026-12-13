@@ -15,11 +15,12 @@ from app.db.models import (
     StockMaster,
     USDailyPrice,
 )
+from app.market.providers.tw_official_daily import TWSE_RWD_DAILY_PARSER_VERSION
 from app.market.ohlc_overlay import aggregate_ohlc_points
 from app.market.schemas import MarketOhlcChartRead
 from app.market.service import list_stock_ohlc_chart_data
-from app.us_market.service import list_us_ohlc_chart_data
-from app.sources.defaults import TWSE_DAILY_TRADING_SOURCE_NAME
+from app.us_market.market_data.legacy_compat import list_us_ohlc_chart_data
+from app.sources.defaults import TWSE_RWD_DAILY_TRADING_SOURCE_NAME
 
 
 def make_session() -> Session:
@@ -53,7 +54,7 @@ class OhlcIntradayOverlayTests(unittest.TestCase):
 
     def test_taiwan_daily_ohlc_appends_provisional_intraday_candle(self) -> None:
         source = SourceRegistry(
-            source_name=TWSE_DAILY_TRADING_SOURCE_NAME,
+            source_name=TWSE_RWD_DAILY_TRADING_SOURCE_NAME,
             source_type="official",
             category="market_data",
             priority=10,
@@ -64,7 +65,8 @@ class OhlcIntradayOverlayTests(unittest.TestCase):
         raw = RawFetchResult(
             source_id=source.id,
             fetched_at=datetime(2026, 6, 26, 8, tzinfo=timezone.utc),
-            method="GET",
+            method="GET", status_code=200, raw_text="{}",
+            parser_version=TWSE_RWD_DAILY_PARSER_VERSION,
             content_hash="overlay-canonical-daily",
         )
         self.db.add(raw)
@@ -81,6 +83,8 @@ class OhlcIntradayOverlayTests(unittest.TestCase):
             MarketDailyPrice(
                 source_id=source.id,
                 raw_result_id=raw.id,
+                canonical_market="TW", venue="TWSE", instrument_type="stock",
+                official=True, authority="exchange", release_status="released", finalization="final",
                 trade_date=date(2026, 6, 26),
                 stock_id="2330",
                 stock_name="TSMC",
@@ -154,7 +158,7 @@ class OhlcIntradayOverlayTests(unittest.TestCase):
 
     def test_taiwan_finalized_daily_bar_blocks_same_date_intraday_overlay(self) -> None:
         source = SourceRegistry(
-            source_name=TWSE_DAILY_TRADING_SOURCE_NAME,
+            source_name=TWSE_RWD_DAILY_TRADING_SOURCE_NAME,
             source_type="official",
             category="market_data",
             priority=10,
@@ -165,7 +169,8 @@ class OhlcIntradayOverlayTests(unittest.TestCase):
         raw = RawFetchResult(
             source_id=source.id,
             fetched_at=datetime(2026, 6, 29, 8, tzinfo=timezone.utc),
-            method="GET",
+            method="GET", status_code=200, raw_text="{}",
+            parser_version=TWSE_RWD_DAILY_PARSER_VERSION,
             content_hash="same-date-finalized-daily",
         )
         self.db.add(raw)
@@ -182,6 +187,8 @@ class OhlcIntradayOverlayTests(unittest.TestCase):
             MarketDailyPrice(
                 source_id=source.id,
                 raw_result_id=raw.id,
+                canonical_market="TW", venue="TWSE", instrument_type="stock",
+                official=True, authority="exchange", release_status="released", finalization="final",
                 trade_date=date(2026, 6, 29),
                 stock_id="2330",
                 stock_name="TSMC",
@@ -232,11 +239,11 @@ class OhlcIntradayOverlayTests(unittest.TestCase):
 
     def test_taiwan_daily_ohlc_refreshes_when_full_window_is_stale(self) -> None:
         source = SourceRegistry(
-            source_name=TWSE_DAILY_TRADING_SOURCE_NAME,
+            source_name=TWSE_RWD_DAILY_TRADING_SOURCE_NAME,
             source_type="api",
             category="market_data",
             priority=10,
-            parser_type="twse_stock_day_all.v2",
+            parser_type=TWSE_RWD_DAILY_PARSER_VERSION,
             reliability_level="official",
         )
         self.db.add(source)
@@ -247,9 +254,9 @@ class OhlcIntradayOverlayTests(unittest.TestCase):
             raw = RawFetchResult(
                 source_id=source.id,
                 fetched_at=datetime(2026, 7, 16, tzinfo=timezone.utc),
-                raw_text="[]",
+                raw_text="{}", method="GET", status_code=200,
                 content_hash=f"fixture-{index}",
-                parser_version="twse_stock_day_all.v2",
+                parser_version=TWSE_RWD_DAILY_PARSER_VERSION,
             )
             self.db.add(raw)
             self.db.flush()
@@ -267,6 +274,8 @@ class OhlcIntradayOverlayTests(unittest.TestCase):
                 MarketDailyPrice(
                     source_id=source.id,
                     raw_result_id=raw.id,
+                    canonical_market="TW", venue="TWSE", instrument_type="stock",
+                    official=True, authority="exchange", release_status="released", finalization="final",
                     trade_date=trade_date,
                     stock_id="2330",
                     stock_name="TSMC",
@@ -354,7 +363,7 @@ class OhlcIntradayOverlayTests(unittest.TestCase):
             ],
         }
 
-        with patch("app.us_market.service.get_us_intraday_trend", return_value=intraday):
+        with patch("app.us_market.market_data.legacy_compat.get_us_intraday_trend", return_value=intraday):
             chart = list_us_ohlc_chart_data(
                 self.db,
                 symbol="AAPL",

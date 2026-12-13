@@ -49,7 +49,7 @@ function Invoke-OmiGracefulStopFixture {
     $allowed = [IO.Path]::GetFullPath((Join-Path $repository '.tmp')) + [IO.Path]::DirectorySeparatorChar
     $directory = [IO.Path]::GetFullPath($OutputRoot)
     if ($Uvicorn -and -not $directory.StartsWith(
-        (Join-Path $allowed 'us-r1-b4-disposable-20261011') + [IO.Path]::DirectorySeparatorChar,
+        (Join-Path $allowed 'us-r1-b4-disposable') + [IO.Path]::DirectorySeparatorChar,
         [StringComparison]::OrdinalIgnoreCase)) { throw 'B4 task-private fixture root required' }
     if (-not $directory.StartsWith($allowed, [StringComparison]::OrdinalIgnoreCase) -or (Test-Path -LiteralPath $directory)) {
         throw 'Fresh disposable directory under repository .tmp required; recovery/rearm refused'

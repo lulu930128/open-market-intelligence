@@ -12,7 +12,14 @@ import uuid
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-OUT = ROOT / '.tmp/us-r1-b4-disposable-20261011'
+OUT = ROOT / '.tmp/us-r1-b4-disposable'
+
+
+@pytest.fixture(autouse=True)
+def windows_powershell_module_path(monkeypatch):
+    # Python inherits pwsh's module lookup even when launching Windows PowerShell.
+    # Let the child resolve its own built-in Utility module for Get-FileHash.
+    monkeypatch.delenv("PSModulePath", raising=False)
 
 
 class ChildHandle:

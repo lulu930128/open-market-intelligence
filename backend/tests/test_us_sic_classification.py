@@ -30,7 +30,7 @@ def db():
 @pytest.fixture(autouse=True)
 def offline(monkeypatch):
     monkeypatch.setattr("requests.sessions.Session.request", Mock(side_effect=AssertionError("external IO forbidden")))
-    monkeypatch.setattr("app.us_market.service._require_sec_user_agent", lambda: "OMI fixture test@example.invalid")
+    monkeypatch.setattr("app.us_market.provider_settings._require_sec_user_agent", lambda: "OMI fixture test@example.invalid")
 
 
 def payload(symbol="A", **changes):

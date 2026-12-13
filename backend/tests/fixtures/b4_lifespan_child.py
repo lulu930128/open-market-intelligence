@@ -95,9 +95,9 @@ def owners(root, read, session_factory, source_bytes):
         lambda n: node_name(n).startswith('_session_scope') or node_name(n) in session_names,
         dict(shared, SessionLocal=session_factory), source_bytes)
     # The unchanged R1F worker's local import receives only this injected reader.
-    fake_reader = ModuleType('app.us_market.service')
+    fake_reader = ModuleType('app.us_market.intraday_projection')
     fake_reader.get_us_intraday_trend = read
-    sys.modules['app.us_market.service'] = fake_reader
+    sys.modules['app.us_market.intraday_projection'] = fake_reader
     publisher_names = {'_ReadModelPublishTask', 'PublisherDrainResult',
         'require_intraday_publisher_admission', 'begin_intraday_publisher_drain',
         '_reap_intraday_publishers_locked', 'intraday_publisher_drain_status',

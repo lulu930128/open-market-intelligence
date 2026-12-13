@@ -1,5 +1,14 @@
 from __future__ import annotations
 
+from app.us_market import catalog_sync as us_catalog_sync, resource_refresh, sec_reports
+from app.us_market.market_data import legacy_compat
+from app.us_market.providers import (
+    alphavantage as us_alphavantage,
+    finra as us_finra,
+    fred as us_fred,
+    sec as us_sec,
+    yahoo as us_yahoo,
+)
 import inspect
 import json
 import unittest
@@ -24,15 +33,9 @@ from app.observability import provider_http
 from app.routers import jp_market as jp_router
 from app.routers import kr_market as kr_router
 from app.routers import us_market as us_router
-from app.us_market import service as us_service
 from app.us_market import sources as us_sources
 from app.us_market.errors import USMarketDataFetchError
-from app.us_market.providers import alphavantage as us_alphavantage
-from app.us_market.providers import finra as us_finra
-from app.us_market.providers import fred as us_fred
 from app.us_market.providers import nasdaq as us_nasdaq
-from app.us_market.providers import sec as us_sec
-from app.us_market.providers import yahoo as us_yahoo
 
 
 def _response(
@@ -62,8 +65,8 @@ class MarketProviderAdapterTests(unittest.TestCase):
         cases = (
             (
                 "us",
-                "app.us_market.service.fetch_symbol_directories",
-                lambda: us_service.sync_us_symbol_master(
+                "app.us_market.catalog_sync.fetch_symbol_directories",
+                lambda: us_catalog_sync.sync_us_symbol_master(
                     object(),  # type: ignore[arg-type]
                     include_sec_company_data=False,
                 ),
@@ -99,7 +102,7 @@ class MarketProviderAdapterTests(unittest.TestCase):
         cases = (
             (
                 "us",
-                "app.us_market.service.fetch_symbol_directories",
+                "app.us_market.catalog_sync.fetch_symbol_directories",
                 lambda: us_router.sync_us_stock_symbols(
                     include_sec_company_data=False,
                     deactivate_missing=False,
@@ -145,38 +148,38 @@ class MarketProviderAdapterTests(unittest.TestCase):
     def test_services_bind_fetchers_from_provider_modules(self) -> None:
         bindings = (
             (
-                us_service.fetch_alphavantage_daily_payload,
+                legacy_compat.fetch_alphavantage_daily_payload,
                 us_alphavantage.fetch_alphavantage_daily_payload,
             ),
             (
-                us_service.fetch_alphavantage_overview_payload,
+                resource_refresh.fetch_alphavantage_overview_payload,
                 us_alphavantage.fetch_alphavantage_overview_payload,
             ),
             (
-                us_service.fetch_alphavantage_dividends_payload,
+                resource_refresh.fetch_alphavantage_dividends_payload,
                 us_alphavantage.fetch_alphavantage_dividends_payload,
             ),
             (
-                us_service.fetch_alphavantage_splits_payload,
+                resource_refresh.fetch_alphavantage_splits_payload,
                 us_alphavantage.fetch_alphavantage_splits_payload,
             ),
             (
-                us_service.fetch_finra_short_volume_payload,
+                resource_refresh.fetch_finra_short_volume_payload,
                 us_finra.fetch_finra_short_volume_payload,
             ),
             (
-                us_service.fetch_fred_series_observations_payload,
+                resource_refresh.fetch_fred_series_observations_payload,
                 us_fred.fetch_fred_series_observations_payload,
             ),
             (
-                us_service.fetch_sec_company_tickers_exchange_payload,
+                us_catalog_sync.fetch_sec_company_tickers_exchange_payload,
                 us_sec.fetch_sec_company_tickers_exchange_payload,
             ),
             (
-                us_service.fetch_sec_companyfacts_payload,
+                sec_reports.fetch_sec_companyfacts_payload,
                 us_sec.fetch_sec_companyfacts_payload,
             ),
-            (us_service.fetch_yahoo_chart_payload, us_yahoo.fetch_yahoo_chart_payload),
+            (us_catalog_sync.fetch_yahoo_chart_payload, us_yahoo.fetch_yahoo_chart_payload),
             (jp_service.fetch_jpx_listed_issues_workbook, jp_jpx.fetch_jpx_listed_issues_workbook),
             (jp_service.fetch_jquants_refresh_token, jp_jquants.fetch_jquants_refresh_token),
             (jp_service.fetch_jquants_id_token, jp_jquants.fetch_jquants_id_token),

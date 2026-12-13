@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from app import config as us_config
+from app.us_market.market_data import legacy_compat as us_legacy_compat
 from datetime import date, datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -10,7 +12,6 @@ from app.us_market.market_data_shadow import (
     compare_cached_daily_legacy_to_resolved,
     compare_yahoo_legacy_to_canonical,
 )
-from app.us_market import service as us_market_service
 
 
 NEW_YORK = ZoneInfo("America/New_York")
@@ -155,22 +156,22 @@ def test_service_canary_wiring_is_zero_io_and_does_not_change_legacy_payload() -
     legacy = _legacy()
     with (
         patch.object(
-            us_market_service.settings,
+            us_config.settings,
             "us_canonical_market_data_mode",
             "canary",
         ),
         patch.object(
-            us_market_service.settings,
+            us_config.settings,
             "us_canonical_shadow_symbols",
             "AAPL",
         ),
         patch.object(
-            us_market_service,
+            us_legacy_compat,
             "compare_yahoo_legacy_to_canonical",
             wraps=compare_yahoo_legacy_to_canonical,
         ) as compare,
     ):
-        resolved = us_market_service._observe_us_intraday_canonical_shadow(
+        resolved = us_legacy_compat._observe_us_intraday_canonical_shadow(
             payload=payload,
             parsed_payload=legacy,
             symbol="AAPL",
@@ -187,17 +188,17 @@ def test_service_canary_wiring_is_zero_io_and_does_not_change_legacy_payload() -
 def test_service_compare_mode_stays_dark_after_successful_comparison() -> None:
     with (
         patch.object(
-            us_market_service.settings,
+            us_config.settings,
             "us_canonical_market_data_mode",
             "compare",
         ),
         patch.object(
-            us_market_service.settings,
+            us_config.settings,
             "us_canonical_shadow_symbols",
             "AAPL",
         ),
     ):
-        resolved = us_market_service._observe_us_intraday_canonical_shadow(
+        resolved = us_legacy_compat._observe_us_intraday_canonical_shadow(
             payload=_payload(),
             parsed_payload=_legacy(),
             symbol="AAPL",
@@ -211,21 +212,21 @@ def test_service_compare_mode_stays_dark_after_successful_comparison() -> None:
 def test_service_shadow_wiring_is_bounded_to_configured_symbols() -> None:
     with (
         patch.object(
-            us_market_service.settings,
+            us_config.settings,
             "us_canonical_market_data_mode",
             "compare",
         ),
         patch.object(
-            us_market_service.settings,
+            us_config.settings,
             "us_canonical_shadow_symbols",
             "AAPL",
         ),
         patch.object(
-            us_market_service,
+            us_legacy_compat,
             "compare_yahoo_legacy_to_canonical",
         ) as compare,
     ):
-        us_market_service._observe_us_intraday_canonical_shadow(
+        us_legacy_compat._observe_us_intraday_canonical_shadow(
             payload=_payload(),
             parsed_payload=_legacy(),
             symbol="MSFT",
@@ -238,17 +239,17 @@ def test_service_shadow_wiring_is_bounded_to_configured_symbols() -> None:
 def test_service_on_mode_applies_to_requested_symbol_without_allowlist() -> None:
     with (
         patch.object(
-            us_market_service.settings,
+            us_config.settings,
             "us_canonical_market_data_mode",
             "on",
         ),
         patch.object(
-            us_market_service.settings,
+            us_config.settings,
             "us_canonical_shadow_symbols",
             "",
         ),
     ):
-        resolved = us_market_service._observe_us_intraday_canonical_shadow(
+        resolved = us_legacy_compat._observe_us_intraday_canonical_shadow(
             payload=_payload(),
             parsed_payload=_legacy(),
             symbol="AAPL",
@@ -262,13 +263,13 @@ def test_service_on_mode_applies_to_requested_symbol_without_allowlist() -> None
 
 def test_service_off_mode_does_not_call_shadow_adapter() -> None:
     with (
-        patch.object(us_market_service.settings, "us_canonical_market_data_mode", "off"),
+        patch.object(us_config.settings, "us_canonical_market_data_mode", "off"),
         patch.object(
-            us_market_service,
+            us_legacy_compat,
             "compare_yahoo_legacy_to_canonical",
         ) as compare,
     ):
-        us_market_service._observe_us_intraday_canonical_shadow(
+        us_legacy_compat._observe_us_intraday_canonical_shadow(
             payload={},
             parsed_payload={},
             symbol="AAPL",
@@ -368,27 +369,27 @@ def test_daily_service_canary_uses_cache_only_and_never_commits() -> None:
     }
     with (
         patch.object(
-            us_market_service.settings,
+            us_config.settings,
             "us_canonical_market_data_mode",
             "canary",
         ),
         patch.object(
-            us_market_service.settings,
+            us_config.settings,
             "us_canonical_shadow_symbols",
             "AAPL",
         ),
         patch.object(
-            us_market_service,
+            us_legacy_compat,
             "_list_us_ohlc_source_rows",
             return_value=rows,
         ),
         patch.object(
-            us_market_service,
+            us_legacy_compat,
             "is_us_daily_price_finalized",
             return_value=True,
         ),
     ):
-        result = us_market_service.get_us_daily_resolved_canary(
+        result = us_legacy_compat.get_us_daily_resolved_canary(
             db,
             symbol="AAPL",
             legacy_chart=legacy_chart,

@@ -1,4 +1,5 @@
 """Offline regression for the October 23 daily revisions and quote references."""
+from app.us_market import intraday_projection as us_intraday_projection
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
@@ -14,7 +15,7 @@ from app.us_market.daily_ohlcv_acquisition import USDailyOhlcvAcquisitionExecuto
 from app.us_market.daily_ohlcv_platform import USDailyOhlcvPlatform
 from app.us_market.daily_rollout import build_us_daily_acquisition_rollout_state
 from app.us_market.market_data.descriptors import YAHOO_DAILY_DESCRIPTOR, YAHOO_DAILY_RESOURCE_ID
-from app.us_market import market_truth, service
+from app.us_market import market_truth
 from app.us_market.trading_calendar import US_MARKET_TIMEZONE as ET
 from app.us_market.valuation import read_us_valuation_price
 from app.us_market.watchlist_metrics import _latest_distinct_us_daily_rows, _close_value
@@ -136,7 +137,7 @@ def test_watchlist_portfolio_volume_use_one_raw_canonical_series(db):
     event.listen(db.bind, "before_cursor_execute", lambda conn, cursor, sql, *args: statements.append(sql))
     valuation = read_us_valuation_price(db, symbol="TSM", requested_at=NOW)
     rows = _latest_distinct_us_daily_rows(db, symbol="TSM", limit=2, now=NOW)
-    volumes = service._us_daily_volume_totals(db, symbol="TSM", now=NOW)
+    volumes = us_intraday_projection._us_daily_volume_totals(db, symbol="TSM", now=NOW)
     assert valuation.price == Decimal("418.51") and valuation.provider == "alpaca"
     assert valuation.currency == "USD"
     assert rows[0].instrument.venue == "NYSE"
@@ -180,7 +181,7 @@ def test_six_symbols_quote_truth_api_and_ai_reference_parity(db, monkeypatch, sy
         bar(db, symbol, now.date(), close=420, provider="alpaca", received=now - timedelta(minutes=30))
     db.commit()
     bundle = bundle_for(db, monkeypatch, symbol=symbol, now=now)
-    monkeypatch.setattr(service, "read_us_market_truth_bundle", lambda *args, **kwargs: bundle)
+    monkeypatch.setattr(us_intraday_projection, "read_us_market_truth_bundle", lambda *args, **kwargs: bundle)
     result = USResolvedQuoteSnapshotRead.model_validate(get_us_quote_snapshot_api(symbol=symbol, db=db)).model_dump()
     reference = next(ref for ref in bundle.snapshot.comparison_references if ref.purpose.value == "headline_change")
     assert Decimal(str(result["quote"]["previous_close"])) == reference.price == Decimal(str(expected_close))
@@ -188,7 +189,7 @@ def test_six_symbols_quote_truth_api_and_ai_reference_parity(db, monkeypatch, sy
     assert result["quote"]["provider_previous_close_hint"] == "412.35"
     assert result["quote"]["provider_previous_close_hint_trade_date"] is None
     assert result["quote"]["provider_previous_close_hint_price_basis"] == "provider_default"
-    compat = service._market_truth_compat_intraday_payload(bundle=bundle, session_scope="all", interval="1m")
+    compat = us_intraday_projection._market_truth_compat_intraday_payload(bundle=bundle, session_scope="all", interval="1m")
     ai = _us_resolved_quote(result, previous_close_reference=compat, calendar_status=build_us_calendar_status(now))
     assert ai["previous_close"] == expected_close
     assert ai["previous_close_trade_date"] == expected_date.isoformat()
@@ -221,7 +222,7 @@ def test_missing_exact_daily_is_null_instead_of_metadata(db, monkeypatch, hour):
         bar(db, "TSM", DAY, close=418.51, provider="alpaca")
     db.commit()
     bundle = bundle_for(db, monkeypatch, symbol="TSM", now=now)
-    result = service._market_truth_compat_intraday_payload(bundle=bundle, session_scope="all", interval="1m")
+    result = us_intraday_projection._market_truth_compat_intraday_payload(bundle=bundle, session_scope="all", interval="1m")
     assert result["quote_snapshot"]["quote"]["previous_close"] is None
     assert result["quote_snapshot"]["quote"]["previous_close_reason_code"] == "COMPARISON_REFERENCE_UNAVAILABLE"
     from app.ai.market_context.us_context import _us_resolved_quote

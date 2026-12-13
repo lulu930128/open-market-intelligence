@@ -1,4 +1,5 @@
-﻿"""R1F: only injected sessions/projections and real owned fixture threads."""
+"""R1F: only injected sessions/projections and real owned fixture threads."""
+from app.us_market import intraday_projection as us_intraday_projection
 import asyncio
 from contextlib import ExitStack
 from threading import Barrier, Event, Thread
@@ -11,7 +12,6 @@ import pytest
 from app.jobs import service, scheduler
 from app.jobs import us_intraday_materializer_scheduler as publisher
 from app.runtime import RuntimeCoordinator, RuntimeDrainError
-from app.us_market import service as market_service
 from r1d_test_support import isolated_job_lifecycle, offline_asyncio  # noqa: F401
 
 
@@ -19,7 +19,7 @@ def bind(monkeypatch, *, read=None, close=None, rollback=None, factory=None):
     db = SimpleNamespace(close=Mock(side_effect=close), rollback=Mock(side_effect=rollback))
     make = Mock(side_effect=factory or (lambda: db))
     monkeypatch.setattr(publisher, "SessionLocal", make)
-    monkeypatch.setattr(market_service, "get_us_intraday_trend", read or Mock())
+    monkeypatch.setattr(us_intraday_projection, "get_us_intraday_trend", read or Mock())
     return db, make
 
 

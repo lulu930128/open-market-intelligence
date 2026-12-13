@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from app.us_market import intraday_read_model_cache as us_intraday_read_model_cache
+from app.us_market.market_data import legacy_compat as us_legacy_compat
 from copy import deepcopy
 from datetime import date, datetime, timezone
 import unittest
@@ -10,7 +12,6 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
 from app.ai import agentic_tools
-from app.us_market import service as us_market_service
 from app.db.models import (
     Base,
     MacroSeriesObservation,
@@ -35,32 +36,39 @@ from app.us_market.schemas import (
     USSourceHealthRead,
 )
 from app.us_market.price_store import list_us_daily_prices
-from app.us_market.service import (
-    USStockNotFoundError,
-    build_us_source_health,
-    create_us_watchlist_group,
-    create_us_watchlist_item,
-    get_us_sec_fundamental_summary,
-    get_us_watchlist_ranking,
-    get_us_watchlist_technical_radar,
-    get_us_intraday_trend,
-    list_us_ohlc_chart_data,
-    list_us_watchlist_items,
-    list_us_watchlist_symbols,
-    refresh_us_daily_prices,
-    refresh_us_daily_prices_from_yahoo_chart,
-    refresh_us_sec_companyfacts,
-    refresh_us_watchlist_resources,
-    repair_us_daily_price_quality,
-    search_us_stocks,
-    snapshot_us_source_health,
+from app.us_market.catalog_store import upsert_us_symbol_records
+from app.us_market.catalog_sync import search_us_stocks
+from app.us_market.daily_price_quality import repair_us_daily_price_quality
+from app.us_market.errors import USStockNotFoundError
+from app.us_market.fundamentals_store import (
     upsert_macro_series_observation_records,
     upsert_us_company_profile_records,
     upsert_us_corporate_action_records,
-    upsert_us_daily_price_records,
     upsert_us_sec_fact_records,
     upsert_us_short_volume_records,
-    upsert_us_symbol_records,
+)
+from app.us_market.intraday_projection import get_us_intraday_trend
+from app.us_market.market_data.legacy_compat import (
+    list_us_ohlc_chart_data,
+    refresh_us_daily_prices,
+    refresh_us_daily_prices_from_yahoo_chart,
+)
+from app.us_market.price_store import upsert_us_daily_price_records
+from app.us_market.sec_reports import (
+    get_us_sec_fundamental_summary,
+    refresh_us_sec_companyfacts,
+)
+from app.us_market.source_health import build_us_source_health, snapshot_us_source_health
+from app.us_market.watchlist_operations import (
+    create_us_watchlist_item,
+    get_us_watchlist_ranking,
+    get_us_watchlist_technical_radar,
+    refresh_us_watchlist_resources,
+)
+from app.us_market.watchlist_store import (
+    create_us_watchlist_group,
+    list_us_watchlist_items,
+    list_us_watchlist_symbols,
 )
 from app.us_market.sources import (
     USDailyPriceRecord,
@@ -464,8 +472,8 @@ FRED_OBSERVATIONS_SAMPLE = {
 
 class USMarketSourceParsingTests(unittest.TestCase):
     def setUp(self) -> None:
-        us_market_service._US_INTRADAY_CACHE.clear()
-        us_market_service._US_INTRADAY_LAST_GOOD.clear()
+        us_intraday_read_model_cache._US_INTRADAY_CACHE.clear()
+        us_legacy_compat._US_INTRADAY_LAST_GOOD.clear()
 
     def test_us_intraday_read_cache_survives_five_second_poll_cycles(self) -> None:
         key = (1, "TSM", "regular", "1m", "regular")
@@ -475,9 +483,9 @@ class USMarketSourceParsingTests(unittest.TestCase):
             },
             "points": [{"time": datetime.now(timezone.utc).isoformat()}],
         }
-        with patch("app.us_market.service.time.monotonic", side_effect=(100.0, 115.0)):
-            us_market_service._set_us_intraday_cache(key, payload)
-            cached = us_market_service._get_us_intraday_cache(key)
+        with patch("app.us_market.intraday_read_model_cache.time.monotonic", side_effect=(100.0, 115.0)):
+            us_intraday_read_model_cache.set_us_intraday_read_cache(key, payload)
+            cached = us_intraday_read_model_cache.get_us_intraday_read_cache(key)
 
         self.assertEqual(cached, payload)
 
@@ -488,9 +496,9 @@ class USMarketSourceParsingTests(unittest.TestCase):
             "current_source_status": {"freshness_status": "current"},
             "points": [{"time": "2020-01-01T00:00:00+00:00"}],
         }
-        with patch("app.us_market.service.time.monotonic", side_effect=(100.0, 101.0)):
-            us_market_service._set_us_intraday_cache(key, payload)
-            cached = us_market_service._get_us_intraday_cache(key)
+        with patch("app.us_market.intraday_read_model_cache.time.monotonic", side_effect=(100.0, 101.0)):
+            us_intraday_read_model_cache.set_us_intraday_read_cache(key, payload)
+            cached = us_intraday_read_model_cache.get_us_intraday_read_cache(key)
 
         self.assertIsNone(cached)
 
@@ -624,7 +632,7 @@ class USMarketSourceParsingTests(unittest.TestCase):
         self.assertEqual(trend["volume_coverage"]["extended_unavailable_point_count"], 2)
         self.assertTrue(any("zero-filled" in warning for warning in trend["warnings"]))
 
-    @patch("app.us_market.service.fetch_yahoo_chart_payload")
+    @patch("app.us_market.intraday_acquisition.fetch_yahoo_chart_payload")
     def test_get_us_intraday_trend_without_db_is_truthful_cache_miss(self, mock_fetch) -> None:
         mock_fetch.return_value = (
             YAHOO_CHART_INTRADAY_SAMPLE,
@@ -639,7 +647,7 @@ class USMarketSourceParsingTests(unittest.TestCase):
         self.assertEqual(trend["source_status"]["freshness_status"], "missing")
         self.assertFalse(trend["source_status"]["has_usable_data"])
 
-    @patch("app.us_market.service.fetch_yahoo_chart_payload")
+    @patch("app.us_market.intraday_acquisition.fetch_yahoo_chart_payload")
     def test_get_us_intraday_trend_can_read_with_db_without_persisting_history(
         self,
         mock_fetch,
@@ -662,7 +670,7 @@ class USMarketSourceParsingTests(unittest.TestCase):
             )
             db.commit()
             with patch.object(
-                us_market_service,
+                us_legacy_compat,
                 "_persist_us_intraday_history",
             ) as persist_history:
                 trend = get_us_intraday_trend(
@@ -690,7 +698,7 @@ class USMarketSourceParsingTests(unittest.TestCase):
             ]
         }
 
-        status = us_market_service._build_us_intraday_source_status(
+        status = us_legacy_compat._build_us_intraday_source_status(
             payload,
             session_scope="regular",
             now=datetime(2026, 7, 24, 15, 6, tzinfo=timezone.utc),
@@ -712,7 +720,7 @@ class USMarketSourceParsingTests(unittest.TestCase):
             ]
         }
 
-        status = us_market_service._build_us_intraday_source_status(
+        status = us_legacy_compat._build_us_intraday_source_status(
             payload,
             session_scope="regular",
             now=datetime(2026, 7, 24, 15, 6, tzinfo=timezone.utc),
@@ -724,12 +732,12 @@ class USMarketSourceParsingTests(unittest.TestCase):
 
     def test_us_intraday_last_good_cache_is_bounded(self) -> None:
         with patch.object(
-            us_market_service,
+            us_legacy_compat,
             "US_INTRADAY_LAST_GOOD_MAX_ENTRIES",
             2,
         ):
             for index, symbol in enumerate(("AAPL", "MSFT", "TSM"), start=1):
-                us_market_service._remember_us_intraday_last_good(
+                us_legacy_compat._remember_us_intraday_last_good(
                     f"US:{symbol}:regular",
                     {
                         "points": [
@@ -742,11 +750,11 @@ class USMarketSourceParsingTests(unittest.TestCase):
                 )
 
         self.assertEqual(
-            list(us_market_service._US_INTRADAY_LAST_GOOD),
+            list(us_legacy_compat._US_INTRADAY_LAST_GOOD),
             ["US:MSFT:regular", "US:TSM:regular"],
         )
 
-    @patch("app.us_market.service.fetch_yahoo_chart_payload")
+    @patch("app.us_market.intraday_acquisition.fetch_yahoo_chart_payload")
     def test_us_intraday_read_does_not_use_provider_or_legacy_last_good_memory(
         self,
         mock_fetch,
@@ -756,7 +764,7 @@ class USMarketSourceParsingTests(unittest.TestCase):
             "https://example.test/chart/MU",
         )
         initial = get_us_intraday_trend(symbol="mu")
-        us_market_service._US_INTRADAY_CACHE.clear()
+        us_intraday_read_model_cache._US_INTRADAY_CACHE.clear()
         mock_fetch.side_effect = RuntimeError("upstream unavailable")
 
         fallback = get_us_intraday_trend(symbol="mu")
@@ -773,7 +781,7 @@ class USMarketSourceParsingTests(unittest.TestCase):
         self.assertFalse(fallback["source_status"]["is_fallback"])
         self.assertFalse(fallback["source_status"]["has_usable_data"])
 
-    @patch("app.us_market.service.fetch_yahoo_chart_payload")
+    @patch("app.us_market.intraday_acquisition.fetch_yahoo_chart_payload")
     def test_get_us_intraday_trend_preserves_all_scope_on_cache_miss(self, mock_fetch) -> None:
         mock_fetch.return_value = (
             YAHOO_CHART_INTRADAY_EXTENDED_SAMPLE,
@@ -786,7 +794,7 @@ class USMarketSourceParsingTests(unittest.TestCase):
         self.assertEqual(trend["session_scope"], "all")
         self.assertEqual(trend["point_count"], 0)
 
-    @patch("app.us_market.service.fetch_yahoo_chart_payload")
+    @patch("app.us_market.intraday_acquisition.fetch_yahoo_chart_payload")
     def test_us_stock_intraday_read_does_not_bootstrap_or_derive_volume_pace(
         self,
         mock_fetch,
@@ -895,8 +903,8 @@ class USMarketSourceParsingTests(unittest.TestCase):
 
 class USMarketStorageIsolationTests(unittest.TestCase):
     def setUp(self) -> None:
-        us_market_service._US_INTRADAY_CACHE.clear()
-        us_market_service._US_INTRADAY_LAST_GOOD.clear()
+        us_intraday_read_model_cache._US_INTRADAY_CACHE.clear()
+        us_legacy_compat._US_INTRADAY_LAST_GOOD.clear()
         self.engine = create_engine("sqlite:///:memory:")
         Base.metadata.create_all(bind=self.engine)
         self.db = Session(self.engine)
@@ -937,7 +945,7 @@ class USMarketStorageIsolationTests(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0].symbol, "SOX")
 
-    @patch("app.ai.agentic_tools.us_market_service.get_us_intraday_trend")
+    @patch("app.us_market.intraday_projection.get_us_intraday_trend")
     def test_read_us_stock_context_fetches_intraday_when_requested(self, mock_intraday) -> None:
         self._add_market_identity("MU")
         upsert_us_daily_price_records(
@@ -1048,7 +1056,7 @@ class USMarketStorageIsolationTests(unittest.TestCase):
         )
         self.assertNotIn("_resolved_market_data", context["summary"]["intraday"])
 
-    @patch("app.ai.agentic_tools.us_market_service.get_us_intraday_trend")
+    @patch("app.us_market.intraday_projection.get_us_intraday_trend")
     def test_read_us_stock_context_selects_exact_historical_close(
         self,
         mock_intraday,
@@ -1270,9 +1278,9 @@ class USMarketStorageIsolationTests(unittest.TestCase):
         self.assertEqual(macro_result["inserted_count"], 2)
         self.assertEqual(self.db.query(MacroSeriesObservation).count(), 2)
 
-    @patch("app.us_market.service.fetch_sec_submissions_payload")
-    @patch("app.us_market.service.fetch_sec_companyfacts_payload")
-    @patch("app.us_market.service.fetch_sec_company_tickers_exchange_payload")
+    @patch("app.us_market.sec_reports.fetch_sec_submissions_payload")
+    @patch("app.us_market.sec_reports.fetch_sec_companyfacts_payload")
+    @patch("app.us_market.catalog_sync.fetch_sec_company_tickers_exchange_payload")
     def test_sec_fact_refresh_resolves_missing_cik_from_sec_mapping(
         self,
         mock_fetch_sec_tickers,
@@ -1304,7 +1312,7 @@ class USMarketStorageIsolationTests(unittest.TestCase):
         )
 
         with patch(
-            "app.us_market.service.settings.us_sec_user_agent",
+            "app.config.settings.us_sec_user_agent",
             "Open Market Intelligence tests contact=test@example.com",
         ):
             result = refresh_us_sec_companyfacts(self.db, symbol="MU")
@@ -1552,7 +1560,7 @@ class USMarketStorageIsolationTests(unittest.TestCase):
         self.assertEqual(self.db.query(WatchlistGroup).count(), 0)
         self.assertEqual(self.db.query(WatchlistItem).count(), 0)
 
-    @patch("app.us_market.service.fetch_yahoo_chart_payload")
+    @patch("app.us_market.catalog_sync.fetch_yahoo_chart_payload")
     def test_create_us_watchlist_item_discovers_missing_stock_from_yahoo(self, mock_fetch) -> None:
         mock_fetch.return_value = (
             YAHOO_CHART_DISCOVERY_SAMPLE,
@@ -1581,7 +1589,7 @@ class USMarketStorageIsolationTests(unittest.TestCase):
         self.assertEqual(mock_fetch.call_args.kwargs["range_value"], "5d")
         self.assertEqual(mock_fetch.call_args.kwargs["interval"], "1d")
 
-    @patch("app.us_market.service.fetch_yahoo_chart_payload")
+    @patch("app.us_market.catalog_sync.fetch_yahoo_chart_payload")
     def test_create_us_watchlist_item_does_not_write_unknown_symbol(self, mock_fetch) -> None:
         mock_fetch.side_effect = USMarketDataFetchError("No data found for this symbol.")
         group = create_us_watchlist_group(
@@ -1684,7 +1692,7 @@ class USMarketStorageIsolationTests(unittest.TestCase):
         )
 
         with patch(
-            "app.us_market.service.expected_us_daily_price_date",
+            "app.us_market.watchlist_operations.expected_us_daily_price_date",
             return_value=date(2026, 5, 29),
         ):
             ranking = get_us_watchlist_ranking(
@@ -1776,7 +1784,7 @@ class USMarketStorageIsolationTests(unittest.TestCase):
         upsert_canonical_us_daily_price_records(self.db, records)
 
         with patch(
-            "app.us_market.service.expected_us_daily_price_date",
+            "app.us_market.watchlist_operations.expected_us_daily_price_date",
             return_value=date(2026, 5, 29),
         ):
             ranking = get_us_watchlist_ranking(self.db, group_id=group.id)
@@ -1844,7 +1852,7 @@ class USMarketStorageIsolationTests(unittest.TestCase):
         upsert_canonical_us_daily_price_records(self.db, records)
 
         with patch(
-            "app.us_market.service._latest_distinct_us_daily_rows",
+            "app.us_market.watchlist_metrics._latest_distinct_us_daily_rows",
             side_effect=AssertionError("Radar must not read legacy provider rows."),
         ):
             radar = get_us_watchlist_technical_radar(
@@ -1897,7 +1905,7 @@ class USMarketStorageIsolationTests(unittest.TestCase):
         )
 
         with patch(
-            "app.us_market.service.expected_us_daily_price_date",
+            "app.us_market.watchlist_operations.expected_us_daily_price_date",
             return_value=date(2026, 6, 8),
         ):
             ranking = get_us_watchlist_ranking(
@@ -1946,7 +1954,7 @@ class USMarketStorageIsolationTests(unittest.TestCase):
         )
 
         with patch(
-            "app.us_market.service.expected_us_daily_price_date",
+            "app.us_market.watchlist_operations.expected_us_daily_price_date",
             return_value=date(2026, 6, 5),
         ):
             ranking = get_us_watchlist_ranking(
@@ -2011,7 +2019,7 @@ class USMarketStorageIsolationTests(unittest.TestCase):
         self.db.commit()
 
         with patch(
-            "app.us_market.service.expected_us_daily_price_date",
+            "app.us_market.watchlist_operations.expected_us_daily_price_date",
             return_value=date(2026, 6, 8),
         ):
             ranking = get_us_watchlist_ranking(
@@ -2024,7 +2032,7 @@ class USMarketStorageIsolationTests(unittest.TestCase):
         self.assertEqual(ranking["results"][0]["close"], 100.0)
         self.assertEqual(ranking["stale_symbol_count"], 1)
 
-    @patch("app.us_market.service.fetch_yahoo_chart_payload")
+    @patch("app.us_market.intraday_acquisition.fetch_yahoo_chart_payload")
     def test_us_intraday_cache_miss_does_not_select_raw_daily_close(self, mock_fetch) -> None:
         self._add_market_identity("IBM")
         upsert_canonical_us_daily_price_records(
@@ -2077,7 +2085,7 @@ class USMarketStorageIsolationTests(unittest.TestCase):
         self.assertEqual(trend["point_count"], 0)
         self.assertIsNone(trend["previous_close"])
 
-    @patch("app.us_market.service.fetch_yahoo_chart_payload")
+    @patch("app.us_market.intraday_acquisition.fetch_yahoo_chart_payload")
     def test_us_intraday_cache_miss_does_not_fetch_previous_regular_session(
         self,
         mock_fetch,
@@ -2115,7 +2123,7 @@ class USMarketStorageIsolationTests(unittest.TestCase):
         self.assertEqual(trend["point_count"], 0)
         self.assertIsNone(trend["previous_close"])
 
-    @patch("app.us_market.service.fetch_yahoo_chart_payload")
+    @patch("app.us_market.intraday_acquisition.fetch_yahoo_chart_payload")
     def test_us_intraday_cache_miss_does_not_use_preclose_raw_daily_reference(
         self,
         mock_fetch,
@@ -2174,7 +2182,7 @@ class USMarketStorageIsolationTests(unittest.TestCase):
         self.assertEqual(trend["point_count"], 0)
         self.assertIsNone(trend["previous_close"])
 
-    @patch("app.us_market.service.fetch_yahoo_chart_payload")
+    @patch("app.us_market.intraday_acquisition.fetch_yahoo_chart_payload")
     def test_us_intraday_cache_miss_does_not_read_unresolved_daily_rows(
         self,
         mock_fetch,
@@ -2293,13 +2301,13 @@ class USMarketStorageIsolationTests(unittest.TestCase):
         )
 
         with patch(
-            "app.us_market.service.expected_us_daily_price_date",
+            "app.us_market.watchlist_operations.expected_us_daily_price_date",
             return_value=date(2026, 5, 29),
         ), patch(
-            "app.us_market.service.get_us_intraday_trend",
+            "app.us_market.intraday_projection.get_us_intraday_trend",
             side_effect=AssertionError("ranking called full intraday trend"),
         ) as full_intraday, patch(
-            "app.us_market.service._get_us_current_quote_overlay"
+            "app.us_market.watchlist_operations._get_us_current_quote_overlay"
         ) as mock_overlay:
             mock_overlay.return_value = {
                 "time": "2026-06-05T13:45:00-04:00",
@@ -2448,14 +2456,14 @@ class USMarketStorageIsolationTests(unittest.TestCase):
 
         with (
             patch(
-                "app.us_market.service._refresh_us_watchlist_daily_through_platform",
+                "app.us_market.watchlist_operations._refresh_us_watchlist_daily_through_platform",
                 side_effect=daily_result,
             ) as daily_mock,
             patch(
-                "app.us_market.service.refresh_us_company_profile_from_alphavantage",
+                "app.us_market.watchlist_operations.refresh_us_company_profile_from_alphavantage",
                 side_effect=profile_result,
             ) as profile_mock,
-            patch("app.us_market.service.refresh_us_sec_companyfacts", side_effect=facts_result) as facts_mock,
+            patch("app.us_market.watchlist_operations.refresh_us_sec_companyfacts", side_effect=facts_result) as facts_mock,
         ):
             result = refresh_us_watchlist_resources(
                 self.db,
@@ -2536,7 +2544,7 @@ class USMarketStorageIsolationTests(unittest.TestCase):
         labeled_results = search_us_stocks(self.db, keyword="MU / Micron", limit=5)
         self.assertEqual(labeled_results[0].symbol, "MU")
 
-    @patch("app.us_market.service.fetch_yahoo_chart_payload")
+    @patch("app.us_market.catalog_sync.fetch_yahoo_chart_payload")
     def test_us_stock_search_discovers_exact_missing_symbol(self, mock_fetch) -> None:
         mock_fetch.return_value = (
             YAHOO_CHART_DISCOVERY_SAMPLE,
@@ -2556,7 +2564,7 @@ class USMarketStorageIsolationTests(unittest.TestCase):
         self.assertEqual(stock.listing_source, "discovered_yahoo_chart")
         self.assertEqual(mock_fetch.call_args.kwargs["symbol"], "SPCX")
 
-    @patch("app.us_market.service.fetch_yahoo_chart_payload")
+    @patch("app.us_market.catalog_sync.fetch_yahoo_chart_payload")
     def test_us_stock_search_keeps_empty_result_when_discovery_fails(self, mock_fetch) -> None:
         mock_fetch.side_effect = USMarketDataFetchError("No data found for this symbol.")
 
@@ -2876,7 +2884,7 @@ class USMarketStorageIsolationTests(unittest.TestCase):
         ]
         upsert_us_daily_price_records(self.db, records)
 
-        with patch("app.us_market.service.refresh_us_daily_prices") as refresh_mock:
+        with patch("app.us_market.market_data.legacy_compat.refresh_us_daily_prices") as refresh_mock:
             chart = list_us_ohlc_chart_data(
                 self.db,
                 symbol="MU",
@@ -2924,7 +2932,7 @@ class USMarketStorageIsolationTests(unittest.TestCase):
         ]
         upsert_us_daily_price_records(self.db, records)
 
-        with patch("app.us_market.service.refresh_us_daily_prices") as refresh_mock:
+        with patch("app.us_market.market_data.legacy_compat.refresh_us_daily_prices") as refresh_mock:
             refresh_mock.return_value = {
                 "status": "success",
                 "provider": "yahoo_chart",
@@ -3060,7 +3068,7 @@ class USMarketStorageIsolationTests(unittest.TestCase):
         )
         upsert_us_daily_price_records(self.db, records)
 
-        with patch("app.us_market.service.refresh_us_daily_prices") as refresh_mock:
+        with patch("app.us_market.market_data.legacy_compat.refresh_us_daily_prices") as refresh_mock:
             refresh_mock.return_value = {
                 "status": "success",
                 "provider": "yahoo_chart",
@@ -3136,7 +3144,7 @@ class USMarketStorageIsolationTests(unittest.TestCase):
         )
         upsert_us_daily_price_records(self.db, records)
 
-        with patch("app.us_market.service.refresh_us_daily_prices") as refresh_mock:
+        with patch("app.us_market.market_data.legacy_compat.refresh_us_daily_prices") as refresh_mock:
             refresh_mock.side_effect = USMarketDataFetchError("proxy down")
             chart = list_us_ohlc_chart_data(
                 self.db,
@@ -3174,7 +3182,7 @@ class USMarketStorageIsolationTests(unittest.TestCase):
         ]
         upsert_us_daily_price_records(self.db, records)
 
-        with patch("app.us_market.service.refresh_us_daily_prices") as refresh_mock:
+        with patch("app.us_market.market_data.legacy_compat.refresh_us_daily_prices") as refresh_mock:
             refresh_mock.side_effect = USMarketDataFetchError("provider down")
             chart = list_us_ohlc_chart_data(
                 self.db,
@@ -3448,7 +3456,7 @@ class USMarketStorageIsolationTests(unittest.TestCase):
             ],
         )
 
-        with patch("app.us_market.service.refresh_us_daily_ohlcv") as refresh_mock:
+        with patch("app.us_market.daily_price_quality.refresh_us_daily_ohlcv") as refresh_mock:
             refresh_mock.side_effect = lambda **kwargs: {
                 "status": "success",
                 "provider": "canonical",
@@ -3477,8 +3485,8 @@ class USMarketStorageIsolationTests(unittest.TestCase):
         for call in refresh_mock.call_args_list:
             self.assertEqual(call.kwargs["outputsize"], "compact")
 
-    @patch("app.us_market.service.parse_yahoo_daily_prices")
-    @patch("app.us_market.service.fetch_yahoo_chart_payload")
+    @patch("app.us_market.market_data.legacy_compat.parse_yahoo_daily_prices")
+    @patch("app.us_market.market_data.legacy_compat.fetch_yahoo_chart_payload")
     def test_us_yahoo_refresh_skips_unfinalized_daily_row(
         self,
         mock_fetch,
@@ -3522,7 +3530,7 @@ class USMarketStorageIsolationTests(unittest.TestCase):
         ]
 
         with patch(
-            "app.us_market.service.expected_us_daily_price_date",
+            "app.us_market.market_data.legacy_compat.expected_us_daily_price_date",
             return_value=date(2026, 6, 5),
         ):
             result = refresh_us_daily_prices_from_yahoo_chart(
@@ -3540,7 +3548,7 @@ class USMarketStorageIsolationTests(unittest.TestCase):
         self.assertEqual([row.trade_date for row in rows], [date(2026, 6, 5)])
         self.assertIn("2026-06-08", result["warnings"][0])
 
-    @patch("app.us_market.service.fetch_yahoo_chart_payload")
+    @patch("app.us_market.market_data.legacy_compat.fetch_yahoo_chart_payload")
     def test_us_yahoo_full_refresh_uses_ten_year_range_for_stocks(self, mock_fetch) -> None:
         mock_fetch.return_value = (
             {"chart": {"result": [{"timestamp": [], "indicators": {"quote": [{}]}}]}},
@@ -3557,7 +3565,7 @@ class USMarketStorageIsolationTests(unittest.TestCase):
         self.assertEqual(result["fetched_count"], 0)
         self.assertEqual(mock_fetch.call_args.kwargs["range_value"], "10y")
 
-    @patch("app.us_market.service.fetch_yahoo_chart_payload")
+    @patch("app.us_market.market_data.legacy_compat.fetch_yahoo_chart_payload")
     def test_us_yahoo_full_refresh_uses_ten_year_range_for_indices(self, mock_fetch) -> None:
         mock_fetch.return_value = (
             {"chart": {"result": [{"timestamp": [], "indicators": {"quote": [{}]}}]}},
@@ -3609,7 +3617,7 @@ class USMarketStorageIsolationTests(unittest.TestCase):
         ]
         upsert_us_daily_price_records(self.db, records)
 
-        with patch("app.us_market.service.refresh_us_daily_prices") as refresh_mock:
+        with patch("app.us_market.market_data.legacy_compat.refresh_us_daily_prices") as refresh_mock:
             refresh_mock.return_value = {
                 "status": "success",
                 "provider": "yahoo_chart",
@@ -3640,7 +3648,7 @@ class USMarketStorageIsolationTests(unittest.TestCase):
         self.assertEqual(chart["backfill"]["message"], "mocked")
 
     def test_us_ohlc_refresh_uses_requested_provider(self) -> None:
-        with patch("app.us_market.service.refresh_us_daily_prices") as refresh_mock:
+        with patch("app.us_market.market_data.legacy_compat.refresh_us_daily_prices") as refresh_mock:
             refresh_mock.return_value = {
                 "status": "success",
                 "provider": "yahoo_chart",
@@ -3683,10 +3691,10 @@ class USMarketStorageIsolationTests(unittest.TestCase):
         }
 
         with (
-            patch("app.us_market.service.settings.alphavantage_api_key", "demo"),
-            patch("app.us_market.service.refresh_us_daily_prices_from_alphavantage") as alpha_mock,
+            patch("app.config.settings.alphavantage_api_key", "demo"),
+            patch("app.us_market.market_data.legacy_compat.refresh_us_daily_prices_from_alphavantage") as alpha_mock,
             patch(
-                "app.us_market.service.refresh_us_daily_prices_from_yahoo_chart",
+                "app.us_market.market_data.legacy_compat.refresh_us_daily_prices_from_yahoo_chart",
                 return_value=yahoo_result,
             ) as yahoo_mock,
         ):
@@ -3713,13 +3721,13 @@ class USMarketStorageIsolationTests(unittest.TestCase):
         }
 
         with (
-            patch("app.us_market.service.settings.alphavantage_api_key", "demo"),
+            patch("app.config.settings.alphavantage_api_key", "demo"),
             patch(
-                "app.us_market.service.refresh_us_daily_prices_from_alphavantage",
+                "app.us_market.market_data.legacy_compat.refresh_us_daily_prices_from_alphavantage",
                 return_value=alpha_result,
             ) as alpha_mock,
             patch(
-                "app.us_market.service.refresh_us_daily_prices_from_yahoo_chart",
+                "app.us_market.market_data.legacy_compat.refresh_us_daily_prices_from_yahoo_chart",
                 side_effect=USMarketDataFetchError("Yahoo unavailable"),
             ) as yahoo_mock,
         ):
@@ -3761,7 +3769,7 @@ class USMarketStorageIsolationTests(unittest.TestCase):
         ]
         upsert_us_daily_price_records(self.db, records)
 
-        with patch("app.us_market.service.refresh_us_daily_prices") as refresh_mock:
+        with patch("app.us_market.market_data.legacy_compat.refresh_us_daily_prices") as refresh_mock:
             chart = list_us_ohlc_chart_data(
                 self.db,
                 symbol="MU",
@@ -3801,7 +3809,7 @@ class USMarketStorageIsolationTests(unittest.TestCase):
         upsert_us_daily_price_records(self.db, records)
 
         with patch(
-            "app.us_market.service.refresh_us_daily_prices",
+            "app.us_market.market_data.legacy_compat.refresh_us_daily_prices",
             return_value={
                 "status": "success",
                 "provider": "yahoo_chart",

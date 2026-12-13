@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from app.us_market import intraday_projection as us_intraday_projection
 from datetime import datetime
 import unittest
 from unittest.mock import ANY, patch
@@ -255,7 +256,7 @@ class USQuoteSessionContractTests(unittest.TestCase):
 
     def test_intraday_execution_forwards_session_scope(self) -> None:
         with patch.object(
-            agentic_execution.us_market_service,
+            us_intraday_projection,
             "get_us_intraday_trend",
             return_value={"point_count": 1},
         ) as intraday:
@@ -294,7 +295,7 @@ class USQuoteSessionContractTests(unittest.TestCase):
         self.assertEqual(warnings, [])
         self.assertEqual(plan["tool_plan"][0]["args"]["interval"], "5m")
         with patch.object(
-            agentic_execution.us_market_service,
+            us_intraday_projection,
             "get_us_intraday_trend",
             return_value={"effective_interval": "5m"},
         ) as intraday:

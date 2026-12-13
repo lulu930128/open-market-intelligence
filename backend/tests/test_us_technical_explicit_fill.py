@@ -1,4 +1,12 @@
 """US Round 1: real canonical persistence/resolution, isolated provider fixture."""
+from app.us_market import (
+    daily_ohlcv_chart as us_daily_ohlcv_chart,
+    fundamentals_store as us_fundamentals_store,
+    intraday_projection as us_intraday_projection,
+    research_service as us_research_service,
+    sec_reports as us_sec_reports,
+    source_health as us_source_health,
+)
 from datetime import date, datetime, time, timedelta, timezone
 
 import pytest
@@ -14,7 +22,7 @@ from app.ai.capability_resolution_registry import capability_dependency_closure
 from app.ai.market_context.us_context import USContextDependencies, read_us_stock_context
 from app.config import settings
 from app.db.models import Base, RawFetchResult, SourceRegistry, USDailyPrice, USStockMaster
-from app.us_market import daily_ohlcv_acquisition, daily_ohlcv_platform, service
+from app.us_market import daily_ohlcv_acquisition, daily_ohlcv_platform
 from app.us_market.daily_ohlcv_acquisition import USDailyOhlcvAcquisitionExecutor, USProviderPayload
 from app.us_market.daily_ohlcv_platform import USDailyOhlcvPlatform
 from app.us_market.daily_rollout import build_us_daily_operation_rollout_state, us_daily_full_market_acquisition_enabled
@@ -140,9 +148,9 @@ def test_stale_bounded_fill_persists_and_rereads(db, monkeypatch, capability, re
     before = build_us_market_research(db, symbol="AMD", now=NOW, include_market_coverage=False)
     assert "DAILY_BARS_NOT_CURRENT" in before["technical_indicators"]["quality"]["reason_codes"]
     if capability == "technical.structure":
-        monkeypatch.setattr(service, "build_us_source_health", lambda **kwargs: {"entries": []})
-        monkeypatch.setattr(service, "get_us_quote_snapshot", forbid)
-        monkeypatch.setattr(service, "get_us_intraday_trend", forbid)
+        monkeypatch.setattr(us_source_health, "build_us_source_health", lambda **kwargs: {"entries": []})
+        monkeypatch.setattr(us_intraday_projection, "get_us_quote_snapshot", forbid)
+        monkeypatch.setattr(us_intraday_projection, "get_us_intraday_trend", forbid)
         response = ai_ask.ask(db=db, payload=AiAskV4Request(
             question="AMD technical structure", target={"type": "us_stock", "id": "AMD"},
             output="evidence_only", mode="data_only", realtime_policy="prefer_live",
@@ -191,9 +199,9 @@ def test_cache_only_session_does_not_write_or_acquire(db, monkeypatch):
 def test_public_ask_read_only_purity_even_when_caller_requests_fetch(db, monkeypatch, realtime, trusted):
     seed(db, latest=date(2026, 9, 25))
     monkeypatch.setattr(USDailyOhlcvAcquisitionExecutor, "acquire_bar_observations", forbid)
-    monkeypatch.setattr(service, "get_us_quote_snapshot", forbid)
-    monkeypatch.setattr(service, "get_us_intraday_trend", forbid)
-    monkeypatch.setattr(service, "build_us_source_health", lambda **kwargs: {"entries": []})
+    monkeypatch.setattr(us_intraday_projection, "get_us_quote_snapshot", forbid)
+    monkeypatch.setattr(us_intraday_projection, "get_us_intraday_trend", forbid)
+    monkeypatch.setattr(us_source_health, "build_us_source_health", lambda **kwargs: {"entries": []})
     statements = []
     event.listen(db.get_bind(), "before_cursor_execute", lambda conn, cursor, statement, *rest: statements.append(statement))
     response = ai_ask.ask(db=db, payload=AiAskV4Request(
@@ -258,11 +266,22 @@ def test_historical_missing_pending_has_typed_reason_and_no_fallback(db, request
 def test_historical_context_uses_same_engine_pinned_to_requested_completed_session(db, monkeypatch):
     seed(db)
     requested = date(2026, 9, 1)
-    monkeypatch.setattr(service, "build_us_source_health", lambda **kwargs: {"entries": []})
-    monkeypatch.setattr(service, "get_us_quote_snapshot", forbid)
-    monkeypatch.setattr(service, "get_us_intraday_trend", forbid)
+    monkeypatch.setattr(us_source_health, "build_us_source_health", lambda **kwargs: {"entries": []})
+    monkeypatch.setattr(us_intraday_projection, "get_us_quote_snapshot", forbid)
+    monkeypatch.setattr(us_intraday_projection, "get_us_intraday_trend", forbid)
     monkeypatch.setattr(USDailyOhlcvAcquisitionExecutor, "acquire_bar_observations", forbid)
-    deps = USContextDependencies(us_market_service=service, latest_profile=forbid, scan_us_stock_gaps=agentic_tools.scan_us_stock_gaps, now=lambda: NOW)
+    deps = USContextDependencies(
+        get_us_quote_snapshot=us_intraday_projection.get_us_quote_snapshot,
+        get_us_sec_fundamental_summary=us_sec_reports.get_us_sec_fundamental_summary,
+        get_us_sec_financial_contract=us_sec_reports.get_us_sec_financial_contract,
+        get_us_sec_insider_transactions=us_sec_reports.get_us_sec_insider_transactions,
+        get_us_sec_institutional_holdings=us_sec_reports.get_us_sec_institutional_holdings,
+        list_us_corporate_actions=us_fundamentals_store.list_us_corporate_actions,
+        list_us_short_volumes=us_fundamentals_store.list_us_short_volumes,
+        build_us_source_health=us_source_health.build_us_source_health,
+        get_us_intraday_trend=us_intraday_projection.get_us_intraday_trend,
+        read_us_daily_ohlcv_chart=us_daily_ohlcv_chart.read_us_daily_ohlcv_chart,
+        build_us_market_research=us_research_service.build_us_market_research, latest_profile=forbid, scan_us_stock_gaps=agentic_tools.scan_us_stock_gaps, now=lambda: NOW)
     context = read_us_stock_context(db=db, symbol="AMD", dependencies=deps, market_data_params={"requested_capabilities": ["technical.indicators", "technical.structure"], "trade_date": requested.isoformat()})
     research = context["data"]["resolved_research"]
     expected = build_us_market_research(db, symbol="AMD", now=NOW, to_date=requested, include_market_coverage=False)
@@ -287,7 +306,7 @@ def test_historical_context_uses_same_engine_pinned_to_requested_completed_sessi
 def test_public_ask_preserves_historical_technical_semantics(db, monkeypatch, requested, status, reason):
     seed(db)
     monkeypatch.setattr(USDailyOhlcvAcquisitionExecutor, "acquire_bar_observations", forbid)
-    monkeypatch.setattr(service, "build_us_source_health", lambda **kwargs: {"entries": []})
+    monkeypatch.setattr(us_source_health, "build_us_source_health", lambda **kwargs: {"entries": []})
     response = ai_ask.ask(db=db, payload=AiAskV4Request(
         question="AMD technical indicators", target={"type": "us_stock", "id": "AMD"},
         output="evidence_only", mode="data_only", realtime_policy="cache_only",

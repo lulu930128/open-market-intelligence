@@ -42,7 +42,17 @@ from app.us_market.volume_semantics import summarize_intraday_volume
 
 @dataclass(frozen=True)
 class USContextDependencies:
-    us_market_service: Any
+    get_us_quote_snapshot: Callable[..., Any]
+    get_us_sec_fundamental_summary: Callable[..., Any]
+    get_us_sec_financial_contract: Callable[..., Any]
+    get_us_sec_insider_transactions: Callable[..., Any]
+    get_us_sec_institutional_holdings: Callable[..., Any]
+    list_us_corporate_actions: Callable[..., Any]
+    list_us_short_volumes: Callable[..., Any]
+    build_us_source_health: Callable[..., Any]
+    get_us_intraday_trend: Callable[..., Any]
+    read_us_daily_ohlcv_chart: Callable[..., Any]
+    build_us_market_research: Callable[..., Any]
     latest_profile: Callable[..., Any]
     scan_us_stock_gaps: Callable[..., dict[str, Any]]
     now: Callable[[], datetime]
@@ -968,7 +978,7 @@ def read_us_stock_context(
     if current_quote_allowed and isinstance(intraday_summary, dict):
         nested_quote = intraday_summary.get("quote_snapshot")
         quote_snapshot = nested_quote if isinstance(nested_quote, dict) else None
-    quote_reader = getattr(dependencies.us_market_service, "get_us_quote_snapshot", None)
+    quote_reader = dependencies.get_us_quote_snapshot
     if (
         current_quote_allowed
         and wants("quote.snapshot")
@@ -1024,14 +1034,14 @@ def read_us_stock_context(
     institutional_warning: str | None = None
     if not is_index and needs_sec:
         try:
-            sec_summary = dependencies.us_market_service.get_us_sec_fundamental_summary(
+            sec_summary = dependencies.get_us_sec_fundamental_summary(
                 db=db,
                 symbol=normalized_symbol,
             )
         except Exception as exc:
             sec_warning = str(exc)
         try:
-            financial_contract = dependencies.us_market_service.get_us_sec_financial_contract(
+            financial_contract = dependencies.get_us_sec_financial_contract(
                 db=db,
                 symbol=normalized_symbol,
                 periods=8,
@@ -1045,7 +1055,7 @@ def read_us_stock_context(
 
             requested_insider_limit = int(((market_data_params or {}).get("capability_limits") or {}).get("ownership.insider_transactions", 20))
             insider_transactions = (
-                dependencies.us_market_service.get_us_sec_insider_transactions(
+                dependencies.get_us_sec_insider_transactions(
                     db,
                     symbol=normalized_symbol,
                     limit=min(requested_insider_limit, FORM4_MAX_PAGE_SIZE),
@@ -1055,7 +1065,7 @@ def read_us_stock_context(
             insider_warning = f"US SEC Form 4 contract unavailable: {exc}"
     if not is_index and needs_institutional:
         try:
-            candidate = dependencies.us_market_service.get_us_sec_institutional_holdings(
+            candidate = dependencies.get_us_sec_institutional_holdings(
                 db,
                 symbol=normalized_symbol,
                 manager_limit=20,
@@ -1070,7 +1080,7 @@ def read_us_stock_context(
     corporate_actions = (
         []
         if is_index or not needs_corporate_actions
-        else dependencies.us_market_service.list_us_corporate_actions(
+        else dependencies.list_us_corporate_actions(
             db=db,
             symbol=normalized_symbol,
             limit=10,
@@ -1086,7 +1096,7 @@ def read_us_stock_context(
     short_volume_rows = (
         []
         if is_index or not needs_short_volume
-        else dependencies.us_market_service.list_us_short_volumes(
+        else dependencies.list_us_short_volumes(
             db=db,
             symbol=normalized_symbol,
             provider="finra",
@@ -1104,7 +1114,7 @@ def read_us_stock_context(
         now=context_now,
         **({"requested_trade_date": requested_trade_date} if requested_trade_date is not None else {}),
     )
-    source_health = dependencies.us_market_service.build_us_source_health(
+    source_health = dependencies.build_us_source_health(
         db=db,
         symbol=normalized_symbol,
         **({"quote_prices_only": True} if requested_capabilities and set(requested_capabilities) <= {
@@ -1175,7 +1185,7 @@ def read_us_stock_context(
                 _requested_intraday_interval(market_data_params, default="1m")
                 or "1m"
             )
-            intraday_summary = dependencies.us_market_service.get_us_intraday_trend(
+            intraday_summary = dependencies.get_us_intraday_trend(
                 symbol=normalized_symbol,
                 **({"trade_date": requested_trade_date} if requested_trade_date is not None else {}),
                 session_scope=session_scope,
@@ -1201,7 +1211,7 @@ def read_us_stock_context(
     chart: dict[str, Any] = {}
     if needs_chart:
         try:
-            chart = dependencies.us_market_service.read_us_daily_ohlcv_chart(
+            chart = dependencies.read_us_daily_ohlcv_chart(
                 db=db,
                 symbol=normalized_symbol,
                 timeframe=timeframe,
@@ -1222,11 +1232,7 @@ def read_us_stock_context(
         resolved_market_data["quote_snapshot"] = quote_snapshot
 
     resolved_research: dict[str, Any] = {}
-    research_builder = getattr(
-        dependencies.us_market_service,
-        "build_us_market_research",
-        None,
-    )
+    research_builder = dependencies.build_us_market_research
     if callable(research_builder) and needs_research:
         try:
             research_candidate = research_builder(

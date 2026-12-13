@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from app.us_market import intraday_projection as us_intraday_projection
+from app.us_market.market_data import legacy_compat as us_legacy_compat
 from datetime import date
 from pathlib import Path
 from threading import Event, Thread
@@ -13,7 +15,6 @@ from sqlalchemy.pool import NullPool, QueuePool
 from app.db.models import Base, USStockMaster
 from app.db import session as db_session
 from app.db.session import engine as application_engine
-from app.us_market import service as us_market_service
 
 
 def test_application_sqlite_engine_does_not_use_bounded_connection_pool() -> None:
@@ -74,7 +75,7 @@ def test_us_ohlc_provider_wait_does_not_hold_sqlite_pool_connection() -> None:
     def load_chart() -> None:
         try:
             with Session(engine) as db:
-                us_market_service.list_us_ohlc_chart_data(
+                us_legacy_compat.list_us_ohlc_chart_data(
                     db=db,
                     symbol="^GSPC",
                     timeframe="daily",
@@ -87,7 +88,7 @@ def test_us_ohlc_provider_wait_does_not_hold_sqlite_pool_connection() -> None:
 
     try:
         with patch.object(
-            us_market_service,
+            us_legacy_compat,
             "refresh_us_daily_prices",
             side_effect=blocked_refresh,
         ):
@@ -132,7 +133,7 @@ def test_us_ohlc_projection_does_not_hold_sqlite_pool_connection_after_read() ->
     def load_chart() -> None:
         try:
             with Session(engine) as db:
-                us_market_service.list_us_ohlc_chart_data(
+                us_legacy_compat.list_us_ohlc_chart_data(
                     db=db,
                     symbol="^GSPC",
                     timeframe="daily",
@@ -145,7 +146,7 @@ def test_us_ohlc_projection_does_not_hold_sqlite_pool_connection_after_read() ->
 
     try:
         with patch.object(
-            us_market_service,
+            us_legacy_compat,
             "aggregate_ohlc_points",
             side_effect=blocked_projection,
         ):
@@ -191,11 +192,11 @@ def test_us_intraday_read_is_cache_only_and_releases_sqlite_pool_connection() ->
             )
             setup_db.commit()
         with patch.object(
-            us_market_service,
+            us_legacy_compat,
             "fetch_yahoo_chart_payload",
         ) as provider_fetch:
             with Session(engine) as db:
-                result = us_market_service.get_us_intraday_trend(symbol=symbol, db=db)
+                result = us_intraday_projection.get_us_intraday_trend(symbol=symbol, db=db)
             provider_fetch.assert_not_called()
             assert result["point_count"] == 0
         with Session(engine) as probe_db:
@@ -228,7 +229,7 @@ def test_us_ohlc_intraday_overlay_wait_does_not_hold_sqlite_pool_connection() ->
     def load_chart() -> None:
         try:
             with Session(engine) as db:
-                us_market_service.list_us_ohlc_chart_data(
+                us_legacy_compat.list_us_ohlc_chart_data(
                     db=db,
                     symbol="^GSPC",
                     timeframe="daily",
@@ -241,7 +242,7 @@ def test_us_ohlc_intraday_overlay_wait_does_not_hold_sqlite_pool_connection() ->
 
     try:
         with patch.object(
-            us_market_service,
+            us_legacy_compat,
             "get_us_intraday_trend",
             side_effect=blocked_intraday,
         ):
@@ -292,7 +293,7 @@ def test_us_ohlc_repair_provider_wait_does_not_hold_sqlite_pool_connection() -> 
 
     def repair_chart() -> None:
         try:
-            us_market_service.repair_us_ohlc_history(
+            us_legacy_compat.repair_us_ohlc_history(
                 symbol="^GSPC",
                 timeframe="daily",
                 bars=4,
@@ -306,7 +307,7 @@ def test_us_ohlc_repair_provider_wait_does_not_hold_sqlite_pool_connection() -> 
 
     try:
         with patch.object(
-            us_market_service,
+            us_legacy_compat,
             "refresh_us_daily_prices",
             side_effect=blocked_refresh,
         ):

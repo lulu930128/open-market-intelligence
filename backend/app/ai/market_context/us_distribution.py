@@ -48,6 +48,7 @@ def merge_us_distribution_context(result: dict, snapshot: USSectorDistributionRe
     # Keep individual halt records on the full HTTP
     # snapshot. All three compact capability slots share its coverage totals.
     halts = payload["coverage"].pop("regular_session_halts", {})
+    payload["coverage"].pop("preopen_cessations", None)
     interval = payload["coverage"].get("corporate_action_interval")
     if interval is not None:
         receipts = interval.pop("raw_result_ids", [])

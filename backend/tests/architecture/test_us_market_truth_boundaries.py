@@ -47,16 +47,18 @@ def test_us_session_policy_is_market_owned_and_does_not_claim_authority() -> Non
     assert "does not prove an exchange auction" in source
 
 
-def test_legacy_us_intraday_no_longer_maps_close_boundary_to_regular() -> None:
-    source = _source("backend/app/us_market/service.py")
+def test_us_market_truth_requires_finalized_regular_bars_at_formal_close() -> None:
+    source = _source("backend/app/us_market/market_truth.py")
 
     assert 'in {"continuous", "closing_auction"}' not in source
-    assert "and bar.end_at.astimezone(US_MARKET_TIMEZONE) == session_close_at" in source
+    assert "session is MarketSession.CONTINUOUS" in source
+    assert "and local_end == formal_close" in source
+    assert "bar.finalization in {BarFinalization.FINAL, BarFinalization.CORRECTED}" in source
 
 
 def test_us_intraday_current_session_date_selection_has_one_shared_owner() -> None:
     truth = _source("backend/app/us_market/market_truth.py")
-    compatibility = _source("backend/app/us_market/service.py")
+    compatibility = _source("backend/app/us_market/intraday_projection.py")
 
     assert "select_us_intraday_trade_date" in truth
     assert "select_us_intraday_trade_date" in compatibility
@@ -66,12 +68,12 @@ def test_us_intraday_current_session_date_selection_has_one_shared_owner() -> No
 
 def test_us_event_temporal_assessment_has_one_shared_owner() -> None:
     truth = _source("backend/app/us_market/market_truth.py")
-    compatibility = _source("backend/app/us_market/service.py")
+    compatibility = _source("backend/app/us_market/intraday_projection.py")
     temporal_owner = _source("backend/app/us_market/temporal_expectedness.py")
 
     assert "def evaluate_us_selected_evidence_temporal" in temporal_owner
     assert "evaluate_us_selected_evidence_temporal" in truth
-    assert "evaluate_us_selected_evidence_temporal" in compatibility
+    assert "evaluate_us_selected_evidence_temporal" not in compatibility
     assert "US_INTRADAY_DELAYED_AFTER_SECONDS = 120" not in compatibility
     assert "US_INTRADAY_STALE_AFTER_SECONDS = 900" not in compatibility
 

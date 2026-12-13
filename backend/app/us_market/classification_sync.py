@@ -125,7 +125,7 @@ def sync_us_sic_classification(db: Session, *, request: USSicSyncRequest,
                                submissions_by_symbol: dict[str, tuple[dict, str]] | None = None) -> USSicSyncResult:
     # Revalidate even for internal callers using model_construct; no bypass of bounds.
     request = USSicSyncRequest.model_validate(request.model_dump())
-    from app.us_market.service import _require_sec_user_agent
+    from app.us_market.provider_settings import _require_sec_user_agent
 
     user_agent = _require_sec_user_agent()
     policy = sec.DEFAULT_SEC_REQUEST_POLICY

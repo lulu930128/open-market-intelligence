@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from typing import Any
@@ -12,7 +13,9 @@ from app.ai.market_payload_contract import bounded_int_param, payload_level, slo
 
 @dataclass(frozen=True)
 class RegionalWatchlistDependencies:
-    us_market_service: Any
+    get_us_watchlist_group: Callable[..., Any]
+    get_us_watchlist_ranking: Callable[..., Any]
+    get_us_watchlist_technical_radar: Callable[..., Any]
     jp_market_service: Any
     kr_market_service: Any
     now: Any
@@ -101,9 +104,8 @@ def read_regional_watchlist_context(
     regional_rank_by = rank_by if rank_by in {"change_pct", "volume"} else "none"
 
     if normalized_market == "us":
-        service = dependencies.us_market_service
-        group = service.get_us_watchlist_group(db, group_id)
-        ranking = service.get_us_watchlist_ranking(
+        group = dependencies.get_us_watchlist_group(db, group_id)
+        ranking = dependencies.get_us_watchlist_ranking(
             db,
             group_id=group_id,
             include_children=include_children,
@@ -119,7 +121,7 @@ def read_regional_watchlist_context(
                 maximum=120,
             ),
         )
-        radar = service.get_us_watchlist_technical_radar(
+        radar = dependencies.get_us_watchlist_technical_radar(
             db,
             group_id=group_id,
             include_children=include_children,

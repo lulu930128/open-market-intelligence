@@ -5,7 +5,7 @@ import pytest
 
 from app.ai.capability_contract import _historical_intraday_fill_state, build_manifest, build_fill_plan
 from app.us_market.market_truth import read_us_market_truth_bundle
-from app.us_market.service import _market_truth_compat_intraday_payload
+from app.us_market.intraday_projection import _market_truth_compat_intraday_payload
 from test_us_market_truth_snapshot import _bar, _fake_components, _install_fake_components
 
 

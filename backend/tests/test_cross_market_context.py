@@ -697,7 +697,7 @@ class CrossMarketContextTests(unittest.TestCase):
         event.listen(engine, "before_cursor_execute", capture_statement)
         try:
             with patch(
-                "app.us_market.service.refresh_us_daily_prices"
+                "app.us_market.market_data.legacy_compat.refresh_us_daily_prices"
             ) as refresh_provider:
                 build_cross_market_target_context(
                     self.db,

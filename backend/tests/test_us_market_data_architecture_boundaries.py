@@ -188,15 +188,19 @@ def test_us_ohlc_repair_job_uses_canonical_platform_not_legacy_service() -> None
     assert "us_market_service.refresh_us_daily_prices" not in calls
 
 
-def test_shared_market_data_reverse_dependency_is_frozen_to_eod_legacy_debt() -> None:
+def test_runtime_does_not_depend_on_the_retired_us_service_or_quarantine() -> None:
     violations: list[str] = []
-    for path in (BACKEND_APP / "market_data").rglob("*.py"):
+    for path in BACKEND_APP.rglob("*.py"):
         tree = ast.parse(path.read_text(encoding="utf-8-sig"))
         for node in ast.walk(tree):
-            if isinstance(node, ast.ImportFrom) and node.module == "app.us_market.service":
-                violations.append(path.relative_to(BACKEND_APP).as_posix())
-            elif isinstance(node, ast.Import):
-                if any(alias.name == "app.us_market.service" for alias in node.names):
+            if not isinstance(node, (ast.ImportFrom, ast.Import)):
+                continue
+            prefix = node.module or "" if isinstance(node, ast.ImportFrom) else ""
+            for alias in node.names:
+                name = f"{prefix}.{alias.name}" if prefix else alias.name
+                if any(name == banned or name.startswith(banned + ".") for banned in (
+                    "app.us_market.service", "app.us_market.market_data.legacy_compat",
+                )):
                     violations.append(path.relative_to(BACKEND_APP).as_posix())
     assert sorted(set(violations)) == []
 
@@ -219,8 +223,9 @@ def test_us_production_consumers_do_not_import_raw_daily_storage() -> None:
     assert violations == []
 
 
-def test_cross_provider_fallback_is_frozen_to_one_named_legacy_service_function() -> None:
-    service_path = BACKEND_APP / "us_market" / "service.py"
+def test_pre_foundation_provider_fallback_is_quarantined() -> None:
+    assert not (BACKEND_APP / "us_market" / "service.py").exists()
+    service_path = BACKEND_APP / "us_market" / "market_data" / "legacy_compat.py"
     tree = ast.parse(service_path.read_text(encoding="utf-8-sig"))
     fallback_owners: set[str] = set()
     for node in tree.body:

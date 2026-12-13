@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from app.us_market import watchlist_operations as us_watchlist_operations
 from datetime import date, datetime
 from html import escape
 from typing import Any
@@ -9,7 +10,6 @@ from sqlalchemy.orm import Session
 from app.ai import reports, tools
 from app.db.models import utc_now
 from app.market.taiwan_industries import normalize_tw_industry_label
-from app.us_market import service as us_market_service
 
 MAIL_BG = "#f4f6f8"
 MAIL_PANEL = "#ffffff"
@@ -1051,7 +1051,7 @@ def _us_structure_rows(
 
 
 def _build_us_market_overview_preview(db: Session) -> dict[str, Any]:
-    ranking = us_market_service.get_us_watchlist_ranking(
+    ranking = us_watchlist_operations.get_us_watchlist_ranking(
         db=db,
         group_id=None,
         include_children=True,

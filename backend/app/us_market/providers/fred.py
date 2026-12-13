@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 from datetime import date
-import re
 from typing import Any
 
 from app.us_market.errors import USMarketDataFetchError
+from app.us_market.symbols import normalize_fred_series_id
 
 from ._http import get as provider_get
 from ._http import redact_url_params
@@ -12,13 +12,6 @@ from ._http import redact_url_params
 
 PROVIDER_NAME = "fred"
 FRED_SERIES_OBSERVATIONS_URL = "https://api.stlouisfed.org/fred/series/observations"
-
-
-def normalize_fred_series_id(value: str) -> str:
-    normalized = value.strip().upper() if isinstance(value, str) else ""
-    if not re.fullmatch(r"[A-Z0-9._-]{1,80}", normalized):
-        raise ValueError("FRED series_id must be a valid series identifier.")
-    return normalized
 
 
 def fetch_fred_series_metadata(*, series_id: str, api_key: str, timeout_seconds: int) -> dict:

@@ -1,5 +1,13 @@
 """Exact unreleased Daily requests never expose previous-session bar payloads."""
 
+from app.us_market import (
+    daily_ohlcv_chart as us_daily_ohlcv_chart,
+    fundamentals_store as us_fundamentals_store,
+    intraday_projection as us_intraday_projection,
+    research_service as us_research_service,
+    sec_reports as us_sec_reports,
+    source_health as us_source_health,
+)
 from datetime import date, datetime
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
@@ -9,7 +17,7 @@ from sqlalchemy import text
 
 from app.ai import agentic_tools
 from app.ai.market_context.us_context import USContextDependencies, read_us_stock_context
-from app.us_market import daily_ohlcv_chart, service
+from app.us_market import daily_ohlcv_chart
 from app.us_market.daily_ohlcv_acquisition import USDailyOhlcvAcquisitionExecutor
 from app.us_market.daily_ohlcv_platform import USDailyOhlcvPlatform
 from test_us_technical_explicit_fill import db, forbid, seed
@@ -46,9 +54,9 @@ def test_exact_unreleased_context_has_no_previous_daily_evidence(db, monkeypatch
     monkeypatch.setattr(daily_ohlcv_chart, "datetime", type("Clock", (datetime,), {
         "now": classmethod(lambda cls, tz=None: NOW),
     }))
-    monkeypatch.setattr(service, "build_us_source_health", lambda **kwargs: {"entries": []})
-    monkeypatch.setattr(service, "get_us_quote_snapshot", forbid)
-    monkeypatch.setattr(service, "get_us_intraday_trend", lambda **kwargs: {"points": []})
+    monkeypatch.setattr(us_source_health, "build_us_source_health", lambda **kwargs: {"entries": []})
+    monkeypatch.setattr(us_intraday_projection, "get_us_quote_snapshot", forbid)
+    monkeypatch.setattr(us_intraday_projection, "get_us_intraday_trend", lambda **kwargs: {"points": []})
     monkeypatch.setattr(USDailyOhlcvAcquisitionExecutor, "acquire_bar_observations", forbid)
     daily_reads = []
     original_read = USDailyOhlcvPlatform.read
@@ -61,7 +69,18 @@ def test_exact_unreleased_context_has_no_previous_daily_evidence(db, monkeypatch
     caps = ["daily.ohlcv", "technical.structure"] + (["intraday.bars"] if include_intraday else [])
     context = read_us_stock_context(
         db, symbol="AAPL",
-        dependencies=USContextDependencies(us_market_service=service, latest_profile=forbid,
+        dependencies=USContextDependencies(
+        get_us_quote_snapshot=us_intraday_projection.get_us_quote_snapshot,
+        get_us_sec_fundamental_summary=us_sec_reports.get_us_sec_fundamental_summary,
+        get_us_sec_financial_contract=us_sec_reports.get_us_sec_financial_contract,
+        get_us_sec_insider_transactions=us_sec_reports.get_us_sec_insider_transactions,
+        get_us_sec_institutional_holdings=us_sec_reports.get_us_sec_institutional_holdings,
+        list_us_corporate_actions=us_fundamentals_store.list_us_corporate_actions,
+        list_us_short_volumes=us_fundamentals_store.list_us_short_volumes,
+        build_us_source_health=us_source_health.build_us_source_health,
+        get_us_intraday_trend=us_intraday_projection.get_us_intraday_trend,
+        read_us_daily_ohlcv_chart=us_daily_ohlcv_chart.read_us_daily_ohlcv_chart,
+        build_us_market_research=us_research_service.build_us_market_research, latest_profile=forbid,
             scan_us_stock_gaps=agentic_tools.scan_us_stock_gaps, now=lambda: NOW),
         market_data_params={"trade_date": "2026-09-30", "session_scope": "extended",
             "require_daily_close": require_close, "include_intraday": include_intraday,

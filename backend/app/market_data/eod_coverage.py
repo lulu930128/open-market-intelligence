@@ -214,7 +214,7 @@ class CoverageComputation:
             "halted_or_suspended": 0,
         }
         disposition_counts: dict[str, int] = {}
-        if self.market == "TW":
+        if self.market == "TW" or self.collection_dispositions:
             for item in symbol_classifications:
                 freshness = item["classification"]
                 item["bar_freshness"] = freshness
@@ -233,8 +233,9 @@ class CoverageComputation:
         return {
             "coverage_ratio": self.current_count / denominator,
             **({"collection_dispositions": self.collection_dispositions,
-                "collection_disposition_counts": disposition_counts,
-                "odd_lot_lanes_due": self.odd_lot_lanes_due,
+                "collection_disposition_counts": disposition_counts}
+               if self.market == "TW" or self.collection_dispositions else {}),
+            **({"odd_lot_lanes_due": self.odd_lot_lanes_due,
                 "etf_unit_venues_due": list(self.etf_unit_venues_due),
                 "etf_turnover_pending": self.etf_turnover_pending,
                 "twse_status_due": list(self.twse_status_due),

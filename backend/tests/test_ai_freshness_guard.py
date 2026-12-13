@@ -1,5 +1,14 @@
 from __future__ import annotations
 
+from app.us_market import (
+    daily_ohlcv_chart as us_daily_ohlcv_chart,
+    fundamentals_store as us_fundamentals_store,
+    intraday_projection as us_intraday_projection,
+    price_store as us_price_store,
+    sec_reports as us_sec_reports,
+    source_health as us_source_health,
+)
+from app.us_market.market_data import legacy_compat as us_legacy_compat
 from datetime import date, datetime, timezone
 from itertools import count
 import json
@@ -561,23 +570,23 @@ class AiFreshnessGuardTests(unittest.TestCase):
             ]
 
             with (
-                patch.object(agentic_tools.us_market_service, "list_us_daily_prices", return_value=[latest_daily]),
+                patch.object(us_price_store, "list_us_daily_prices", return_value=[latest_daily]),
                 patch.object(agentic_tools, "_latest_profile", return_value=profile),
                 patch.object(
-                    agentic_tools.us_market_service,
+                    us_sec_reports,
                     "get_us_sec_fundamental_summary",
                     return_value={"metric_count": 0},
                 ),
-                patch.object(agentic_tools.us_market_service, "list_us_corporate_actions", return_value=[]),
-                patch.object(agentic_tools.us_market_service, "list_us_short_volumes", return_value=[]),
+                patch.object(us_fundamentals_store, "list_us_corporate_actions", return_value=[]),
+                patch.object(us_fundamentals_store, "list_us_short_volumes", return_value=[]),
                 patch.object(agentic_tools, "scan_us_stock_gaps", return_value={"missing": [], "warnings": []}),
                 patch.object(
-                    agentic_tools.us_market_service,
+                    us_source_health,
                     "build_us_source_health",
                     return_value={"summary": {"status": "ok"}, "entries": []},
                 ),
                 patch.object(
-                    agentic_tools.us_market_service,
+                    us_daily_ohlcv_chart,
                     "read_us_daily_ohlcv_chart",
                     return_value={
                         "timeframe": "daily",
@@ -3241,12 +3250,12 @@ class AiFreshnessGuardTests(unittest.TestCase):
             with (
                 patch.object(ai_ask.agentic_tools.llm, "generate_tool_plan", return_value=planner_result) as planner,
                 patch.object(
-                    ai_ask.agentic_tools.us_market_service,
+                    us_intraday_projection,
                     "refresh_us_intraday_bars",
                     return_value={"status": "selected", "symbol": "TSM"},
                 ) as refresh_intraday,
                 patch.object(
-                    ai_ask.agentic_tools.us_market_service,
+                    us_intraday_projection,
                     "get_us_intraday_trend",
                     return_value={
                         "symbol": "TSM",
@@ -3336,11 +3345,11 @@ class AiFreshnessGuardTests(unittest.TestCase):
             with (
                 patch.object(ai_ask.agentic_tools.llm, "generate_tool_plan", return_value=planner_result),
                 patch.object(
-                    ai_ask.agentic_tools.us_market_service,
+                    us_intraday_projection,
                     "refresh_us_intraday_bars",
                 ) as refresh_intraday,
                 patch.object(
-                    ai_ask.agentic_tools.us_market_service,
+                    us_intraday_projection,
                     "get_us_intraday_trend",
                     return_value={"capability_expectation": {}},
                 ) as intraday,
@@ -3706,7 +3715,7 @@ class AiFreshnessGuardTests(unittest.TestCase):
         db = make_session()
         try:
             with patch.object(
-                agentic_tools.us_market_service,
+                us_intraday_projection,
                 "get_us_intraday_trend",
                 return_value={
                     "capability_expectation": {
@@ -3743,7 +3752,7 @@ class AiFreshnessGuardTests(unittest.TestCase):
         db = make_session()
         try:
             with patch.object(
-                agentic_tools.us_market_service,
+                us_intraday_projection,
                 "get_us_intraday_trend",
                 return_value={
                     "capability_expectation": {
@@ -3774,20 +3783,20 @@ class AiFreshnessGuardTests(unittest.TestCase):
         db = make_session()
         try:
             with (
-                patch.object(agentic_tools.us_market_service, "list_us_daily_prices", return_value=[]),
+                patch.object(us_price_store, "list_us_daily_prices", return_value=[]),
                 patch.object(agentic_tools, "_latest_profile", return_value=None) as latest_profile,
                 patch.object(
-                    agentic_tools.us_market_service,
+                    us_sec_reports,
                     "get_us_sec_fundamental_summary",
                     return_value=None,
                 ) as get_sec,
                 patch.object(
-                    agentic_tools.us_market_service,
+                    us_fundamentals_store,
                     "list_us_corporate_actions",
                     return_value=[],
                 ) as list_actions,
                 patch.object(
-                    agentic_tools.us_market_service,
+                    us_fundamentals_store,
                     "list_us_short_volumes",
                     return_value=[],
                 ) as list_short,
@@ -3797,7 +3806,7 @@ class AiFreshnessGuardTests(unittest.TestCase):
                     return_value={"missing": ["us_daily_price"], "warnings": []},
                 ),
                 patch.object(
-                    agentic_tools.us_market_service,
+                    us_source_health,
                     "build_us_source_health",
                     return_value={
                         "summary": {"entry_count": 4, "stale_count": 2},
@@ -3810,7 +3819,7 @@ class AiFreshnessGuardTests(unittest.TestCase):
                     },
                 ),
                 patch.object(
-                    agentic_tools.us_market_service,
+                    us_legacy_compat,
                     "list_us_ohlc_chart_data",
                     return_value={"point_count": 1, "points": []},
                 ),

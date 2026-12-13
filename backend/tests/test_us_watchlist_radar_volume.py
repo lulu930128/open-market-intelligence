@@ -1,3 +1,4 @@
+from app.us_market import watchlist_operations as us_watchlist_operations
 from datetime import date
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -5,7 +6,6 @@ from unittest.mock import patch
 import pytest
 
 from app.ai.data_quality_contract import _unit_summary
-from app.us_market import service
 
 
 def radar_row(*, rank_volume, rank_unit, history_unit="share", history_count=2, volume_day=1):
@@ -20,9 +20,9 @@ def radar_row(*, rank_volume, rank_unit, history_unit="share", history_count=2, 
                             "volume_trade_date": date(2026, 12, volume_day), "volume_semantics": "completed_daily",
                             "selected_source": "price.quote"}]}
     deps = SimpleNamespace(resolved_daily_batch_loader=lambda **_: {"ABC": {"bars": history}})
-    with patch.object(service, "get_us_watchlist_ranking", return_value=ranking), \
-         patch.object(service, "_us_watchlist_workflow_dependencies", return_value=deps):
-        radar = service.get_us_watchlist_technical_radar(None, group_id=9, mode="all")
+    with patch.object(us_watchlist_operations, "get_us_watchlist_ranking", return_value=ranking), \
+         patch.object(us_watchlist_operations, "_us_watchlist_workflow_dependencies", return_value=deps):
+        radar = us_watchlist_operations.get_us_watchlist_technical_radar(None, group_id=9, mode="all")
     from app.routers.us_market import router
     route = next(route for route in router.routes if route.path.endswith("/{group_id}/radar"))
     return route.response_model.model_validate(radar).model_dump()["results"][0]
