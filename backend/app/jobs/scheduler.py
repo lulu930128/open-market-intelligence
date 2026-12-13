@@ -163,6 +163,7 @@ from app.observability.provider_health import record_provider_event, sync_source
 from app.settings.refresh_execution import resolve_market_refresh_interval_seconds
 from app.us_market.corporate_events import (
     USCorporateEventConfigurationError,
+    next_earnings_refresh,
     refresh_us_corporate_events,
 )
 from app.watchlists import radar_automation
@@ -2258,6 +2259,11 @@ def _add_us_corporate_event_refresh_job(scheduler: Any) -> bool:
         int(settings.scheduler_us_corporate_event_refresh_hours),
         1,
     )
+    now = datetime.now(_timezone())
+    first_run = now + timedelta(seconds=10)
+    if str(settings.alphavantage_api_key or "").strip():
+        with SessionLocal() as db:
+            first_run = max(first_run, next_earnings_refresh(db, now=now, interval=timedelta(hours=interval_hours)))
     scheduler.add_job(
         refresh_us_corporate_event_calendar,
         trigger="interval",
@@ -2266,7 +2272,7 @@ def _add_us_corporate_event_refresh_job(scheduler: Any) -> bool:
         replace_existing=True,
         coalesce=True,
         max_instances=1,
-        next_run_time=datetime.now(_timezone()) + timedelta(seconds=10),
+        next_run_time=first_run,
     )
     return True
 

@@ -1260,6 +1260,15 @@ def test_pg_trading_cessation_receipt_cutoff_and_replay(postgres, monkeypatch):
         test_preopen_cessation_requires_exact_dated_issuer_and_replays_raw(db, monkeypatch)
 
 
+def test_pg_earnings_revision_and_replay(migrated_pg):
+    from test_us_corporate_events import check_calendar_revision_at_cutoff, check_calendar_escaped_symbol_and_revocation
+    with migrated_pg.connect() as connection:
+        connection.begin()
+        with Session(connection, join_transaction_mode="create_savepoint") as db:
+            check_calendar_revision_at_cutoff(db)
+            check_calendar_escaped_symbol_and_revocation(db)
+
+
 def test_pg_us_quote_batch_respects_original_receipt_time(migrated_pg):
     from app.db.models import USStockMaster
     from test_us_intraday_shared_core import check_quote_batch_receipt_cutoff

@@ -148,12 +148,31 @@ def announced_actions(db, *, start, end, cutoff, symbol=None) -> tuple[Announced
 def action_snapshot(db, *, start, end, cutoff, symbol=None, proof_start=None):
     """Return effective actions and optional comparison-interval receipts at one knowledge cutoff."""
     flag = "omi_json_integer" if db.get_bind().dialect.name == "postgresql" else "json_extract"
+    # A rename can be recorded under either ticker. Narrow the *scopes*,
+    # never the individual receipts: a subsequent empty page may revoke an
+    # earlier action. Escaped JSON always proceeds to the exact JSON predicates.
+    # A market-wide interval request still needs every proof.
+    scope_filter = ""
+    params = {}
+    if symbol and proof_start is None:
+        scope_filter = """
+              AND scope_key IN (
+                SELECT candidate.scope_key FROM market_dataset_coverage_checkpoint candidate
+                WHERE candidate.dataset_id = :dataset AND candidate.status = 'complete'
+                  AND candidate.checked_at <= :cutoff
+                  AND (candidate.detail_json LIKE :quoted ESCAPE '!' OR candidate.detail_json LIKE :escaped ESCAPE '!')
+              )
+        """
+        quoted = json.dumps(symbol, ensure_ascii=False)
+        params.update(quoted="%" + quoted.replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%",
+                      escaped="%\\%")
     rows = db.execute(text(f"""
         WITH proofs AS (
             SELECT id, scope_key, checked_at, detail_json, CAST(expected_trade_date AS TEXT) AS until_day,
                    json_extract(detail_json, '$.from_date') AS from_day
             FROM market_dataset_coverage_checkpoint
             WHERE dataset_id = :dataset AND status = 'complete' AND checked_at <= :cutoff
+              {scope_filter}
               AND json_extract(detail_json, '$.version') = :version
               AND {flag}(detail_json, '$.pages_complete') = 1
         ), matching AS (
@@ -176,9 +195,10 @@ def action_snapshot(db, *, start, end, cutoff, symbol=None, proof_start=None):
         SELECT id, checked_at, json_extract(detail_json, '$.raw_result_ids'), NULL, NULL, scope_key
         FROM proofs WHERE CAST(:proof_start AS TEXT) IS NOT NULL AND from_day <= :proof_start AND until_day >= :end
         ORDER BY checked_at DESC, id DESC
-    """).bindparams(bindparam("cutoff", type_=DateTime())), {"dataset": US_CORPORATE_ACTION_DATASET, "version": VERSION, "symbol": symbol,
+    """).bindparams(bindparam("cutoff", type_=DateTime(timezone=True))), {**params,
+           "dataset": US_CORPORATE_ACTION_DATASET, "version": VERSION, "symbol": symbol,
            "start": start.isoformat(), "end": end.isoformat(), "proof_start": proof_start.isoformat() if proof_start else None,
-           "cutoff": cutoff.astimezone(timezone.utc).replace(tzinfo=None)})
+           "cutoff": cutoff.astimezone(timezone.utc)})
     events = {}
     interval = {}
     for checkpoint, stamp, raw_ids, record, first_seen, scope_key in rows:

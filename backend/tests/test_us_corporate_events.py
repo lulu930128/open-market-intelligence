@@ -5,6 +5,7 @@ import json
 import unittest
 from unittest.mock import patch
 
+import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
@@ -13,13 +14,16 @@ from app.db.models import (
     Base,
     MarketDatasetCoverageCheckpoint,
     ProviderEvent,
+    RawFetchResult,
     USCorporateAction,
     USCorporateEvent,
     USStockMaster,
 )
 from app.us_market.corporate_events import (
+    fixed_session_events,
     get_us_stock_event_summary,
     list_us_corporate_events,
+    next_earnings_refresh,
     parse_alphavantage_earnings_calendar_csv,
     refresh_us_corporate_events,
 )
@@ -27,6 +31,82 @@ from app.us_market.errors import USMarketDataFetchError
 
 
 CSV_HEADER = "symbol,name,reportDate,fiscalDateEnding,estimate,currency\n"
+
+
+def check_calendar_revision_at_cutoff(db):
+    first = datetime(2026, 7, 29, 12, tzinfo=timezone.utc)
+    later = first + timedelta(hours=1)
+    initial = CSV_HEADER + "CALX,Calendar,2026-08-01,2026-06-30,1.23,USD\n"
+    revised = CSV_HEADER + "CALX,Calendar,2026-10-03,2026-06-30,1.26,USD\n"
+    source = "https://fixture.invalid/query?apikey=private-fixture-key"
+    with patch.object(settings, "alphavantage_api_key", "private-fixture-key"), patch(
+        "app.us_market.corporate_events.fetch_alphavantage_earnings_calendar_csv",
+        side_effect=[(initial, source), (revised, source), (initial, source), (CSV_HEADER, source)],
+    ) as fetch:
+        for at in (first, later, first + timedelta(minutes=30)):
+            refresh_us_corporate_events(db=db, now=at)
+        assert fetch.call_count == 3
+        # An older response may commit late without regressing the current projection.
+        current = db.query(USCorporateEvent).filter_by(symbol="CALX").one()
+        assert current.event_date == date(2026, 10, 3) and "private-fixture-key" not in current.source_url
+        interval = timedelta(hours=3)
+        assert next_earnings_refresh(db, now=later, interval=interval) == later + interval
+        restart = later + timedelta(hours=6)
+        assert next_earnings_refresh(db, now=restart, interval=interval) == restart
+        with pytest.raises(USMarketDataFetchError):
+            refresh_us_corporate_events(db=db, now=later + timedelta(minutes=1))
+        assert fetch.call_count == 4
+        failed = db.query(ProviderEvent).filter_by(resource="corporate_events", status="error").one()
+        assert not failed.raw_result_id and json.loads(failed.detail_json)["response_lines"] == 1
+        assert db.query(USCorporateEvent).filter_by(symbol="CALX").one().event_date == date(2026, 10, 3)
+
+        def fixed(at):
+            return fixed_session_events(db, symbol="CALX", basis=first.date(), cutoff=at)
+
+        assert not fixed(first - timedelta(microseconds=1))["items"]
+        event, = fixed(first)["items"]
+        assert event["event_date"] == date(2026, 8, 1) and event["estimated_eps"] == 1.23
+        assert event["fetched_at"] == first and not fixed(later)["items"]
+        visible = list_us_corporate_events(db=db, symbol="CALX", date_from=first.date(),
+            date_to=date(2026, 8, 31), now=first, event_types={"earnings"})
+        assert visible["results"] == [event]
+        assert visible["sources"]["alphavantage_earnings"]["freshness"] == "current"
+        receipt = db.get(RawFetchResult, event["raw_result_ids"][0])
+        assert receipt.raw_text == initial and "private-fixture-key" not in receipt.url
+        receipt.raw_text = revised
+        db.flush()
+        assert fixed(first)["status"] == "unknown" and not fixed(first)["absence_verified"]
+        assert fetch.call_count == 4
+        db.rollback()
+    before = db.query(RawFetchResult).count()
+    with patch.object(settings, "alphavantage_api_key", "private-fixture-key"), patch(
+        "app.us_market.corporate_events.fetch_alphavantage_earnings_calendar_csv", return_value=(initial, source),
+    ), patch("app.us_market.corporate_events._upsert_earnings_events", side_effect=RuntimeError("owner failed")):
+        with pytest.raises(RuntimeError, match="owner failed"):
+            refresh_us_corporate_events(db=db, now=later + timedelta(hours=1))
+    assert db.query(RawFetchResult).count() == before
+    assert db.query(USCorporateEvent).filter_by(symbol="CALX").one().event_date == date(2026, 10, 3)
+
+
+def check_calendar_escaped_symbol_and_revocation(db):
+    from app.us_market.corporate_action_history import VERSION, announced_actions
+    first = datetime(2026, 11, 24, 15, tzinfo=timezone.utc)
+    event = {"kind": "forward_splits", "id": "changed", "symbol": "QOLD", "new_symbol": "QA",
+             "process_date": "2026-11-24", "ex_date": "2026-11-25", "old_rate": 1, "new_rate": 3}
+    for n, events in enumerate(([event], []), start=1):
+        body = json.dumps({"version": VERSION, "from_date": "2026-11-01", "pages_complete": True,
+                           "events": events, "raw_result_ids": [n]}).replace('"QA"', '"Q\\u0041"')
+        db.add(MarketDatasetCoverageCheckpoint(
+            dataset_id="us.corporate_actions.history", market="US", scope_kind="instrument_history",
+            scope_key="US:QOLD", expected_trade_date=first.date(), universe_source="test", universe_hash=str(n),
+            status="complete", checked_at=first + timedelta(minutes=n), detail_json=body))
+    db.flush()
+    for n in (1, 2):
+        params = dict(start=date(2026, 11, 25), end=date(2026, 11, 26),
+                      cutoff=(first + timedelta(minutes=n)).astimezone(timezone(timedelta(hours=8))))
+        subset = announced_actions(db, symbol="QA", **params)
+        assert subset == tuple(a for a in announced_actions(db, **params) if a.event.get("new_symbol") == "QA")
+        assert len(subset) == 2 - n
 
 
 class USCorporateEventTests(unittest.TestCase):
@@ -38,6 +118,12 @@ class USCorporateEventTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.db.close()
         self.engine.dispose()
+
+    def test_calendar_revision_at_cutoff(self):
+        check_calendar_revision_at_cutoff(self.db)
+
+    def test_escaped_symbol_and_revocation(self):
+        check_calendar_escaped_symbol_and_revocation(self.db)
 
     def test_announced_split_uses_process_cutoff_and_replacement_receipt(self):
         from app.us_market.corporate_action_history import VERSION
@@ -62,6 +148,11 @@ class USCorporateEventTests(unittest.TestCase):
         self.assertEqual(result["first_seen_at"], first + timedelta(minutes=1))
         self.assertEqual(result["raw_result_ids"], [2])
         self.assertEqual(listing(3)["results"], [])
+        for minute, expected in [(0, []), (2, [2]), (3, [])]:
+            snapshot = fixed_session_events(self.db, symbol="NEW", basis=first.date(),
+                                            cutoff=first + timedelta(minutes=minute))
+            self.assertEqual([i for item in snapshot["items"] for i in item["raw_result_ids"]], expected)
+            self.assertFalse(snapshot["absence_verified"])
 
     def test_parser_skips_malformed_rows_without_losing_valid_rows(self) -> None:
         records, malformed_count = parse_alphavantage_earnings_calendar_csv(

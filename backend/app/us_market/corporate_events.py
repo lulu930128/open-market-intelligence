@@ -15,15 +15,19 @@ from sqlalchemy.orm import Session
 from app.config import settings
 from app.db.models import (
     ProviderEvent,
+    RawFetchResult,
+    SourceRegistry,
     USCorporateAction,
     USCorporateEvent,
     USStockMaster,
 )
+from app.db.postgres_coordination import reserve_market_writes
 from app.observability.provider_health import ERROR_STATUSES, record_provider_event
 from app.us_market.errors import USMarketDataFetchError
 from app.us_market.corporate_action_history import announced_actions
 from app.us_market.corporate_event_schemas import USCorporateEventRead
 from app.us_market.providers.alphavantage import (
+    ALPHAVANTAGE_QUERY_URL,
     fetch_alphavantage_earnings_calendar_csv,
 )
 from app.us_market.symbols import normalize_us_symbol
@@ -34,6 +38,9 @@ US_MARKET_TIMEZONE_NAME = "America/New_York"
 EARNINGS_PROVIDER = "alphavantage"
 EARNINGS_RESOURCE = "corporate_events"
 EARNINGS_HORIZON = "3month"
+_EARNINGS_SOURCE = "alphavantage.earnings_calendar"
+_EARNINGS_PARSER = "alphavantage.earnings_calendar.v1"
+_EARNINGS_URL = f"{ALPHAVANTAGE_QUERY_URL}?function=EARNINGS_CALENDAR&horizon={EARNINGS_HORIZON}"
 SUPPORTED_EVENT_TYPES = frozenset({"earnings", "dividend", "split"})
 REMINDER_EVENT_TYPES = SUPPORTED_EVENT_TYPES
 ACTION_COVERAGE_WARNING = (
@@ -216,6 +223,59 @@ def _event_changed(
     )
 
 
+def _earnings_row(record: NormalizedUSEarningsEvent, *, source_url: str, fetched_at: datetime):
+    return USCorporateEvent(
+        event_uid=record.event_uid,
+        provider=record.provider,
+        source_event_id=None,
+        symbol=record.symbol,
+        company_name=record.company_name,
+        event_type="earnings",
+        event_subtype="quarterly_earnings",
+        title=record.title,
+        description=None,
+        event_status="scheduled",
+        verification_status="third_party",
+        event_date=record.event_date,
+        event_time=None,
+        timezone_name=US_MARKET_TIMEZONE_NAME,
+        market_session="unknown",
+        is_all_day=True,
+        fiscal_year=record.fiscal_year,
+        fiscal_quarter=None,
+        fiscal_period_end=record.fiscal_period_end,
+        estimated_eps=record.estimated_eps,
+        currency=record.currency,
+        source_url=source_url,
+        raw_payload_hash=record.raw_payload_hash,
+        first_seen_at=fetched_at,
+        last_seen_at=fetched_at,
+        fetched_at=fetched_at,
+        is_active=True,
+        created_at=fetched_at,
+        updated_at=fetched_at,
+    )
+
+
+def _store_earnings_receipt(db: Session, payload: str, fetched_at: datetime, digest: str) -> int:
+    # The provider request has returned. Own the source and its projections in
+    # the same transaction, including when scheduler and explicit calls overlap.
+    reserve_market_writes(db, ["source:" + _EARNINGS_SOURCE])
+    source = db.query(SourceRegistry).filter_by(source_name=_EARNINGS_SOURCE).one_or_none()
+    if source is None:
+        source = SourceRegistry(source_name=_EARNINGS_SOURCE, source_type="api", category="market_data",
+            endpoint_url=ALPHAVANTAGE_QUERY_URL, enabled=True, auth_type="api_key",
+            parser_type=_EARNINGS_PARSER, reliability_level="vendor")
+        db.add(source)
+        db.flush()
+    receipt = RawFetchResult(source_id=source.id, fetched_at=fetched_at, url=_EARNINGS_URL, method="GET",
+        status_code=200, content_type="text/csv", content_hash=digest, raw_text=payload,
+        parser_version=_EARNINGS_PARSER)
+    db.add(receipt)
+    db.flush()
+    return receipt.id
+
+
 def _upsert_earnings_events(
     *,
     db: Session,
@@ -237,42 +297,15 @@ def _upsert_earnings_events(
     for record in records:
         existing = existing_by_uid.get(record.event_uid)
         if existing is None:
-            db.add(
-                USCorporateEvent(
-                    event_uid=record.event_uid,
-                    provider=record.provider,
-                    source_event_id=None,
-                    symbol=record.symbol,
-                    company_name=record.company_name,
-                    event_type="earnings",
-                    event_subtype="quarterly_earnings",
-                    title=record.title,
-                    description=None,
-                    event_status="scheduled",
-                    verification_status="third_party",
-                    event_date=record.event_date,
-                    event_time=None,
-                    timezone_name=US_MARKET_TIMEZONE_NAME,
-                    market_session="unknown",
-                    is_all_day=True,
-                    fiscal_year=record.fiscal_year,
-                    fiscal_quarter=None,
-                    fiscal_period_end=record.fiscal_period_end,
-                    estimated_eps=record.estimated_eps,
-                    currency=record.currency,
-                    source_url=source_url,
-                    raw_payload_hash=record.raw_payload_hash,
-                    first_seen_at=fetched_at,
-                    last_seen_at=fetched_at,
-                    fetched_at=fetched_at,
-                    is_active=True,
-                    created_at=fetched_at,
-                    updated_at=fetched_at,
-                )
-            )
+            db.add(_earnings_row(record, source_url=source_url, fetched_at=fetched_at))
             inserted_count += 1
             continue
 
+        # An earlier observation that finishes committing late must not
+        # roll back a newer earnings correction.
+        if existing.fetched_at is not None and _as_utc(existing.fetched_at) > fetched_at:
+            unchanged_count += 1
+            continue
         changed = _event_changed(existing, record, source_url=source_url)
         existing.provider = record.provider
         existing.symbol = record.symbol
@@ -305,8 +338,9 @@ def refresh_us_corporate_events(
     started_at = _now_utc(now)
     api_key = _require_api_key()
     source_url: str | None = None
+    evidence = {}
     try:
-        payload, source_url = fetch_alphavantage_earnings_calendar_csv(
+        payload, _ = fetch_alphavantage_earnings_calendar_csv(
             api_key=api_key,
             horizon=EARNINGS_HORIZON,
             timeout_seconds=max(
@@ -314,12 +348,17 @@ def refresh_us_corporate_events(
                 1,
             ),
         )
+        fetched_at = _now_utc(now)
+        source_url = _EARNINGS_URL
+        digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+        evidence = {"content_sha256": digest, "response_lines": len(payload.splitlines())}
         records, malformed_count = parse_alphavantage_earnings_calendar_csv(payload)
+        raw_id = _store_earnings_receipt(db, payload, fetched_at, digest)
         inserted_count, updated_count, unchanged_count = _upsert_earnings_events(
             db=db,
             records=records,
             source_url=source_url,
-            fetched_at=started_at,
+            fetched_at=fetched_at,
         )
         warnings = (
             [f"Skipped {malformed_count} malformed earnings calendar rows."]
@@ -333,9 +372,11 @@ def refresh_us_corporate_events(
             resource=EARNINGS_RESOURCE,
             target="all",
             status="success",
+            event_time=fetched_at, observed_at=fetched_at, raw_result_id=raw_id,
             source_url=source_url,
             message="US earnings calendar refresh completed.",
             detail={
+                **evidence,
                 "horizon": EARNINGS_HORIZON,
                 "fetched_count": len(records) + malformed_count,
                 "valid_count": len(records),
@@ -351,6 +392,7 @@ def refresh_us_corporate_events(
         db.commit()
     except Exception as exc:
         db.rollback()
+        failed_at = _now_utc(now)
         try:
             record_provider_event(
                 db,
@@ -359,10 +401,12 @@ def refresh_us_corporate_events(
                 resource=EARNINGS_RESOURCE,
                 target="all",
                 status="error",
+                event_time=failed_at, observed_at=failed_at,
                 source_url=source_url,
                 message="US earnings calendar refresh failed.",
-                error_message=str(exc),
+                error_message=str(exc).replace(api_key, "[redacted]"),
                 detail={
+                    **evidence,
                     "horizon": EARNINGS_HORIZON,
                     "request_count": 1,
                     "request_limit": 1,
@@ -406,7 +450,7 @@ def _freshness(
     return "stale" if age > max(stale_after_hours, 1) * 3600 else "current"
 
 
-def _latest_provider_event(db: Session) -> ProviderEvent | None:
+def _earnings_observations(db: Session, cutoff: datetime):
     return (
         db.query(ProviderEvent)
         .filter(
@@ -414,10 +458,61 @@ def _latest_provider_event(db: Session) -> ProviderEvent | None:
             ProviderEvent.provider == EARNINGS_PROVIDER,
             ProviderEvent.resource == EARNINGS_RESOURCE,
             ProviderEvent.target == "all",
+            ProviderEvent.event_time <= cutoff,
+            ProviderEvent.observed_at <= cutoff,
         )
         .order_by(ProviderEvent.event_time.desc(), ProviderEvent.id.desc())
-        .first()
     )
+
+
+def next_earnings_refresh(db: Session, *, now: datetime, interval: timedelta) -> datetime:
+    """A process restart does not reset the existing provider interval."""
+    now = _now_utc(now)
+    latest = _earnings_observations(db, now).first()
+    return max(now, _as_utc(latest.observed_at) + interval) if latest else now
+
+
+def _dated_earnings(db: Session, *, symbol: str | None, start: date, end: date, cutoff: datetime):
+    """Recover a prior earnings revision only from a verified provider receipt."""
+    cutoff = _now_utc(cutoff)
+    model = USCorporateEvent
+    available = db.query(model).filter(model.is_active.is_(True), model.event_type == "earnings",
+                                       model.first_seen_at <= cutoff)
+    if symbol:
+        available = available.filter(model.symbol == symbol)
+    current = available.filter(model.fetched_at <= cutoff, model.last_seen_at <= cutoff,
+                               model.event_date.between(start, end)).all()
+    known = [(item, None) for item in current]
+    # The new date may lie outside the old requested range. Filter by day
+    # only after recovering the old observation for the same fiscal event.
+    revised = {uid for uid, in available.with_entities(model.event_uid).filter(
+        model.provider == EARNINGS_PROVIDER, model.last_seen_at > cutoff)}
+    if not revised:
+        return known
+    event = _earnings_observations(db, cutoff).filter(ProviderEvent.status == "success").first()
+    if event is None or event.raw_result_id is None:
+        return known
+    raw = (db.query(RawFetchResult).join(SourceRegistry, RawFetchResult.source_id == SourceRegistry.id)
+           .filter(RawFetchResult.id == event.raw_result_id, SourceRegistry.source_name == _EARNINGS_SOURCE,
+                   RawFetchResult.fetched_at == event.observed_at, RawFetchResult.parser_version == _EARNINGS_PARSER,
+                   RawFetchResult.url == _EARNINGS_URL, RawFetchResult.method == "GET",
+                   RawFetchResult.status_code == 200, RawFetchResult.error_message.is_(None)).one_or_none())
+    if not raw or not raw.raw_text or raw.content_hash != hashlib.sha256(raw.raw_text.encode("utf-8")).hexdigest():
+        return known
+    try:
+        detail = json.loads(event.detail_json or "{}")
+        if (not isinstance(detail, dict) or detail.get("content_sha256") != raw.content_hash
+                or detail.get("horizon") != EARNINGS_HORIZON):
+            return known
+        records, rejected = parse_alphavantage_earnings_calendar_csv(raw.raw_text)
+    except (ValueError, TypeError, csv.Error, USMarketDataFetchError):
+        return known
+    if len(records) != detail.get("valid_count") or rejected != detail.get("malformed_count"):
+        return known
+    for record in records:
+        if record.event_uid in revised and start <= record.event_date <= end and (not symbol or record.symbol == symbol):
+            known.append((_earnings_row(record, source_url=raw.url, fetched_at=_as_utc(raw.fetched_at)), raw.id))
+    return known
 
 
 def _source_statuses(
@@ -438,20 +533,22 @@ def _source_statuses(
             USCorporateEvent.provider == EARNINGS_PROVIDER,
             USCorporateEvent.event_type == "earnings",
             USCorporateEvent.is_active.is_(True),
+            USCorporateEvent.fetched_at <= now,
+            USCorporateEvent.last_seen_at <= now,
         )
         .one()
     )
     action_count, actions_fetched_at = db.query(
         func.count(USCorporateAction.id),
         func.max(USCorporateAction.fetched_at),
-    ).one()
+    ).filter(USCorporateAction.fetched_at <= now, USCorporateAction.updated_at <= now).one()
 
     earnings_freshness = _freshness(
         earnings_fetched_at,
         now=now,
         stale_after_hours=stale_after_hours,
     )
-    latest_provider_event = _latest_provider_event(db)
+    latest_provider_event = _earnings_observations(db, now).first()
     latest_event_time = _as_utc(
         latest_provider_event.event_time if latest_provider_event else None
     )
@@ -670,59 +767,16 @@ def _action_public_event(
     }
 
 
-def list_us_corporate_events(
-    *,
-    db: Session,
-    symbol: str | None = None,
-    event_types: set[str] | None = None,
-    date_from: date | None = None,
-    date_to: date | None = None,
-    limit: int = 500,
-    offset: int = 0,
-    now: datetime | None = None,
-) -> dict[str, Any]:
-    current_utc = _now_utc(now)
-    market_now = current_utc.astimezone(US_MARKET_TIMEZONE)
-    as_of = market_now.date()
-    start_filter = date_from or as_of
-    end_filter = date_to or (as_of + timedelta(days=90))
-    if end_filter < start_filter:
-        raise ValueError("date_to must be on or after date_from.")
-    if (end_filter - start_filter).days > 366:
-        raise ValueError("The corporate-event date range cannot exceed 366 days.")
-
-    normalized_symbol = normalize_us_symbol(symbol) if symbol else None
-    normalized_types = {
-        str(item).strip().lower()
-        for item in (event_types or set())
-        if str(item).strip()
-    }
-    unsupported_types = normalized_types - SUPPORTED_EVENT_TYPES
-    if unsupported_types:
-        raise ValueError(
-            f"Unsupported US corporate event types: {sorted(unsupported_types)}."
-        )
-    selected_types = normalized_types or set(SUPPORTED_EVENT_TYPES)
-    normalized_limit = max(1, min(int(limit), 1000))
-    normalized_offset = max(0, int(offset))
-
-    earnings: list[USCorporateEvent] = []
-    if "earnings" in selected_types:
-        query = db.query(USCorporateEvent).filter(
-            USCorporateEvent.is_active.is_(True),
-            USCorporateEvent.event_type == "earnings",
-            USCorporateEvent.event_date >= start_filter,
-            USCorporateEvent.event_date <= end_filter,
-        )
-        if normalized_symbol:
-            query = query.filter(USCorporateEvent.symbol == normalized_symbol)
-        earnings = query.all()
-
+def _event_rows(db, *, selected_types, normalized_symbol, start_filter, end_filter, current_utc, as_of,
+                include_stock_metadata):
+    earnings = _dated_earnings(db, symbol=normalized_symbol, start=start_filter, end=end_filter,
+                               cutoff=current_utc) if "earnings" in selected_types else []
     actions: list[USCorporateAction] = []
     action_types = selected_types & {"dividend", "split"}
     if action_types:
         query = db.query(USCorporateAction).filter(
             USCorporateAction.action_type.in_(action_types),
+            USCorporateAction.fetched_at <= current_utc, USCorporateAction.updated_at <= current_utc,
             USCorporateAction.event_date >= start_filter,
             USCorporateAction.event_date <= end_filter,
         )
@@ -730,21 +784,18 @@ def list_us_corporate_events(
             query = query.filter(USCorporateAction.symbol == normalized_symbol)
         actions = query.all()
 
-    symbols = {item.symbol for item in earnings}
+    symbols = {item.symbol for item, _ in earnings}
     symbols.update(item.symbol for item in actions)
     announcements = announced_actions(db, start=start_filter, end=end_filter, cutoff=current_utc,
                                       symbol=normalized_symbol) if action_types else ()
     symbols.update(action.event["symbol"] for action in announcements)
-    stock_metadata = _stock_metadata(db, symbols)
-    results = [
-        _earnings_public_event(
-            item,
-            as_of=as_of,
-            now=current_utc,
-            stock_metadata=stock_metadata,
-        )
-        for item in earnings
-    ]
+    stock_metadata = _stock_metadata(db, symbols) if include_stock_metadata else {}
+    results = []
+    for item, receipt_id in earnings:
+        row = _earnings_public_event(item, as_of=as_of, now=current_utc, stock_metadata=stock_metadata)
+        if receipt_id is not None:
+            row["raw_result_ids"] = [receipt_id]
+        results.append(row)
     results.extend(
         _action_public_event(
             item,
@@ -786,6 +837,49 @@ def list_us_corporate_events(
             new_symbol=event.get("new_symbol"), missing_fields=["event_time"],
         ).model_dump())
     results.extend(reported)
+    return results, reported, invalid_dates
+
+
+def list_us_corporate_events(
+    *,
+    db: Session,
+    symbol: str | None = None,
+    event_types: set[str] | None = None,
+    date_from: date | None = None,
+    date_to: date | None = None,
+    limit: int = 500,
+    offset: int = 0,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    current_utc = _now_utc(now)
+    market_now = current_utc.astimezone(US_MARKET_TIMEZONE)
+    as_of = market_now.date()
+    start_filter = date_from or as_of
+    end_filter = date_to or (as_of + timedelta(days=90))
+    if end_filter < start_filter:
+        raise ValueError("date_to must be on or after date_from.")
+    if (end_filter - start_filter).days > 366:
+        raise ValueError("The corporate-event date range cannot exceed 366 days.")
+
+    normalized_symbol = normalize_us_symbol(symbol) if symbol else None
+    normalized_types = {
+        str(item).strip().lower()
+        for item in (event_types or set())
+        if str(item).strip()
+    }
+    unsupported_types = normalized_types - SUPPORTED_EVENT_TYPES
+    if unsupported_types:
+        raise ValueError(
+            f"Unsupported US corporate event types: {sorted(unsupported_types)}."
+        )
+    selected_types = normalized_types or set(SUPPORTED_EVENT_TYPES)
+    normalized_limit = max(1, min(int(limit), 1000))
+    normalized_offset = max(0, int(offset))
+
+    results, reported, invalid_dates = _event_rows(
+        db, selected_types=selected_types, normalized_symbol=normalized_symbol, start_filter=start_filter,
+        end_filter=end_filter, current_utc=current_utc, as_of=as_of, include_stock_metadata=True,
+    )
     type_priority = {"earnings": 0, "dividend": 1, "split": 2}
     results.sort(
         key=lambda item: (
@@ -798,6 +892,18 @@ def list_us_corporate_events(
         normalized_offset : normalized_offset + normalized_limit
     ]
     sources = _source_statuses(db=db, now=current_utc)
+    replayed = [item for item in results if item["event_type"] == "earnings" and item.get("raw_result_ids")]
+    if replayed:
+        source = sources["alphavantage_earnings"]
+        fetched_at = max(item["fetched_at"] for item in replayed)
+        source["entry_count"] += len(replayed)
+        if not source["fetched_at"] or source["fetched_at"] < fetched_at:
+            source["fetched_at"] = fetched_at
+            source["freshness"] = _freshness(fetched_at, now=current_utc,
+                stale_after_hours=settings.us_corporate_event_cache_stale_hours)
+            if source["status"] in ("missing", "stale", "current"):
+                source["status"] = source["freshness"]
+                source["warning"] = None if source["freshness"] == "current" else "Historical earnings receipt."
     if reported:
         checked = max(row["fetched_at"] for row in reported)
         sources["alpaca_actions"] = {"source": "Alpaca Corporate Actions", "status": "observed",
@@ -833,18 +939,10 @@ def list_us_corporate_events(
 def fixed_session_events(db: Session, *, symbol: str, basis: date, cutoff: datetime) -> dict:
     """Known local event receipts only. A current table cannot certify historical absence."""
     end = basis + timedelta(days=40)
-    earnings = (db.query(USCorporateEvent).filter(USCorporateEvent.symbol == symbol,
-        USCorporateEvent.is_active.is_(True), USCorporateEvent.event_type == "earnings",
-        USCorporateEvent.event_date.between(basis, end), USCorporateEvent.fetched_at <= cutoff,
-        USCorporateEvent.last_seen_at <= cutoff)
-        .order_by(USCorporateEvent.event_date, USCorporateEvent.id).limit(11).all())
-    actions = (db.query(USCorporateAction).filter(USCorporateAction.symbol == symbol,
-        USCorporateAction.action_type.in_(("dividend", "split")), USCorporateAction.fetched_at <= cutoff,
-        USCorporateAction.event_date.between(basis, end), USCorporateAction.updated_at <= cutoff)
-        .order_by(USCorporateAction.event_date, USCorporateAction.id).limit(11).all())
-    args = {"as_of": basis, "now": cutoff, "stock_metadata": {}}
-    records = [_earnings_public_event(item, **args) for item in earnings]
-    records.extend(_action_public_event(item, **args) for item in actions)
+    records, _, _ = _event_rows(
+        db, selected_types=SUPPORTED_EVENT_TYPES, normalized_symbol=normalize_us_symbol(symbol),
+        start_filter=basis, end_filter=end, current_utc=_now_utc(cutoff), as_of=basis, include_stock_metadata=False,
+    )
     records.sort(key=lambda row: (row["event_date"], row["event_uid"]))
     return {"status": "partial" if records else "unknown", "scope": "cached_earnings_dividends_splits",
             "from_date": str(basis), "to_date": str(end), "as_of": cutoff.isoformat(),
