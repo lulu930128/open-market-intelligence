@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.db.session import SessionLocal
-from app.runtime_admission import AsyncAdmission
+from app.runtime_admission import AdmissionCommitted, AsyncAdmission
 from app.market.intraday_transaction import TaiwanIntradayBarTransaction
 from app.market.providers.fugle_realtime import (
     FUGLE_TAIEX_SYMBOL,
@@ -616,6 +616,10 @@ class FugleRealtimeRuntime:
             try:
                 await self._connection()
                 delay = 1
+            except AdmissionCommitted:
+                if not self._stop_event.is_set():
+                    raise
+                return
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -663,6 +667,10 @@ class FugleRealtimeRuntime:
                     if self._stop_event.is_set():
                         break
                     await asyncio.to_thread(self._materialize_once)
+            except AdmissionCommitted:
+                if not self._stop_event.is_set():
+                    raise
+                return
             except Exception:
                 # Retry on the next normal cadence; final stop flush propagates failure.
                 logger.exception("Fugle materializer iteration failed.")

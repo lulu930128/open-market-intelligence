@@ -14,6 +14,51 @@ from test_owned_restart_preflight import restart_runtime  # noqa: F401
 from r1d_test_support import isolated_job_lifecycle, offline_asyncio  # noqa: F401
 
 
+def test_committed_restart_releases_blocked_collectors_without_error_or_reconnect(monkeypatch, caplog):
+    from contextlib import asynccontextmanager
+    import websockets
+    from app.crypto_market.ws_runtime import CryptoRealtimeCollectorManager, CryptoRealtimeStreamSpec
+
+    async def check():
+        fugle = FugleRealtimeRuntime(api_key="fixture", active_stock=None)
+        spec = CryptoRealtimeStreamSpec("bitopro", "order_book", ("BTC_TWD",), "wss://fixture.invalid")
+        crypto = CryptoRealtimeCollectorManager(stream_specs=[spec])
+        crypto._running = True
+        waiting = set()
+
+        async def connection():
+            waiting.add("fugle")
+            async with fugle.restart_admission.work():
+                pytest.fail("Fugle work admitted after restart commit")
+
+        async def messages():
+            waiting.add("crypto")
+            yield "invalid if admitted"
+
+        @asynccontextmanager
+        async def connect(*args, **kwargs):
+            yield messages()
+
+        monkeypatch.setattr(fugle, "_connection", connection)
+        monkeypatch.setattr(websockets, "connect", connect)
+        owners = (fugle, crypto)
+        leases = [owner.restart_admission.pause() for owner in owners]
+        tasks = [asyncio.create_task(loop) for loop in
+                 (fugle._run(), fugle._materialize_loop(), crypto._run_stream(spec))]
+        await asyncio.sleep(0)
+        assert waiting == {"fugle", "crypto"}
+        assert all(not task.done() for task in tasks)
+        for owner, lease in zip(owners, leases):
+            owner.commit_restart(lease)
+        await asyncio.wait_for(asyncio.gather(*tasks), timeout=1)
+        assert not fugle.last_error and not fugle.reconnect_count and not crypto._last_error
+
+    asyncio.run(check())
+    assert "materializer iteration failed" not in caplog.text
+    assert "stream failed" not in caplog.text
+    assert "connection interrupted" not in caplog.text
+
+
 @pytest.mark.parametrize("seed_available", [True, False])
 def test_terminal_postclose_rejection_flushes_but_missing_seed_stays_pending(seed_available):
     engine = create_engine("sqlite+pysqlite:///:memory:", poolclass=StaticPool,

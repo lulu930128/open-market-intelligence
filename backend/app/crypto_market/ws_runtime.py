@@ -10,7 +10,7 @@ from typing import Any
 from app.config import settings
 from app.crypto_market.contract import ProviderInstrument, normalize_provider
 from app.db.session import SessionLocal
-from app.runtime_admission import AsyncAdmission
+from app.runtime_admission import AdmissionCommitted, AsyncAdmission
 from app.settings.market_data_subscription import (
     ALWAYS_ON_SUBSCRIPTION_MODES,
     get_market_data_subscription_settings,
@@ -218,6 +218,10 @@ class CryptoRealtimeCollectorManager:
                             for update in updates:
                                 crypto_realtime_store.update(update)
                             crypto_realtime_persistence_manager.enqueue_many(updates)
+            except AdmissionCommitted:
+                if self._running:
+                    raise
+                return
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
