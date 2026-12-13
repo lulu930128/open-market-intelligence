@@ -72,6 +72,69 @@ class InventorySnapshotTests(unittest.TestCase):
     def refresh(self):
         return self.call("inventory-refresh")
 
+    def test_scoped_subtotal_adds_quote_needs_without_promoting_a_balance_or_a_sale(self):
+        from execution_runtime.inventory import inventory_price_demands
+
+        self.query.details = [[row(NETQTY4="0")]]
+        valid = {"STOCK": "2303", "OTYPE": "0", "RQTY": "55", "QUNIT": "1000"}
+        rows = [valid, dict(valid, STOCK="2330", RQTY="1500"),
+                dict(valid, STOCK="2603", OTYPE="3"), dict(valid, STOCK="2454", Account="other"),
+                dict(valid, STOCK="2327"), dict(valid, STOCK="2327"), dict(valid, STOCK="0050", RQTY="0")]
+
+        def subtotal(owner, mode):
+            items = rows if mode == "M" else [dict(valid, STOCK="3711")]
+            owner._px = [{"Code": "MS0000", "Detail1": items, "Detail2": [], "Detail3": []}]
+            return Frame(items, valid)
+
+        self.sdk.Account.Inventory = subtotal.__get__(self.query)
+        receipt = self.refresh()
+        demands = receipt["price_demands"]
+        self.assertEqual({(d["symbol"], d["position_type"], d["odd_lot"]) for d in demands},
+                         {("2303", "cash", True), ("2330", "cash", False), ("2603", "margin", False)})
+        self.assertTrue(all(d["reason"] == "actual_held" for d in demands))
+        self.assertFalse(receipt["complete"])
+        self.assertEqual({p["symbol"] for p in receipt["positions"]}, {"2303"})
+        cash = next(p for p in receipt["positions"] if p["position_type"] == "cash")
+        self.assertFalse(cash["quantity_verified"])
+        self.assertIn("CASH_SUBTOTAL_CONFLICT", cash["reason_codes"])
+        self.runtime._watch_strategy_prices()
+        monitor = self.runtime.holding_monitor()
+        self.assertEqual(monitor["registered_held_quote_count"], 3)
+        self.assertEqual(monitor["qualified_held_quote_count"], 0)
+        self.assertEqual(self.sdk.broker.attempts, [])
+        self.assertEqual(self.sdk.broker.cancels, [])
+        report = next(r for r in receipt["inventory_cross_check"] if r["requested_ftype"] == "M")
+        for changes in ({"bound": False}, {"account_ref": "different"}, {"session_generation": -1},
+                        {"trade_date": "2000-01-01"}, {"status": "unavailable"}, {"source": "Account.Inventory(D)"},
+                        {"received_at": (NOW + timedelta(seconds=1)).isoformat()},
+                        {"acquisition_started_at": (NOW - timedelta(seconds=1)).isoformat()}):
+            invalid = dict(receipt, inventory_cross_check=[dict(report, **changes)])
+            self.assertEqual(inventory_price_demands(invalid, None), [])
+        self.assertTrue(all(x["reason"] == "last_observed" for x in inventory_price_demands(invalid, receipt)))
+        credit = dict(report, requested_ftype="M1", source="Account.Inventory(M1)")
+        needs = inventory_price_demands(dict(receipt, inventory_cross_check=[credit]), None)
+        self.assertEqual([(x["symbol"], x["source"]) for x in needs], [("2603", "Account.Inventory(M1)")])
+        self.assertEqual(inventory_price_demands(dict(receipt, inventory_cross_check=[report, credit]), None), demands)
+
+    def test_subtotal_missing_price_keeps_unknown_cost_and_existing_summary_cost(self):
+        self.query.details = [[row(NETQTY0="1010", NETQTY9="10"),
+                               row(Symbol="2330", NETQTY0="1010", AVG_PRICE0="55")]]
+
+        def subtotal(owner, mode):
+            rows = [{"STOCK": symbol, "OTYPE": "0", "RQTY": "1010"} for symbol in ("2303", "2330")]
+            owner._px = [{"Code": "MS0000", "Detail1": rows, "Detail2": [], "Detail3": []}]
+            return Frame(rows, rows[0])
+
+        self.sdk.Account.Inventory = subtotal.__get__(self.query)
+        receipt = self.refresh()
+        cash = {p["symbol"]: p for p in receipt["positions"] if p["position_type"] == "cash"}
+        self.assertEqual(cash["2303"]["quantity"], 1010)
+        self.assertIn("COST_UNKNOWN", cash["2303"]["reason_codes"])
+        self.assertIsNone(cash["2303"]["average_cost"])
+        self.assertEqual(cash["2330"]["average_cost"], "55")
+        self.assertEqual(cash["2330"]["cost_basis"], "AVG_PRICE0")
+        self.assertEqual(len([d for d in receipt["price_demands"] if d["position_type"] == "cash"]), 2)
+
     def test_prior_odd_and_mixed_balances_require_subtotal_not_max(self):
         self.query.details = [[row(NETQTY0="1020", NETQTY9="20", R_QTY0="1020", R_QTY9="20")]]
         self.assertIsNone(self.refresh()["positions"][0]["quantity"])

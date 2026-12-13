@@ -958,8 +958,6 @@ class KgiSessionOwner:
                 modes = ("M",)
             receipt["inventory_cross_check"] = [
                 self._read_credit_inventory(binding, receipt, mode, clock) for mode in modes]
-            apply_cash_subtotals(receipt)
-            receipt["price_demands"] = inventory_price_demands(receipt, previous)
             # The trading guard receives the original B timestamp returned above.
             # Only the combined research receipt spans the additional SDK calls.
             finished = clock() if modes else received
@@ -969,6 +967,8 @@ class KgiSessionOwner:
                                           for check in checks if check and check.get("received_at")):
                 receipt["status"] = "unavailable"
                 receipt["reason_codes"].append("INVENTORY_RECEIPT_CLOCK_REVERSED")
+            apply_cash_subtotals(receipt)
+            receipt["price_demands"] = inventory_price_demands(receipt, previous)
             self.inventory_receipt = receipt
 
     def refresh_inventory(self, clock):

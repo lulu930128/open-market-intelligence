@@ -339,6 +339,27 @@ def credit_inventory_evidence(rows, packets, *, broker, account, bound, mode):
     return projected, raw, list(dict.fromkeys(reasons))
 
 
+def _bound_inventory_subtotals(receipt, mode="M"):
+    """Only unique, bound 4316 subtotals acquired within this exact snapshot."""
+    unique = {}
+    for report in receipt.get("inventory_cross_check", []):
+        if (report["requested_ftype"] != mode or report["source"] != f"Account.Inventory({mode})"
+                or not report["bound"] or report["status"] != "partial"
+                or any(report[k] != receipt[k] for k in ("trade_date", "account_ref", "session_generation"))
+                or not datetime.fromisoformat(receipt["inventory_sum_received_at"])
+                <= datetime.fromisoformat(report["acquisition_started_at"])
+                <= datetime.fromisoformat(report["received_at"])
+                <= datetime.fromisoformat(receipt["received_at"])):
+            continue
+        for item in report["rows"]:
+            key = item["symbol"], item["position_type"]
+            if key in unique or not item["qualified"] or not item["account_verified"]:
+                unique[key] = None
+            else:
+                unique[key] = (report, item)
+    return {key: value for key, value in unique.items() if value}
+
+
 def inventory_price_demands(receipt, previous):
     """An omission in an incomplete report retains a lower-priority, explicitly unconfirmed need."""
     needs = {}
@@ -364,6 +385,18 @@ def inventory_price_demands(receipt, previous):
                           "snapshot_id": receipt["snapshot_id"]}
         elif key not in observed and row["account_verified"] and row["quantity_verified"] and row["quantity"] == 0:
             needs.pop(key, None)
+    # Observe later positive subtotals even if B omits or disputes them.
+    # This does not create a position or resolve sellable quantity.
+    for mode in ("M", "M1"):
+        for key, (report, item) in _bound_inventory_subtotals(receipt, mode).items():
+            if key in observed or not item["quantity_shares"] or (mode == "M1" and key[1] == "cash"):
+                continue
+            observed.add(key)
+            unit = _number(item["fields"].get("QUNIT"), shares=True) or 1000
+            needs[key] = {"symbol": key[0], "position_type": key[1],
+                          "odd_lot": key[1] == "cash" and item["quantity_shares"] < unit,
+                          "reason": "actual_held", "snapshot_id": receipt["snapshot_id"],
+                          "source": report["source"]}
     return list(needs.values())
 
 
@@ -461,30 +494,26 @@ def inventory_fill_evidence(receipt, reports, broker):
 
 def apply_cash_subtotals(receipt):
     """4316 M is an independent, scoped share subtotal. D rows are never summed."""
-    for report in receipt.get("inventory_cross_check", []):
-        if (report["requested_ftype"] != "M" or not report["bound"] or report["status"] != "partial"
-                or any(report[k] != receipt[k] for k in ("trade_date", "account_ref", "session_generation"))
-                or datetime.fromisoformat(report["acquisition_started_at"]) < datetime.fromisoformat(receipt["inventory_sum_received_at"])):
+    subtotals = _bound_inventory_subtotals(receipt)
+    for row in receipt["positions"]:
+        key = row["symbol"], row["position_type"]
+        if key[1] != "cash" or not row["account_verified"] or key not in subtotals:
             continue
-        for row in receipt["positions"]:
-            if row["position_type"] != "cash" or not row["account_verified"]:
-                continue
-            matches = [r for r in report["rows"] if (r["symbol"], r["position_type"]) == (row["symbol"], "cash")]
-            if len(matches) != 1 or not matches[0]["qualified"]:
-                continue
-            item = matches[0]
-            qty = item["quantity_shares"]
-            if (row["quantity_verified"] and qty != row["quantity"]) or (qty == 0 and row["positive_observed"]):
-                row.update(quantity=None, quantity_verified=False)
-                row["reason_codes"].append("CASH_SUBTOTAL_CONFLICT")
-                continue
-            if not row["quantity_verified"] and "CASH_ODD_OVERLAP_UNKNOWN" not in row["reason_codes"]:
-                continue
-            cost = _number(item["fields"].get("PRICE"))
-            row.update(quantity=qty, quantity_verified=True, quantity_unit="SHARES", quantity_basis="Inventory.RQTY",
-                       subtotal_received_at=report["received_at"], average_cost=cost,
-                       cost_basis="Inventory.PRICE" if cost else None,
-                       odd_lot_only=qty > 0 and _number(row["raw"].get("NETQTY9"), shares=True) == qty,
-                       reason_codes=[r for r in row["reason_codes"] if r not in
-                                     ("CASH_ODD_OVERLAP_UNKNOWN", "QUANTITY_UNRESOLVED", "COST_UNKNOWN")])
-
+        report, item = subtotals[key]
+        qty = item["quantity_shares"]
+        if (row["quantity_verified"] and qty != row["quantity"]) or (qty == 0 and row["positive_observed"]):
+            row.update(quantity=None, quantity_verified=False)
+            row["reason_codes"].append("CASH_SUBTOTAL_CONFLICT")
+            continue
+        if not row["quantity_verified"] and "CASH_ODD_OVERLAP_UNKNOWN" not in row["reason_codes"]:
+            continue
+        cost = _number(item["fields"].get("PRICE"))
+        if cost:
+            row.update(average_cost=cost, cost_basis="Inventory.PRICE")
+        reasons = [reason for reason in row["reason_codes"] if reason not in
+                   ("CASH_ODD_OVERLAP_UNKNOWN", "QUANTITY_UNRESOLVED", "COST_UNKNOWN")]
+        if qty and row["average_cost"] is None:
+            reasons.append("COST_UNKNOWN")
+        row.update(quantity=qty, quantity_verified=True, quantity_unit="SHARES", quantity_basis="Inventory.RQTY",
+                   subtotal_received_at=report["received_at"], reason_codes=reasons,
+                   odd_lot_only=qty > 0 and _number(row["raw"].get("NETQTY9"), shares=True) == qty)
