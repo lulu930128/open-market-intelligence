@@ -66,8 +66,8 @@ class ExecutionApplication:
     def query(self):
         return self._runtime.query()
 
-    def readback(self):
-        return self._runtime.readback()
+    def readback(self, *, include_audit=True):
+        return self._runtime.readback(include_audit=include_audit)
 
     def inventory_snapshot(self):
         return self._runtime.inventory_snapshot()

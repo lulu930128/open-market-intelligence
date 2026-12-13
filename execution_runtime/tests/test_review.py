@@ -48,6 +48,30 @@ class ReviewTests(unittest.TestCase):
         return self.app.confirm(preview["review_id"], expected_digest=preview["snapshot"]["digest"],
                                 expected_revision=preview["review_revision"])
 
+    def test_wire_readback_skips_private_audits_and_keeps_the_same_facts(self):
+        from execution_runtime.headless import public_result
+        from execution_runtime.service import handle
+
+        first = self.preview()
+        self.confirm(first)
+        self.preview(self.draft(request_id="another-request", intent_id="another-intent"))
+        with self.runtime.operation("consistent-test-read"):
+            private = self.app.readback()
+            self.assertEqual(private["market"], "TW")
+            self.assertEqual(len(private["reviews"]), 2)
+            for review in private["reviews"]:
+                self.assertTrue(review["audit"])
+                self.assertEqual(review, self.app.status(review["review_id"]))
+            self.assertTrue(any(r["execution_audit"] for r in private["reviews"]))
+            before = list(self.broker.attempts)
+            with patch.object(self.runtime, "_include_review_audits", side_effect=AssertionError("private audit")):
+                public, stop = handle(self.runtime, self.app, {"operation": "readback", "market": "TW"},
+                                      simulation=True, loaded="fixture")
+        self.assertFalse(stop)
+        self.assertEqual(public_result(private), public)
+        self.assertEqual(before, self.broker.attempts)
+        self.assertEqual(self.broker.cancels, [])
+
     def test_hot_replay_uses_a_committed_prefix_and_discards_rolled_back_state(self):
         draft = self.draft()
         self.app.draft(draft)

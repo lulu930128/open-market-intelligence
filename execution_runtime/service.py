@@ -161,7 +161,9 @@ def _command(runtime, application, request, operation):
         return {"status": result["status"], "fill_history_complete": result.get("fill_history_complete", False),
                 "callback_counts": dict(runtime.session.callback_counts), "order_effects": "NOT_REQUESTED"}, False
     if operation == "readback" and set(request) == {"operation"}:
-        return public_result(application.readback()), False
+        # Private audits are always redacted here. Do not build them while
+        # holding the same foreground lane used by protection and recovery.
+        return public_result(application.readback(include_audit=False)), False
     if operation == "reconnect" and set(request) == {"operation"}:
         result = runtime.reconnect()
         return {"status": result["status"], "resend": False}, False

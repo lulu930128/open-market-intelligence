@@ -1302,34 +1302,55 @@ class ExecutionRuntime(TradeLifecycle):
         self._submit_engine(review.draft.command, review_id=review_id)
         return self.review_status(review_id)
 
-    def _review_output(self, con, review_id, review):
-        audit = [{"seq": r["seq"], "kind": r["kind"], "occurred_at": r["occurred_at"],
-                  "payload": json.loads(r["payload"])} for r in con.execute(
-            "SELECT * FROM journal WHERE execution_id=? AND kind LIKE 'REVIEW_%' ORDER BY seq",
-            (review.draft.command.execution_id,))]
-        return {"review_id": review_id, "review_revision": review.revision, "state": review.state,
+    def _review_output(self, con, review_id, review, *, include_audit=True):
+        result = {"review_id": review_id, "review_revision": review.revision, "state": review.state,
                 "created_at": review.created_at, "updated_at": review.updated_at,
                 "draft": draft_payload(review.draft), "snapshot": deepcopy(review.snapshot),
                 "confirmed_at": review.confirmed_at, "execution_id": review.execution_id,
-                "execution": self.status(review.execution_id) if review.execution_id else None,
-                "audit": audit,
-                "execution_audit": [{"seq": r["seq"], "kind": r["kind"], "occurred_at": r["occurred_at"],
-                                     "payload": json.loads(r["payload"])} for r in con.execute(
-                    "SELECT * FROM journal WHERE execution_id=? AND kind NOT LIKE 'REVIEW_%' ORDER BY seq",
-                    (review.draft.command.execution_id,))]}
+                "execution": self._status(con, review.execution_id) if review.execution_id else None}
+        if include_audit:
+            self._include_review_audits(con, [result], [review.draft.command.execution_id])
+        return result
+
+    @staticmethod
+    def _include_review_audits(con, outputs, execution_ids):
+        # Private details only. Group a single ordered Journal read instead
+        # of scanning the complete history twice per review.
+        audits = {key: {"audit": [], "execution_audit": []} for key in execution_ids}
+        if not audits:
+            return
+        query = ("SELECT seq,execution_id,kind,occurred_at,payload,kind LIKE 'REVIEW_%' AS is_review "
+                 "FROM journal WHERE execution_id ")
+        where, args = ("=?", (execution_ids[0],)) if len(audits) == 1 else ("IS NOT NULL", ())
+        for row in con.execute(query + where + " ORDER BY seq", args):
+            if row["execution_id"] in audits:
+                events = audits[row["execution_id"]]["audit" if row["is_review"] else "execution_audit"]
+                events.append({"seq": row["seq"], "kind": row["kind"], "occurred_at": row["occurred_at"],
+                               "payload": json.loads(row["payload"])})
+        for result, key in zip(outputs, execution_ids):
+            result.update(audits[key])
 
     def review_status(self, review_id):
         require(self._started, "RUNTIME_NOT_STARTED")
         with self._journal.connection(readonly=True) as con:
+            con.execute("BEGIN")
             review = self._review(self._reviews(con), review_id)
             return self._review_output(con, review_id, review)
+
+    def _review_list(self, con, *, include_audit):
+        reviews = self._reviews(con)
+        result = [self._review_output(con, key, row, include_audit=False) for key, row in reviews.items()]
+        if include_audit:
+            self._include_review_audits(con, result, [row.draft.command.execution_id for row in reviews.values()])
+        return result
 
     def list_reviews(self):
         require(self._started, "RUNTIME_NOT_STARTED")
         with self._journal.connection(readonly=True) as con:
-            return [self._review_output(con, key, value) for key, value in self._reviews(con).items()]
+            con.execute("BEGIN")
+            return self._review_list(con, include_audit=True)
 
-    def _us_readback(self):
+    def _us_readback(self, *, include_audit):
         """Partial broker report, exact durable IDs, no ingestion or pump wake."""
         from .read_projection import InventoryPart
         started = self._now().isoformat()
@@ -1374,19 +1395,20 @@ class ExecutionRuntime(TradeLifecycle):
                     else "PARTIALLY_FILLED" if ev["cumulative_filled"] else "ACCEPTED", "original_order_id": ev["original_order_id"],
                     "execution_state": self._status(con, cmd.execution_id)["state"] if cmd else None,
                     "price_type": "LIMIT", "fill_history_complete": False, "quality": "PARTIAL", "facts": []})
+            reviews = self._review_list(con, include_audit=include_audit)
         sources = [asdict(x) for x in (*batch.sources, holdings)]
         return {"contract": "omi.execution-desk.v1", "market": "US", "trade_date": self.trade_date,
             "session_generation": self.session.generation, "queried_at": started, "received_at": received,
             "quality": "PARTIAL" if any(s["status"] != "UNAVAILABLE" for s in sources) else "UNKNOWN",
             "holding_monitor": self.holding_monitor(details=True),
-            "sources": sources, "reviews": self.list_reviews(), "broker_orders": orders, "fills": [],
+            "sources": sources, "reviews": reviews, "broker_orders": orders, "fills": [],
             "fill_history_complete": False, "inventory": {"cash": asdict(part), "margin": asdict(unavailable),
             "short_selling": asdict(unavailable)}, "unparsed_reports": [asdict(d) for d in batch.diagnostics
             if d.account_matches is not False] + diagnostics, "invalid_trade_count": batch.invalid_trade_count,
             "unallocated_order_events": []}
 
     @serialized
-    def readback(self):
+    def readback(self, *, include_audit=True):
         """Read the same session and Journal without ingest, reconcile or effects.
 
         GET consumers must never wake the strategy pump or mutate the journal.
@@ -1394,7 +1416,7 @@ class ExecutionRuntime(TradeLifecycle):
         """
         if self._market_scope == "US":
             require(self._started, "RUNTIME_NOT_STARTED")
-            return self._us_readback()
+            return self._us_readback(include_audit=include_audit)
         require(self.market == "TW", "US_READBACK_PRESENTATION_NOT_IMPLEMENTED")
         from .read_projection import project
         require(self._started, "RUNTIME_NOT_STARTED")
@@ -1449,16 +1471,17 @@ class ExecutionRuntime(TradeLifecycle):
                     "execution_id": row["execution_id"], "space_id": command.space_id,
                     "identity": (command.symbol, command.action, command.condition, command.lot),
                     "shares_per_unit": command.shares_per_unit, "state": state_from(json.loads(row["state"])).state.value}
+            reviews = self._review_list(con, include_audit=include_audit)
         observations.extend((o, received, True) for o in (*batch.observations, *batch.snapshots))
         result = project(trade_date=self.trade_date, generation=self.session.generation,
             queried_at=started, received_at=received, batch=batch, observations=observations,
-            managed=managed, reviews=self.list_reviews(), inventory=inventory, inventory_error=inventory_error,
+            managed=managed, reviews=reviews, inventory=inventory, inventory_error=inventory_error,
             order_lineage={key: next(iter(proofs))[0] for key, proofs in lineage.items() if len(proofs) == 1})
         transport_failed = any(s.reason == "SDK_TRANSPORT_FAILED" for s in batch.sources)
         if transport_failed and self._managed:
             self.session.disconnected.set()
         self._record_broker_read(result.quality, batch.sources, failure_kind="TRANSPORT" if transport_failed else None)
-        return {**asdict(result), "holding_monitor": self.holding_monitor(details=True)}
+        return {**asdict(result), "market": self.market, "holding_monitor": self.holding_monitor(details=True)}
 
     @staticmethod
     def _strategy_records(con):

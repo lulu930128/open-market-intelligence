@@ -188,7 +188,7 @@ class ForegroundAdmissionTests(unittest.TestCase):
         actual_readback = self.app.readback
         with patch.object(self.runtime, "_coordinatable_strategies", side_effect=lambda con: list(remaining)), \
                 patch.object(self.runtime, "_try_protection_strategy", side_effect=coordinate), \
-                patch.object(self.app, "readback", side_effect=lambda: (order.append("manual"), actual_readback())[1]):
+                patch.object(self.app, "readback", side_effect=lambda **options: (order.append("manual"), actual_readback(**options))[1]):
             self.runtime._wake_strategies()
             try:
                 self.assertTrue(entered.wait(2))
