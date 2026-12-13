@@ -153,6 +153,7 @@ def normalize_payload_for_resolution(
     if (
         resolution.selected_scope_id != request_target_id(payload)
         or request_target_type(payload) == "auto"
+        or resolution.selected_scope_type == "crypto_asset"
         or (
             resolution.selected_scope_type in {"data_freshness", "portfolio"}
             and str(requested_target.get("market") or "").strip().upper()

@@ -801,7 +801,12 @@ def _read_data_only(
         asset = _require_scope_id(payload, "crypto_asset") if scope_type == "crypto_asset" else None
         result = agentic_tools.read_crypto_context(
             db=db, asset=asset, tool_runs=tool_runs,
-            market_data_params=_market_data_params(payload, policy=policy),
+            market_data_params={
+                **_market_data_params(payload, policy=policy),
+                **({"provider": payload.target["provider"], "symbol": payload.target["symbol"],
+                    "symbols": [payload.target["symbol"]]}
+                   if asset and payload.target.get("symbol") and payload.target.get("provider") else {}),
+            },
             context_limit=payload.context_limit,
         )
         if isinstance(policy, dict) and isinstance(policy.get("query_plan"), dict):

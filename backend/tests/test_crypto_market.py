@@ -1933,6 +1933,78 @@ class CryptoMarketBackendTests(unittest.TestCase):
         )
         self.assertEqual(rows[-1].close_price, 100004)
 
+    def test_daily_pages_cover_closed_dates_without_counting_current_candle(self) -> None:
+        from app.crypto_market import service
+        from datetime import timedelta
+
+        now = _utc("2026-12-13T08:05:00Z")
+        day = 86_400_000
+        first = int(now.replace(hour=0, minute=0).timestamp() * 1000)
+
+        def reply(url, *, params):
+            self.assertTrue(url.endswith("/api/v3/klines"))
+            base = params.get("endTime", first + day - 1) // day * day
+            return [[base - i * day, "100", "101", "98", "99", "0", base - i * day + day - 1, "0"]
+                    for i in reversed(range(params["limit"]))]
+
+        with (patch.object(service, "_now", return_value=now),
+              patch.object(sources, "_now", return_value=now),
+              patch.object(sources, "_request_json", side_effect=reply) as fetch):
+            for _ in range(2):
+                result = refresh_crypto_ohlcv(
+                    self.db, providers="binance", symbols="BTC-USDT", interval="1d", limit=2190,
+                )
+                self.assertEqual(result["status"], "success")
+                coverage = result["daily_coverage"]["binance:BTC-USDT"]
+                self.assertEqual(coverage["qualified_bars"], 2190)
+                self.assertEqual(coverage["provisional_bars"], 1)
+                self.assertTrue(coverage["latest_observed"])
+            self.assertEqual([c.kwargs["params"]["limit"] for c in fetch.call_args_list], [1000, 1000, 191] * 2)
+            self.assertEqual(self.db.query(CryptoOhlcvBar).count(), 2191)
+            rows = list_latest_crypto_ohlcv_bars(
+                self.db, provider="binance", symbols=["BTC-USDT"], interval="1d", closed_only=True,
+                limit=2190, as_of=now + timedelta(days=1),
+            )
+            self.assertEqual(len(rows), 2189)
+            self.assertEqual(rows[-1].bar_time.date().isoformat(), "2026-12-12")
+
+    def test_okx_daily_boundary_confirmation_and_nonadvancing_history(self) -> None:
+        from app.crypto_market import service
+
+        now = _utc("2026-12-13T16:05:00Z")
+        day = 86_400_000
+        opened = int(now.replace(minute=0).timestamp() * 1000)
+
+        def candle(index, flag):
+            return [str(opened - index * day), "100", "101", "98", "99", "2", "1000", "198", flag]
+        with (patch.object(service, "_now", return_value=now),
+              patch.object(sources, "_now", return_value=now),
+              patch.object(sources, "_request_json", side_effect=[
+                  {"code": "0", "data": [candle(0, "0"), candle(1, "1")]},
+                  {"code": "0", "data": [candle(2, "0"), candle(3, "1")]},
+              ]) as fetch):
+            result = refresh_crypto_ohlcv(
+                self.db, providers="okx", symbols="BTC-USDT", interval="1d", limit=3,
+            )
+            self.assertEqual(result["status"], "partial_success")
+            self.assertEqual(fetch.call_args.kwargs["params"]["after"], opened - day)
+            self.assertTrue(fetch.call_args.args[0].endswith("/history-candles"))
+            coverage = result["daily_coverage"]["okx:BTC-USDT"]
+            self.assertEqual(coverage["missing_bars"], 1)
+            self.assertEqual(coverage["expected_bar_time"], "2026-12-12T16:00:00+00:00")
+            bars = list_latest_crypto_ohlcv_bars(
+                self.db, provider="okx", symbols="BTC-USDT", interval="1d", closed_only=True, limit=3,
+            )
+            self.assertEqual([row.quote_volume for row in bars], [198, 198])
+        with (patch.object(service, "_now", return_value=now),
+              patch.object(sources, "_request_json", return_value={"data": [candle(1, "1")]}) as fetch):
+            result = refresh_crypto_ohlcv(
+                self.db, providers="okx", symbols="BTC-USDT", interval="1d", limit=3,
+            )
+            self.assertEqual(fetch.call_count, 2)
+            self.assertEqual(result["status"], "error")
+            self.assertIn("non-advancing", result["errors"][0]["error"])
+
     def test_refresh_bitopro_daily_ohlcv_uses_interval_sized_default_window(self) -> None:
         with patch.object(sources, "fetch_bitopro_ohlcv", return_value=[]) as fetcher:
             result = refresh_crypto_ohlcv(
@@ -1975,7 +2047,8 @@ class CryptoMarketBackendTests(unittest.TestCase):
         self.assertEqual(called_intervals, list(CRYPTO_OHLCV_BUNDLE_INTERVAL_LIMITS))
         self.assertEqual(called_limits, list(CRYPTO_OHLCV_BUNDLE_INTERVAL_LIMITS.values()))
         self.assertEqual(result["resource"], "ohlcv_bundle")
-        self.assertEqual(result["status"], "success")
+        # Only 1m returned data. All other requested intervals are empty.
+        self.assertEqual(result["status"], "partial_success")
         self.assertEqual(result["requested_count"], len(CRYPTO_OHLCV_BUNDLE_INTERVAL_LIMITS) * 2)
         self.assertEqual(result["refreshed_count"], 1)
         self.assertEqual(len(result["intervals"]), len(CRYPTO_OHLCV_BUNDLE_INTERVAL_LIMITS))

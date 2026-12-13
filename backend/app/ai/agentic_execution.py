@@ -923,7 +923,7 @@ def _execute_tool(
                 args.get("limit"),
                 default=20,
                 minimum=1,
-                maximum=100,
+                maximum=5000 if args.get("interval") == "1d" else 1000,
             ),
         )
 

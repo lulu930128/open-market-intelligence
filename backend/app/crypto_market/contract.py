@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from app.crypto_market.assets import (
@@ -221,6 +222,84 @@ def get_provider_instrument(
             f"provider={provider}, symbol={symbol}, instrument_type={instrument_type}, resource={resource or 'any'}."
         )
     return matches[0]
+
+
+_RESEARCH_PROVIDER_PRIORITY = {BINANCE_PROVIDER: 0, OKX_PROVIDER: 1, BITOPRO_PROVIDER: 2}
+
+
+def research_instrument(
+    asset_or_pair: str,
+    *,
+    provider: str | None = None,
+    symbol: str | None = None,
+    resource: str = "ticker",
+    instrument_type: str = SPOT,
+) -> ProviderInstrument | None:
+    """One registered market for a single-asset read and its refresh.
+
+    A bare asset uses the existing research preference. A provider or quote
+    currency narrows the request and must never fall through to another pair.
+    """
+    candidates = list_provider_instruments(
+        provider=provider, resource=resource, instrument_type=instrument_type,
+    )
+    for selector in (asset_or_pair, symbol):
+        if selector is None:
+            continue
+        exchange, _, value = str(selector).strip().rpartition(":")
+        if exchange:
+            candidates = [i for i in candidates if i.provider == normalize_provider(exchange)]
+        name = normalize_symbol(value)
+        candidates = [
+            i for i in candidates
+            if name in (i.base_asset, i.symbol, i.symbol.replace("-", ""), normalize_symbol(i.provider_symbol))
+        ]
+    return min(
+        candidates,
+        key=lambda i: (_RESEARCH_PROVIDER_PRIORITY.get(i.provider, 99), i.provider, i.symbol),
+        default=None,
+    )
+
+
+def _daily_zone(provider: str) -> timezone:
+    # The registered OKX bar is 1D, not 1Dutc. Exchanges retain their own clock.
+    return timezone(timedelta(hours=8)) if provider == OKX_PROVIDER else timezone.utc
+
+
+def daily_open(provider: str, at: datetime) -> datetime:
+    """Return the UTC instant at which this provider's 1d candle opened."""
+    zone = _daily_zone(provider)
+    clock = at if at.tzinfo else at.replace(tzinfo=timezone.utc)
+    return clock.astimezone(zone).replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
+
+
+def daily_coverage(provider: str, bars, *, limit: int, as_of: datetime) -> dict[str, Any]:
+    """Count distinct *qualified* opening times in the requested 24/7 window."""
+    end = daily_open(provider, as_of)
+    expected = end - timedelta(days=1)
+    start = end - timedelta(days=limit)
+    times = set()
+    for row in bars:
+        stamp = row.bar_time
+        if isinstance(stamp, str):
+            stamp = datetime.fromisoformat(stamp)
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=timezone.utc)
+        if start <= stamp < end and stamp == daily_open(provider, stamp):
+            times.add(stamp.astimezone(timezone.utc))
+    latest = max(times, default=None)
+    return {
+        "provider": provider,
+        "requested_bars": limit,
+        "qualified_bars": len(times),
+        "expected_bar_time": expected.isoformat(),
+        "latest_bar_time": latest.isoformat() if latest else None,
+        "expected_data_date": expected.astimezone(_daily_zone(provider)).date().isoformat(),
+        "latest_data_date": latest.astimezone(_daily_zone(provider)).date().isoformat() if latest else None,
+        "current": latest == expected,
+        "missing_bars": limit - len(times),
+        "coverage_status": "complete" if len(times) == limit else "partial" if times else "missing",
+    }
 
 
 def ohlcv_intervals_for_provider(provider: str) -> tuple[str, ...]:

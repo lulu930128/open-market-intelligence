@@ -504,6 +504,7 @@ class CryptoOrderBookRefreshResultRead(CryptoRefreshResultRead):
 
 
 class CryptoOhlcvRefreshResultRead(CryptoRefreshResultRead):
+    daily_coverage: dict[str, dict[str, Any]] = Field(default_factory=dict)
     rows: list[CryptoOhlcvBarRead]
 
 

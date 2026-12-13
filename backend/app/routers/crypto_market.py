@@ -510,6 +510,7 @@ def refresh_crypto_order_book_cache(
 
 @router.get("/ohlcv/latest", response_model=list[CryptoOhlcvBarRead])
 def get_latest_crypto_ohlcv(
+    closed_only: bool = False,
     provider: str | None = None,
     symbols: str | None = None,
     instrument_type: str | None = None,
@@ -517,8 +518,11 @@ def get_latest_crypto_ohlcv(
     limit: int = Query(default=500, ge=1, le=5000),
     db: Session = Depends(get_db),
 ):
+    if closed_only and interval != "1d":
+        raise HTTPException(status_code=400, detail="Closed history requires interval=1d.")
     return list_latest_crypto_ohlcv_bars(
         db,
+        closed_only=closed_only,
         provider=provider,
         symbols=symbols,
         instrument_type=instrument_type,
@@ -549,7 +553,7 @@ def refresh_crypto_ohlcv_cache(
     providers: str | None = Query(default=None),
     symbols: str | None = Query(default=None),
     interval: str = Query(default="1m"),
-    limit: int = Query(default=100, ge=1, le=1000),
+    limit: int = Query(default=100, ge=1, le=5000),
     start_time: datetime | None = Query(default=None),
     end_time: datetime | None = Query(default=None),
     db: Session = Depends(get_db),

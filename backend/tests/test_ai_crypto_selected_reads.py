@@ -134,3 +134,47 @@ def test_legacy_ask_params_without_explicit_selection_keep_original_resources(db
         getattr(service,name).assert_called_once()
     health.assert_called_once()
     assert len(result['data']['ohlcv'])==3
+
+
+@pytest.mark.parametrize(('target', 'provider', 'pair'), [
+    ('BTC', 'binance', 'BTC-USDT'), ('BTCUSDT', 'binance', 'BTC-USDT'),
+    ('OKX:BTC/USDT', 'okx', 'BTC-USDT'), ('BTC_TWD', 'bitopro', 'BTC-TWD'),
+])
+def test_crypto_target_survives_resolution_and_has_one_history_owner(db, owners, target, provider, pair):
+    from app.ai import agentic_planning
+    service, _ = owners
+    service.list_latest_crypto_tickers.return_value = []
+    service.list_latest_crypto_ohlcv_bars.side_effect = None
+    service.list_latest_crypto_ohlcv_bars.return_value = []
+    request = payload().model_copy(update={
+        'target': {'type': 'crypto_asset', 'id': target}, 'market_data_params': {'bars': 2190},
+    })
+    resolution = ask._resolve_scope(db=db, payload=request)
+    assert resolution.selected_scope_id == 'BTC'
+    plan, warnings = agentic_planning.plan_crypto_asset_tools(
+        asset='BTC', target=ask._resolution_target(resolution),
+        requested_capabilities=('daily.ohlcv',), selection={'limits': {'daily.ohlcv': 2190}},
+    )
+    assert not warnings
+    args = plan['tool_plan'][0]['args']
+    assert (args['provider'], args['symbol'], args['limit']) == (provider, pair, 2190)
+    ask.ask(db, request)
+    tick = service.list_latest_crypto_tickers.call_args.kwargs
+    bars = service.list_latest_crypto_ohlcv_bars.call_args.kwargs
+    assert bars['closed_only'] and bars['limit'] == 2190
+    for arguments in (tick, bars):
+        assert arguments['symbols'] == [pair] and arguments['provider'] == provider
+
+
+@pytest.mark.parametrize(('target', 'params'), [
+    ('BTC-EUR', {}), ('BINANCE:BTC-TWD', {}), ('BTC-TWD', {'provider': 'okx'}),
+    ('BTC-TWD', {'symbol': 'ETH-USDT'}), ('BTC', {'symbols': ['BTC-USDT', 'BTC-TWD']}),
+])
+def test_crypto_target_does_not_fall_back_to_another_currency(db, owners, target, params):
+    service, _ = owners
+    request = payload().model_copy(update={
+        'target': {'type': 'crypto_asset', 'id': target}, 'market_data_params': params,
+    })
+    result = ask._resolve_scope(db=db, payload=request)
+    assert result.clarification_required
+    service.list_latest_crypto_ohlcv_bars.assert_not_called()

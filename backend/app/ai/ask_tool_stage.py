@@ -6,7 +6,7 @@ from typing import Any
 from app.ai import capability_contract, pipeline_progress
 from app.ai.ask_stage_models import ToolStageState
 from app.ai.market_date_request import requested_us_trade_date
-from app.ai.market_payload_contract import requested_intraday_interval
+from app.ai.market_payload_contract import daily_history_bars, requested_intraday_interval
 from app.ai.schemas import AiAskRequest
 
 
@@ -173,8 +173,10 @@ def execute_tool_stages(
         scope_type == "crypto_asset"
         and run_crypto_asset_tool_session is not None
         and selected_v4_capabilities is not None
-        and query_plan.get("realtime_policy") != "cache_only"
+        and query_plan.get("realtime_policy") in {"prefer_live", "require_live"}
         and payload.allow_external_fetch
+        and policy.get("can_external_fetch") is True
+        and refresh_before_answer_enabled(payload)
         and query_plan.get("external_refresh_allowed", True)
     ):
         tool_session = progress.run_tool_session(
@@ -185,11 +187,15 @@ def execute_tool_stages(
                 policy=policy,
                 raw_budget=payload.tool_budget,
                 requested_capabilities=selected_v4_capabilities,
-                selection=(
-                    query_plan.get("selection")
-                    if isinstance(query_plan.get("selection"), dict)
-                    else {}
-                ),
+                selection={
+                    **(query_plan.get("selection") or {}),
+                    "limits": {
+                        **((query_plan.get("selection") or {}).get("limits") or {}),
+                        "daily.ohlcv": daily_history_bars(
+                            payload.market_data_params, query_plan.get("selection") or payload.selection, default=30,
+                        ),
+                    },
+                },
                 progress_callback=progress_callback,
             ),
         )

@@ -51,6 +51,16 @@ def bounded_int_param(
     return default
 
 
+def daily_history_bars(params, selection=None, *, default=90, maximum=5000) -> int:
+    """Use the same explicit history depth for admission, acquisition and reread."""
+    limits = (selection or {}).get("limits") or {}
+    limit = limits.get("daily.ohlcv", limits.get("daily.points")) if isinstance(limits, dict) else None
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+        limit = 0
+    bars = bounded_int_param(params, ("bars",), default=limit or default, minimum=1, maximum=maximum)
+    return min(max(bars, limit), maximum)
+
+
 def intraday_point_limit(params: dict[str, Any] | None) -> int:
     level = payload_level(params)
     default = PAYLOAD_LEVEL_INTRADAY_LIMITS[level]

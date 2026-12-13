@@ -13,6 +13,7 @@ from app.ai.question_capabilities import (
 )
 from app.ai.schemas import AiAskRequest
 from app.crypto_market.assets import crypto_asset_codes, get_crypto_asset
+from app.crypto_market.contract import ProviderInstrument, research_instrument
 from app.db.models import JPStockMaster, KRStockMaster, StockMaster, USStockMaster, WatchlistGroup
 from app.jp_market.sources import normalize_jp_symbol
 from app.kr_market.sources import KR_INDEX_CONFIG_BY_ID, normalize_kr_index_id, normalize_kr_symbol
@@ -183,6 +184,7 @@ class ScopeResolution:
     clarification_reason: str | None = None
     error_code: str | None = None
     error_message: str | None = None
+    crypto_instrument: ProviderInstrument | None = None
 
 
 def _default_market_context_resolution(
@@ -331,6 +333,8 @@ def _resolution_target(resolution: ScopeResolution) -> dict[str, Any]:
     )
     if resolution.selected_scope_type == "us_stock":
         target["instrument_type"] = us_instrument_type(resolution.selected_scope_id)
+    if resolution.selected_scope_type == "crypto_asset" and resolution.crypto_instrument:
+        target.update(symbol=resolution.crypto_instrument.symbol, provider=resolution.crypto_instrument.provider)
     return target
 
 
@@ -834,38 +838,18 @@ def _crypto_asset_label(asset_code: str) -> str:
     return asset.name or asset.asset
 
 
-def _normalize_crypto_asset_id(value: str | None) -> str:
-    normalized = str(value or "").strip().upper()
-    if ":" in normalized:
-        normalized = normalized.rsplit(":", maxsplit=1)[-1]
-    normalized = normalized.replace("_", "-").replace("/", "-")
-    if get_crypto_asset(normalized) is not None:
-        return normalized
-
-    if "-" in normalized:
-        base = normalized.split("-", maxsplit=1)[0]
-        if get_crypto_asset(base) is not None:
-            return base
-
-    quote_assets = ("USDT", "USDC", "TWD", "USD", "BTC", "ETH")
-    for asset_code in sorted(crypto_asset_codes(), key=len, reverse=True):
-        if not normalized.startswith(asset_code):
-            continue
-        quote_asset = normalized[len(asset_code) :]
-        if quote_asset in quote_assets:
-            return asset_code
-    return normalized
-
-
 def _resolve_crypto_asset(asset_code: str | None, *, source: str, confidence: str = "high") -> ScopeResolution | None:
-    normalized_asset = _normalize_crypto_asset_id(asset_code)
-    asset = get_crypto_asset(normalized_asset)
+    instrument = research_instrument(asset_code or "")
+    if instrument is None:
+        return None
+    asset = get_crypto_asset(instrument.base_asset)
     if asset is None:
         return None
     label = asset.name or asset.asset
     return ScopeResolution(
         selected_scope_type="crypto_asset",
         selected_scope_id=asset.asset,
+        crypto_instrument=instrument,
         display_name=label,
         confidence=confidence,
         source=source,
@@ -887,6 +871,14 @@ def _question_has_crypto_context(question: str) -> bool:
 
 def _resolve_crypto_asset_from_question(question: str) -> ScopeResolution | None:
     normalized_question = question.upper()
+    pairs = re.finditer(
+        r"(?<![A-Z0-9])(?:[A-Z0-9]+:)?[A-Z0-9]+[-_/]?(?:USDT|USDC|TWD|USD|BTC|ETH)(?![A-Z0-9])",
+        normalized_question,
+    )
+    for match in pairs:
+        resolution = _resolve_crypto_asset(match.group(), source="question_crypto_pair")
+        if resolution is not None:
+            return resolution
     for asset_code in crypto_asset_codes():
         if re.search(rf"(?<![A-Z0-9]){re.escape(asset_code)}(?![A-Z0-9])", normalized_question):
             return _resolve_crypto_asset(asset_code, source="question_crypto_asset", confidence="high")
@@ -1742,6 +1734,7 @@ def _resolve_scope(db: Session | None, payload: AiAskRequest) -> ScopeResolution
     requested_target_type = _request_target_type(payload)
     requested_target = _request_target(payload)
     requested_label = _string_from_dict(requested_target, "label")
+    crypto_instrument = None
     target_id = _request_target_id(payload)
     target_market = str(requested_target.get("market") or "").strip().lower()
     question = payload.question
@@ -1914,14 +1907,22 @@ def _resolve_scope(db: Session | None, payload: AiAskRequest) -> ScopeResolution
             target_id = normalized_kr_index
 
         if scope_type == "crypto_asset":
-            normalized_crypto_asset = _normalize_crypto_asset_id(target_id)
-            if get_crypto_asset(normalized_crypto_asset) is None:
+            params = payload.market_data_params or {}
+            selectors = [requested_target.get("symbol"), params.get("symbol"), params.get("symbols")]
+            symbols = {str(part).strip().upper() for raw in selectors if raw
+                       for part in (raw if isinstance(raw, (list, tuple)) else str(raw).split(",")) if str(part).strip()}
+            providers = {str(p).strip().lower() for p in (requested_target.get("provider"), params.get("provider")) if p}
+            if len(symbols) <= 1 and len(providers) <= 1:
+                crypto_instrument = research_instrument(
+                    target_id or "", symbol=next(iter(symbols), None), provider=next(iter(providers), None),
+                )
+            if crypto_instrument is None:
                 return _clarify_scope(
                     scope_type,
                     question,
-                    f"Unsupported crypto asset target.id: {target_id}.",
+                    f"Unsupported or conflicting crypto asset, pair or provider for target.id: {target_id}.",
                 )
-            target_id = normalized_crypto_asset
+            target_id = crypto_instrument.base_asset
 
         if scope_type == "resource_asset":
             normalized_resource_symbol = normalize_resource_symbol(target_id)
@@ -2007,6 +2008,7 @@ def _resolve_scope(db: Session | None, payload: AiAskRequest) -> ScopeResolution
         return ScopeResolution(
             selected_scope_type=scope_type,
             selected_scope_id=target_id,
+            crypto_instrument=crypto_instrument,
             selected_market=(
                 str(target_market).upper()
                 if target_market

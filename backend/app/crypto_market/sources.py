@@ -804,7 +804,9 @@ def fetch_bitopro_ohlcv(
     return records
 
 
-def fetch_binance_ohlcv(symbol: str, *, interval: str = "1m", limit: int = 100) -> list[CryptoOhlcvBarRecord]:
+def fetch_binance_ohlcv(
+    symbol: str, *, interval: str = "1m", limit: int = 100, before: datetime | None = None,
+) -> list[CryptoOhlcvBarRecord]:
     instrument = get_provider_instrument(
         provider=BINANCE_PROVIDER,
         symbol=symbol,
@@ -813,6 +815,8 @@ def fetch_binance_ohlcv(symbol: str, *, interval: str = "1m", limit: int = 100) 
     )
     normalized_interval = _binance_interval(interval)
     params = {"symbol": instrument.provider_symbol, "interval": normalized_interval, "limit": min(max(int(limit), 1), 1000)}
+    if before is not None:
+        params["endTime"] = int(before.timestamp() * 1000) - 1
     path = "/api/v3/klines"
     url = _response_url(settings.binance_spot_api_base_url, path, params)
     fetched_at = _now()
@@ -842,7 +846,9 @@ def fetch_binance_ohlcv(symbol: str, *, interval: str = "1m", limit: int = 100) 
     return records
 
 
-def fetch_okx_ohlcv(symbol: str, *, interval: str = "1m", limit: int = 100) -> list[CryptoOhlcvBarRecord]:
+def fetch_okx_ohlcv(
+    symbol: str, *, interval: str = "1m", limit: int = 100, before: datetime | None = None,
+) -> list[CryptoOhlcvBarRecord]:
     instrument = get_provider_instrument(
         provider=OKX_PROVIDER,
         symbol=symbol,
@@ -850,10 +856,14 @@ def fetch_okx_ohlcv(symbol: str, *, interval: str = "1m", limit: int = 100) -> l
         resource="ohlcv",
     )
     params = {"instId": instrument.provider_symbol, "bar": _okx_interval(interval), "limit": min(max(int(limit), 1), 300)}
-    path = "/api/v5/market/candles"
+    if before is not None:
+        params["after"] = int(before.timestamp() * 1000)
+    path = "/api/v5/market/history-candles" if before is not None else "/api/v5/market/candles"
     url = _response_url(settings.okx_api_base_url, path, params)
     fetched_at = _now()
     payload = _request_json(f"{_clean_base_url(settings.okx_api_base_url)}{path}", params=params)
+    if isinstance(payload, dict) and str(payload.get("code", "0")) != "0":
+        raise CryptoMarketDataFetchError(f"OKX candles error {payload.get('code')}: {str(payload.get('msg', ''))[:160]}")
     rows = payload.get("data") if isinstance(payload, dict) else None
     if not isinstance(rows, list):
         raise CryptoMarketDataFetchError("OKX candles payload did not contain a data list.")
@@ -870,7 +880,7 @@ def fetch_okx_ohlcv(symbol: str, *, interval: str = "1m", limit: int = 100) -> l
             low_price=_parse_float(row[3]),
             close_price=_parse_float(row[4]),
             base_volume=_parse_float(row[5]),
-            quote_volume=_parse_float(row[6]) if len(row) > 6 else None,
+            quote_volume=_parse_float(row[7] if len(row) > 7 else row[6]) if len(row) > 6 else None,
             source_url=url,
             payload=row,
             fetched_at=fetched_at,

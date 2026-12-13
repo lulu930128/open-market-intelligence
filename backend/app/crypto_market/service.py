@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
@@ -25,6 +26,8 @@ from app.crypto_market.contract import (
     OMI_LOCAL_PROVIDER,
     PERPETUAL,
     SPOT,
+    daily_coverage,
+    daily_open,
     get_provider_instrument,
     list_provider_instruments,
     normalize_instrument_type,
@@ -1030,11 +1033,9 @@ def _run_refresh_items(
     }
 
 
-def _status_for_counts(success_count: int, error_count: int) -> str:
-    if success_count > 0 and error_count == 0:
-        return "success"
-    if success_count > 0 and error_count > 0:
-        return "partial_success"
+def _status_for_counts(success_count: int, error_count: int, *, partial: bool = False) -> str:
+    if success_count > 0:
+        return "partial_success" if partial or error_count else "success"
     if error_count > 0:
         return "error"
     return "empty"
@@ -1344,6 +1345,68 @@ def _ohlcv_time_window(
     return normalized_start, normalized_end
 
 
+def _qualified_daily_bar(bar, *, as_of: datetime) -> bool:
+    opened = _as_utc(bar.bar_time)
+    closed = opened + timedelta(days=1)
+    if (opened != daily_open(bar.provider, opened) or closed > _as_utc(as_of)
+            or bar.fetched_at is None or _as_utc(bar.fetched_at) < closed):
+        return False
+    prices = (bar.open_price, bar.high_price, bar.low_price, bar.close_price)
+    if any(p is None or not math.isfinite(p) or p <= 0 for p in prices):
+        return False
+    if not (bar.low_price <= min(bar.open_price, bar.close_price)
+            <= max(bar.open_price, bar.close_price) <= bar.high_price):
+        return False
+    if any(v is not None and (not math.isfinite(v) or v < 0) for v in (bar.base_volume, bar.quote_volume)):
+        return False
+    if bar.provider == OKX_PROVIDER:
+        raw = getattr(bar, "raw_payload", None)
+        if raw is None:
+            try:
+                raw = json.loads(bar.raw_payload_json or "null")
+            except (TypeError, ValueError):
+                return False
+        return isinstance(raw, list) and len(raw) >= 9 and str(raw[8]) == "1"
+    return True
+
+
+def _fetch_ohlcv_window(
+    fetcher, provider, symbol, *, interval, limit, start, end, explicit_end,
+):
+    """Walk each exchange's exclusive cursor for a single registered series."""
+    def fetch_page(**kwargs):
+        bars = fetcher(symbol, interval=interval, **kwargs)
+        if any((bar.provider, bar.symbol, bar.instrument_type, bar.interval) != (provider, symbol, SPOT, interval)
+               for bar in bars):
+            raise CryptoMarketError("OHLCV response differs from the requested instrument.")
+        return bars
+
+    if provider == BITOPRO_PROVIDER:
+        bars = fetch_page(start_time=start, end_time=end)
+        return [bar for bar in bars if start <= _as_utc(bar.bar_time) <= end]
+    max_page = 300 if provider == OKX_PROVIDER else 1000
+    before = end if explicit_end else None
+    remaining = limit + (1 if interval == "1d" else 0)
+    records = []
+    while remaining > 0:
+        args = {"before": before} if before is not None else {}
+        page = fetch_page(limit=min(remaining, max_page), **args)
+        if not page:
+            break
+        if before is not None:
+            page = [bar for bar in page if _as_utc(bar.bar_time) < before]
+            if not page:
+                raise CryptoMarketError(f"{provider} returned a non-advancing OHLCV page.")
+        before = min(_as_utc(bar.bar_time) for bar in page)
+        records.extend(bar for bar in page if start is None or _as_utc(bar.bar_time) >= start)
+        if start is not None and before <= start:
+            break
+        remaining -= len({_as_utc(bar.bar_time) for bar in page})
+        if interval != "1d" and limit <= max_page:
+            break
+    return records
+
+
 def refresh_crypto_ohlcv(
     db: Session,
     *,
@@ -1357,7 +1420,8 @@ def refresh_crypto_ohlcv(
     provider_list = normalize_providers(providers, default=CRYPTO_DEFAULT_OHLCV_PROVIDERS)
     symbol_list = normalize_symbols(symbols)
     normalized_interval = (interval or "1m").strip()
-    normalized_limit = max(1, min(int(limit), 1000))
+    normalized_limit = max(1, min(int(limit), 5000))
+    daily_results = {}
     window_start, window_end = _ohlcv_time_window(
         interval=normalized_interval,
         start_time=start_time,
@@ -1435,20 +1499,46 @@ def refresh_crypto_ohlcv(
                 )
                 continue
             try:
-                if provider == BITOPRO_PROVIDER:
-                    records = fetcher(
-                        normalized_symbol,
-                        interval=normalized_interval,
-                        start_time=window_start,
-                        end_time=window_end,
-                    )
-                else:
-                    records = fetcher(
-                        normalized_symbol,
-                        interval=normalized_interval,
-                        limit=normalized_limit,
-                    )
+                daily = normalized_interval == "1d"
+                depth = normalized_limit
+                lower = _as_utc(window_start) if start_time is not None or provider == BITOPRO_PROVIDER else None
+                upper = _as_utc(window_end)
+                if daily:
+                    upper = min(upper, _as_utc(_now()))
+                    opened = daily_open(provider, upper)
+                    if start_time is not None:
+                        depth = min(depth, max(0, (opened - lower).days))
+                    research_start = opened - timedelta(days=depth)
+                    # Preserve BitoPro's default annual lookback for the raw chart.
+                    lower = min(lower, research_start) if lower and start_time is None else research_start
+                records = _fetch_ohlcv_window(
+                    fetcher, provider, normalized_symbol, interval=normalized_interval, limit=depth,
+                    start=lower, end=upper, explicit_end=end_time is not None,
+                )
+                status = "success" if records else "empty"
+                coverage = {}
+                if daily:
+                    observed = _as_utc(_now())
+                    valid = [bar for bar in records if _qualified_daily_bar(bar, as_of=observed)]
+                    # The raw chart also shows the open candle. A malformed historical
+                    # reply must not overwrite the last accepted observation.
+                    rejected = len(records) - len(valid)
+                    active = [bar for bar in records if _as_utc(bar.bar_time) == daily_open(provider, observed)
+                              and _as_utc(bar.bar_time) <= upper]
+                    records = valid + active
                 keys = _write_refresh_ohlcv(db, records)
+                if daily:
+                    stored = list_latest_crypto_ohlcv_bars(
+                        db, provider=provider, symbols=[normalized_symbol], instrument_type=SPOT,
+                        interval="1d", limit=depth, closed_only=True, as_of=upper,
+                    ) if depth else []
+                    coverage = daily_coverage(provider, stored, limit=depth, as_of=upper)
+                    coverage["invalid_bars"] = rejected - len(active)
+                    coverage["provisional_bars"] = len(active)
+                    fresh_latest = any(_as_utc(bar.bar_time) == opened - timedelta(days=1) for bar in valid)
+                    coverage["latest_observed"] = fresh_latest
+                    if not fresh_latest or coverage["missing_bars"] or coverage["invalid_bars"]:
+                        status = "partial_success" if records else "empty"
                 record_provider_event(
                     db,
                     market="crypto",
@@ -1457,16 +1547,19 @@ def refresh_crypto_ohlcv(
                     provider=provider,
                     resource="crypto_ohlcv",
                     target=normalized_symbol,
-                    status="success",
+                    status=status,
                     message=f"Refreshed {len(records)} crypto OHLCV bar(s) for {normalized_symbol}.",
                     detail={
                         "interval": normalized_interval,
                         "limit": normalized_limit,
-                        "start_time": window_start.isoformat(),
-                        "end_time": window_end.isoformat(),
+                        "start_time": lower.isoformat() if lower else None,
+                        "end_time": upper.isoformat(),
+                        "daily_coverage": coverage,
                     },
                 )
                 db.commit()
+                if daily:
+                    daily_results[f"{provider}:{normalized_symbol}"] = coverage
                 rows.extend(_read_refresh_ohlcv(db, keys))
             except Exception as exc:
                 db.rollback()
@@ -1474,7 +1567,10 @@ def refresh_crypto_ohlcv(
                 errors.append({"provider": provider, "symbol": normalized_symbol, "error": message})
                 record_error_event(provider, normalized_symbol, message)
     return {
-        "status": _status_for_counts(len(rows), len(errors)),
+        "status": _status_for_counts(len(rows), len(errors), partial=any(
+            c["missing_bars"] or not c["latest_observed"] or c["invalid_bars"] for c in daily_results.values()
+        )),
+        "daily_coverage": daily_results,
         "resource": "ohlcv",
         "requested_count": len(provider_list) * len(symbol_list),
         "refreshed_count": len(rows),
@@ -1570,7 +1666,11 @@ def refresh_crypto_ohlcv_bundle(
         )
 
     return {
-        "status": _status_for_counts(refreshed_count, len(errors)),
+        "status": _status_for_counts(refreshed_count, len(errors), partial=any(
+            r["status"] == "partial_success" or
+            (r["status"] == "empty" and r["requested_count"] > r["skipped_count"])
+            for r in interval_results
+        )),
         "resource": "ohlcv_bundle",
         "requested_count": requested_count,
         "refreshed_count": refreshed_count,
@@ -1732,6 +1832,8 @@ def list_latest_crypto_ohlcv_bars(
     instrument_type: str | None = None,
     interval: str | None = None,
     limit: int = 500,
+    closed_only: bool = False,
+    as_of: datetime | None = None,
 ) -> list[CryptoOhlcvBar]:
     query = db.query(CryptoOhlcvBar)
     if provider:
@@ -1742,11 +1844,30 @@ def list_latest_crypto_ohlcv_bars(
         query = query.filter(CryptoOhlcvBar.instrument_type == normalize_instrument_type(instrument_type))
     if interval:
         query = query.filter(CryptoOhlcvBar.interval == interval.strip())
-    rows = (
-        query.order_by(CryptoOhlcvBar.bar_time.desc(), CryptoOhlcvBar.fetched_at.desc(), CryptoOhlcvBar.id.desc())
-        .limit(max(1, min(limit, 5000)))
-        .all()
-    )
+    depth = max(1, min(limit, 5000))
+    query = query.order_by(CryptoOhlcvBar.bar_time.desc(), CryptoOhlcvBar.fetched_at.desc(), CryptoOhlcvBar.id.desc())
+    if closed_only:
+        if interval != "1d":
+            raise CryptoMarketError("Closed history requires interval=1d.")
+        current = _as_utc(as_of or _now())
+        # The completion clock and OKX final flag are evidence from acquisition.
+        # Age alone never upgrades a cached open candle.
+        query = query.filter(CryptoOhlcvBar.bar_time <= current - timedelta(days=1))
+        if provider:
+            query = query.filter(CryptoOhlcvBar.bar_time >= daily_open(normalize_provider(provider), current)
+                                 - timedelta(days=depth))
+        rows = []
+        result = db.scalars(query.populate_existing().statement.execution_options(yield_per=depth))
+        try:
+            for row in result:
+                if _qualified_daily_bar(row, as_of=current):
+                    rows.append(row)
+                    if len(rows) == depth:
+                        break
+        finally:
+            result.close()
+    else:
+        rows = query.limit(depth).all()
     # Fetch the latest bounded window efficiently, then expose it in
     # chronological order for technical analysis and public contracts.
     return list(reversed(rows))

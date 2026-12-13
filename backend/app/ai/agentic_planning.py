@@ -7,12 +7,9 @@ from app.ai import agentic_policy, llm
 from app.ai.capability_resolution_registry import materialized_capability_dependencies
 from app.ai.market_date_request import requests_us_daily_close
 from app.crypto_market.contract import (
-    BINANCE_PROVIDER,
-    BITOPRO_PROVIDER,
-    OKX_PROVIDER,
     PERPETUAL,
     SPOT,
-    list_provider_instruments,
+    research_instrument,
     normalize_symbol as normalize_crypto_symbol,
 )
 from app.us_market.sources import normalize_us_symbol
@@ -70,11 +67,6 @@ CRYPTO_CAPABILITY_REFRESH_TOOLS = {
         "crypto.refresh_derivatives",
         PERPETUAL,
     ),
-}
-CRYPTO_PROVIDER_PRIORITY = {
-    BINANCE_PROVIDER: 0,
-    OKX_PROVIDER: 1,
-    BITOPRO_PROVIDER: 2,
 }
 
 
@@ -320,32 +312,6 @@ def _selected_us_plan(
     }
 
 
-def _crypto_refresh_instrument(
-    *,
-    asset: str,
-    resource: str,
-    instrument_type: str,
-) -> Any | None:
-    matches = [
-        instrument
-        for instrument in list_provider_instruments(
-            instrument_type=instrument_type,
-            resource=resource,
-        )
-        if instrument.base_asset == asset
-    ]
-    if not matches:
-        return None
-    matches.sort(
-        key=lambda item: (
-            CRYPTO_PROVIDER_PRIORITY.get(item.provider, 99),
-            item.provider,
-            item.symbol,
-        )
-    )
-    return matches[0]
-
-
 def plan_crypto_asset_tools(
     *,
     asset: str,
@@ -353,7 +319,6 @@ def plan_crypto_asset_tools(
     requested_capabilities: tuple[str, ...],
     selection: dict[str, Any],
 ) -> tuple[dict[str, Any], list[str]]:
-    del target
     normalized_asset = str(asset or "").strip().upper()
     limits = selection.get("limits") if isinstance(selection.get("limits"), dict) else {}
     warnings: list[str] = []
@@ -365,8 +330,8 @@ def plan_crypto_asset_tools(
         if mapping is None:
             continue
         resource, tool_name, instrument_type = mapping
-        instrument = _crypto_refresh_instrument(
-            asset=normalized_asset,
+        instrument = research_instrument(
+            normalized_asset, provider=target.get("provider"), symbol=target.get("symbol"),
             resource=resource,
             instrument_type=instrument_type,
         )
@@ -414,7 +379,7 @@ def plan_crypto_asset_tools(
             args.update(
                 {
                     "interval": interval,
-                    "limit": max(1, min(requested_limit, 100)),
+                    "limit": max(1, min(requested_limit, 5000 if interval == "1d" else 1000)),
                 }
             )
         steps.append(

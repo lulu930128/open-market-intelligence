@@ -21,11 +21,13 @@ from app.ai.market_context.regional_params import (
     _market_data_param,
     _market_data_str,
 )
-from app.ai.market_payload_contract import payload_level as _market_payload_level
+from app.ai.market_payload_contract import daily_history_bars, payload_level as _market_payload_level
 from app.crypto_market.contract import (
     PERPETUAL,
     SPOT,
+    daily_coverage,
     list_provider_instruments,
+    research_instrument,
     normalize_symbol as normalize_crypto_symbol,
 )
 
@@ -274,6 +276,17 @@ def read_crypto_context(
         market_data_params=market_data_params,
         instrument_type=instrument_type,
     )
+    if normalized_asset and requested_capabilities:
+        pair = requested_symbols[0] if requested_symbols and len(requested_symbols) == 1 else None
+        instrument = research_instrument(normalized_asset, provider=provider, symbol=params_symbol or pair)
+        if instrument is not None:
+            requested_symbols = [instrument.symbol]
+            provider = instrument.provider
+    daily_depth = daily_history_bars(
+        market_data_params, {"limits": (market_data_params or {}).get("capability_limits") or {}},
+        default=30,
+    )
+    as_of_clock = dependencies.now()
     derivative_symbols = (
         _crypto_supported_symbols_for_asset(normalized_asset, instrument_type=PERPETUAL, resource="derivatives")
         if normalized_asset
@@ -281,6 +294,9 @@ def read_crypto_context(
     )
     if normalized_asset and not derivative_symbols and normalized_asset != "USDT":
         derivative_symbols = [f"{normalized_asset}-USDT"]
+
+    if params_symbol:
+        derivative_symbols = requested_symbols
 
     warnings: list[str] = [
         "Crypto AI context is read-only local-cache evidence; refresh endpoints are separate bounded POST operations.",
@@ -323,7 +339,7 @@ def read_crypto_context(
         limit=limit,
     ), default=[])
     intraday_ohlcv_rows = ohlcv_rows if interval != "1d" else []
-    daily_ohlcv_rows = ohlcv_rows if interval == "1d" else []
+    daily_ohlcv_rows = ohlcv_rows if interval == "1d" and "daily.ohlcv" not in requested_capabilities else []
     if "intraday.bars" in requested_capabilities and not intraday_ohlcv_rows:
         intraday_ohlcv_rows = (
             read("intraday.bars", lambda reader: dependencies.crypto_market_service.list_latest_crypto_ohlcv_bars(
@@ -347,11 +363,9 @@ def read_crypto_context(
                 symbols=requested_symbols,
                 instrument_type=instrument_type or SPOT,
                 interval="1d",
-                limit=_crypto_capability_limit(
-                    market_data_params,
-                    "daily.ohlcv",
-                    default=min(limit, 100),
-                ),
+                limit=daily_depth,
+                closed_only=True,
+                as_of=as_of_clock,
             ), default=[])
         )
     coverage = read("legacy.coverage", lambda reader: dependencies.crypto_market_service.list_crypto_ohlcv_coverage(
@@ -788,7 +802,7 @@ def read_crypto_context(
             default=20,
         )
         intraday_bars = _crypto_ohlcv_projection(
-            intraday_ohlcv_rows[:intraday_limit]
+            intraday_ohlcv_rows[-intraday_limit:]
         )
         data["compact"]["intraday_bars"] = {
             "interval": "1m",
@@ -800,12 +814,14 @@ def read_crypto_context(
             "freshness": {"status": ohlcv_freshness_status},
         }
     if "daily.ohlcv" in requested_capabilities:
-        daily_limit = _crypto_capability_limit(
-            market_data_params,
-            "daily.ohlcv",
-            default=30,
-        )
-        daily_bars = _crypto_ohlcv_projection(daily_ohlcv_rows[:daily_limit])
+        daily_bars = _crypto_ohlcv_projection(daily_ohlcv_rows[-daily_depth:])
+        window = daily_coverage(provider, daily_ohlcv_rows, limit=daily_depth, as_of=as_of_clock) if provider else {}
+        daily_status = ohlcv_freshness_status
+        if window:
+            daily_status = ("missing" if not daily_bars else "stale" if not window["current"] else
+                            "partial" if window["missing_bars"] else "current")
+            if window["missing_bars"]:
+                warnings.append(f"Closed daily coverage: {window['qualified_bars']}/{daily_depth} for {provider}.")
         data["compact"]["daily_chart"] = {
             "interval": "1d",
             "sort_order": "asc",
@@ -813,7 +829,14 @@ def read_crypto_context(
             "returned_point_count": len(daily_bars),
             "bars": daily_bars,
             "provider": provider,
-            "freshness": {"status": ohlcv_freshness_status},
+            "symbol": requested_symbols[0] if requested_symbols and len(requested_symbols) == 1 else None,
+            "requested_bar_count": daily_depth,
+            "available_bar_count": window.get("qualified_bars", len(daily_bars)),
+            "coverage_status": window.get("coverage_status", "unknown"),
+            "expected_data_date": window.get("expected_data_date"),
+            "latest_data_date": window.get("latest_data_date"),
+            "is_current": window.get("current"),
+            "freshness": {"status": daily_status},
         }
     if "crypto.derivatives" in requested_capabilities:
         data["compact"]["derivatives"] = _list_rows(
