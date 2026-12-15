@@ -208,15 +208,15 @@ def test_staging_keeps_last_commit_readable_until_atomic_replace(monkeypatch, tm
     write = owner._write_refresh
     prior = write(updates={}, errors={}, attempted_at=CHECK, path=path)
     staged, finish = Event(), Event()
-    dump = json.dump
+    fsync = os.fsync
 
     def pause(*args, **kwargs):
-        result = dump(*args, **kwargs)
+        result = fsync(*args, **kwargs)
         staged.set()
         assert finish.wait(10)
         return result
 
-    monkeypatch.setattr(owner.json, "dump", pause)
+    monkeypatch.setattr(owner.os, "fsync", pause)
     with ThreadPoolExecutor(2) as pool:
         writer = pool.submit(write, updates={}, errors={}, attempted_at=CHECK + timedelta(minutes=1), path=path)
         try:

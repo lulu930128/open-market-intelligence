@@ -1602,7 +1602,9 @@ def _atomic_write(path: Path, payload: dict[str, Any]) -> None:
             delete=False,
         ) as handle:
             temp_path = Path(handle.name)
-            json.dump(payload, handle, ensure_ascii=False, indent=2, sort_keys=True)
+            # Encode in one pass. Pretty-printing millions of fragments under
+            # the publication lock can exhaust the cold reader's lock budget.
+            handle.write(json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())

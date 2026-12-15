@@ -47,8 +47,10 @@ TEST_TMP_ROOT.mkdir(parents=True, exist_ok=True)
 
 def test_twse_history_empty_reply_is_scoped_to_closed_window(monkeypatch):
     empty = {"stat": "很抱歉，沒有符合條件的資料!"}
+    from urllib.parse import urlencode
     monkeypatch.setattr(corporate_event_provider, "get", lambda url, **kwargs: SimpleNamespace(
-        text=json.dumps(empty), json=lambda: empty, url=url, raise_for_status=lambda: None))
+        text=json.dumps(empty), json=lambda: empty, url=url + "?" + urlencode(kwargs["params"]),
+        raise_for_status=lambda: None))
     fetch = corporate_event_provider.fetch_twse_ex_dividend_history
     assert fetch(date_from=date(2017, 1, 3), date_to=date(2017, 1, 3)) == []
     with pytest.raises(ValueError):
