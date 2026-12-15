@@ -567,6 +567,12 @@ def _historical_listing_boundary(db, *, instrument, cutoff):
             "fetched_at": listing.fetched_at.isoformat(), "source_name": listing.source_name}
 
 
+def twse_alternate_disposition(db, symbol, day):
+    """A monthly alternate may fill an unpriced market-wide observation once."""
+    evidence = twse_monthly_repair_evidence(db, [symbol], day).get(symbol)
+    return evidence["reason"] if evidence else "MONTH_REPORT_REQUIRED"
+
+
 def _missing_price_plan(db, stock_id, start, end, repair_dates=None):
     """Plan from the existing canonical day-state owner, never from row counts."""
     from app.market.tw_bar_service import TaiwanBarService
@@ -597,6 +603,15 @@ def _missing_price_plan(db, stock_id, start, end, repair_dates=None):
                     and "ALTERNATE_OFFICIAL_PRICE_REQUIRED" in item.blockers)
             ):
                 dates.append(item.trade_date)
+            elif (instrument.venue == "TWSE" and item.confirmed_expected_session
+                    and item.state.value == "TRADE_ACTIVITY_WITHOUT_PRICE"
+                    and "ALTERNATE_OFFICIAL_PRICE_REQUIRED" in item.blockers):
+                reason = twse_alternate_disposition(db, stock_id, item.trade_date)
+                if reason in {"MONTH_REPORT_REQUIRED", "MONTH_ROW_AVAILABLE"}:
+                    dates.append(item.trade_date)
+                else:
+                    blocked.append({"trade_date": item.trade_date.isoformat(),
+                                    "reasons": [*item.blockers, reason]})
             elif item.blockers:
                 blocked.append({"trade_date": item.trade_date.isoformat(), "reasons": list(item.blockers)})
             elif item.state.value == "TRADED_WITH_PRICE":

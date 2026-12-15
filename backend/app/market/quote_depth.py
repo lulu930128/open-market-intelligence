@@ -2640,9 +2640,7 @@ def get_taiwan_stock_quote_depth(
 ) -> dict[str, Any]:
     """GET compatibility projection; ``refresh`` is intentionally inert."""
 
+    from app.market.public_quote_repository import quote_depth_read_scope
     del refresh
-    return read_taiwan_quote_evidence_projection(
-        db=db,
-        stock_id=stock_id,
-        requested_at=now,
-    )
+    with quote_depth_read_scope():
+        return read_taiwan_quote_evidence_projection(db=db, stock_id=stock_id, requested_at=now)

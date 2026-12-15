@@ -48,6 +48,7 @@ router = APIRouter()
 def get_indices_summary(
     force_refresh: bool = Query(default=False, deprecated=True),
     db: Session = Depends(get_db),
+    indices_only: bool = False,
 ):
     if force_refresh:
         raise HTTPException(
@@ -57,6 +58,8 @@ def get_indices_summary(
                 "Use POST /indices/summary/refresh."
             ),
         )
+    if indices_only:
+        return get_market_index_summary(db=db, force_refresh=False, indices_only=True)
     return get_market_index_summary(db=db, force_refresh=False)
 
 

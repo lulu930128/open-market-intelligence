@@ -481,3 +481,33 @@ class StockPriceMapApiContractTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_http_projection_skips_snapshot_for_candidate_today_and_rejects_malformed():
+    from types import SimpleNamespace
+    from app.market import price_map_snapshot_repository as repo
+    from app.market import stock_price_map as maps
+    from app.market.taiwan_rules import expected_daily_research_date
+
+    row = SimpleNamespace(basis_date=expected_daily_research_date(now=maps.taiwan_now(None)), payload_json="{}")
+    with patch.object(repo, "snapshot_storage_available", return_value=True), \
+            patch.object(repo, "read_price_map_snapshots", return_value={"2330": row}) as lookup, \
+            patch.object(maps, "build_tw_stock_price_map", return_value={"fresh": True}) as build:
+        for frame, candidate in (("today", None), ("daily", 100), ("daily", None)):
+            assert maps.read_tw_stock_price_map(db=None, stock_id="2330", timeframe=frame,
+                                                candidate_close=candidate) == {"fresh": True}
+        assert build.call_count == 3 and lookup.call_count == 1
+
+
+def test_map_recovery_requires_loopback_confirmation_and_rejects_browser_origin():
+    import pytest
+    from fastapi import HTTPException
+    from starlette.requests import Request
+    from app.routers.market import request_map_recovery
+
+    for host, headers in (("127.0.0.1", []), ("192.0.2.1", [(b"x-omi-confirm", b"recover-selected-history")]),
+            ("127.0.0.1", [(b"x-omi-confirm", b"recover-selected-history"), (b"origin", b"https://example.org")])):
+        request = Request({"type": "http", "client": (host, 1), "path": "/", "headers": [(b"host", b"localhost"), *headers]})
+        with pytest.raises(HTTPException) as exc:
+            request_map_recovery("2330", request, "daily", None)
+        assert exc.value.status_code == 403

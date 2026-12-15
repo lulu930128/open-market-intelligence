@@ -13,7 +13,6 @@ from app.ai.market_context.taiwan_stock import (
 )
 from app.db.models import (
     Base,
-    MarketDailyPrice,
     RawFetchResult,
     SourceRegistry,
     StockMaster,
@@ -133,29 +132,13 @@ def _persist_official_daily_close(
     )
     db.add(source)
     db.flush()
-    raw = RawFetchResult(
-        source_id=source.id,
-        fetched_at=datetime(2026, 8, 26, 7, 30, tzinfo=timezone.utc),
-        content_hash="quote-bundle-official-close",
-        parser_version="twse.stock_day_all.v1",
-        raw_text="[]",
-    )
-    db.add(raw)
-    db.flush()
-    db.add(
-        MarketDailyPrice(
-            source_id=source.id,
-            raw_result_id=raw.id,
-            stock_id="2330",
-            trade_date=trade_date,
-            open_price=1170,
-            high_price=1185,
-            low_price=1165,
-            close_price=close_price,
-            price_change=close_price - 1170,
-            trade_volume=1_000_000,
-        )
-    )
+    from test_tw_daily_candidate_repository import _materialized_daily_row
+
+    raw = RawFetchResult(fetched_at=datetime(2026, 8, 26, 7, 30, tzinfo=timezone.utc))
+    row = _materialized_daily_row(source=source, raw=raw, trade_date=trade_date,
+        open_price=1170, high_price=1185, low_price=1165, close_price=close_price)
+    row.price_change = close_price - 1170
+    db.add(row)
     db.commit()
 
 

@@ -1037,3 +1037,27 @@ print(json.dumps({'job_id': job.id, 'calls': calls, 'inserted_count': result['in
     finally:
         wait_idle(timeout=30)
         engine.dispose()
+
+
+@pytest.mark.parametrize("has_price", [False, True])
+def test_twse_activity_tries_distinct_month_once_then_rereads(sessions, cache, monkeypatch, has_price):
+    fixture = _seed_range(sessions, monkeypatch, venue="TWSE")
+    day = date(2026, 8, 19)
+    fixture.null_dates.add(day)
+    with fixture.sessions() as db:
+        run(fixture, db)
+        daily = db.query(MarketDailyPrice).filter_by(stock_id="1102", trade_date=day).one()
+        assert daily.close_price is None
+        # Model an unpriced primary with no matching per-symbol URL receipt.
+        db.get(RawFetchResult, daily.raw_result_id).url = "https://example.invalid/market-wide"
+        db.commit()
+        if has_price:
+            fixture.null_dates.clear()
+        run(fixture, db)
+        db.expire_all()
+        assert daily.close_price == (101 if has_price else None)
+        receipt = run(fixture, db)
+        assert fixture.calls == [6, 8, 8]
+        assert receipt["fetched_month_count"] == 0
+        if not has_price:
+            assert any("PROVIDER_REQUIRED_OHLC_MISSING" in b["reasons"] for b in receipt["blocked"])

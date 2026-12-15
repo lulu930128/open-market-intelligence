@@ -672,3 +672,10 @@ M1 synthetic contract／M2A transaction owner 保留；IO 位於 adjacent `execu
 - 既有 consent 可修改保護、減碼、退出；新 Entry／曝險須 Preview／Confirm，屬本輪暫定可演進規則。CASH long／LOCAL_SYNTHETIC／explicit source price observation 為目前策略 scope，沒有持股 allocation、native stop 或新 transport。
 - `last_verified_at=2026-10-29`；runtime fake suite 107 PASS、M1 72 PASS、M2A 95 PASS／1 baseline skip，三個 scoped checker 0 violations／0 debt，八個真 process crash windows 與兩個 fake demos PASS。正式 Runtime、Native Broker、Live、Product UI／MCP 皆 `UNVERIFIED`；未部署、restart、連券商或讀 credential。
 - 完整 scope、exact commands、quantity/crash receipts、source diff/hash 與 rollback：[Phase3-Acceptance](../exec-plans/active/live-execution-plane-20261029/Phase3-Acceptance.md)。上方 Phase 2 的 strategy NOT_STARTED 僅為歷史 checkpoint。
+
+
+### 2026-12-15 單股價格地圖讀回
+
+原價格地圖 GET 可採用同基準、同週期且通過發布相依性檢查的快照。今日、假設收盤、失效或無法解析的快照沿原計算。單股 `price-map/recovery` GET 只讀當期或指定 Job，明示確認的本機 POST 交由原歷史需求與 JobService 去重、續接。日／週／月分別採日線地圖、中波段及含月線的盤後歷史窗。工作執行成功和結構可用性分別讀回。
+
+TWSE 有量無價日先驗證個股 STOCK_DAY。已有月報但缺 OHLC 時保留 `PROVIDER_REQUIRED_OHLC_MISSING`，不可代填前收、推定停牌或零成交。未取得時才調用原區間取回，已有合格報價可重播。代表案例 1538 在 2026-12-14 的全市場表與個股月報均有 1,100 股及 4 筆，四價為空。1102 月線補入 805 個歷史日後，原地圖依 60 個完成月回傳四個區間。

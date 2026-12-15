@@ -76,7 +76,7 @@ from app.market.overnight_impact import (
 from app.market.technical_report import build_stock_technical_report
 from app.market.next_session_plan import build_tw_stock_next_session_plan
 from app.market.next_session_plan_schemas import TaiwanNextSessionPlanRead
-from app.market.stock_price_map import build_tw_stock_price_map
+from app.market.stock_price_map import read_tw_stock_price_map
 from app.market.stock_price_map_schemas import StockPriceMapRead
 from app.market.broker_branch import (
     BrokerBranchFetchError,
@@ -1602,7 +1602,7 @@ def get_stock_price_map(
     db: Session = Depends(get_db),
 ):
     try:
-        return build_tw_stock_price_map(
+        return read_tw_stock_price_map(
             db=db,
             stock_id=stock_id,
             candidate_close=candidate_close,
@@ -1613,6 +1613,31 @@ def get_stock_price_map(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(exc),
         ) from exc
+
+
+@router.get("/technical/{stock_id}/price-map/recovery")
+def get_map_recovery(stock_id: str, timeframe: str = Query(pattern="^(today|daily|weekly|monthly)$"),
+                     job_id: int | None = Query(None, gt=0), db: Session = Depends(get_db)):
+    from app.jobs.taiwan_historical_input_repair import selected_map_repair
+    try:
+        return selected_map_repair(db, stock_id=stock_id, timeframe=timeframe, job_id=job_id)
+    except ValueError as exc:
+        raise HTTPException(404, "Matching recovery not found") from exc
+
+
+@router.post("/technical/{stock_id}/price-map/recovery")
+def request_map_recovery(stock_id: str, request: Request,
+                         timeframe: str = Query(pattern="^(today|daily|weekly|monthly)$"),
+                         db: Session = Depends(get_db)):
+    from app.jobs.taiwan_historical_input_repair import selected_map_repair
+    if (not request.client or request.client.host not in {"127.0.0.1", "::1"}
+            or request.url.hostname not in {"localhost", "127.0.0.1", "::1"}
+            or "origin" in request.headers or request.headers.get("x-omi-confirm") != "recover-selected-history"):
+        raise HTTPException(403, "Local explicit confirmation required")
+    try:
+        return selected_map_repair(db, stock_id=stock_id, timeframe=timeframe, submit=True)
+    except ValueError as exc:
+        raise HTTPException(422, "Unsupported recovery") from exc
 
 
 @router.post(

@@ -608,10 +608,19 @@ def _read_plan(db, request):
         if "daily_backfill" in actions and day in by_date:
             day_state = by_date[day]
             key = day[:7] + ":daily_backfill:" + day
-            dependencies.setdefault(key, sha256(_dump([
-                observation.get("venue"), day_state.get("state"), day_state.get("blockers"),
-                day_state.get("expected_session"), day in quantity_gaps,
-            ]).encode()).hexdigest())
+            inputs = [observation.get("venue"), day_state.get("state"), day_state.get("blockers"),
+                      day_state.get("expected_session"), day in quantity_gaps]
+            if (observation.get("venue") == "TWSE" and day_state.get("state") == "TRADE_ACTIVITY_WITHOUT_PRICE"
+                    and "ALTERNATE_OFFICIAL_PRICE_REQUIRED" in day_state.get("blockers", ())):
+                from app.market.backfill import twse_alternate_disposition
+                disposition = twse_alternate_disposition(db, request["stock_id"], date.fromisoformat(day))
+                if disposition not in {"MONTH_ROW_AVAILABLE", "MONTH_REPORT_REQUIRED"}:
+                    plan["blocked"].append({"trade_date": day, "reasons": [*day_state["blockers"], disposition]})
+                    actions.remove("daily_backfill")
+                    continue
+                inputs.append(disposition)
+            dependencies.setdefault(key, sha256(_dump(inputs).encode()).hexdigest())
+    plan["dates"] = {day: actions for day, actions in plan["dates"].items() if actions}
     for day, operations in (plan.get("annual_requests") or {}).items():
         for action, details in operations.items():
             dependencies.setdefault(day[:7] + ":" + action + ":" + day, sha256(_dump(details).encode()).hexdigest())
@@ -1346,3 +1355,41 @@ def run_taiwan_historical_input_repair_job(job_id: int) -> None:
             else:
                 from app.jobs.tw_fixed_research import wake_after_history
                 wake_after_history(db, job_id)
+
+
+def selected_map_repair(db, *, stock_id, timeframe, submit=False, job_id=None):
+    """The existing daily-input owner also supplies completed period windows."""
+    from app.market.price_map_snapshot_repository import read_input_revisions, read_price_map_universe
+    from app.market.taiwan_rules import expected_daily_research_date
+    scope = {"today": "price_map_daily", "daily": "price_map_daily",
+             "weekly": "mid_swing", "monthly": "fixed_postclose"}[timeframe]
+    now = datetime.now(timezone.utc)
+    basis = expected_daily_research_date(now=now)
+    output = {"stock_id": stock_id, "timeframe": timeframe, "basis": str(basis), "repair_scope": scope}
+    if submit:
+        if not any(s.stock_id == stock_id for s in read_price_map_universe(db, stock_ids=(stock_id,))):
+            raise ValueError("Outside active Taiwan stock universe")
+        result = admit_taiwan_historical_input_repair(db, stock_id=stock_id, basis=basis,
+            input_revision=read_input_revisions(db, [stock_id]).get(stock_id, 0), now=now,
+            repair_scope=scope, operation_budget=settings.taiwan_mid_swing_history_external_calls)
+        output.update({key: result.get(key) for key in ("status", "submitted", "next_action", "blocked_reason_counts")})
+        job_id = result.get("job_id")
+        if not job_id:
+            return output
+    query = db.query(JobRun).filter(JobRun.job_type == JOB_TYPE, JobRun.target.startswith(stock_id + ":daily:"),
+        func.json_extract(JobRun.request_json, "$.repair_scope") == scope)
+    if job_id is not None:
+        query = query.filter(JobRun.id == job_id)
+    else:
+        query = query.filter(func.json_extract(JobRun.request_json, "$.basis") == str(basis),
+            func.json_extract(JobRun.request_json, "$.knowledge_cutoff").is_(None),
+            func.json_extract(JobRun.result_json, "$.retirement").is_(None))
+    job = query.order_by(JobRun.id.desc()).first()
+    if job is None:
+        if job_id is not None:
+            raise ValueError("No matching repair")
+        return {**output, "status": "unobserved"}
+    receipt = summarize_historical_input_job(job, now=now)
+    return {**output, **{key: receipt.get(key) for key in ("job_id", "job_basis", "job_status", "job_updated_at",
+        "repair_status", "continuation_status", "remaining_date_count", "blocked_count", "blocked_reason_counts",
+        "next_retry_at", "next_action")}}

@@ -1031,6 +1031,37 @@ def reconstruct_tw_price_map(db, stock_id, basis, cutoff, parameters, *, timefra
                if usable else "partial")
 
 
+def read_tw_stock_price_map(*, db, stock_id, timeframe, candidate_close=None):
+    """Selected HTTP read. Never publish or refresh as a side effect of viewing a map."""
+    import json
+    from app.market import price_map_snapshot_repository as snapshots
+    from app.market.exchange_calendar_cache import exchange_calendar_read_scope
+    from app.market.stock_price_map_schemas import StockPriceMapRead
+    from app.market.taiwan_rules import expected_daily_research_date
+    from app.market.tw_bar_service import taiwan_bar_read_scope
+
+    with exchange_calendar_read_scope(), taiwan_bar_read_scope():
+        if candidate_close is None and timeframe != "today" and snapshots.snapshot_storage_available(db):
+            row = snapshots.read_price_map_snapshots(db, [stock_id], timeframe).get(stock_id)
+            cutoff = taiwan_now(None)
+            params = get_technical_analysis_parameters()
+            if row and row.payload_json and row.basis_date == expected_daily_research_date(now=cutoff):
+                try:
+                    payload = json.loads(row.payload_json)
+                    model = StockPriceMapRead.model_validate(payload)
+                except (TypeError, ValueError):
+                    model = None
+                if (model and model.version == PRICE_MAP_VERSION and model.kind == PRICE_MAP_KIND
+                        and model.stock_id == stock_id and model.requested_timeframe == timeframe
+                        and model.structure_timeframe == timeframe and model.candidate.candidate_close is None
+                        and snapshots.published_snapshot_matches(db, row, payload=payload,
+                            input_revision=snapshots.read_input_revisions(db, [stock_id]).get(stock_id, 0),
+                            parameter_revision=params.revision, parameters=params, cutoff=cutoff,
+                            corporate_revision=snapshots.read_price_map_external_revision(), basis_date=row.basis_date)):
+                    return payload
+        return build_tw_stock_price_map(db=db, stock_id=stock_id, candidate_close=candidate_close, timeframe=timeframe)
+
+
 def build_tw_stock_price_map(
     *,
     db: Session,

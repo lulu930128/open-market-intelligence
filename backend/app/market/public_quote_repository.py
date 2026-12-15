@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timezone
 from decimal import Decimal
@@ -862,7 +864,31 @@ class TaiwanPublicQuoteRepository:
         return self.load_quote_candidates(instrument, max_candidates=1)[0]
 
 
-def read_current_stock_price_states(
+_price_state_reads = ContextVar("quote_depth_price_states", default=None)
+
+
+@contextmanager
+def quote_depth_read_scope():
+    token = _price_state_reads.set({})
+    try:
+        yield
+    finally:
+        _price_state_reads.reset(token)
+
+
+def read_current_stock_price_states(db, *, venue, requested_at, symbols=None, trade_date=None):
+    reads = _price_state_reads.get()
+    key = (id(db), venue, requested_at, tuple(symbols) if symbols is not None else None, trade_date)
+    if reads is not None and key in reads:
+        return reads[key]
+    value = _load_current_stock_price_states(db, venue=venue, requested_at=requested_at,
+                                            symbols=symbols, trade_date=trade_date)
+    if reads is not None:
+        reads[key] = value
+    return value
+
+
+def _load_current_stock_price_states(
     db: Session, *, venue: str, requested_at: datetime,
     symbols: tuple[str, ...] | None = None,
     trade_date: date | None = None,
