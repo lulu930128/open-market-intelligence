@@ -44,6 +44,7 @@ def _openai_tool_call(
             "stance": report.get("stance"),
             "confidence": report.get("confidence"),
             "usage": llm_result.get("usage") or {},
+            **({"meter_event": llm_result["meter_event"]} if "meter_event" in llm_result else {}),
         },
         "started_at": started_at,
         "ended_at": ended_at,

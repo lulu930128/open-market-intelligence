@@ -7,6 +7,7 @@ import requests
 
 from app.http_client import post as http_post
 from app.config import settings
+from . import model_usage_meter as meter
 
 
 class OpenAILLMError(Exception):
@@ -464,22 +465,25 @@ def generate_structured_report(envelope: dict[str, Any]) -> dict[str, Any]:
         "Content-Type": "application/json",
     }
 
-    try:
-        response = http_post(
-            settings.openai_responses_url,
-            headers=headers,
-            json=payload,
-            timeout=settings.openai_timeout_seconds,
-        )
-    except requests.RequestException as exc:
-        raise OpenAILLMError(f"OpenAI Responses API request failed: {exc}") from exc
+    provider = "openai" if settings.openai_responses_url == "https://api.openai.com/v1/responses" else "unknown"
+    with meter.attempt("omi", provider, payload.get("model")) as event:
+        try:
+            response = http_post(
+                settings.openai_responses_url,
+                headers=headers,
+                json=payload,
+                timeout=settings.openai_timeout_seconds,
+            )
+        except requests.RequestException as exc:
+            raise OpenAILLMError(f"OpenAI Responses API request failed: {exc}") from exc
 
-    _raise_for_openai_error(response)
+        _raise_for_openai_error(response)
 
-    try:
-        response_payload = response.json()
-    except ValueError as exc:
-        raise OpenAILLMError("OpenAI Responses API returned non-JSON response.") from exc
+        try:
+            response_payload = response.json()
+        except ValueError as exc:
+            raise OpenAILLMError("OpenAI Responses API returned non-JSON response.") from exc
+        meter.response_metrics(event, response_payload)
 
     if response_payload.get("status") == "incomplete":
         details = response_payload.get("incomplete_details") or {}
@@ -490,6 +494,7 @@ def generate_structured_report(envelope: dict[str, Any]) -> dict[str, Any]:
 
     return {
         "report": report,
+        "meter_event": event,
         "response_id": response_payload.get("id"),
         "model": response_payload.get("model") or settings.openai_model,
         "usage": response_payload.get("usage") or {},
@@ -510,22 +515,25 @@ def generate_decision_answer(decision_input: dict[str, Any]) -> dict[str, Any]:
         "Content-Type": "application/json",
     }
 
-    try:
-        response = http_post(
-            settings.openai_responses_url,
-            headers=headers,
-            json=payload,
-            timeout=min(settings.openai_timeout_seconds, 45),
-        )
-    except requests.RequestException as exc:
-        raise OpenAILLMError(f"OpenAI Responses API decision request failed: {exc}") from exc
+    provider = "openai" if settings.openai_responses_url == "https://api.openai.com/v1/responses" else "unknown"
+    with meter.attempt("omi", provider, payload.get("model")) as event:
+        try:
+            response = http_post(
+                settings.openai_responses_url,
+                headers=headers,
+                json=payload,
+                timeout=min(settings.openai_timeout_seconds, 45),
+            )
+        except requests.RequestException as exc:
+            raise OpenAILLMError(f"OpenAI Responses API decision request failed: {exc}") from exc
 
-    _raise_for_openai_error(response)
+        _raise_for_openai_error(response)
 
-    try:
-        response_payload = response.json()
-    except ValueError as exc:
-        raise OpenAILLMError("OpenAI Responses API returned non-JSON response for position decision.") from exc
+        try:
+            response_payload = response.json()
+        except ValueError as exc:
+            raise OpenAILLMError("OpenAI Responses API returned non-JSON response for position decision.") from exc
+        meter.response_metrics(event, response_payload)
 
     if response_payload.get("status") == "incomplete":
         details = response_payload.get("incomplete_details") or {}
@@ -556,22 +564,25 @@ def generate_tool_plan(planner_input: dict[str, Any]) -> dict[str, Any]:
         "Content-Type": "application/json",
     }
 
-    try:
-        response = http_post(
-            settings.openai_responses_url,
-            headers=headers,
-            json=payload,
-            timeout=min(settings.openai_timeout_seconds, 45),
-        )
-    except requests.RequestException as exc:
-        raise OpenAILLMError(f"OpenAI Responses API tool-plan request failed: {exc}") from exc
+    provider = "openai" if settings.openai_responses_url == "https://api.openai.com/v1/responses" else "unknown"
+    with meter.attempt("omi", provider, payload.get("model")) as event:
+        try:
+            response = http_post(
+                settings.openai_responses_url,
+                headers=headers,
+                json=payload,
+                timeout=min(settings.openai_timeout_seconds, 45),
+            )
+        except requests.RequestException as exc:
+            raise OpenAILLMError(f"OpenAI Responses API tool-plan request failed: {exc}") from exc
 
-    _raise_for_openai_error(response)
+        _raise_for_openai_error(response)
 
-    try:
-        response_payload = response.json()
-    except ValueError as exc:
-        raise OpenAILLMError("OpenAI Responses API returned non-JSON response for tool planning.") from exc
+        try:
+            response_payload = response.json()
+        except ValueError as exc:
+            raise OpenAILLMError("OpenAI Responses API returned non-JSON response for tool planning.") from exc
+        meter.response_metrics(event, response_payload)
 
     if response_payload.get("status") == "incomplete":
         details = response_payload.get("incomplete_details") or {}
