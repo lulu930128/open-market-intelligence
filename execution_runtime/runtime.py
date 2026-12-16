@@ -26,6 +26,7 @@ from .exit_plan import (VERSION as EXIT_PLAN_VERSION, plan_from as exit_plan_fro
     validate_market as validate_exit_market, admission as exit_admission, leg_status as exit_leg_status,
     terminal as exit_terminal, daily_command as exit_daily_command)
 from .trade_runtime import TradeLifecycle, pending
+from .trade_plan import replay as replay_trade_plans
 from .read_projection import deal_echo_key
 from .position import scope, exit_side
 from .inventory import us_monitor_receipt
@@ -79,6 +80,7 @@ class ExecutionRuntime(TradeLifecycle):
         self._mutex = RLock()
         self._workflow_lock = RLock()
         self._committed_workflow = (0, {}, {})
+        self._committed_trades = (0, {})
         self._writable_workflows = {}
         self._operation_lock = RLock()
         self._foreground_condition = Condition()
@@ -132,6 +134,10 @@ class ExecutionRuntime(TradeLifecycle):
         self._protection_waiting = False
         self._protection_failures = {}
         self._stop_transactions = set()
+        self._transaction_plan_stops = {}
+        self._pending_plan_stops = {}
+        self._pending_strategy_stop = False
+        self._priority_worker_at = None
         self._stop_rule_changes = set()
         self._trade_stop_levels = {}
         self._stop_epoch = 0
@@ -850,6 +856,13 @@ class ExecutionRuntime(TradeLifecycle):
             self.close()
             raise
 
+    @staticmethod
+    def _install_journal_indexes(con):
+        con.execute("CREATE INDEX IF NOT EXISTS journal_trade_plan_seq ON journal(seq) WHERE kind='TRADE_PLAN'")
+        con.execute("CREATE INDEX IF NOT EXISTS journal_kind_execution_seq ON journal(kind,execution_id,seq)")
+        con.execute("CREATE INDEX IF NOT EXISTS journal_quarantined_order ON journal("
+                    "json_extract(payload,'$.fields.OrderNo'),seq) WHERE kind='REPORT_ROW_QUARANTINED'")
+
     def _open_journal(self):
         self._journal = Journal(self.path, self.account_id, scope=
             {"market": "US", "environment": self.environment} if self.market == "US" else None)
@@ -861,7 +874,7 @@ class ExecutionRuntime(TradeLifecycle):
             if self.market == "TW":
                 # Additive access path for existing v1 journals, after identity
                 # and replay verification. No history or event format changes.
-                con.execute("CREATE INDEX IF NOT EXISTS journal_trade_plan_seq ON journal(seq) WHERE kind='TRADE_PLAN'")
+                self._install_journal_indexes(con)
                 self._stop_rule_changes.add(con)
             for row in con.execute("SELECT * FROM orders").fetchall():
                 state = state_from(json.loads(row["state"]))
@@ -923,6 +936,12 @@ class ExecutionRuntime(TradeLifecycle):
                     self._last_stop_commit = {"committed_at": self._now().isoformat(),
                         "lock_wait_seconds": acquired_at - queued_at,
                         "transaction_seconds": time.monotonic() - acquired_at}
+                    if not self._protection_pending.is_set():
+                        self._pending_plan_stops.clear()
+                        self._pending_strategy_stop = False
+                    plans = self._transaction_plan_stops.get(con, ())
+                    self._pending_plan_stops.update(dict.fromkeys(plans, time.perf_counter()))
+                    self._pending_strategy_stop |= not bool(plans)
                     self._stop_epoch += 1
                     self._protection_pending.set()
                     self._strategy_idle.clear()
@@ -933,6 +952,7 @@ class ExecutionRuntime(TradeLifecycle):
                 con.rollback()
                 raise
             finally:
+                self._transaction_plan_stops.pop(con, None)
                 self._stop_transactions.discard(con)
                 self._stop_rule_changes.discard(con)
                 with self._workflow_lock:
@@ -1104,20 +1124,22 @@ class ExecutionRuntime(TradeLifecycle):
         if before_send is None and command.action == "Sell" and command.condition == "CASH":
             with self._journal.connection(readonly=True) as con:
                 cash_guard = cash_guard or any(p.state == "ARMED" for p in self._exit_plans(con).values())
-        sdk_started = time.monotonic()
+        sdk_started = time.perf_counter()
+        timing = {}
+        timing_args = {"timing": timing} if self.market == "TW" else {}
         try:
             if before_send is not None or cash_guard:
                 returned = self.session.submit(command, before_send=lambda:
-                    (before_send is None or before_send()) and (not cash_guard or self._check_cash_exit(command)))
+                    (before_send is None or before_send()) and (not cash_guard or self._check_cash_exit(command)), **timing_args)
             else:
-                returned = self.session.submit(command)  # deliberately outside SQLite/mutex
+                returned = self.session.submit(command, **timing_args)  # deliberately outside SQLite/mutex
         except Exception:
             self._uncertain(execution_id, "SUBMIT_UNKNOWN")
             return self.status(execution_id)
         finally:
             with self._transaction() as con:
                 self._append(con, "SDK_OPERATION_TIMING", execution_id,
-                    {"operation": "submit", "elapsed_seconds": time.monotonic() - sdk_started})
+                    {"operation": "submit", "elapsed_seconds": time.perf_counter() - sdk_started, **timing})
         if returned.not_sent is not None:
             self._not_sent(command, returned.not_sent, capacity_block=capacity_block)
             return self.status(execution_id)
@@ -1623,10 +1645,23 @@ class ExecutionRuntime(TradeLifecycle):
                  position_basis="BROKER_SCOPED_ALLOCATION", protected_quantity=None,
                  available_exit_quantity=max(0, (effective or 0) - q["reserved_exit_quantity"] - (q["target_position"] or 0))
                  if q["target_position"] is not None else 0)
-        if effective is None or (not effective and (pos.get("pending_inventory", {}).get(owner)
+        q["inventory_pending_shares"] = pos.get("pending_inventory", {}).get(owner, 0)
+        q["unattributed_exit_shares"] = pos.get("unattributed_exit_shares", {}).get(owner, 0)
+        if q["unattributed_exit_shares"]:
+            q["reconcile_required"] = True
+        if q["state"] == "CLOSED" and not q["has_order_work"]:
+            q.update(effective_position=0, available_exit_quantity=0)
+        elif strategy.entry.action == exit_side(scope(strategy.entry)[1])[0] and not q["has_order_work"]:
+            q.update(state="CLOSED", effective_position=0, closure_reason="EXIT_ORDER_TERMINAL")
+        elif q["unattributed_exit_shares"] and not effective:
+            q.update(state="RECONCILING", effective_position=None, available_exit_quantity=0,
+                     reconcile_required=True, allocation_reason="LEGACY_POSITION_OWNERSHIP_UNVERIFIED")
+        elif effective is None and pos.get("retired", {}).get(owner, 0) >= q["lineage_position"] > 0 and not q["has_order_work"]:
+            q.update(state="CLOSED", effective_position=0, closure_reason="BROKER_POSITION_CLOSED")
+        elif effective is None or (not effective and (pos.get("pending_inventory", {}).get(owner)
                 or pos.get("allocation_upper", {}).get(owner))):
             q.update(state="RECONCILING", reconcile_required=True)
-        elif not effective and q["entry_filled"] and not q["reserved_exit_quantity"] and not q["entry_remaining"]:
+        elif not effective and q["entry_filled"] and not q["has_order_work"]:
             q.update(state="CLOSED", closure_reason="BROKER_POSITION_CLOSED" if pos["retired"].get(owner) else "EXIT_FILLED")
         return q
 
@@ -1901,6 +1936,7 @@ class ExecutionRuntime(TradeLifecycle):
         with self._journal.connection(readonly=True) as con:
             con.execute("BEGIN")  # one read snapshot across strategy, orders and fills
             strategy = self._strategy(self._strategies(con), strategy_id)
+            position = self._strategy_quantities(con, strategy)
             return {"strategy_id": strategy_id, "strategy_revision": strategy.revision,
                     "space_id": strategy.entry.space_id, "owner_id": strategy.owner_id, "source": strategy.source,
                     "review_id": strategy.review_id, "review_digest": strategy.review_digest,
@@ -1928,7 +1964,8 @@ class ExecutionRuntime(TradeLifecycle):
                     "execution_timing": [{"at": r["occurred_at"], "kind": r["kind"], **json.loads(r["payload"])}
                         for r in con.execute("SELECT occurred_at,kind,payload FROM journal WHERE (execution_id=? OR execution_id IN (SELECT execution_id FROM intents WHERE json_extract(payload,'$.strategy_id')=?) OR (kind='PROTECTION_COORDINATION_STARTED' AND EXISTS (SELECT 1 FROM json_each(journal.payload,'$.strategy_ids') WHERE value=?))) AND (kind LIKE 'PROTECTION_%' OR kind='SDK_OPERATION_TIMING') ORDER BY seq",
                             (strategy.entry.execution_id, strategy_id, strategy_id))],
-                    **self._strategy_quantities(con, strategy),
+                    **position,
+                    "coordinator_active": bool((self.strategy_effects or strategy.rules.enabled) and self._strategy_has_work(position)),
                     "entry": self._status(con, strategy.entry.execution_id),
                     "exits": [self._status(con, c.execution_id) for c in strategy.exits],
                     "audit": [{"kind": k, "occurred_at": t, "payload": p}
@@ -1979,7 +2016,7 @@ class ExecutionRuntime(TradeLifecycle):
                         "FIRST_TARGET_FILL_REQUIRED")
             self._strategy_request(con, strategy_id, "STRATEGY_MANAGEMENT_OBSERVED", plan["expected_revision"],
                 {"request_id": plan["request_id"], "plan": plan})
-            self._price_strategies = tuple(self._strategies(con).values())
+            self._price_strategies = tuple(self._coordinatable_strategies(con))
         return self.strategy_management(strategy_id, plan["request_id"])
 
     def _wake_strategies(self, *, query=False):
@@ -2027,7 +2064,7 @@ class ExecutionRuntime(TradeLifecycle):
             trades = self._trades(con) if self.market == "TW" else {}
             positions = self._allocations(con, trades) if self.market == "TW" and (trades or self.session.cash_inventory_required) else {}
             active = [(s, self._strategy_quantities(con, s, positions=positions)) for s in self._strategies(con).values()]
-            active = [(s, q) for s, q in active if q["state"] != "CLOSED"
+            active = [(s, q) for s, q in active if self._strategy_has_work(q)
                       and s.entry.account_id == self.account_id and s.entry.trade_date <= self.trade_date]
             active.sort(key=lambda item: (not item[1]["effective_position"], item[0].entry.symbol))
             self._price_strategies = tuple(s for s, q in active)
@@ -2035,6 +2072,8 @@ class ExecutionRuntime(TradeLifecycle):
             entry_quotes = []
             for pid, t in trades.items():
                 pos = positions.get(t.key, {})
+                if self._trade_history_only(con, pid, t, pos):
+                    continue
                 exposed = any(pos.get(f, {}).get("plan/" + pid)
                               for f in ("allocations", "pending_inventory", "allocation_upper"))
                 if self._stop_rule(t):
@@ -2064,6 +2103,8 @@ class ExecutionRuntime(TradeLifecycle):
                 order = self._status(con, row[0])
                 if order["state"] not in {s.value for s in TERMINAL}:
                     c = self._command(con, row[0])
+                    if self.market == "TW" and c.trade_date < self.trade_date and not self._entry_can_still_fill(con, c):
+                        continue
                     reasons.setdefault((c.symbol, c.lot == "Odd"), []).append("open_order")
             for item in demands:
                 if item["reason"] == "last_observed":
@@ -2210,9 +2251,9 @@ class ExecutionRuntime(TradeLifecycle):
                         generation = self.session.generation
                     if accepted:
                         self._trade_tick(con, key, tick, generation=generation)
-            for sid, strategy in self._strategies(con).items():
-                if not (self.strategy_effects or strategy.rules.enabled):
-                    continue
+            active = self._coordinatable_strategies(con)
+            for strategy in active:
+                sid = strategy.entry.strategy_id
                 evidence = self._prices.get((strategy.entry.symbol, strategy.entry.lot == "Odd"))
                 if not self._fresh_native_trade(evidence, self._now()):
                     continue
@@ -2226,7 +2267,8 @@ class ExecutionRuntime(TradeLifecycle):
                 self._strategy_request(con, sid, "STRATEGY_PRICE_OBSERVED", strategy.revision,
                     {"request_id": identity, "symbol": strategy.entry.symbol, "price": evidence["price"],
                      "source_snapshot": source_payload(SourceSnapshot("KGI_NATIVE_TICK", evidence["observed_at"], evidence))})
-            self._price_strategies = tuple(self._strategies(con).values())
+            current = self._strategies(con)
+            self._price_strategies = tuple(current[s.entry.strategy_id] for s in active)
 
     def _release_due_ticks(self):
         with self._mutex:
@@ -2329,8 +2371,11 @@ class ExecutionRuntime(TradeLifecycle):
                     return
                 changed = False
                 with self._transaction() as con:
-                    for sid, strategy in self._strategies(con).items():
-                        if (strategy.entry.symbol, strategy.entry.lot == "Odd") != key or strategy.entry.trade_date > self.trade_date:
+                    strategies = self._strategies(con)
+                    for candidate in candidates:
+                        sid = candidate.entry.strategy_id
+                        strategy = strategies[sid]
+                        if not self._strategy_has_work(self._strategy_quantities(con, strategy)):
                             continue
                         if not (self.strategy_effects or strategy.rules.enabled):
                             continue
@@ -2345,7 +2390,8 @@ class ExecutionRuntime(TradeLifecycle):
                             {"request_id": identity, "symbol": key[0], "price": evidence["price"],
                              "source_snapshot": source_payload(source)})
                     if changed:
-                        projection = tuple(self._strategies(con).values())
+                        latest = self._strategies(con)
+                        projection = tuple(latest[s.entry.strategy_id] for s in self._price_strategies)
                 if changed:
                     self._price_strategies = projection
             if changed:
@@ -2374,7 +2420,7 @@ class ExecutionRuntime(TradeLifecycle):
         may itself be awaited by create_order/cancel_order on another thread.
         """
         while not self._strategy_stop.is_set():
-            awakened = self._strategy_wake.wait(self._next_protection_wake())
+            awakened = self._strategy_wake.is_set() or self._strategy_wake.wait(self._next_protection_wake())
             if self._strategy_stop.is_set():
                 return
             with self._mutex:
@@ -2388,8 +2434,12 @@ class ExecutionRuntime(TradeLifecycle):
                 # heartbeat or foreground research. A running SDK call cannot be interrupted.
                 while self._protection_pending.is_set():
                     epoch = self._stop_epoch
-                    with self.operation("_coordinate_strategies"):
-                        self._coordinate_strategies(priority_stop=True)
+                    self._priority_worker_at = time.perf_counter()
+                    try:
+                        with self.operation("_coordinate_strategies"):
+                            self._coordinate_strategies(priority_stop=True)
+                    finally:
+                        self._priority_worker_at = None
                     with self._mutex:
                         if epoch == self._stop_epoch:
                             self._protection_pending.clear()
@@ -2402,8 +2452,8 @@ class ExecutionRuntime(TradeLifecycle):
                     with self.operation("_resolve_pending_returns", blocking=False, background=True):
                         self._resolve_pending_returns()
                 with self._journal.connection(readonly=True) as con:
-                    trade_active = any(t.authorized for t in self._trades(con).values())
-                    active = (bool(self._coordinatable_strategies(con)) or trade_active
+                    trade_active = bool(self._working_trades(con))
+                    active = (trade_active or bool(self._coordinatable_strategies(con))
                               or self.exit_plan_effects and any(p.state == "CLOSED" for p in self._exit_plans(con).values()))
                 if "US" in query_markets and self._market_scope == "US":
                     with self.operation("US.query", blocking=False, background=True):
@@ -2455,7 +2505,7 @@ class ExecutionRuntime(TradeLifecycle):
             if self._deferred_ticks:
                 delays.append(max(0, (self._deferred_ticks[0][0] - self._now()).total_seconds()))
         with self._journal.connection(readonly=True) as con:
-            for t in self._trades(con).values():
+            for t in self._working_trades(con).values():
                 if t.authorized and t.market:
                     delays.extend(delay for start, _ in t.market["windows"].values()
                                   if (delay := (stamp(start) - self._now()).total_seconds()) > 0)
@@ -2470,15 +2520,18 @@ class ExecutionRuntime(TradeLifecycle):
 
     def protection_catalog(self):
         with self._journal.connection(readonly=True) as con:
+            trades = self._trades(con)
+            positions = self._allocations(con, trades)
             return {"contract": "omi.protection-catalog.v1", "strategies": [
                 {"strategy_id": sid, "symbol": s.entry.symbol,
                  "targets": [str(t["limit_price"]) for t in s.rules.targets] or ([s.rules.take_profit] if s.rules.take_profit else []),
-                 "revision": s.revision, "position": self._strategy_quantities(con, s)}
+                 "revision": s.revision, "position": q}
                 for sid, s in self._strategies(con).items() if s.rules.enabled
-                and self._strategy_quantities(con, s)["state"] != "CLOSED"] + [
+                and self._strategy_has_work(q := self._strategy_quantities(con, s, positions=positions))] + [
                 {"strategy_id": pid, "trade_plan": True, "symbol": t.key[0], "venue": t.spec["venue"],
                  "targets": [v for v in [t.spec["entry_limit"], *(x["limit_price"] for x in t.spec["targets"])] if v],
-                 "revision": t.revision} for pid, t in self._trades(con).items() if t.authorized]}
+                 "revision": t.revision} for pid, t in trades.items() if t.authorized
+                 and not self._trade_history_only(con, pid, t, positions.get(t.key, {}))]}
 
     def protection_market(self, strategy_id, evidence):
         changed = False
@@ -2492,8 +2545,9 @@ class ExecutionRuntime(TradeLifecycle):
                     "PROTECTION_MARKET_REVERSED")
                 # An evaluation timestamp alone neither extends valid_until
                 # nor changes any pinned source, eligibility or order term.
-                changed = strategy.market is None or any(strategy.market[k] != value
-                    for k, value in evidence.items() if k != "evaluated_at")
+                changed = self._strategy_has_work(self._strategy_quantities(con, strategy)) and (
+                    strategy.market is None or any(strategy.market[k] != value
+                    for k, value in evidence.items() if k != "evaluated_at"))
                 if changed:
                     self._strategy_append(con, "STRATEGY_MARKET_OBSERVED", strategy_id, strategy.revision, {"market": evidence})
         if changed:
@@ -2672,15 +2726,42 @@ class ExecutionRuntime(TradeLifecycle):
                 before_send=lambda: self._protection_pre_send(command, purpose))
             sent += 1
 
+    @staticmethod
+    def _strategy_has_work(q):
+        return q["state"] != "CLOSED" and (q["effective_position"] or q["has_order_work"] or q.get("inventory_pending_shares")
+                                           or q.get("position_basis") != "BROKER_SCOPED_ALLOCATION")
+
     def _coordinatable_strategies(self, con):
-        return [s for s in self._strategies(con).values()
-                if (self.strategy_effects or s.rules.enabled) and
-                s.entry.account_id == self.account_id and s.entry.trade_date <= self.trade_date and
-                self._strategy_quantities(con, s)["state"] != "CLOSED"]
+        candidates = [s for s in self._strategies(con).values() if (self.strategy_effects or s.rules.enabled)
+                      and s.entry.account_id == self.account_id and s.entry.trade_date <= self.trade_date]
+        positions = (self._allocations(con, self._trades(con)) if candidates and self.market == "TW"
+                     and self.session.cash_inventory_required else None)
+        return [s for s in candidates
+                if self._strategy_has_work(self._strategy_quantities(con, s, positions=positions))]
 
     def _coordinate_strategies(self, *, priority_stop=False):
         if self._desired != "ONLINE" or not self.session.connected or not self.session.date_matches():
             return
+        if priority_stop:
+            with self._mutex:
+                plan_stops = self._pending_plan_stops.copy()
+                strategy_stop = self._pending_strategy_stop
+            if plan_stops:
+                started = time.perf_counter()
+                ready = self._priority_worker_at or started
+                with self._transaction() as con:
+                    self._append(con, "PROTECTION_COORDINATION_STARTED", None,
+                        {"strategy_ids": [], "plan_ids": list(plan_stops), "operation": dict(self._busy or {}),
+                         "stop_commit": self._last_stop_commit,
+                         "operation_admission_seconds": started - ready,
+                         "worker_wait_seconds": {pid: max(0, ready - commit) for pid, commit in plan_stops.items()}})
+                for pid in plan_stops:
+                    self._coordinate_trade(pid, priority_stop=True)
+                    with self._mutex:
+                        if self._pending_plan_stops.get(pid) == plan_stops[pid]:
+                            del self._pending_plan_stops[pid]
+                if not strategy_stop:
+                    return
         with self._journal.connection(readonly=True) as con:
             active = self._coordinatable_strategies(con)
         strategies = [s for s in active if self.market == "TW" and s.rules.enabled
@@ -3392,7 +3473,7 @@ class ExecutionRuntime(TradeLifecycle):
             self._verify_reviews(con, workflow_reviews)
             self._verify_strategies(con, workflow_strategies)
             self._verify_exit_plans(con)
-            for pid, t in self._trades(con).items():
+            for pid, t in replay_trade_plans(self._trade_records(con)).items():
                 for _, c in t.claims:
                     row = con.execute("SELECT payload FROM journal WHERE kind='SUBMIT_CLAIMED' AND execution_id=?",
                                       (c.execution_id,)).fetchone()

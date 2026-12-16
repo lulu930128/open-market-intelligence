@@ -338,6 +338,8 @@ def quantities(strategy, entry, exits, trade_date=None):
         # Yesterday's ROD cannot be cancelled today. Absence from today's
         # reports neither proves its final balance nor erases historical fills.
         remaining = None
+    entry_open = occupied(strategy.entry, entry) > entered or needs_reconciliation(entry)
+    order_work = bool(entry_open or reserved or any(needs_reconciliation(o) for o in exits))
     target = strategy.target_position
     available = max(0, effective - reserved - target) if target is not None and entry["filled_shares"] is not None else 0
     unresolved = excess or (entry["reconcile_required"] and not entry.get("terminal_proven")) or any(
@@ -353,6 +355,8 @@ def quantities(strategy, entry, exits, trade_date=None):
         lifecycle = "ACTIVE"
     else:
         lifecycle = "RECONCILING" if strategy.exits or entry["cancel_stage"] else "EXITING"
+    if known and not effective and not order_work:
+        lifecycle, unresolved = "CLOSED", False
     blocked = [o["execution_id"] for c, o in zip(strategy.exits, exits) if occupied(c, o) > (o["filled_shares"] or 0) and o["state"] in
                {"UNKNOWN", "REJECTED", "CANCELLED", "RECONCILING"} and (o["filled_shares"] is None or o["filled_shares"] < o["quantity"])
                and o["submit_stage"] != "NOT_SENT"]
@@ -368,6 +372,6 @@ def quantities(strategy, entry, exits, trade_date=None):
             "trigger_state": "TRIGGERED" if target is not None else "NOT_TRIGGERED",
             "exit_execution_state": "FILLED" if committed and exited == committed else
                                     "CLAIMED_UNFILLED" if committed else "NOT_SUBMITTED",
-            "unresolved_exit_claims": blocked, "reconcile_required": unresolved,
+            "unresolved_exit_claims": blocked, "reconcile_required": unresolved, "has_order_work": order_work,
             "not_sent_exits": [o["execution_id"] for o in exits if o["submit_stage"] == "NOT_SENT"],
             "fill_history_complete": False}

@@ -1,10 +1,11 @@
 """TW methods of ExecutionRuntime. All effects use its lane, transaction and sender."""
 
 from collections import defaultdict
+from copy import deepcopy
 import json
 
 from execution.validation import identifier, require
-from .contracts import BrokerKey, command_payload, decimal, digest
+from .contracts import BrokerKey, command_from, command_payload, decimal, digest
 from .position import allocate, exit_side, facts, scope
 from .protection import needs_reconciliation, occupied, validate_market, in_window
 from .review import stamp
@@ -41,9 +42,16 @@ class TradeLifecycle:
         # Negative filter only. Refresh on committed fills, including late fills,
         # without waiting for a subscription refresh or a new inventory snapshot.
         levels = defaultdict(set)
-        for t in self._trades(con).values():
+        trades = self._trades(con)
+        positions = None
+        for pid, t in trades.items():
             rule = self._stop_rule(t)
             if rule and self._plan_lineage(con, t):
+                if self.market == "TW":
+                    if positions is None:
+                        positions = self._allocations(con, trades)
+                    if self._trade_history_only(con, pid, t, positions.get(t.key, {})):
+                        continue
                 levels[self._stop_quote_key(t.key[0])].add(rule)
         return dict(levels)
 
@@ -54,22 +62,35 @@ class TradeLifecycle:
         price = decimal(tick["price"])
         return any(self._stop_crossed(rule, price) for rule in rules)
 
-    def _trade_records(self, con):
+    def _trade_records(self, con, after=0, through=2**63-1):
         return [
             (r[0], json.loads(r[1]))
             for r in con.execute(
-                "SELECT occurred_at,payload FROM journal WHERE kind='TRADE_PLAN' ORDER BY seq"
+                "SELECT occurred_at,payload FROM journal WHERE kind='TRADE_PLAN' AND seq>? AND seq<=? ORDER BY seq",
+                (after, through),
             )
         ]
 
     def _trades(self, con):
-        return replay(self._trade_records(con))
+        through = con.execute("SELECT coalesce(max(seq),0) FROM journal WHERE kind='TRADE_PLAN'").fetchone()[0]
+        # Cache only committed prefixes. Writer-local plan mutations and rollback
+        # cannot publish a speculative revision under a later reused sequence.
+        with self._workflow_lock:
+            after, plans = self._committed_trades
+            if through < after:
+                after, plans = 0, {}
+            result = deepcopy(plans)
+            if through != after:
+                result = replay(self._trade_records(con, after, through), initial=result)
+                if con not in self._writable_workflows and through >= self._committed_trades[0]:
+                    self._committed_trades = through, deepcopy(result)
+            return result
 
     def _trade_event(self, con, pid, action, *, at=None, **fields):
         self._append(
             con, "TRADE_PLAN", None, dict(version=1, plan_id=pid, action=action, **fields), occurred_at=at
         )
-        if action in ("arm", "revise", "enable-protection", "disable-protection", "stop"):
+        if action in ("arm", "revise", "enable-protection", "disable-protection", "stop", "end"):
             self._stop_rule_changes.add(con)
 
     def _current_inventory(self):
@@ -115,6 +136,40 @@ class TradeLifecycle:
             qty += self._confirmed_shares(con, command) * (1 if purpose == "ENTRY" else -1)
         return max(0, qty)
 
+    def _unlinked_exits(self, con, strategies, trades):
+        # Use the broker trade day, not the time at which a historical fill
+        # arrived. Exclude every exit already attributed by an execution owner.
+        linked = {c.execution_id for s in strategies.values() for c in s.exits}
+        linked.update(c.execution_id for t in trades.values() for purpose, c in t.claims if purpose != "ENTRY")
+        for p in self._exit_plans(con).values():
+            linked.update(command_from(c["command"]).execution_id for c in p.claims)
+        exits = defaultdict(list)
+        for row in con.execute("SELECT o.execution_id,o.trade_date,i.payload,f.source_time,f.quantity shares FROM fills f "
+                               "JOIN orders o USING(execution_id) JOIN intents i USING(execution_id) "
+                               "WHERE o.account_id=? ORDER BY o.trade_date,f.source_time", (self.account_id,)):
+            if row["execution_id"] not in linked:
+                c = command_from(json.loads(row["payload"]))
+                if c.action == exit_side(scope(c)[1])[0]:
+                    exits[scope(c)].append((row["trade_date"], row["source_time"], row["shares"]))
+        return exits
+
+    @staticmethod
+    def _legacy_exit_overlap(con, entry, exits):
+        if not exits:
+            return 0
+        fills = con.execute("SELECT source_time,quantity FROM fills WHERE execution_id=?",
+                            (entry.execution_id,)).fetchall()
+        overlap = 0
+        for day, clock, sold in exits:
+            if day < entry.trade_date:
+                continue
+            # A late report remains on its broker day. For equal-resolution
+            # timestamps keep possible overlap; do not claim a known ordering.
+            eligible = sum(row["quantity"] for row in fills
+                           if day > entry.trade_date or row["source_time"] <= clock)
+            overlap += min(sold, max(0, eligible - overlap))
+        return overlap
+
     def _allocations(self, con, trades, *, record=False):
         receipt = self._current_inventory()
         account = self._account_ref(con)
@@ -129,19 +184,33 @@ class TradeLifecycle:
         # cancellation proofs for every historic order on each tick is both
         # unnecessary and expensive. Dispatch still checks exact terminal proof.
         owners = defaultdict(dict)
-        for sid, s in self._strategies(con).items():
+        unassigned = defaultdict(dict)
+        exits = None
+        strategies = self._strategies(con)
+        for sid, s in strategies.items():
             if s.entry.account_id != self.account_id:
                 continue
-            owners[scope(s.entry)]["strategy/" + sid] = (
-                self._confirmed_shares(con, s.entry) - sum(self._confirmed_shares(con, c) for c in s.exits),
-                s.rules.enabled,
-            )
+            key, owner = scope(s.entry), "strategy/" + sid
+            if self.market == "TW" and s.entry.action == exit_side(key[1])[0]:
+                # A manual sale / cover is an exit, not a new long / short owner.
+                continue
+            lineage = self._confirmed_shares(con, s.entry) - sum(self._confirmed_shares(con, c) for c in s.exits)
+            prior = old.get(key, {})
+            suspect = prior.get("unattributed_exit_shares", {}).get(owner, 0)
+            if (self.market == "TW" and lineage > 0 and owner not in prior.get("nominal", {})
+                    and s.entry.trade_date < self.trade_date):
+                if exits is None:
+                    exits = self._unlinked_exits(con, strategies, trades)
+                suspect = self._legacy_exit_overlap(con, s.entry, exits[key])
+            if suspect and lineage > prior.get("retired", {}).get(owner, 0):
+                unassigned[key][owner] = min(suspect, lineage - prior.get("retired", {}).get(owner, 0))
+            owners[key][owner] = lineage, s.rules.enabled
         for pid, t in trades.items():
             if not t.authorized or t.spec["account_ref"] != account:
                 continue
             owners[t.key]["plan/" + pid] = (self._plan_lineage(con, t), True)
         result = {}
-        for key in sorted(set(observed) | set(old) | set(owners)):
+        for key in sorted(set(observed) | set(old) | set(owners) | set(unassigned)):
             prior = old.get(key, {})
             fact = observed.get(key, {})
             qty = fact.get("quantity")
@@ -173,6 +242,13 @@ class TradeLifecycle:
                 ):
                     retired[k] = owners[key][k][0]
                     amounts[k] = 0
+            for owner, uncertain in list(unassigned[key].items()):
+                if qty == 0 or fact.get("new_odd"):
+                    retired[owner] = owners[key][owner][0]
+                    amounts[owner] = 0
+                    del unassigned[key][owner]
+                else:
+                    amounts[owner] = max(0, amounts[owner] - uncertain)
             bounds = allocate(qty, {k: amounts[k] for k in active}, prior, retired) if qty is not None else {}
             amounts.update(bounds.get("backed", {}))
             conflict = bounds.get("upper") != bounds.get("backed")
@@ -187,6 +263,8 @@ class TradeLifecycle:
                 conflict=conflict,
                 **bounds,
             )
+            if unassigned[key] or prior.get("unattributed_exit_shares"):
+                state["unattributed_exit_shares"] = dict(unassigned[key])
             if record and qty is not None and any(prior.get(k) != v for k, v in state.items()):
                 self._append(
                     con,
@@ -202,6 +280,11 @@ class TradeLifecycle:
             known = qty is not None
             managed = sum(n for k, n in amounts.items() if owners[key][k][1]) if known else None
             free = qty - bounds["pool"] if known else None
+            # Individually ambiguous shares cannot be sold as unmanaged stock.
+            # Proven allocations (including new owners) have already been assigned.
+            disputed_legacy = min(free, sum(unassigned[key].values())) if known else 0
+            if known:
+                free -= disputed_legacy
             result[key] = dict(
                 position_id="pos-" + digest([account, "tw", key, epoch]),
                 account_ref=account,
@@ -221,16 +304,16 @@ class TradeLifecycle:
                 ),
                 allocation_upper=bounds.get("upper", {}),
                 pending_inventory=bounds.get("waiting", {}),
-                disputed_quantity=bounds["pool"] - managed if known else None,
+                disputed_quantity=bounds["pool"] - managed + disputed_legacy if known else None,
                 state="RECONCILING"
-                if not known or conflict
+                if not known or conflict or disputed_legacy
                 else "CLOSED"
                 if not qty
                 else "MANAGED"
                 if managed
                 else "WAITING_PLAN",
                 reconciliation_status="ALLOCATION_CONFLICT"
-                if conflict
+                if conflict or disputed_legacy
                 else "OBSERVED"
                 if known
                 else "UNKNOWN",
@@ -247,6 +330,7 @@ class TradeLifecycle:
                 reasons=fact.get("reasons", ["POSITION_NOT_OBSERVED"]),
                 limits=fact.get("limits", {}),
                 allocations=bounds.get("backed", {}),
+                unattributed_exit_shares=dict(unassigned[key]),
                 passive_lineage={k: amounts[k] for k in passive} if known else {},
                 retired=retired,
             )
@@ -355,6 +439,31 @@ class TradeLifecycle:
     def _trade_enabled(t):
         return bool(t.authorized and t.protection and (t.spec["stop_loss"] or t.spec["targets"] or t.stopped))
 
+    def _trade_history_only(self, con, pid, t, pos, orders=None):
+        if self.market != "TW" or not t.authorized:
+            return False
+        entered = t.spec["quantity"] if t.spec["position_id"] else 0
+        exited = 0
+        for purpose, command in t.claims:
+            shares = self._confirmed_shares(con, command)
+            if purpose == "ENTRY":
+                entered += shares
+            else:
+                exited += shares
+        if not (t.ended or t.stopped or t.state in ("CANCELLED", "ARCHIVED") or t.expired(self.trade_date)
+                or entered == t.spec["quantity"]):
+            return False
+        if exited > entered or entered - exited > pos.get("retired", {}).get("plan/" + pid, 0):
+            return False
+        orders = self._trade_orders(con, t) if orders is None else orders
+        return not any(pending(c, o) or needs_reconciliation(o) for (_, c), o in zip(t.claims, orders))
+
+    def _working_trades(self, con):
+        trades = self._trades(con)
+        positions = self._allocations(con, trades) if self.market == "TW" and trades else {}
+        return {pid: t for pid, t in trades.items() if t.authorized
+                and not self._trade_history_only(con, pid, t, positions.get(t.key, {}))}
+
     def _trade_view(self, con, pid, t, positions):
         orders = self._trade_orders(con, t)
         pos = positions.get(t.key, {})
@@ -367,7 +476,8 @@ class TradeLifecycle:
         entered = sum(o["filled_shares"] for o in orders if o["purpose"] == "ENTRY")
         reserved = sum(pending(c, o) for (purpose, c), o in zip(t.claims, orders) if purpose == "ENTRY")
         remaining = max(0, t.spec["quantity"] - entered - reserved) if t.spec["entry_limit"] else 0
-        enabled = self._trade_enabled(t)
+        history_only = self._trade_history_only(con, pid, t, pos, orders)
+        enabled = self._trade_enabled(t) and not history_only
         market = self._market_with_flags(t.market, t.key[0]) or {}
         now = self._now()
         reasons = list(market.get("reasons", []))
@@ -477,6 +587,7 @@ class TradeLifecycle:
                 for (_, c), o in zip(t.claims, orders)
             ),
             archived=t.state == "ARCHIVED",
+            history_only=history_only,
             reasons=reasons,
             orders=orders,
             market_evidence=t.market,
@@ -550,6 +661,9 @@ class TradeLifecycle:
                         "INVALID_ACTION",
                     )
                     if action == "revise":
+                        if any(value["plan"].get(k) != t.spec.get(k) for k in ("quantity", "entry_limit")):
+                            pos = self._allocations(con, trades).get(t.key, {})
+                            require(not self._trade_history_only(con, pid, t, pos), "NEW_EXPOSURE_REQUIRES_NEW_PLAN")
                         require(value["plan"]["account_ref"] == t.spec["account_ref"], "TRADE_SCOPE_MISMATCH")
                         entered = sum(
                             o["filled_shares"] for o in self._trade_orders(con, t) if o["purpose"] == "ENTRY"
@@ -582,8 +696,10 @@ class TradeLifecycle:
         return self.trade_status(pid)
 
     def trade_market(self, pid, evidence):
+        changed = False
         with self._transaction() as con:
-            t = self._trades(con)[pid]
+            trades = self._trades(con)
+            t = trades[pid]
             validate_market(evidence, t.key[0])
             require(
                 evidence["trade_date"] == self.trade_date
@@ -592,9 +708,13 @@ class TradeLifecycle:
                 "INVALID_MARKET_DATE",
             )
             if not t.market or any(t.market[k] != v for k, v in evidence.items() if k != "evaluated_at"):
-                self._trade_event(con, pid, "market", market=evidence)
-        self._wake_strategies()
-        return {"strategy_id": pid, "market_evidence": evidence}
+                pos = self._allocations(con, trades).get(t.key, {})
+                if not self._trade_history_only(con, pid, t, pos):
+                    self._trade_event(con, pid, "market", market=evidence)
+                    changed = True
+        if changed:
+            self._wake_strategies()
+        return {"strategy_id": pid, "market_evidence": evidence if changed else t.market}
 
     def _trade_tick(self, con, key, tick, *, generation=None):
         if key != self._stop_quote_key(tick["symbol"]) or tick["odd_lot"] or not tick.get("trade_progress"):
@@ -621,6 +741,7 @@ class TradeLifecycle:
                 "session_generation": self.session.generation if generation is None else generation,
             })
             self._stop_transactions.add(con)
+            self._transaction_plan_stops.setdefault(con, set()).add(pid)
 
     def _trade_candidate(self, con, pid, t, positions, *, exclude=None, now):
         if not t.authorized or t.spec["account_ref"] != self._current_inventory().get("account_ref"):
@@ -796,7 +917,7 @@ class TradeLifecycle:
 
     def _coordinate_trades(self, priority_stop):
         with self._journal.connection(readonly=True) as con:
-            trades = self._trades(con)
+            trades = self._working_trades(con)
         for pid, t in sorted(trades.items(), key=lambda pair: not pair[1].stopped):
             if t.authorized and (t.stopped or not priority_stop):
                 if priority_stop:

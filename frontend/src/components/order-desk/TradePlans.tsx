@@ -54,6 +54,7 @@ type Plan = {
   protection_ready: boolean;
   archived: boolean;
   has_outstanding_orders: boolean;
+  history_only?: boolean;
   stop_triggered: boolean;
   requests: Receipt[];
   reasons: string[];
@@ -182,6 +183,10 @@ export default function TradePlans() {
     try {
       const next = await fetchJson<Catalog>(base);
       setData(next);
+      if (editing && next.plans.some(p => p.plan.plan_id === editing.plan.plan_id && p.history_only)) {
+        setEditing(undefined);
+        setDraft(undefined);
+      }
       const account = next.account_ref ?? "";
       const legacy = sessionStorage.getItem(prefix);
       if (legacy) {
@@ -402,88 +407,91 @@ export default function TradePlans() {
               checked={archive}
               onChange={(e) => setArchive(e.target.checked)}
             />
-            顯示封存
+            顯示歷史與封存
           </label>
           {data.plans
             .filter(
               (p) =>
                 archive ||
-                !p.archived ||
-                p.protection_enabled ||
-                p.has_outstanding_orders ||
-                p.managed_quantity_upper !== 0 ||
-                !!p.managed_quantity,
+                (!p.history_only && (!p.archived || p.protection_enabled ||
+                  p.has_outstanding_orders || p.managed_quantity_upper !== 0 || !!p.managed_quantity)),
             )
             .map((p) => (
               <article className={styles.order} key={p.plan.plan_id}>
                 <strong style={{ overflowWrap: "anywhere" }}>
                   {terms(p.plan)}
                 </strong>
-                <p>
-                  {p.state} · {p.entry_state} · 已成交 {p.entry_filled} · 佔用{" "}
-                  {p.entry_reserved} · 未掛 {p.entry_remaining} · 管理{" "}
-                  {num(p.managed_quantity)} 至 {num(p.managed_quantity_upper)}
-                </p>
-                <p>
-                  保護{p.protection_enabled ? "開啟" : "關閉"} · 停損監看
-                  {p.stop_monitoring_ready ? "就緒" : "未就緒"} · 已掛停利{" "}
-                  {p.tp_working_quantity} 股 ·{" "}
-                  {p.protection_ready ? "已就緒" : "未證實就緒"}{" "}
-                  {p.stop_triggered && "停損已觸發"} {p.reasons.join("、")}
-                </p>
-                {p.plan.stop_loss && (
-                  <p>
-                    停損行情{" "}
-                    {p.stop_monitoring_evidence?.quote_lot === "Common"
-                      ? "整股成交"
-                      : p.stop_monitoring_evidence?.quote_lot === "Odd"
-                        ? "零股成交"
-                        : "未提供"}
-                    {" · "}計畫委託{" "}
-                    {(p.stop_monitoring_evidence?.execution_lot ?? p.plan.lot) ===
-                    "Odd"
-                      ? "零股"
-                      : "整股"}
-                  </p>
-                )}
-                <div className={styles.actions}>
-                  <button
-                    disabled={blocked(p.plan)}
-                    onClick={() => {
-                      setEditing(p);
-                      setDraft(p.plan);
-                    }}
-                  >
-                    修改規格
-                  </button>
-                  {(Object.keys(labels) as Action[])
-                    .filter(
-                      (a) =>
-                        a !== "revise" &&
-                        (a === "arm"
-                          ? p.state === "DRAFT"
-                          : a === "resume"
-                            ? p.state === "PAUSED"
-                            : a === "pause"
-                              ? p.state === "ARMED"
-                              : a === "delete"
-                                ? !p.archived
-                                : a === "cancel"
-                                  ? !p.archived && p.state !== "CANCELLED"
-                                  : p.state !== "DRAFT" &&
-                                    (a === "disable-protection") ===
-                                      p.protection_enabled),
-                    )
-                    .map((a) => (
+                {p.history_only ? (
+                  <p><strong>已結束・僅供查閱</strong> · 進場已成交 {p.entry_filled} 股</p>
+                ) : (
+                  <>
+                    <p>
+                      {p.state} · {p.entry_state} · 已成交 {p.entry_filled} · 佔用{" "}
+                      {p.entry_reserved} · 未掛 {p.entry_remaining} · 管理{" "}
+                      {num(p.managed_quantity)} 至 {num(p.managed_quantity_upper)}
+                    </p>
+                    <p>
+                      保護{p.protection_enabled ? "開啟" : "關閉"} · 停損監看
+                      {p.stop_monitoring_ready ? "就緒" : "未就緒"} · 已掛停利{" "}
+                      {p.tp_working_quantity} 股 ·{" "}
+                      {p.protection_ready ? "已就緒" : "未證實就緒"}{" "}
+                      {p.stop_triggered && "停損已觸發"} {p.reasons.join("、")}
+                    </p>
+                    {p.plan.stop_loss && (
+                      <p>
+                        停損行情{" "}
+                        {p.stop_monitoring_evidence?.quote_lot === "Common"
+                          ? "整股成交"
+                          : p.stop_monitoring_evidence?.quote_lot === "Odd"
+                            ? "零股成交"
+                            : "未提供"}
+                        {" · "}計畫委託{" "}
+                        {(p.stop_monitoring_evidence?.execution_lot ?? p.plan.lot) ===
+                        "Odd"
+                          ? "零股"
+                          : "整股"}
+                      </p>
+                    )}
+                    <div className={styles.actions}>
                       <button
-                        key={a}
                         disabled={blocked(p.plan)}
-                        onClick={() => submit(a, p)}
+                        onClick={() => {
+                          setEditing(p);
+                          setDraft(p.plan);
+                        }}
                       >
-                        {labels[a]}
+                        修改規格
                       </button>
-                    ))}
-                </div>
+                      {(Object.keys(labels) as Action[])
+                        .filter(
+                          (a) =>
+                            a !== "revise" &&
+                            (a === "arm"
+                              ? p.state === "DRAFT"
+                              : a === "resume"
+                                ? p.state === "PAUSED"
+                                : a === "pause"
+                                  ? p.state === "ARMED"
+                                  : a === "delete"
+                                    ? !p.archived
+                                    : a === "cancel"
+                                      ? !p.archived && p.state !== "CANCELLED"
+                                      : p.state !== "DRAFT" &&
+                                        (a === "disable-protection") ===
+                                          p.protection_enabled),
+                        )
+                        .map((a) => (
+                          <button
+                            key={a}
+                            disabled={blocked(p.plan)}
+                            onClick={() => submit(a, p)}
+                          >
+                            {labels[a]}
+                          </button>
+                        ))}
+                    </div>
+                  </>
+                )}
                 {p.orders.map((o) => (
                   <p key={o.execution_id}>
                     <b

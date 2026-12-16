@@ -132,8 +132,8 @@ class Trade:
         return c
 
 
-def replay(records):
-    plans = {}
+def replay(records, *, initial=None):
+    plans = {} if initial is None else initial
     for at, event in records:
         pid, action = event["plan_id"], event["action"]
         require(event["version"] == 1, "TRADE_EVENT_VERSION")

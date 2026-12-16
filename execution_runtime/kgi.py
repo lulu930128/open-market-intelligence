@@ -8,6 +8,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from threading import Event, RLock
 from uuid import uuid4
+import time
 
 from execution.contracts import ExecutionRejected
 from execution.validation import identifier, require
@@ -1323,7 +1324,8 @@ class KgiSessionOwner:
         # Failure of a lower priority subscription must not tear down trading.
         self.sync_prices(previous)
 
-    def submit(self, command: Command, *, before_send=None):
+    def submit(self, command: Command, *, before_send=None, timing=None):
+        started = time.perf_counter()
         command.validate()
         with self._lock:
             try:
@@ -1346,7 +1348,16 @@ class KgiSessionOwner:
                 code = exc.code if isinstance(exc, ExecutionRejected) else None
                 return Submission("", False, code if code in SUBMIT_NOT_SENT_REASONS else "PRE_EFFECT_CHECK_FAILED")
             # No catch across the effect boundary: SDK errors/None are UNKNOWN.
-            trade = b.api.Order.create_order(**args)
+            create_started = time.perf_counter()
+            if timing is not None:
+                timing["before_create_order_seconds"] = create_started - started
+                timing["create_order_started_at"] = datetime.now(timezone.utc).isoformat()
+            try:
+                trade = b.api.Order.create_order(**args)
+            finally:
+                if timing is not None:
+                    timing["create_order_seconds"] = time.perf_counter() - create_started
+                    timing["create_order_finished_at"] = datetime.now(timezone.utc).isoformat()
             result = submission(trade)
             self._pending[command.execution_id] = trade
             return result
