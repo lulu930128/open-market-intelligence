@@ -3,6 +3,9 @@ from concurrent.futures import ProcessPoolExecutor
 from contextlib import contextmanager
 import multiprocessing
 import sys
+from threading import BoundedSemaphore, Lock
+from concurrent.futures.process import BrokenProcessPool
+import logging
 
 
 def admitted_release():
@@ -18,6 +21,107 @@ def admitted_release():
 def reader_pool(release, width):
     return ProcessPoolExecutor(max_workers=width, mp_context=multiprocessing.get_context("spawn"),
                                initializer=release.reader_initializer())
+
+
+class ResearchReaders:
+    """Two nominations, three map reads, two checks and one market scan.
+
+    Every caller waits for its own projection. No writes, continuation queue
+    or detached work survives the owning job.
+    """
+    def __init__(self):
+        self.lock = Lock()
+        self.pool = None
+        self.closed = False
+
+    def read(self, operation, *args):
+        from app.config import settings
+
+        release = admitted_release()
+        if release is None:
+            return None
+        pool = None
+        try:
+            with self.lock:
+                if self.closed:
+                    return None
+                if self.pool is None:
+                    self.pool = reader_pool(release, 8)
+                pool = self.pool
+                future = pool.submit(operation, settings.postgres_publication_id, *args)
+            return future.result()
+        except Exception as exc:
+            if isinstance(exc, BrokenProcessPool) and pool is not None:
+                with self.lock:
+                    if self.pool is pool:
+                        self.pool = None
+                        pool.shutdown(wait=True, cancel_futures=True)
+            # Discard failed speculative reads. The owner can repeat its
+            # original local read, never a claim, publication or acquisition.
+            logging.getLogger(__name__).warning("Research reader unavailable operation=%s error=%s",
+                                                operation.__name__, type(exc).__name__)
+            return None
+
+    def shutdown(self):
+        with self.lock:
+            self.closed = True
+            pool, self.pool = self.pool, None
+        if pool is not None:
+            pool.shutdown(wait=True)
+
+
+research_readers = ResearchReaders()
+_completed_slots = BoundedSemaphore(2)
+_screening_slot = BoundedSemaphore(1)
+
+
+def _completed_map_snapshot(publication, parameters):
+    from app.market.tw_price_map_screening import build_tw_price_map_screening_snapshot
+
+    with snapshot_session(publication) as db:
+        return build_tw_price_map_screening_snapshot(db, parameters=parameters)
+
+
+def read_map_screening(db, *, parameters):
+    """Keep the request lease while a full daily scan reads one PG snapshot."""
+    from app.db.session import engine
+    from app.market.tw_price_map_screening import (
+        build_tw_price_map_screening_snapshot, normalize_price_map_scan_parameters,
+    )
+
+    request = normalize_price_map_scan_parameters(parameters)
+    if (request["lane"] == "completed_daily" and not request["stock_ids"]
+            and admitted_release() is not None and db.get_bind() is engine
+            and engine.dialect.name == "postgresql" and not db.in_transaction()
+            and _screening_slot.acquire(blocking=False)):
+        try:
+            value = research_readers.read(_completed_map_snapshot, parameters)
+            if value is not None:
+                return value
+        finally:
+            _screening_slot.release()
+    return build_tw_price_map_screening_snapshot(db, parameters=parameters)
+
+
+def completed_read(db, operation, *args):
+    """A child cannot see parent writes or inherit a pinned snapshot.
+
+    Only borrow capacity for a clean READ COMMITTED session. A transaction
+    that flushed or wrote via SQL already has an assigned PostgreSQL xid.
+    Leave the transaction, any locks and every write with the existing owner.
+    """
+    if (admitted_release() is None or db.get_bind().dialect.name != "postgresql"
+            or db.new or db.dirty or db.deleted or db.in_nested_transaction()
+            or not _completed_slots.acquire(blocking=False)):
+        return None
+    try:
+        if db.in_transaction() and not db.connection().exec_driver_sql(
+                "SELECT pg_current_xact_id_if_assigned() IS NULL AND "
+                "current_setting('transaction_isolation') = 'read committed'").scalar_one():
+            return None
+        return research_readers.read(operation, *args)
+    finally:
+        _completed_slots.release()
 
 
 @contextmanager

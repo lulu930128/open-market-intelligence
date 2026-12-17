@@ -579,15 +579,101 @@ def analyze(db, payload):
     return _analyze_screening(db, source, payload)
 
 
+def _pause_nomination(db, state=None):
+    from app.jobs.cooperative import checkpoint_after_transaction, current_job_stop
+    from app.jobs.resumption import period_binding
+
+    token = current_job_stop.get()
+    if not token or token.task_identity != (__name__, "run_analysis") or not token.requested.is_set():
+        return
+    if db.new or db.dirty or db.deleted:
+        raise RuntimeError("NOMINATION_HANDOFF_PENDING_WRITES")
+    # Only called after the read phase or a committed observation. No child
+    # is assumed accepted until enqueue_analysis has returned its receipt.
+    db.rollback()
+    if state is not None:
+        # Bind exactly the JSON form that JobService will persist, including
+        # any repair receipt that preceded this reevaluation.
+        state = json.loads(jobs._to_json(state))
+    checkpoint_after_transaction(db, {
+        "safe_point": "tw_nomination_handoff", "job_id": token.job_id, "state": state,
+        "binding": period_binding(token.task_identity, (token.task_args, state)),
+    })
+
+
+def _handoff_successors(db, result, state):
+    refs, ids = state["successor_refs"], state["analysis_jobs"]
+    for ref in refs[len(ids):]:
+        try:
+            child = enqueue_analysis(db, ref["creation_id"], ref["revision_id"])
+        except jobs.JobAdmissionClosed:
+            if "input_repair" in result:
+                state["input_repair"] = result["input_repair"]
+            _pause_nomination(db, state)
+            raise
+        ids.append(child["id"])
+    return {**result, "status": "data_blocked" if state["blocked"] else "superseded",
+            "stage": "source_reevaluated",
+            "reason_codes": ["SCREENING_FROZEN_INPUT_CHANGED", *state["missing"]],
+            "incomplete_families": state["blocked"], "successor_refs": refs, "analysis_jobs": ids}
+
+
+def _read_nomination_score(publication, options):
+    from app.jobs.postgres_readers import snapshot_session
+    with snapshot_session(publication) as db:
+        return observation_screening._evaluate_screening(db, **options)
+
+
+def _nomination_score(db, **options):
+    from app.jobs.postgres_readers import research_readers
+    from app.market.price_map_snapshot_repository import read_input_revisions, read_price_map_external_revision
+    from app.market.technical_parameters import get_technical_analysis_parameters
+
+    token = jobs.current_job_stop.get()
+    if (token and token.task_identity == (__name__, "run_analysis") and not token.requested.is_set()
+            and not db.in_transaction() and db.get_bind().dialect.name == "postgresql"):
+        value = research_readers.read(_read_nomination_score, options)
+        if value is not None:
+            symbol = options["stock_id"]
+            valid = (value.get("stock_id") == symbol and value.get("basis_date") == str(options["basis"])
+                     and value.get("settings_revision") == options["policy"].revision
+                     and value.get("technical_parameter_revision") == get_technical_analysis_parameters().revision
+                     == options["parameters"].revision
+                     and value.get("input_revision") == read_input_revisions(db, [symbol]).get(symbol, 0)
+                     and value.get("external_revision") == read_price_map_external_revision())
+            db.rollback()
+            if valid:
+                return value
+    return observation_screening._evaluate_screening(db, **options)
+
+
 def _analyze_screening(db, source, payload):
     import json
-    from app.research.observation_screening import _evaluate_screening
     from app.research.screening_frozen_settings import observation_policy
     from app.market.technical_parameters import get_technical_analysis_parameters
     signal = source.strategy.screening
     result = {"observation_source": payload, "stock_id": source.symbol,
               "screening": signal.model_dump(mode="json"), "execution_ready": False,
               "provider_calls": 0, "proposal_refs": []}
+    token = jobs.current_job_stop.get()
+    checkpoint = (token.resume_checkpoint if token else None) or {}
+    if checkpoint.get("safe_point") == "tw_nomination_handoff" and checkpoint["state"] is not None:
+        state = checkpoint["state"]
+        if "input_repair" in state:
+            result["input_repair"] = state["input_repair"]
+        if not observation_policy(source).automatic_analysis:
+            raise ValueError("NOMINATION_HANDOFF_POLICY_CHANGED")
+        for i, ref in enumerate(state["successor_refs"]):
+            child = _observation(db, ref["creation_id"])
+            if (child.symbol != source.symbol or child.evidence.as_of_trade_date != source.evidence.as_of_trade_date
+                    or child.revision_id != ref["revision_id"]):
+                raise ValueError("NOMINATION_HANDOFF_CHILD_CHANGED")
+            if i < len(state["analysis_jobs"]):
+                receipt = db.get(JobRun, state["analysis_jobs"][i])
+                if (not receipt or receipt.job_type != JOB_TYPE or receipt.target != child.creation_id
+                        or json.loads(receipt.request_json or "{}").get("evidence_hash") != child.evidence_hash):
+                    raise ValueError("NOMINATION_HANDOFF_RECEIPT_CHANGED")
+        return _handoff_successors(db, result, state)
     input_gap = _watch_demand(signal) == "input_unresolved"
     if not signal.plan_ready and not input_gap:
         db.rollback()
@@ -634,7 +720,7 @@ def _analyze_screening(db, source, payload):
         db.rollback()
         if research_mode != "point_in_time":
             cutoff = utc_now()
-    assessment = _evaluate_screening(db, stock_id=source.symbol, basis=basis,
+    assessment = _nomination_score(db, stock_id=source.symbol, basis=basis,
         cutoff=cutoff, parameters=parameters, policy=policy, inputs_only=True, prior_assessment=frozen, research_mode=research_mode)
     db.rollback()
     if not assessment["decision_usable"]:
@@ -651,7 +737,8 @@ def _analyze_screening(db, source, payload):
         fixed_parent = fixed_plan_attached(db, basis=basis, stock_id=source.symbol, creation_id=source.creation_id,
                                          evidence_hash=source.evidence_hash)
         successor_mode = "point_in_time" if research_mode == "point_in_time" else "historical_reconstruction"
-        latest = _evaluate_screening(db, stock_id=source.symbol, basis=basis, cutoff=cutoff,
+        db.rollback()  # Release the fixed-parent lookup before the independent projection.
+        latest = _nomination_score(db, stock_id=source.symbol, basis=basis, cutoff=cutoff,
             parameters=parameters, policy=policy, research_mode=successor_mode)
         latest["research_evaluation_context"] = {**context, "mode": successor_mode,
             "basis_trade_date": basis.isoformat(), "knowledge_cutoff": cutoff.isoformat(),
@@ -670,6 +757,7 @@ def _analyze_screening(db, source, payload):
             assessment, research_mode = latest, successor_mode
             latest = None
     if latest is not None:
+        _pause_nomination(db)
         blocked = observation_screening.incomplete_families(latest)
         saved = observation_screening.save_observation(db, stock_id=source.symbol, basis=basis, cutoff=cutoff,
             assessment=latest) if latest.get("decision_usable") else {"candidates": []}
@@ -679,12 +767,15 @@ def _analyze_screening(db, source, payload):
         if fixed_parent and successors:
             attach_plan_successors(db, key=(basis, source.symbol), parent=source.creation_id,
                                    evidence_hash=source.evidence_hash, refs=successors)
-        analysis_ids = [enqueue_analysis(db, row["creation_id"], row["revision_id"])["id"] for row in successors
-                        if policy.automatic_analysis]
+        if successors and policy.automatic_analysis:
+            return _handoff_successors(db, result, {
+                "successor_refs": successors, "analysis_jobs": [], "blocked": blocked,
+                "missing": list(latest.get("missing", ())),
+            })
         return {**result, "status": "data_blocked" if blocked or not latest["decision_usable"] else
                 "superseded" if successors else "watching", "stage": "source_reevaluated",
                 "reason_codes": ["SCREENING_FROZEN_INPUT_CHANGED", *latest.get("missing", ())],
-                "incomplete_families": blocked, "successor_refs": successors, "analysis_jobs": analysis_ids}
+                "incomplete_families": blocked, "successor_refs": successors, "analysis_jobs": []}
     historical_map = None
     if research_mode != "current_basis":
         historical_map = reconstruct_tw_price_map(db, source.symbol, basis, cutoff, parameters)

@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager, closing
+from contextlib import asynccontextmanager, closing, contextmanager
 from dataclasses import dataclass, replace
 import math
 import time
 import logging
+import sys
 from typing import Any, AsyncIterator, Protocol
 
 from fastapi import FastAPI
@@ -754,13 +755,43 @@ class RuntimeCoordinator:
             )
 
 
+@contextmanager
+def _owned_thread_scheduling():
+    """Bound GIL handoff delays under concurrent Windows scheduler loads."""
+    if sys.platform != "win32" or not getattr(sys.modules.get("_omi_owned_release"), "verified", False):
+        yield
+        return
+    import ctypes
+
+    previous = sys.getswitchinterval()
+    try:
+        timers = ctypes.WinDLL("winmm.dll", winmode=0x800)  # LOAD_LIBRARY_SEARCH_SYSTEM32
+        begin, end = timers.timeBeginPeriod, timers.timeEndPeriod
+        acquired = begin(1) == 0
+    except (AttributeError, OSError):
+        acquired = False
+    if not acquired:
+        logger.warning("Windows timer resolution unavailable; retaining default thread scheduling")
+        yield
+        return
+    try:
+        sys.setswitchinterval(min(previous, 0.001))
+        yield
+    finally:
+        try:
+            sys.setswitchinterval(previous)
+        finally:
+            if end(1):
+                logger.warning("Windows timer resolution release failed")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     runtime = RuntimeCoordinator(drain_owned_sessions=True, drain_engine_connections=True)
     app.state.runtime = runtime
-    await runtime.start()
-
-    try:
-        yield
-    finally:
-        await runtime.stop()
+    with _owned_thread_scheduling():
+        await runtime.start()
+        try:
+            yield
+        finally:
+            await runtime.stop()

@@ -45,8 +45,14 @@ if make_url(settings.database_url).get_backend_name() == "postgresql":
     engine_options.update(hide_parameters=True, pool_pre_ping=True)
 engine = create_engine(settings.database_url, **engine_options)
 _last_postgres_binding = None
+_runtime_driver = None
 if engine.dialect.name == "postgresql":
     from app.db.postgres_coordination import verify_publication
+
+    if engine.dialect.driver == "psycopg":
+        from app.db.postgres_runtime_connection import RuntimeConnection
+
+        _runtime_driver = RuntimeConnection
 
     @event.listens_for(engine, "connect")
     def _check_postgres_publication(dbapi, _record):
@@ -57,7 +63,7 @@ if engine.dialect.name == "postgresql":
             dbapi.rollback()
         _last_postgres_binding = dict(binding, verified_at=datetime.now(timezone.utc).isoformat())
 
-engine_admission = EngineAdmission(engine)
+engine_admission = EngineAdmission(engine, runtime_driver=_runtime_driver)
 if engine.dialect.name == "sqlite" and engine.dialect.driver == "pysqlite":
     from app.db.write_coordination import observe_sqlite_writers
     observe_sqlite_writers(engine, busy_timeout_seconds=connect_args["timeout"])

@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 
 from app.market.price_map_snapshot_repository import (
     read_input_revisions, read_price_map_snapshots, read_price_map_universe, snapshot_storage_available,
-    published_snapshot_matches, snapshot_matches, read_price_map_external_revision,
+    published_snapshot_matches, snapshot_matches, read_price_map_external_revision, read_screening_payloads,
 )
 from app.market.price_map_reaction import price_map_reaction
 from app.market.technical_parameters import get_technical_analysis_parameters
@@ -121,7 +121,8 @@ def build_tw_price_map_screening_snapshot(db: Session, *, parameters: dict | Non
     stocks = {stock.stock_id: stock for stock in universe}
     stock_ids = list(request["stock_ids"]) if request["stock_ids"] else list(stocks)
     ready_storage = snapshot_storage_available(db)
-    snapshots = read_price_map_snapshots(db, stock_ids, request["timeframe"]) if ready_storage else {}
+    selected = bool(request["stock_ids"])
+    snapshots = read_price_map_snapshots(db, stock_ids, request["timeframe"], include_payload=selected) if ready_storage else {}
     revisions = read_input_revisions(db, stock_ids) if ready_storage else {}
     expected_basis = expected_daily_research_date(now=now)
     completed_daily = request["lane"] == "completed_daily"
@@ -129,6 +130,9 @@ def build_tw_price_map_screening_snapshot(db: Session, *, parameters: dict | Non
         if completed_daily else read_tw_price_map_observations(db, stock_ids=stock_ids, now=now, lane=request["lane"]))
     params = get_technical_analysis_parameters()
     corporate_revision = read_price_map_external_revision()
+    payloads = None if selected else read_screening_payloads(
+        db, snapshots, timeframe=request["timeframe"], revisions=revisions,
+        parameters=params, external=corporate_revision, basis=expected_basis)
     reasons: Counter[str] = Counter()
     counts: Counter[str] = Counter()
     matches = []
@@ -155,8 +159,11 @@ def build_tw_price_map_screening_snapshot(db: Session, *, parameters: dict | Non
         if published_at is None or published_at > now:
             reasons["SNAPSHOT_PUBLICATION_NOT_AVAILABLE"] += 1
             continue
+        if payloads is not None and stock_id not in payloads:
+            reasons["SNAPSHOT_REVISION_STALE"] += 1
+            continue
         try:
-            payload = json.loads(snapshot.payload_json or "")
+            payload = json.loads((snapshot.payload_json if payloads is None else payloads[stock_id]) or "")
         except (ValueError, TypeError):
             reasons["SNAPSHOT_INVALID"] += 1
             continue
@@ -208,7 +215,7 @@ def build_tw_price_map_screening_snapshot(db: Session, *, parameters: dict | Non
         if not candidates:
             counts["no_match_symbols"] += 1
             continue
-        selected = min(candidates, key=lambda item: (item["distance_pct"], item["zone"]["zone_id"]))
+        nearest = min(candidates, key=lambda item: (item["distance_pct"], item["zone"]["zone_id"]))
         matches.append({
             "stock_id": stock_id, "stock_name": stock.stock_name, "market": stock.market,
             "structure_timeframe": request["timeframe"], "basis_revision": payload["basis_revision"],
@@ -216,7 +223,7 @@ def build_tw_price_map_screening_snapshot(db: Session, *, parameters: dict | Non
             "parameter_revision": snapshot.parameter_revision, "current_price": price,
             "observation": {key: value for key, value in observation.items() if key != "samples"},
             "decision_usable": bool(observation["decision_usable"]), "execution_grade_usable": False,
-            **selected,
+            **nearest,
         })
     matches.sort(key=lambda row: (row["distance_pct"], row["stock_id"], row["zone"]["zone_id"]))
     total = len(stock_ids)

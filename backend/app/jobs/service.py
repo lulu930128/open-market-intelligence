@@ -1143,7 +1143,12 @@ def _resume_ready_tasks():
     with _executor_lock:
         # Existing durable obligations are the backlog. Admit TW EOD before
         # historical repairs instead of filling the executor's FIFO on rearm.
-        candidates = sorted(_paused_tasks, key=lambda job_id: (not _priority_tw_eod(
+        # Completion releases the slot and wakes this same dispatcher under
+        # the same fence. Skip the entire saturated lane before sorting; other
+        # lanes must not walk thousands of paused research jobs per callback.
+        research_full = sum(t.lane == "research" for t in _pending_tasks.values()) >= _RESEARCH_IN_FLIGHT
+        eligible = (jid for jid, item in _paused_tasks.items() if not research_full or item["lane"] != "research")
+        candidates = sorted(eligible, key=lambda job_id: (not _priority_tw_eod(
             (_paused_tasks[job_id]["module"], _paused_tasks[job_id]["name"]), _paused_tasks[job_id]["args"]["value"]),
             not _paused_tasks[job_id].get("fixed_analysis_priority", False)))
         first_history = _next_history_candidate()
@@ -1685,6 +1690,8 @@ def shutdown_job_executor(wait: bool = False) -> None:
             executors.append(_executor)
     for executor in executors:
         executor.shutdown(wait=False, cancel_futures=False)
+    from app.jobs.postgres_readers import research_readers
+    research_readers.shutdown()
 
 
 def mark_interrupted_jobs(db: Session) -> int:
@@ -1739,7 +1746,7 @@ def mark_interrupted_jobs(db: Session) -> int:
     return interrupted
 
 
-def start_job(db: Session, job_id: int, message: str | None = None) -> JobRun:
+def start_job(db: Session, job_id: int, message: str | None = None, *, refresh: bool = True) -> JobRun:
     job = get_job(db, job_id)
     now = utc_now()
     job.status = "running"
@@ -1750,7 +1757,8 @@ def start_job(db: Session, job_id: int, message: str | None = None) -> JobRun:
         job.message = message
 
     db.commit()
-    db.refresh(job)
+    if refresh:
+        db.refresh(job)
     return job
 
 
@@ -1760,6 +1768,8 @@ def update_progress(
     current: int | None = None,
     total: int | None = None,
     message: str | None = None,
+    *,
+    refresh: bool = True,
 ) -> JobRun:
     job = get_job(db, job_id)
     job.status = "running"
@@ -1775,7 +1785,8 @@ def update_progress(
         job.message = message
 
     db.commit()
-    db.refresh(job)
+    if refresh:
+        db.refresh(job)
     return job
 
 
@@ -1895,6 +1906,7 @@ def run_tracked_job(job_id: int, worker: JobWorker, *, expected_job_type: str | 
             current=current,
             total=total,
             message=message,
+            refresh=False,
         ))
 
     try:
@@ -1903,7 +1915,9 @@ def run_tracked_job(job_id: int, worker: JobWorker, *, expected_job_type: str | 
             if bound is None or bound.job_type != expected_job_type:
                 logger.error("Worker identity mismatch job=%s expected=%s", job_id, expected_job_type)
                 return
-        _publish_job_transition(db, lambda: start_job(db, job_id, message="Job started."))
+        # The worker consumes neither returned row. A post-commit refresh would
+        # autobegin and keep a connection checked out across provider calls.
+        _publish_job_transition(db, lambda: start_job(db, job_id, message="Job started.", refresh=False))
         result = worker(db, progress)
         _publish_job_transition(db, lambda: complete_job(db, job_id, result=result))
     except (BackfillContextChanged, JobPaused):

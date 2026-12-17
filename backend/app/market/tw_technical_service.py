@@ -855,6 +855,7 @@ class TaiwanTechnicalService:
         response_limit: int | None = None, allow_early_regular: bool = False,
         method_ids: frozenset[str] | None = None,
         strict_method_selection: bool = True,
+        include_day_state_details: bool = True,
     ) -> TaiwanTechnicalSeriesRead:
         if expected_series_revision is not None and expected_snapshot_revision is not None:
             raise ValueError("expected_series_revision and expected_snapshot_revision are mutually exclusive")
@@ -869,7 +870,7 @@ class TaiwanTechnicalService:
         return self._calculate(bars, parameters=parameters or get_technical_analysis_parameters(),
             expected_series_revision=None, expected_snapshot_revision=None,
             response_limit=response_limit, allow_early_regular=allow_early_regular, method_ids=method_ids,
-            strict_method_selection=strict_method_selection)
+            strict_method_selection=strict_method_selection, include_day_state_details=include_day_state_details)
 
     @reuse_taiwan_technical_calculation
     def _calculate(
@@ -883,6 +884,7 @@ class TaiwanTechnicalService:
         allow_early_regular: bool = False,
         method_ids: frozenset[str] | None = None,
         strict_method_selection: bool = True,
+        include_day_state_details: bool = True,
     ) -> TaiwanTechnicalSeriesRead:
         if expected_series_revision is not None and expected_snapshot_revision is not None:
             raise ValueError(
@@ -1038,6 +1040,7 @@ class TaiwanTechnicalService:
             warmup=warmup,
             eligible=bool(points) and partial_index != -1,
             allow_early_regular=allow_early_regular,
+            include_details=include_day_state_details,
             intraday_gaps=intraday_gaps,
         )
         if bars.analysis_basis is not None:

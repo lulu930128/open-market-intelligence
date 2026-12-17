@@ -287,9 +287,13 @@ def _evaluate_screening(db, *, stock_id, basis, cutoff, parameters, policy, inpu
     engine = TaiwanTechnicalService()
     # Base qualification has no indicator warmup. Each family then consumes
     # the technical owner's method availability; MA must not suppress volume.
-    baseline = engine.calculate(bars, parameters=parameters, method_ids=frozenset())
+    # Input rechecks fingerprint the typed day states on bars directly.
+    # Only full screening publishes the two detailed quality projections.
+    baseline = engine.calculate(bars, parameters=parameters, method_ids=frozenset(),
+                                include_day_state_details=not inputs_only)
     method_ids = screening_method_ids(policy.screening)
-    technical = engine.calculate(bars, parameters=parameters, method_ids=method_ids)
+    technical = engine.calculate(bars, parameters=parameters, method_ids=method_ids,
+                                 include_day_state_details=not inputs_only)
     missing = []
     if not baseline.decision_usable:
         missing.append("DAILY_TECHNICAL_NOT_USABLE")
@@ -382,7 +386,8 @@ def _evaluate_screening(db, *, stock_id, basis, cutoff, parameters, policy, inpu
         triggered = any(s.event_subtype and s.trigger_date for s in signals)
     if not missing and config and config.history_sessions > seed_limit and triggered:
         history_bars = daily_series(config.history_sessions)
-        history_technical = engine.calculate(history_bars, parameters=parameters, method_ids=frozenset({"atr_dmi_adx"}))
+        history_technical = engine.calculate(history_bars, parameters=parameters, method_ids=frozenset({"atr_dmi_adx"}),
+                                             include_day_state_details=False)
         extended_history = {"sessions": config.history_sessions, "method_ids": ["atr_dmi_adx"],
                             "fingerprint": technical_input_fingerprint(history_bars, history_technical)}
     if any(s.event_subtype for s in signals):

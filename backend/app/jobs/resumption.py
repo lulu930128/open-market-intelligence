@@ -207,6 +207,27 @@ def validate(descriptor):
                 or args[2] not in {None, date.fromisoformat(checkpoint["trade_date"])}
                 or checkpoint["binding"] != period_binding(identity, args)):
             raise ValueError("JOB_RESUME_CHECKPOINT_UNSUPPORTED")
+    elif checkpoint["safe_point"] == "tw_nomination_handoff":
+        args = decode(descriptor["args"])
+        state = checkpoint.get("state")
+        if (identity != ("app.jobs.tw_program_nomination", "run_analysis")
+                or descriptor["lane"] != "research" or descriptor["previous_status"] != "running"
+                or type(args) is not tuple or len(args) != 1 or type(args[0]) is not dict
+                or set(checkpoint) != {"safe_point", "job_id", "binding", "state"}
+                or type(checkpoint["job_id"]) is not int or checkpoint["job_id"] <= 0
+                or checkpoint["binding"] != period_binding(identity, (args, state))):
+            raise ValueError("JOB_RESUME_CHECKPOINT_UNSUPPORTED")
+        if state is not None:
+            if (type(state) is not dict or set(state) - {"input_repair"} != {
+                    "successor_refs", "analysis_jobs", "blocked", "missing"}
+                    or type(state["blocked"]) is not dict or type(state["missing"]) is not list
+                    or type(state["successor_refs"]) is not list or type(state["analysis_jobs"]) is not list
+                    or len(state["analysis_jobs"]) >= len(state["successor_refs"])
+                    or any(type(i) is not int or i <= 0 or i == checkpoint["job_id"] for i in state["analysis_jobs"])
+                    or any(type(ref) is not dict or set(ref) != {"creation_id", "revision_id"}
+                           or not all(type(v) is str and v for v in ref.values())
+                           or ref["creation_id"] == args[0].get("creation_id") for ref in state["successor_refs"])):
+                raise ValueError("JOB_RESUME_CHECKPOINT_INVALID")
     elif checkpoint["safe_point"] == "tw_quantity_replan_from_store":
         args = decode(descriptor["args"])
         if (PERIOD_TASK_OWNERS.get(identity) not in {"twse_price_month", "tpex_price_month"}

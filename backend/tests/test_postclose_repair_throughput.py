@@ -456,7 +456,7 @@ def test_contended_receipt_owner_has_bounded_wait_and_does_not_fetch(tmp_path, m
         thread.join(5)
 
 
-@pytest.mark.parametrize("failures,winerror", [(2, 5), (4, 32), (1, None)])
+@pytest.mark.parametrize("failures,winerror", [(2, 5), (4, 32), (7, 33), (1, None)])
 def test_checkpoint_replace_retries_only_transient_windows_errors(tmp_path, monkeypatch, failures, winerror):
     from app.jobs import scheduler
     target = tmp_path / "checkpoint.json"
@@ -474,14 +474,14 @@ def test_checkpoint_replace_retries_only_transient_windows_errors(tmp_path, monk
     monkeypatch.setattr(Path, "replace", guarded)
     pause = Mock()
     monkeypatch.setattr(scheduler, "sleep", pause)
-    if failures == 2:
+    if failures in (2, 4):
         scheduler._write_taiwan_swing_checkpoint(target, {"version": 2})
         assert json.loads(target.read_text(encoding="utf-8")) == {"version": 2}
-        assert len(attempts) == 3 and pause.call_count == 2
+        assert len(attempts) == failures + 1 and pause.call_count == failures
         assert not target.with_suffix(".tmp").exists()
     else:
         with pytest.raises(PermissionError):
             scheduler._write_taiwan_swing_checkpoint(target, {"version": 2})
         assert json.loads(target.read_text(encoding="utf-8")) == {"version": 1}
-        assert len(attempts) == (4 if winerror else 1)
-        assert pause.call_count == (3 if winerror else 0)
+        assert len(attempts) == (7 if winerror else 1)
+        assert pause.call_count == (6 if winerror else 0)

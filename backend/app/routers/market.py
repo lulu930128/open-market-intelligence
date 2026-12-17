@@ -1580,9 +1580,9 @@ def get_taiwan_price_map_screening(
     stock_ids: list[str] | None = Query(default=None),
     db: Session = Depends(get_db),
 ):
-    from app.market.tw_price_map_screening import build_tw_price_map_screening_snapshot
+    from app.jobs.postgres_readers import read_map_screening
     try:
-        return build_tw_price_map_screening_snapshot(db, parameters={
+        return read_map_screening(db, parameters={
             "timeframe": timeframe, "relation": relation, "zone_side": zone_side, "lane": lane,
             "near_pct": near_pct, "limit": limit, "offset": offset,
             "universe": {"stock_ids": stock_ids or []},

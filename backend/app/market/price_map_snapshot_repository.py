@@ -198,6 +198,24 @@ def read_price_map_snapshots(db: Session, stock_ids: list[str], timeframe: str, 
     ).all()}
 
 
+def read_screening_payloads(db, headers, *, timeframe, revisions, parameters, external, basis):
+    """Skip stale geometry and never combine a replacement with an older header."""
+    from sqlalchemy import select
+    table = TaiwanPriceMapSnapshot
+    ids = [symbol for symbol, row in headers.items()
+           if row.status in {"ready", "empty"} and snapshot_matches(
+               row, input_revision=revisions.get(symbol, 0), parameter_revision=parameters.revision,
+               corporate_revision=external, basis_date=basis)]
+    if not ids:
+        return {}
+    if len(ids) > 5000:
+        raise ValueError("Price Map snapshot read exceeds bounded universe")
+    rows = db.execute(select(table.stock_id, table.claim_token, table.published_at, table.payload_json)
+                      .where(table.timeframe == timeframe, table.stock_id.in_(ids)))
+    return {symbol: payload for symbol, token, published, payload in rows
+            if token == headers[symbol].claim_token and published == headers[symbol].published_at}
+
+
 def read_price_map_universe(db: Session, *, markets: tuple[str, ...] = ("TWSE", "TPEX"), stock_ids: tuple[str, ...] = ()) -> list[StockMaster]:
     rows = list_taiwan_stock_universe(db, markets=markets, stock_ids=stock_ids)
     if len(rows) > 5000:

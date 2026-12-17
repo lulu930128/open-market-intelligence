@@ -1,6 +1,7 @@
 import sys
+from time import perf_counter
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
 from sqlalchemy.orm import Session
@@ -65,6 +66,7 @@ def health_check():
             "backend_dir": str(PROJECT_ROOT / "backend"),
             "python_executable": sys.executable,
             "python_version": sys.version.split()[0],
+            "thread_switch_interval_ms": sys.getswitchinterval() * 1000,
             "canonical_market_data_mode": settings.canonical_market_data_mode,
             "jp_canonical_daily_mode": settings.jp_canonical_daily_mode,
             "us_canonical_market_data_mode": us_canonical_mode,
@@ -195,7 +197,11 @@ def health_check():
 
 
 @router.get("/livez")
-def liveness_check():
+def liveness_check(request: Request = None, response: Response = None):
+    if response is not None:
+        now = perf_counter()
+        start = getattr(request.state, "request_started_at", now)
+        response.headers["Server-Timing"] = f"dispatch;dur={(now - start) * 1000:.2f}"
     return {
         "status": "ok",
         "app_name": settings.app_name,
@@ -206,17 +212,27 @@ def liveness_check():
 
 
 @router.get("/readyz")
-def readiness_check(request: Request, db: Session = Depends(get_db)):
+def readiness_check(request: Request, db: Session = Depends(get_db), response: Response = None):
+    entered = perf_counter()
     runtime = getattr(request.app.state, "runtime", None)
     runtime_ready = bool(runtime is not None and getattr(runtime, "started", False))
     database_ready = False
 
+    connected = None
     try:
+        db.connection()
+        connected = perf_counter()
         db.execute(text("SELECT 1")).scalar_one()
         database_ready = True
     except Exception:
         database_ready = False
 
+    finished = perf_counter()
+    started = getattr(getattr(request, "state", None), "request_started_at", entered)
+    timing = (f"dispatch;dur={(entered - started) * 1000:.2f}, "
+              f"checkout;dur={((connected or finished) - entered) * 1000:.2f}")
+    if connected is not None:
+        timing += f", select1;dur={(finished - connected) * 1000:.2f}"
     checks = {
         "runtime": "ok" if runtime_ready else "not_ready",
         "database": "ok" if database_ready else "not_ready",
@@ -229,9 +245,11 @@ def readiness_check(request: Request, db: Session = Depends(get_db)):
     }
 
     if ready:
+        if response is not None:
+            response.headers["Server-Timing"] = timing
         return payload
 
-    return JSONResponse(status_code=503, content=payload)
+    return JSONResponse(status_code=503, content=payload, headers={"Server-Timing": timing})
 
 
 @router.get("/provider-events", response_model=list[ProviderEventRead])

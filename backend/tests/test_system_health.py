@@ -11,6 +11,28 @@ from app.routers.system import health_check, liveness_check, readiness_check
 
 
 class SystemHealthTests(unittest.TestCase):
+    def test_probe_timings_split_checkout_from_query_without_leaking_failures(self):
+        from fastapi import Response
+        from time import perf_counter
+
+        request = SimpleNamespace(
+            app=SimpleNamespace(state=SimpleNamespace(runtime=SimpleNamespace(started=True))),
+            state=SimpleNamespace(request_started_at=perf_counter()),
+        )
+        db = MagicMock()
+        response = Response()
+        liveness_check(request, response)
+        self.assertTrue(response.headers["Server-Timing"].startswith("dispatch;dur="))
+        self.assertEqual(readiness_check(request, db, response)["status"], "ready")
+        self.assertIn("checkout;dur=", response.headers["Server-Timing"])
+        self.assertIn("select1;dur=", response.headers["Server-Timing"])
+        db.connection.side_effect = RuntimeError("private checkout detail")
+        failed = readiness_check(request, db)
+        self.assertEqual(failed.status_code, 503)
+        self.assertNotIn("private", str(failed.headers))
+        self.assertNotIn("select1", failed.headers["Server-Timing"])
+        db.execute.assert_called_once()
+
     def test_health_check_includes_runtime_metadata(self) -> None:
         payload = health_check()
 

@@ -3362,6 +3362,35 @@ def _taiwan_swing_source_versions(basis, stock_ids, *, timeframes=("daily",), in
         default=str).encode()).hexdigest() for symbol in stock_ids}
 
 
+def _read_research_checkpoint(path, *, historical_bytes=False):
+    """Let HTTP threads run between symbols instead of decoding a whole market under the GIL."""
+    if historical_bytes:
+        # Preserve json.loads(bytes) encoding detection for archived revisions.
+        raw = path.read_bytes()
+        text = raw.decode(json.detect_encoding(raw), "surrogatepass")
+        del raw
+    else:
+        text = path.read_text(encoding="utf-8")
+    if len(text) < 1024 * 1024:
+        return json.loads(text)
+    decoder = json.JSONDecoder()
+    # Use the stdlib object grammar at the root and its immediate maps (notably
+    # deferred). Each symbol's nested payload still uses the fast C decoder.
+    def member(doc, start):
+        if doc[start:start + 1] == "{":
+            return decoder.parse_object((doc, start + 1), True, decoder.raw_decode, None, None)
+        return decoder.raw_decode(doc, start)
+
+    start = json.decoder.WHITESPACE.match(text).end()
+    if text[start:start + 1] != "{":
+        return decoder.decode(text)
+    data, end = decoder.parse_object((text, start + 1), True, member, None, None)
+    end = json.decoder.WHITESPACE.match(text, end).end()
+    if end != len(text):
+        raise json.JSONDecodeError("Extra data", text, end)
+    return data
+
+
 def _checkpoint_json(value):
     from pydantic_core import to_json
 
@@ -3394,6 +3423,10 @@ def _checkpoint_row_parts(state, unchanged):
     yield b"}"
 
 
+class _CheckpointBusy(PermissionError):
+    """Persistence failed independently of the stock currently under review."""
+
+
 def _write_taiwan_swing_checkpoint(path, value, *, unchanged=None):
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(".tmp")
@@ -3410,13 +3443,15 @@ def _write_taiwan_swing_checkpoint(path, value, *, unchanged=None):
         temporary.write_bytes(_checkpoint_json(value))
     # Windows readers/scanners may briefly deny replacement. Retry only this
     # atomic persistence step, never research/provider IO or the whole tick.
-    for attempt, delay in enumerate((0.02, 0.05, 0.1, None)):
+    for attempt, delay in enumerate((0.02, 0.05, 0.1, 0.2, 0.4, 0.8, None)):
         try:
             temporary.replace(path)
             return
         except PermissionError as exc:
-            if getattr(exc, "winerror", None) not in {5, 32, 33} or delay is None:
+            if getattr(exc, "winerror", None) not in {5, 32, 33}:
                 raise  # Preserve the prior checkpoint and surface real failure.
+            if delay is None:
+                raise _CheckpointBusy(str(exc)) from exc
             logger.warning("Taiwan research checkpoint replacement busy attempt=%s winerror=%s",
                            attempt + 1, exc.winerror)
             sleep(delay)
@@ -3819,7 +3854,7 @@ def _detach_archived_screening_assessments(directory, basis, state, revision):
         return detached
     for path in sorted((directory / "previous-settings").glob(f"{basis}-*.json")):
         try:
-            archived = json.loads(path.read_text(encoding="utf-8"))
+            archived = _read_research_checkpoint(path)
             entries = archived["deferred"]
             if archived["basis_trade_date"] != str(basis) or not isinstance(entries, dict):
                 continue
@@ -3904,7 +3939,7 @@ def _select_taiwan_research_checkpoint(directory, current_basis, now):
                 if not resume_path and (skipped.get(key) or {}).get("stamp") == stamp:
                     continue
                 skipped.pop(key, None)
-                state = json.loads(path.read_bytes())
+                state = _read_research_checkpoint(path, historical_bytes=True)
                 if not isinstance(state, dict):
                     raise ValueError("CHECKPOINT_FORMAT_INVALID")
                 basis = date.fromisoformat(state["basis_trade_date"])
@@ -4007,7 +4042,7 @@ def _run_taiwan_swing_research(*, now, scheduled=False):
     return result
 
 
-def _taiwan_detail_turns(handoffs, repairs, first_reads, *, after):
+def _taiwan_detail_turns(handoffs, repairs, first_reads, *, after, unattempted=(), rechecks=()):
     """Preserve each owner's cursor order through both selection and scoring.
 
     A due provider job can take the entire slice. Rotate from the last actual
@@ -4015,11 +4050,11 @@ def _taiwan_detail_turns(handoffs, repairs, first_reads, *, after):
     """
     from itertools import zip_longest
 
-    lanes = ("handoff", "repair", "first_read")
+    lanes = ("handoff", "repair", "first_read", "unattempted", "recheck")
     start = (lanes.index(after) + 1) % len(lanes) if after in lanes else 0
     claimed = set()
     groups = {}
-    for lane, symbols in zip(lanes, (handoffs, repairs, first_reads)):
+    for lane, symbols in zip(lanes, (handoffs, repairs, first_reads, unattempted, rechecks)):
         groups[lane] = [s for s in dict.fromkeys(symbols) if s not in claimed]
         claimed.update(groups[lane])
     order = lanes[start:] + lanes[:start]
@@ -4066,7 +4101,7 @@ def _run_taiwan_research_checkpoint(directory, current_basis, historical, now, s
         include={"strategy_profile", "horizon_sessions", "risk", "entry_validity_sessions"})}
     version = "tw.observation.rotation.v1"
     path = historical_path if historical else directory / f"{basis}.json"
-    previous = historical_state if historical else json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+    previous = historical_state if historical else _read_research_checkpoint(path) if path.exists() else None
     if (previous and previous.get('version') == 'tw.mid_swing.rotation.v1' and (previous.get('basis_trade_date') == str(basis)) and (previous.get('strategy_profile') == 'mid_swing')):
         retired = directory / "retired"
         retired.mkdir(parents=True, exist_ok=True)
@@ -4086,7 +4121,7 @@ def _run_taiwan_research_checkpoint(directory, current_basis, historical, now, s
         repair_rotation_after = ""
         carried = {}
         if older:
-            old = json.loads(older[-1].read_text(encoding="utf-8"))
+            old = _read_research_checkpoint(older[-1])
             if old.get('version') == version and old.get('research_contract') == contract and (old.get('basis_trade_date') == older[-1].stem):
                 old_ids, old_cursor = old.get("universe_stock_ids", []), old.get("cursor", 0)
                 if old_ids and old_cursor:
@@ -4159,8 +4194,20 @@ def _run_taiwan_research_checkpoint(directory, current_basis, historical, now, s
             # Additive migration for the known old catch, retaining reason,
             # attempts, Job ID and source revision. Other errors stay terminal.
             item.update(lifecycle_pending=True, detail_pending=True, operation_pending=True)
+        if (item["reason"].startswith(("PermissionError:[WinError 5]", "PermissionError:[WinError 32]",
+                                      "PermissionError:[WinError 33]"))
+                and path.with_suffix(".tmp").name in item["reason"] and path.name in item["reason"]
+                and " -> " in item["reason"]):
+            item.update(reason="UNFINISHED_BATCH", detail_pending=True, source_change_pending=True)
         if not item.get('research_evaluated') and item['reason'] in {'RESEARCH_SAMPLE_ONLY', 'UNFINISHED_BATCH', 'TICK_TIME_BUDGET'}:
             item["detail_pending"] = True
+        if (item["reason"] == "RESEARCH_SAMPLE_ONLY" and item.get("research_evaluated")
+                and item.get("prefilter_passed") and not _taiwan_swing_pending(item)):
+            # A previous EOD-only pass could overwrite the reason and revision
+            # of a completed detail without checking its new inputs. Neither
+            # the version probe nor the due queue would ever pick it again.
+            item.update(detail_pending=True, source_change_pending=True,
+                        version_recheck_reason="SAMPLE_ONLY_RECHECK_REQUIRED")
         if (item.get("reason", "").startswith("OperationalError:(sqlite3.OperationalError) database is locked")
                 and not item.get("research_evaluated")):
             item.update(retryable=True, detail_pending=True, operation_pending=False)
@@ -4268,9 +4315,17 @@ def _run_taiwan_research_checkpoint(directory, current_basis, historical, now, s
     for group in (interrupted, failed_reads - interrupted):
         first_rank.update({s: i for i, s in enumerate(s for s in due if s in group)})
     due.sort(key=lambda s: first_rank.get(s, len(ids)))
+    # After the universe pass, a wave of changed input versions can take
+    # many ticks to traverse. Alternate previously qualified first attempts
+    # with the original due rotation, including when a tick only starts one.
+    unattempted = [s for s in due if deferred[s].get("detail_pending")
+                   and deferred[s].get("prefilter_passed") and not deferred[s].get("research_evaluated")
+                   and not deferred[s].get("research_attempts") and s not in first_rank
+                   and deferred[s]["reason"] == "DETAIL_PENDING"] if not primary and len(due) > size else []
     priority = _taiwan_detail_turns(
         sorted(handoff_priority, key=lambda s: s not in typed_handoffs),
-        repair_priority, (s for s in due if s in first_rank), after=state.get("last_detail_turn"))
+        repair_priority, (s for s in due if s in first_rank), after=state.get("last_detail_turn"),
+        unattempted=unattempted, rechecks=due if unattempted else ())
     due = list(dict.fromkeys([*priority, *due]))[:due_capacity]
     detail_due = {s for s in due if deferred[s].get("retryable") or deferred[s].get("operation_pending")
                   or deferred[s].get("source_change_pending")
@@ -4330,6 +4385,11 @@ def _run_taiwan_research_checkpoint(directory, current_basis, historical, now, s
         not (prior_tick.get("stages") or {}).get("technical_score") and
         not (prior_tick.get("stages") or {}).get("history_prepare"))
     recovery_report = {"job_ids": [], "inspected": 0}
+    # While there is more than one batch of detail work, reserve most of
+    # the tick for it. The first recovery row still gets a turn, and the
+    # non-competing tail can spend any time the shortlist did not need.
+    recovery_slice = (settings.taiwan_swing_research_time_budget_seconds / 5
+                      if state["progress"]["eligible_detail_remaining"] > size else None)
 
     def recover_observations(*, competing):
         nonlocal recovery_remaining
@@ -4338,6 +4398,8 @@ def _run_taiwan_research_checkpoint(directory, current_basis, historical, now, s
         spent = performance["stages"].get("program_recovery", {}).get("elapsed_seconds", 0)
         turn_start = perf_counter()
         other_work = turn_start - shared_start - spent
+        if recovery_slice is not None:
+            other_work = min(other_work, recovery_slice)
 
         def should_yield(inspected):
             if job_service.job_admission_closed() or monotonic() >= deadline:
@@ -4395,6 +4457,11 @@ def _run_taiwan_research_checkpoint(directory, current_basis, historical, now, s
         stage_counts["eod_qualified"] = len(qualified)
         ready = []
         for symbol in changed:
+            if deferred[symbol].get("research_evaluated") and symbol in qualified:
+                # Returning from an EOD wait requires a real detail turn even
+                # if the last completed evaluation is still on the record.
+                detail_due.add(symbol)
+                deferred[symbol]["source_change_pending"] = True
             if not deferred[symbol].get("source_change_pending"):
                 deferred[symbol]["input_revision"] = versions[symbol]
             deferred[symbol].update(eod_qualified=symbol in qualified,
@@ -4656,6 +4723,8 @@ def _run_taiwan_research_checkpoint(directory, current_basis, historical, now, s
                         input_revision=versions[symbol])
                 if deferred[symbol]['detail_outcome'] == 'data_blocked':
                     deferred[symbol]["reason"] = "DATA_BLOCKED"
+            except _CheckpointBusy:
+                raise
             except Exception as error:
                 if isinstance(error, ValueError) and str(error) in {'OBSERVATION_INPUT_REVISION_CHANGED', 'OBSERVATION_PRICE_MAP_STALE', 'OBSERVATION_PRICE_MAP_NOT_USABLE'}:
                     deferred[symbol].update(reason="MID_SWING_SNAPSHOT_PENDING", detail_pending=True,
@@ -4700,6 +4769,10 @@ def _run_taiwan_research_checkpoint(directory, current_basis, historical, now, s
             elif not deferred[symbol].get("source_change_pending"):
                 deferred[symbol]["input_revision"] = revision
         state["next_action"] = "NEXT_BATCH" if state["cursor"] < len(ids) else "RECHECK_CHANGED_DEFERRED_INPUT"
+    except _CheckpointBusy:
+        tick["status"] = "partial"
+        state["next_action"] = "RETRY_CHECKPOINT"
+        raise
     except Exception as error:
         tick["status"] = "partial"
         reason = type(error).__name__ + ":" + str(error)[:300]

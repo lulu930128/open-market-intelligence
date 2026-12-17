@@ -5,12 +5,13 @@ from datetime import date, datetime, timezone
 from collections import Counter
 from bisect import bisect_right
 from itertools import zip_longest
+from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
 from math import isfinite
 from time import monotonic
 from threading import Lock
-from typing import Any, Callable
+from typing import Any, Callable, NamedTuple
 
 from sqlalchemy import select
 from sqlalchemy.exc import DBAPIError, IntegrityError, OperationalError
@@ -98,6 +99,92 @@ def _publish_or_reconcile(session_factory, *, stock_id, timeframe, token, payloa
         if replayed and status in {"ready", "empty", "partial"}:
             report["busy_publications_recovered"] += 1
         return status
+
+
+class _Equivalent(NamedTuple):
+    generation: int
+    fingerprint: str
+
+
+def _map_projection(db, args, now, builder, *, previous_token=None):
+    with taiwan_bar_read_scope():
+        stock_id = args["stock_id"]
+        generation = read_input_revisions(db, [stock_id]).get(stock_id, 0)
+        fingerprint = read_price_map_dependency_fingerprint(db, **args, cutoff=now)
+        if previous_token:
+            table = TaiwanPriceMapSnapshot
+            previous = db.scalar(select(table.payload_json).where(
+                table.stock_id == stock_id, table.timeframe == args["timeframe"], table.claim_token == previous_token))
+            if previous and json.loads(previous).get("dependency_fingerprint") == fingerprint:
+                return _Equivalent(generation, fingerprint)
+        payload = builder(db=db, stock_id=stock_id, timeframe=args["timeframe"],
+                          now=now, parameters=args["parameters"])
+        return generation, {**payload, "dependency_fingerprint": fingerprint}
+
+
+def _read_map_projection(publication, args, now, external, fingerprint_only=False, previous_token=None):
+    from app.jobs.postgres_readers import snapshot_session
+    with snapshot_session(publication) as db:
+        if read_price_map_external_revision() != external:
+            return None
+        if fingerprint_only:
+            result = (read_input_revisions(db, [args["stock_id"]]).get(args["stock_id"], 0),
+                      read_price_map_dependency_fingerprint(db, **args, cutoff=now))
+        else:
+            result = _map_projection(db, args, now, build_tw_stock_price_map, previous_token=previous_token)
+        return result if read_price_map_external_revision() == external else None
+
+
+def _use_research_reader(targets, session_factory, builder):
+    from app.jobs.cooperative import current_job_stop
+    if session_factory is not SessionLocal or builder is not build_tw_stock_price_map:
+        return False
+    token = current_job_stop.get()
+    return targets is None or bool(token and not token.requested.is_set()
+                                   and token.task_identity == ("app.jobs.tw_program_nomination", "run_analysis"))
+
+
+def _preview_map_batch(work, *, remaining, clock, deadline, headers):
+    """Read ahead in claim order. No claim is held while waiting for a batch.
+
+    Each batch is fully joined before returning to the single publisher. Its
+    generation, external version, parameters and cutoff are checked on use.
+    """
+    from app.jobs.postgres_readers import research_readers
+    while True:
+        width = min(3, remaining())
+        if width <= 0 or monotonic() >= deadline:
+            for kind, item in work:
+                yield kind, item, None
+            return
+        batch = []
+        builds = []
+        for entry in work:
+            batch.append(entry)
+            if entry[0] == "build":
+                builds.append(entry)
+                if len(builds) == width:
+                    break
+        if not builds:
+            for kind, item in batch:
+                yield kind, item, None
+            return
+        params = get_technical_analysis_parameters()
+        external = read_price_map_external_revision()
+        cutoff = clock()
+        basis = expected_daily_research_date(now=cutoff)
+        def preview(entry):
+            _, (symbol, timeframe) = entry
+            args = dict(stock_id=symbol, timeframe=timeframe, basis_date=basis, parameters=params)
+            row = headers[timeframe].get(symbol)
+            token = row.claim_token if row is not None and row.basis_date == basis else None
+            result = research_readers.read(_read_map_projection, args, cutoff, external, False, token)
+            return (args, cutoff, external, result) if result is not None else None
+        # Threads only wait on the existing verified PG process pool.
+        with ThreadPoolExecutor(max_workers=width, thread_name_prefix="map-read") as pool:
+            results = iter(list(pool.map(preview, builds)))
+        for kind, item in batch:
+            yield kind, item, next(results) if kind == "build" else None
 
 
 def produce_taiwan_price_map_snapshots(*, session_factory: Callable = SessionLocal,
@@ -239,6 +326,9 @@ def produce_taiwan_price_map_snapshots(*, session_factory: Callable = SessionLoc
     # stale prefix. The existing durable claim time also rotates stale work;
     # restart needs no new cursor/store and claim still rechecks every gate.
     ordered = sorted(due, key=work_order)
+    isolated = _use_research_reader(targets, session_factory, builder)
+    if isolated:
+        from app.jobs.postgres_readers import research_readers
     repair_order = partials[offset:] + partials[:offset] if allow_historical_repair else []
     # Spend the existing producer slice on both classes of due work. If an
     # admission occupied a previous slice, start with the deferred build.
@@ -246,9 +336,23 @@ def produce_taiwan_price_map_snapshots(*, session_factory: Callable = SessionLoc
     repairs = (("repair", item) for item in repair_order)
     lanes = (builds, repairs) if _build_deferred else (repairs, builds)
     work = (item for pair in zip_longest(*lanes) for item in pair if item is not None)
-    for kind, item in work:
+    # While a whole batch of builds is due, bound the time spent revisiting
+    # existing partials. The cursor advances only for inspected stocks. New
+    # publications still get their normal immediate repair admission.
+    repair_seconds = 0.0
+    from app.jobs.postgres_readers import admitted_release
+    if isolated and targets is None and admitted_release() is not None:
+        entries = _preview_map_batch(work, remaining=lambda: batch_size - report["attempted"],
+                                     clock=clock, deadline=started + time_budget_seconds, headers=headers)
+    else:
+        entries = ((kind, item, None) for kind, item in work)
+    for kind, item, preview in entries:
         if kind == "repair":
+            if targets is None and len(ordered) >= batch_size and repair_seconds >= time_budget_seconds / 4:
+                continue
+            before_repair = monotonic()
             consider_repair(item, "daily")
+            repair_seconds += monotonic() - before_repair
             continue
         stock_id, timeframe = item
         if report["attempted"] >= batch_size or monotonic() - started >= time_budget_seconds:
@@ -262,6 +366,14 @@ def produce_taiwan_price_map_snapshots(*, session_factory: Callable = SessionLoc
         fingerprint_args = dict(stock_id=stock_id, timeframe=timeframe, basis_date=basis_date,
                                 parameters=parameters)
         try:
+            projection = None
+            built_at = now
+            if preview is not None:
+                args, cutoff, external, candidate = preview
+                if (args == fingerprint_args and external == corporate_revision and cutoff <= now
+                        and candidate[0] == revisions.get(stock_id, 0)
+                        and not price_map_target_state_changed(now.astimezone(TAIWAN_TZ).date(), cutoff, now)):
+                    projection, built_at = candidate, cutoff
             row = headers[timeframe].get(stock_id)
             # On coarse invalidation, retain a semantically identical publication.
             if (row is not None and row.status in {"ready", "empty", "partial"} and row.basis_date == basis_date
@@ -273,9 +385,21 @@ def produce_taiwan_price_map_snapshots(*, session_factory: Callable = SessionLoc
                         TaiwanPriceMapSnapshot.claim_token == row.claim_token))
                     saved_payload = json.loads(saved) if saved else {}
                     saved_fingerprint = saved_payload.get("dependency_fingerprint")
-                    generation = read_input_revisions(db, [stock_id]).get(stock_id, 0)
-                    if saved_fingerprint and saved_fingerprint == read_price_map_dependency_fingerprint(
-                            db, **fingerprint_args, cutoff=now) and corporate_revision == read_price_map_external_revision():
+                if saved_fingerprint:
+                    check = None
+                    if isinstance(projection, _Equivalent):
+                        check = projection
+                    elif projection is not None:
+                        check = (projection[0], projection[1]["dependency_fingerprint"])
+                    elif isolated:
+                        check = research_readers.read(_read_map_projection, fingerprint_args, now, corporate_revision, True)
+                    if check is None:
+                        with session_factory() as db:
+                            check = (read_input_revisions(db, [stock_id]).get(stock_id, 0),
+                                     read_price_map_dependency_fingerprint(db, **fingerprint_args, cutoff=now))
+                    generation, fingerprint = check
+                if saved_fingerprint and saved_fingerprint == fingerprint and corporate_revision == read_price_map_external_revision():
+                    with session_factory() as db:
                         if refresh_snapshot_revision_hints(db, row=row, input_revision=generation,
                                                           corporate_revision=corporate_revision):
                             db.commit()
@@ -292,18 +416,22 @@ def produce_taiwan_price_map_snapshots(*, session_factory: Callable = SessionLoc
                 pending(timeframe)
                 continue
             report["attempted"] += 1
-            with session_factory() as db, taiwan_bar_read_scope():
-                # One SQLite read view pins the fingerprint to the geometry being built.
-                conn = db.connection()
-                if conn.dialect.name == "sqlite" and not conn.connection.driver_connection.in_transaction:
-                    conn.exec_driver_sql("BEGIN")
-                generation = read_input_revisions(db, [stock_id]).get(stock_id, 0)
-                fingerprint = read_price_map_dependency_fingerprint(db, **fingerprint_args, cutoff=now)
-                payload = builder(db=db, stock_id=stock_id, timeframe=timeframe, now=now, parameters=parameters)
-                payload = {**payload, "dependency_fingerprint": fingerprint}
+            if isinstance(projection, _Equivalent):
+                # A matching preview was only a fingerprint. If the owner's
+                # conditional refresh lost a race, never publish that stub.
+                projection, built_at = None, now
+            if isolated and projection is None:
+                projection = research_readers.read(_read_map_projection, fingerprint_args, now, corporate_revision)
+            if projection is None:
+                with session_factory() as db:
+                    conn = db.connection()
+                    if conn.dialect.name == "sqlite" and not conn.connection.driver_connection.in_transaction:
+                        conn.exec_driver_sql("BEGIN")
+                    projection = _map_projection(db, fingerprint_args, now, builder)
+            generation, payload = projection
             publication_status = _publish_or_reconcile(session_factory, stock_id=stock_id, timeframe=timeframe,
                 token=token, payload=payload, fingerprint_args=fingerprint_args, generation=generation,
-                corporate_revision=corporate_revision, built_at=now, clock=clock, report=report)
+                corporate_revision=corporate_revision, built_at=built_at, clock=clock, report=report)
             published = publication_status in {"ready", "empty", "partial"}
             if published:
                 published_keys.add((basis_date, stock_id))

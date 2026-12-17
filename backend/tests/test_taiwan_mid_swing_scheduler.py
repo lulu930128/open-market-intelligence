@@ -27,7 +27,9 @@ ORIGINAL_DISCOVER = nomination.discover_trade_proposals
 
 
 @pytest.fixture
-def harness(tmp_path, monkeypatch):
+def harness(tmp_path_factory, monkeypatch):
+    # Keep space for previous-settings/<date>-<64-char revision>.json on Windows.
+    tmp_path = tmp_path_factory.mktemp("s")
     # This suite exercises the existing general rotation on its reserved slot.
     from app.jobs import tw_fixed_research
     monkeypatch.setattr(tw_fixed_research, "dispatch_day", lambda **kwargs: {})
@@ -318,6 +320,41 @@ def test_slow_recovery_shares_tick_and_resumes_from_last_inspected(harness, monk
     assert old[-1] > cursor and old == list(range(1, old[-1] + 1))
 
 
+def test_backlogged_details_reserve_time_after_recovery_turn(harness, monkeypatch):
+    import time
+    from app.jobs import tw_program_nomination as program
+    policy = observation.TaiwanObservationSettings(automatic_analysis=True, screening={"quality": {}})
+    monkeypatch.setattr(observation, "read_settings", lambda *a, **kw: policy)
+    harness.symbols = ["2330", "2303", "3711", "1309", "0050"]
+    harness.discover.side_effect = lambda db, request: valid_result(request.stock_ids[0], no_setup=True)
+    harness.run()
+    state = harness.read()
+    for item in state["deferred"].values():
+        item.update(source_change_pending=True, next_check_at=None)
+    harness.path().write_text(json.dumps(state), encoding="utf-8")
+    harness.now += timedelta(minutes=5)
+    monkeypatch.setattr(scheduler.settings, "taiwan_swing_research_batch_size", 3)
+    monkeypatch.setattr(scheduler.settings, "taiwan_swing_research_time_budget_seconds", 60)
+    clock, calls = [0.0], []
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(scheduler, "perf_counter", lambda: clock[0])
+    def recovery(db, *, limit, after_id, should_yield, **_):
+        inspected = 0
+        while inspected < limit and not should_yield(inspected):
+            calls.append("recovery")
+            clock[0] += 12
+            inspected += 1
+        return {"after_id": after_id + inspected, "job_ids": [], "inspected": inspected, "yielded": inspected < limit}
+    def score(db, **_):
+        calls.append("score")
+        clock[0] += 16
+        return harness.score.return_value
+    monkeypatch.setattr(program, "resume_ready_analyses", recovery)
+    harness.score.side_effect = score
+    harness.run()
+    assert calls == ["recovery", "score", "score", "score"]
+
+
 def test_single_recovery_overrun_leaves_next_tick_to_current_obligation(harness, monkeypatch):
     import time
     from app.jobs import tw_program_nomination as program
@@ -542,8 +579,8 @@ def test_mid_terminal_repair_still_requires_research_evidence(harness, status):
     assert row["reason_codes"] == ["WEEKLY_SNAPSHOT_MISSING"]
 
 
-def test_daily_checkpoint_is_never_read_or_mutated_and_mid_resumes(harness, tmp_path, monkeypatch):
-    daily = tmp_path / "data/tw_swing_discovery_checkpoint" / f"{harness.now.date()}.json"
+def test_daily_checkpoint_is_never_read_or_mutated_and_mid_resumes(harness, monkeypatch):
+    daily = harness.path().parents[1] / f"{harness.now.date()}.json"
     daily.parent.mkdir(parents=True)
     original = '{"version":"tw.swing.rotation.v1","cursor":999}'
     daily.write_text(original, encoding="utf-8")
@@ -1003,6 +1040,28 @@ def test_multiple_pending_neighbours_do_not_cap_or_starve_ready_stocks(harness, 
     assert harness.discover.call_count == 7  # stable ready results aren't recomputed
 
 
+@pytest.mark.parametrize("busy", [False, True])
+def test_evaluated_sample_only_is_not_stranded_after_eod_requalification(harness, busy):
+    harness.discover.side_effect = lambda db, request: valid_result("2330")
+    harness.run()
+    state = harness.read()
+    item = state["deferred"]["2330"]
+    assert item["research_evaluated"]
+    item.update(reason="RESEARCH_SAMPLE_ONLY", quality_status="partial",
+                operation_pending=False, detail_pending=False, source_change_pending=False,
+                retryable=False, next_check_at=None)
+    if busy:
+        item["reason"] = f"PermissionError:[WinError 5] denied: '{harness.path().stem}.tmp' -> '{harness.path().name}'"
+    harness.path().write_text(json.dumps(state), encoding="utf-8")
+    harness.now += timedelta(minutes=5)
+    harness.run()
+    assert harness.read()["progress"]["eligible_detail_remaining"] == 0
+    assert harness.discover.call_count == 2
+    harness.now += timedelta(minutes=5)
+    harness.run()
+    assert harness.discover.call_count == 2
+
+
 def test_deadline_tail_and_legacy_sample_only_resume_across_days(harness, monkeypatch):
     import time
     harness.symbols = [str(1309 + i) for i in range(6)]
@@ -1368,6 +1427,27 @@ def test_interrupted_append_rotates_with_failed_reads_and_still_revalidates(harn
     assert {call.kwargs["stock_id"] for call in harness.score.call_args_list} == {"2330", "1309"}
     harness.now += timedelta(minutes=5)
     assert harness.run()["selected"] == ["3028"]
+
+
+def test_first_detail_does_not_wait_for_entire_version_sweep(harness, monkeypatch):
+    harness.symbols = ["2330", "3028", "1309", "0050"]
+    harness.discover.side_effect = lambda db, request: valid_result(request.stock_ids[0], no_setup=True)
+    harness.run()
+    state = harness.read()
+    state.update(recheck_cursor=0, detail_cursor=0, completed_symbols=["2330", "3028"])
+    for symbol in ("2330", "3028"):
+        state["deferred"][symbol].update(source_change_pending=True, next_check_at=None)
+    for symbol in ("1309", "0050"):
+        state["deferred"][symbol].update(research_evaluated=False, detail_pending=True,
+            research_attempts=0, reason="DETAIL_PENDING", next_check_at=None, operation_pending=False,
+            prefilter_passed=True)
+    harness.path().write_text(json.dumps(state), encoding="utf-8")
+    monkeypatch.setattr(scheduler.settings, "taiwan_swing_research_batch_size", 1)
+    harness.now += timedelta(minutes=5)
+    assert harness.run()["selected"] == ["1309"]
+    assert harness.read()["deferred"]["1309"]["research_evaluated"]
+    harness.now += timedelta(minutes=5)
+    assert harness.run()["selected"][0] in {"2330", "3028"}
 
 
 def test_priority_turns_keep_handoff_unique_and_rotate_through_real_starts():

@@ -770,6 +770,34 @@ def _cas_terminal_result(db, job_id, old_request, old_result, state, *, now):
     return bool(changed)
 
 
+def _plan_versions(db, symbol):
+    from app.market.price_map_snapshot_repository import read_price_map_external_revision
+    from app.market.technical_parameters import get_technical_analysis_parameters
+    return (read_input_revisions(db, [symbol]).get(symbol, 0), read_price_map_external_revision(),
+            get_technical_analysis_parameters().revision)
+
+
+def _read_committed_plan(publication, request):
+    from app.jobs.postgres_readers import snapshot_session
+    with snapshot_session(publication) as db:
+        versions = _plan_versions(db, request["stock_id"])
+        result = _read_plan(db, request)
+        if versions == _plan_versions(db, request["stock_id"]):
+            return request, versions, result
+    return None
+
+
+def _verified_plan(db, request):
+    """Offload only committed reads, including after a repair commits its step."""
+    from app.jobs.postgres_readers import completed_read
+    scope = request.get("repair_scope")
+    if scope == "price_map_daily" or (scope == "screening_daily" and request.get("frozen_policy")):
+        checked = completed_read(db, _read_committed_plan, request)
+        if (checked and checked[0] == request and checked[1] == _plan_versions(db, request["stock_id"])):
+            return checked[2]
+    return _read_plan(db, request)
+
+
 def admit_taiwan_historical_input_repair(db, *, stock_id, basis, input_revision, now,
                                        repair_scope: Literal["daily", "mid_swing", "screening_daily", "fixed_postclose",
                                                              "price_map_daily", "fixed_monthly_report"] = "daily",
@@ -791,7 +819,7 @@ def admit_taiwan_historical_input_repair(db, *, stock_id, basis, input_revision,
         request["knowledge_cutoff"] = knowledge_cutoff.isoformat() if isinstance(knowledge_cutoff, datetime) else knowledge_cutoff
     if frozen_policy is not None:
         request["frozen_policy"] = frozen_policy
-    before, plan = _read_plan(db, request)
+    before, plan = _verified_plan(db, request)
     request.update(dates=plan["dates"], gap_id=sha256(_dump(plan["dates"]).encode()).hexdigest(),
                    requirement_identity=before.get("requirement_identity"), requirement=before.get("requirement"))
     if plan.get("annual_requests"):
@@ -1091,7 +1119,7 @@ def repair_taiwan_historical_input_job_step(db, job_id, *, clock=lambda: datetim
     scope = request.get("repair_scope", "daily")
     started = monotonic()
     deadline = started + (settings.taiwan_history_completion_time_budget_seconds if reserved > 2 else 30)
-    observation, plan = _read_plan(db, request)
+    observation, plan = _verified_plan(db, request)
     before = observation
     legacy_tpex_range = (scope == "daily" and before.get("venue") == "TPEX"
                          and request.get("research_mode") != "point_in_time")
@@ -1125,7 +1153,7 @@ def repair_taiwan_historical_input_job_step(db, job_id, *, clock=lambda: datetim
             prior_steps = dispatch["steps"]
             _execute_price_range(db, job, state, plan, basis=basis, symbol=symbol, repair_scope=scope,
                                  deadline=deadline, clock=clock, yield_to_waiting_job=yield_to_waiting_job)
-            observation, plan = _read_plan(db, request)
+            observation, plan = _verified_plan(db, request)
             dispatch["canonical_reads"] += 1
             if dispatch["steps"] == prior_steps or state.get("owner_denied"):
                 break
@@ -1160,7 +1188,7 @@ def repair_taiwan_historical_input_job_step(db, job_id, *, clock=lambda: datetim
         # Save the provider outcome before the next potentially failing readback.
         job.result_json = _dump(state)
         db.commit()
-        observation, plan = _read_plan(db, request)
+        observation, plan = _verified_plan(db, request)
         dispatch["canonical_reads"] += 1
     remaining = plan
     before_count, after_count = before.get("available_bar_count"), observation.get("available_bar_count")

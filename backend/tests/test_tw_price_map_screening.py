@@ -131,6 +131,24 @@ def test_corrected_input_and_old_worker_cannot_publish(sessions):
         assert not publish_price_map_snapshot(db, stock_id="2330", timeframe="daily", token="old-worker", payload=payload(), parameters=params, corporate_revision="corp", now=NOW)
 
 
+def test_bulk_scan_payloads_reject_replaced_claim_and_skip_stale_headers(sessions):
+    from app.market.price_map_snapshot_repository import read_price_map_snapshots, read_screening_payloads
+    with sessions() as db:
+        seed(db, 2)
+        publish(db, "2330")
+        publish(db, "2331")
+        ids = ["2330", "2331"]
+        headers = read_price_map_snapshots(db, ids, "daily", include_payload=False)
+        revisions = read_input_revisions(db, ids)
+        revisions["2331"] = -1
+        options = dict(timeframe="daily", revisions=revisions, parameters=get_technical_analysis_parameters(),
+                       external="corp", basis=BASIS)
+        assert set(read_screening_payloads(db, headers, **options)) == {"2330"}
+        db.execute(update(TaiwanPriceMapSnapshot).where(TaiwanPriceMapSnapshot.stock_id == "2330")
+                   .values(claim_token="replacement").execution_options(synchronize_session=False))
+        assert read_screening_payloads(db, headers, **options) == {}
+
+
 def test_empty_success_is_distinct_from_missing_and_reads_are_pure(sessions):
     with sessions() as db:
         seed(db, 3)
@@ -149,6 +167,8 @@ def test_empty_success_is_distinct_from_missing_and_reads_are_pure(sessions):
         assert result["coverage"]["no_match_symbols"] == 1
         assert result["coverage"]["excluded_reason_counts"] == {"SNAPSHOT_NOT_COMPUTED": 1}
         assert result["pagination"]["total"] == 1
+        # The first hit must not trigger lazy loading of each remaining payload.
+        assert sum("taiwan_price_map_snapshot.payload_json" in query for query in statements) == 1
         assert not result["coverage"]["complete"]
         assert all(not query.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE", "CREATE")) for query in statements)
 
@@ -344,7 +364,14 @@ def test_basis_cache_invalidates_corrections_even_when_close_unchanged(sessions)
             assert _basis_cache_key(db, **kwargs) != second
 
 
-def test_daily_pilot_resumes_and_preserves_partial_empty_and_unselected(sessions):
+@pytest.fixture
+def synthetic_listings(monkeypatch):
+    # Consecutive fixture IDs include historically delisted instruments.
+    # Do not let the workstation's evolving event files shrink this universe.
+    monkeypatch.setattr("app.market.tw_corporate_events.taiwan_delisting_evidence", lambda **kw: {})
+
+
+def test_daily_pilot_resumes_and_preserves_partial_empty_and_unselected(sessions, synthetic_listings):
     from app.jobs.taiwan_price_map_snapshot_scheduler import produce_taiwan_price_map_snapshots
 
     with sessions() as db:
@@ -503,7 +530,7 @@ def official_daily(db, *, basis=BASIS, receipt_at=None):
     db.commit()
 
 
-def test_completed_daily_weekend_positions_and_negative_quality(sessions):
+def test_completed_daily_weekend_positions_and_negative_quality(sessions, synthetic_listings):
     weekend = datetime(2026, 9, 13, 10, tzinfo=TAIWAN_TZ)
     with sessions() as db:
         seed(db, 4)
@@ -614,7 +641,7 @@ def test_completed_daily_holiday_and_http_ask_parity_are_read_only(sessions, mon
     assert plan.selection["parameters"]["screening.price_map"]["lane"] == "completed_daily"
 
 
-def test_full_market_batches_skip_valid_headers_and_continue_after_integrity_failure(sessions):
+def test_full_market_batches_skip_valid_headers_and_continue_after_integrity_failure(sessions, synthetic_listings):
     from app.jobs import taiwan_price_map_snapshot_scheduler as producer
     from sqlalchemy.exc import IntegrityError
     with sessions() as db:

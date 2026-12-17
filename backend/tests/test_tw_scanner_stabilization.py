@@ -28,7 +28,7 @@ from app.market_data.contracts import BarFinalization, InstrumentKey
 from app.market_data.gateway import BarAcquisitionResult
 from app.market_data.integration_contracts import AcquisitionSummary, RawFetchReceiptV1
 from test_tw_official_daily_platform import FakeResponse, _refresh
-from test_tw_price_map_screening import sessions, seed, payload, NOW, BASIS, publish
+from test_tw_price_map_screening import sessions, seed, payload, NOW, BASIS, publish, synthetic_listings
 
 MIGRATION_PATH = Path(__file__).parents[1] / "alembic/versions/20261101_0098_tw_daily_semantic_revision.py"
 
@@ -150,7 +150,12 @@ def test_same_value_daily_and_lineage_updates_are_stable(semantic_sessions):
         assert generation(db) > before
 
 
-def test_producer_durable_fairness_past_repeatedly_stale_prefix(semantic_sessions):
+def test_producer_durable_fairness_past_repeatedly_stale_prefix(semantic_sessions, synthetic_listings, monkeypatch):
+    # The synthetic builder consumes the bare close, not a qualified
+    # official series. Model that dependency so each edit really is stale.
+    def dependency(db, *, stock_id, **kw):
+        return str(db.query(MarketDailyPrice.close_price).filter_by(stock_id=stock_id).scalar())
+    monkeypatch.setattr(producer, "read_price_map_dependency_fingerprint", dependency)
     with semantic_sessions() as db:
         seed(db, 6)
         publish(db, "2330")
@@ -169,6 +174,85 @@ def test_producer_durable_fairness_past_repeatedly_stale_prefix(semantic_session
     # Existing claimed_at is the durable ordering hint, across fresh Sessions;
     # both stale prefix and not-computed suffix receive bounded work.
     assert calls.count("2330") >= 1 and calls.count("2331") >= 1
+
+
+def test_preview_parallel_reads_still_publish_in_claim_order_and_stop_at_budget(
+        semantic_sessions, synthetic_listings, monkeypatch):
+    from threading import Barrier, get_ident
+    from app.jobs import postgres_readers
+    with semantic_sessions() as db:
+        seed(db, 5)
+        generations = read_input_revisions(db, ["2330", "2331", "2332"])
+    monkeypatch.setattr(producer, "_use_research_reader", lambda *a: True)
+    monkeypatch.setattr(postgres_readers, "admitted_release", lambda: object())
+    owner = get_ident()
+    published = []
+    seen = []
+    barrier = Barrier(3, timeout=5)
+    def read(op, args, now, external, *options):
+        symbol = args["stock_id"]
+        seen.append(symbol)
+        if options:
+            assert get_ident() != owner
+            barrier.wait()
+            if symbol == "2331":
+                return None
+        return generations.get(symbol, 0), {**payload(stock_id=symbol), "dependency_fingerprint": "v1"}
+    monkeypatch.setattr(postgres_readers.research_readers, "read", read)
+    publish_one = producer.publish_price_map_snapshot
+    def capture(*a, **kw):
+        assert get_ident() == owner
+        published.append(kw["stock_id"])
+        return publish_one(*a, **kw)
+    monkeypatch.setattr(producer, "publish_price_map_snapshot", capture)
+    report = producer.produce_taiwan_price_map_snapshots(session_factory=semantic_sessions, clock=lambda: NOW,
+                                                          batch_size=3)
+    assert report["published"] == 3
+    assert published == ["2330", "2331", "2332"]
+    assert sorted(seen) == ["2330", "2331", "2331", "2332"]
+
+
+def test_preview_never_publishes_only_a_fingerprint(semantic_sessions, monkeypatch):
+    from app.jobs import postgres_readers
+    with semantic_sessions() as db:
+        seed(db, 1)
+        publish(db)
+        generation = read_input_revisions(db, ["2330"]).get("2330", 0)
+    monkeypatch.setattr(producer, "_use_research_reader", lambda *a: True)
+    monkeypatch.setattr(postgres_readers, "admitted_release", lambda: object())
+    monkeypatch.setattr(producer, "read_price_map_external_revision", lambda: "new")
+    projection = generation, {**payload(), "dependency_fingerprint": "actual"}
+    read = Mock(side_effect=[producer._Equivalent(generation, "obsolete"), projection])
+    monkeypatch.setattr(postgres_readers.research_readers, "read", read)
+    report = producer.produce_taiwan_price_map_snapshots(session_factory=semantic_sessions, clock=lambda: NOW)
+    assert read.call_count == 2 and report["published"] == 1
+
+
+def test_old_repairs_leave_build_time_and_resume_at_next_symbol(semantic_sessions, synthetic_listings, monkeypatch):
+    with semantic_sessions() as db:
+        seed(db, 4)
+        publish(db, "2330")
+        publish(db, "2331")
+    elapsed = [0]
+    calls = []
+    def repair(db, *, stock_id, now):
+        calls.append(stock_id)
+        elapsed[0] += 3
+        return {"submitted": True}
+    monkeypatch.setattr(producer, "monotonic", lambda: elapsed[0])
+    monkeypatch.setattr(producer, "_repair_after_stock", "")
+    monkeypatch.setattr(producer, "_build_deferred", False)
+    monkeypatch.setattr(producer, "read_pending_historical_repair_stocks", lambda *a, **k: {"2330", "2331"})
+    monkeypatch.setattr(producer, "continue_existing_historical_input_repair", repair)
+    monkeypatch.setattr(producer, "read_price_map_external_revision", lambda: "corp")
+    def run():
+        return producer.produce_taiwan_price_map_snapshots(session_factory=semantic_sessions,
+            builder=lambda **kw: payload(stock_id=kw["stock_id"]), clock=lambda: NOW,
+            allow_historical_repair=True, time_budget_seconds=8, batch_size=2)
+    assert run()["published"] == 2
+    assert calls == ["2330"]
+    run()
+    assert calls[1] == "2331"
 
 
 def test_0098_downgrade_restores_trigger_without_data_loss(semantic_sessions):
@@ -213,9 +297,9 @@ def test_repeated_eod_during_claim_can_publish_and_only_corrected_stock_rebuilds
         with semantic_sessions() as writer:
             acquire(writer, symbol=symbol, at=NOW + timedelta(seconds=10), extra="repeated EOD during build")
         return payload(stock_id=symbol)
-    def run(builder=build):
+    def run(builder=build, minute=1):
         return producer.produce_taiwan_price_map_snapshots(session_factory=semantic_sessions,
-            builder=builder, clock=lambda: NOW + timedelta(minutes=1))
+            builder=builder, clock=lambda: NOW + timedelta(minutes=minute))
     first = run()
     assert first["published"] == 2 and first["superseded"] == 0
     assert run()["attempted"] == 0
@@ -223,7 +307,8 @@ def test_repeated_eod_during_claim_can_publish_and_only_corrected_stock_rebuilds
         assert read_input_revisions(db, ["2330", "2331"]) == original
         neighbor_token = db.get(TaiwanPriceMapSnapshot, ("2331", "daily")).claim_token
         acquire(db, at=NOW + timedelta(minutes=2), close="101")
-    rebuilt = run(lambda **kw: (builds.append(kw["stock_id"]) or payload(stock_id=kw["stock_id"])))
+    # The correction is only visible after its receipt at minute two.
+    rebuilt = run(lambda **kw: (builds.append(kw["stock_id"]) or payload(stock_id=kw["stock_id"])), minute=3)
     assert rebuilt["published"] == rebuilt["attempted"] == 1
     assert builds == ["2330", "2331", "2330"]
     with semantic_sessions() as db:
@@ -278,10 +363,10 @@ def test_additive_alembic_schema_upgrade_and_downgrade_on_isolated_fixture(seman
         config.set_main_option("script_location", str(MIGRATION_PATH.parents[1]))
         config.attributes.update(connection=db.connection(), database_url="sqlite://")
         graph = ScriptDirectory.from_config(config)
-        assert graph.get_current_head() == migration().revision
+        assert migration().revision in {r.revision for r in graph.walk_revisions()}
         assert graph.get_revision(migration().revision).down_revision == "20261101_0097"
         command.stamp(config, "20261101_0097")
-        command.upgrade(config, "head")
+        command.upgrade(config, migration().revision)
         assert db.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261101_0098"
         db.commit()
         acquire(db)
@@ -293,7 +378,7 @@ def test_additive_alembic_schema_upgrade_and_downgrade_on_isolated_fixture(seman
         command.downgrade(config, "20261101_0097")
         assert db.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261101_0097"
         assert (db.query(RawFetchResult).count(), db.query(MarketDailyPriceRevision).count()) == counts
-        command.upgrade(config, "head")
+        command.upgrade(config, migration().revision)
         db.commit()
         assert generation(db) == before
 

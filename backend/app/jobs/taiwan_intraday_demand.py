@@ -764,6 +764,22 @@ def enqueue_consumer_demand(db: Session, *, stock_id: str, requested_at: datetim
         max_external_calls=max_external_calls, trade_date=trade_date, policy=policy)
 
 
+def _completed_demand_reread(db, request, now):
+    """Reuse the audit's canonical day read, never its admission or acquisition."""
+    from app.jobs.postgres_readers import completed_read
+    from app.jobs.taiwan_intraday_repair import _coverage_revision, _matches_coverage, _read_completed_coverage
+
+    target = date.fromisoformat(request["trade_date"])
+    if (request.get("consumer") in {"completed_session", "completed_session_repair"}
+            and now >= datetime.combine(target, time(13, 30), tzinfo=TAIWAN_TZ)):
+        symbol = request["stock_id"]
+        result = completed_read(db, _read_completed_coverage, symbol, target, now)
+        canonical = dict(stock_id=symbol, trade_date=target.isoformat(), realtime_policy="prefer_live")
+        if result and _matches_coverage(result, canonical, now, _coverage_revision(db, symbol)):
+            return result[3]
+    return _reread(db, request, now)
+
+
 def run_consumer_demand(job_id: int) -> None:
     db = jobs.SessionLocal()
     result = {}
@@ -790,7 +806,7 @@ def run_consumer_demand(job_id: int) -> None:
             _finish(db, job, result, "TW_INTRADAY_DEMAND_EXPIRED")
             return
         stage = "pre_reread"
-        result.update(_reread(db, request, now))
+        result.update(_completed_demand_reread(db, request, now))
         result["reread_count"] += 1
         if result["reread_ready"]:
             _finish(db, job, result, "CANONICAL_CURRENT_SESSION_READY")
@@ -966,7 +982,7 @@ def run_consumer_demand(job_id: int) -> None:
                 return
             db.refresh(job)
         stage = "post_reread"
-        result.update(_reread(db, request, now))
+        result.update(_completed_demand_reread(db, request, now))
         result["reread_count"] += 1
         stage = "finalization"
         if result["reread_ready"]:

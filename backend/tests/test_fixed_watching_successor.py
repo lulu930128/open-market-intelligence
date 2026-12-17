@@ -16,6 +16,45 @@ from test_research_trade_journal import engine
 from test_tw_swing_screening import CUTOFF, REQUESTED_AT
 
 
+def test_restart_between_siblings_keeps_accepted_receipts(monkeypatch):
+    from sqlalchemy.orm import Session
+    from app.jobs.cooperative import JobPaused, JobStopToken, current_job_stop
+
+    refs = [{"creation_id": name, "revision_id": name + "-v1"} for name in ("a", "b")]
+    state = {"successor_refs": refs, "analysis_jobs": [], "blocked": {}, "missing": []}
+    result = {"input_repair": {"requested_at": REQUESTED_AT}}
+    args = ({"creation_id": "parent", "evidence_hash": "immutable"},)
+    token = JobStopToken(task_identity=(program.__name__, "run_analysis"), job_id=10, task_args=args)
+    calls = []
+
+    def submit(db, creation, revision):
+        calls.append(creation)
+        if len(calls) == 2:
+            token.requested.set()
+            raise program.jobs.JobAdmissionClosed("fixture")
+        return {"id": 10 + len(calls)}
+
+    db = Session()
+    db.begin()
+    monkeypatch.setattr(program, "enqueue_analysis", submit)
+    handle = current_job_stop.set(token)
+    try:
+        with pytest.raises(JobPaused) as paused:
+            program._handoff_successors(db, result, state)
+        assert not db.in_transaction()
+        saved = json.loads(json.dumps(paused.value.checkpoint))
+        descriptor = dict(resumption.describe(program.run_analysis, args, "research"),
+                          checkpoint=saved, previous_result=None, previous_status="running")
+        resumption.validate(descriptor)
+        token.requested.clear()
+        resumed = program._handoff_successors(db, result, saved["state"])
+        assert resumed["analysis_jobs"] == [11, 13]
+        assert calls == ["a", "b", "b"]
+    finally:
+        current_job_stop.reset(handle)
+        db.close()
+
+
 @pytest.mark.parametrize("state", ["waiting", "blocked", "lost_ack", "unrelated_mode"])
 def test_fixed_cycle_resumes_exact_program_receipt_and_exposes_leaf(engine, monkeypatch, tmp_path, state):
     from app.db.models import AppSetting
@@ -176,7 +215,8 @@ def test_fixed_cycle_resumes_exact_program_receipt_and_exposes_leaf(engine, monk
 
 @pytest.mark.parametrize(
     "mismatch",
-    [None, "folder_move", "receipt_job", "child_revision", "child_evidence", "wrong_stock", "wrong_basis"],
+    [None, "folder_move", "receipt_job", "child_revision", "child_evidence", "wrong_stock", "wrong_basis",
+     "restart_before_save", "restart_after_save"],
 )
 def test_nonplan_successor_waits_for_its_real_worker_without_plan_scope(engine, monkeypatch, mismatch):
     source, policy = _seed_short(engine, monkeypatch, "general")
@@ -239,7 +279,42 @@ def test_nonplan_successor_waits_for_its_real_worker_without_plan_scope(engine, 
         )
     fixed._handoff_analysis(sessions, key)
     parent_worker, parent_id, parent_args = submitted.pop()
-    parent_worker(parent_id, *parent_args)
+    if mismatch in ("restart_before_save", "restart_after_save"):
+        from app.jobs.cooperative import JobPaused, JobStopToken, current_job_stop
+
+        monkeypatch.setattr(service, "_paused_tasks", {})
+        stop = JobStopToken(task_identity=(parent_worker.__module__, parent_worker.__name__),
+                            job_id=parent_id, task_args=parent_args)
+        def closed(*args, **kwargs):
+            stop.requested.set()
+            raise service.JobAdmissionClosed("fixture")
+
+        handle = current_job_stop.set(stop)
+        try:
+            if mismatch == "restart_before_save":
+                stop.requested.set()
+            with monkeypatch.context() as local:
+                local.setattr(program, "enqueue_analysis", closed)
+                with pytest.raises(JobPaused) as paused_job:
+                    parent_worker(parent_id, *parent_args)
+            checkpoint = paused_job.value.checkpoint
+            assert (checkpoint["state"] is None) == (mismatch == "restart_before_save")
+            assert not submitted
+            service._persist_job_pause(parent_id, parent_worker, parent_args, "research", checkpoint)
+            descriptor = service._paused_tasks.pop(parent_id)
+            with pytest.raises(ValueError, match="CHECKPOINT_UNSUPPORTED"):
+                resumption.validate({**descriptor, "checkpoint": {**checkpoint, "binding": "different"}})
+            stop.requested.clear()
+            stop.resume_checkpoint = service._restore_paused_job(parent_id, parent_worker, parent_args, "research")
+            if mismatch == "restart_after_save":
+                monkeypatch.setattr(obs, "save_observation", lambda *a, **kw: pytest.fail("duplicate publication"))
+            parent_worker(parent_id, *parent_args)
+            assert len(submitted) == 1
+        finally:
+            current_job_stop.reset(handle)
+        mismatch = None
+    else:
+        parent_worker(parent_id, *parent_args)
     child_worker, child_job, child_args = submitted.pop()
     (binding,) = child_args
     child = binding["creation_id"]
@@ -333,9 +408,15 @@ def test_nonplan_successor_waits_for_its_real_worker_without_plan_scope(engine, 
     order = []
 
     def submit(task, job_id, *args, **kw):
+        # Mirror the real research lane's handoff. A synchronous fake that
+        # leaves the accepted descriptor queued replays it indefinitely.
+        assert kw["_resuming"] and kw["execution_lane"] == "research"
+        accepted = paused[job_id]
         order.append(job_id)
         if job_id == child_job:
             task(job_id, *args)
+        if paused.get(job_id) is accepted:
+            paused.pop(job_id)
 
     monkeypatch.setattr(service, "submit_job_task", submit)
     service._resume_ready_tasks()

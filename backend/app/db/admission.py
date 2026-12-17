@@ -145,7 +145,8 @@ class EngineDrainResult:
 
 
 class EngineAdmission:
-    def __init__(self, engine):
+    def __init__(self, engine, *, runtime_driver=None):
+        self._runtime_driver = runtime_driver
         self._lock = Lock()
         self._closed = False
         self._records = {}
@@ -174,9 +175,13 @@ class EngineAdmission:
             self._physical_tokens[record] = physical_token
             self._records[record] = "constructing"
         try:
-            connection = (sqlite_admission.connect_using(dialect.connect, *args, **kwargs)
-                          if dialect.name == "sqlite" and dialect.driver == "pysqlite"
-                          else dialect.connect(*args, **kwargs))
+            if dialect.name == "sqlite" and dialect.driver == "pysqlite":
+                connection = sqlite_admission.connect_using(dialect.connect, *args, **kwargs)
+            elif self._runtime_driver is not None:
+                kwargs.setdefault("connect_timeout", 10)
+                connection = self._runtime_driver.connect(*args, **kwargs)
+            else:
+                connection = dialect.connect(*args, **kwargs)
         except BaseException:
             with self._lock:
                 del self._records[record]
@@ -185,7 +190,7 @@ class EngineAdmission:
             raise
         with self._lock:
             self._records[record] = "connected"
-        if isinstance(connection, AdmittedSqliteConnection):
+        if isinstance(connection, AdmittedSqliteConnection) or self._runtime_driver is not None:
             # Actual driver completion resolves invalidate/detach uncertainty.
             # The callback is bound to this physical handle, never a pool event.
             def closed():
@@ -225,6 +230,11 @@ class EngineAdmission:
                     self._last_exit = time.monotonic()
 
     def _uncertain(self, connection, record, *error):
+        if (self._runtime_driver is not None and isinstance(connection, self._runtime_driver)
+                and connection.closed and connection._driver_closed is not None):
+            # A lost socket may close before SQLAlchemy signals invalidation.
+            connection._driver_closed()
+            return
         with self._lock:
             self._records[record] = "unknown"
 
