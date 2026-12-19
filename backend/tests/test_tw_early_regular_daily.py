@@ -221,6 +221,47 @@ def test_final_reacquisition_resets_early_continuation_retains_scope_and_pit(db)
     assert next(iter(metadata.values()))["release_status"] == "regular_research"
 
 
+@pytest.mark.parametrize("defect", [None, "missing_close", "bad_parser", "missing_volume"])
+def test_visible_official_close_supersedes_higher_priority_regular_only_for_same_symbol_and_day(db, defect):
+    from app.sources.defaults import TWSE_DAILY_TRADING_SOURCE_NAME
+    from test_tw_daily_candidate_repository import _source_and_raw
+
+    seed(db)
+    acquire(db)
+    early = db.query(MarketDailyPrice).filter_by(stock_id="2330").one()
+    db.get(SourceRegistry, early.source_id).priority = 5
+    source, raw = _source_and_raw(db, source_name=TWSE_DAILY_TRADING_SOURCE_NAME,
+                                  parser_type="twse_stock_day", priority=10)
+    raw.fetched_at, raw.status_code = FINAL, 200
+    raw.parser_version = "bad-parser" if defect == "bad_parser" else "twse_stock_day_v1"
+    final = MarketDailyPrice(
+        source_id=source.id, raw_result_id=raw.id, trade_date=DAY, stock_id="2330",
+        canonical_market="TW", venue="TWSE", instrument_type="stock",
+        open_price=early.open_price, high_price=early.high_price, low_price=early.low_price,
+        close_price=None if defect == "missing_close" else early.close_price,
+        trade_volume=None if defect == "missing_volume" else 37_000_001,
+        official=True, authority="exchange", finalization="final", release_status="released",
+        reconciliation_status="pending",
+    )
+    db.add(final)
+    db.commit()
+    for cutoff in (FINAL - timedelta(seconds=1), FINAL, EARLY):
+        released = defect is None and cutoff >= FINAL
+        result = read(db, now=cutoff)
+        assert len(result.bars) == 1
+        bar = result.bars[0]
+        assert bar.volume.value == (37_000_001 if released else 36_567_000)
+        assert ("OFFICIAL_FINAL_PENDING" in bar.limitations) == (not released)
+        assert bar.lineage.raw_receipt_id == f"raw_fetch_result:{raw.id if released else early.raw_result_id}"
+        scanner = _read_completed_daily_observations(
+            db, stock_ids=["2330", "3481"], basis_date=DAY, now=cutoff)
+        assert scanner["2330"]["release_status"] == ("released" if released else "regular_research")
+        assert scanner["2330"]["decision_usable"] is released
+        assert scanner["3481"]["release_status"] == "regular_research"
+        assert not scanner["3481"]["decision_usable"]
+    assert bool(read(db, now=FINAL, research=False).bars) == (defect is None)
+
+
 def test_scanner_uses_exact_daily_scope_without_1m_or_hidden_io(db, monkeypatch):
     seed(db)
     acquire(db)

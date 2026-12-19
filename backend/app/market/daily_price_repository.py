@@ -208,6 +208,12 @@ def _decimal(value: float | int) -> Decimal:
     return Decimal(str(value))
 
 
+def regular_research_only(bar: BarObservation) -> bool:
+    """An accepted regular-session bar is a fallback until full daily evidence is visible."""
+    return (bar.derivation_kind == TAIWAN_DAILY_REGULAR_SCOPE
+            and "OFFICIAL_FINAL_PENDING" in bar.limitations)
+
+
 def _receipt_is_release_qualified(
     *,
     trade_date: date,
@@ -1822,6 +1828,7 @@ class TaiwanOfficialDailyBarRepository:
                     min(
                         values,
                         key=lambda item: (
+                            regular_research_only(item[1]),
                             item[0],
                             item[1].lineage.provider,
                             item[1].lineage.source,

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from zoneinfo import ZoneInfo
 
-from app.market.daily_price_repository import TaiwanOfficialDailyBarRepository
+from app.market.daily_price_repository import TaiwanOfficialDailyBarRepository, regular_research_only
 from app.market_data.candidate_repository import DailyBarCandidateQuery
 from app.market_data.contracts import EvidenceFreshness, Market, MarketSession
 from app.market_data.gateway import BarCandidateBatch
@@ -48,6 +48,13 @@ class TaiwanCompletedDailyCandidateReader:
 
         candidates: list[BarSeriesCandidate] = []
         accepted_bars = []
+        # Repository qualification already enforces receipt time and lineage.
+        # In this single-instrument read, compare scope per bucket before the
+        # Gateway ranks providers. Keep earlier dates and each provider's rank.
+        released_starts = {
+            bar.start_at for series in stored.series for bar in series.bars[-request.max_bars :]
+            if not regular_research_only(bar)
+        } if len(stored.series) > 1 else set()
         for series in sorted(
             stored.series,
             key=lambda value: (
@@ -57,6 +64,9 @@ class TaiwanCompletedDailyCandidateReader:
             ),
         ):
             bars = series.bars[-request.max_bars :]
+            if released_starts:
+                bars = tuple(bar for bar in bars
+                             if bar.start_at not in released_starts or not regular_research_only(bar))
             if not bars:
                 continue
             accepted_bars.extend(bars)

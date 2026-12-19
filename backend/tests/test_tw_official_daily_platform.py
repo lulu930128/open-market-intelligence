@@ -66,6 +66,7 @@ from app.sources.defaults import (
     TWSE_DAILY_TRADING_SOURCE_NAME,
     TWSE_RWD_DAILY_TRADING_SOURCE_NAME,
 )
+from test_tw_corporate_required_scope import cache  # noqa: F401
 
 
 FIXTURE_ROOT = Path(__file__).parent / "fixtures" / "tw_market_data"
@@ -320,8 +321,9 @@ def test_twse_rwd_venue_refresh_uses_existing_transaction_and_resolver(
 
 
 def test_twse_rwd_venue_refresh_accepts_runtime_scale_universe(
-    db: Session,
+    db: Session, cache,
 ) -> None:
+    # Synthetic IDs may overlap real delistings in the operator's event cache.
     db.add_all(
         [
             StockMaster(
