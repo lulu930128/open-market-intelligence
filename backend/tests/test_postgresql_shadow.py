@@ -968,7 +968,8 @@ def _check_post_migration_consumer_queries(db, moment):
     import json
     from datetime import date, datetime, timedelta
     from decimal import Decimal
-    from sqlalchemy import func
+    from sqlalchemy import func, literal
+    from sqlalchemy.dialects.postgresql import JSONB
     from app.db.query_expressions import json_boolean, json_number, count_value
     from app.db.models import TaiwanIntradayStockState, TaiwanPriceMapSnapshot
     from app.jobs import taiwan_intraday_repair as repair
@@ -976,14 +977,18 @@ def _check_post_migration_consumer_queries(db, moment):
     from app.market.trading_calendar import TAIWAN_TZ
     from app.market.tw_intraday_state import INTRADAY_STATE_VERSION
     from app.market.tw_workspace import build_tw_workspace_header
-    from app.research.trade_journal import _proposal_heads_query, projection
+    from app.research.trade_journal import _compact_head_field, _proposal_heads_query
     from app.us_market.catalog_store import us_common_stock_universe_filters
 
+    for raw in (None, False, True, 1.2, 0.0, "-1", "1", -1, 0, 1):
+        fields = select(literal(json.dumps([None] * 6 + [raw])).cast(JSONB).label("fields")).subquery()
+        direction_key = _compact_head_field(fields.c, "$.strategy.direction")
+        assert db.scalar(select(direction_key)) == (raw if type(raw) is int else None)
     for direction, expected in [("short", ["r1"]), ("neutral", []), ("long", [])]:
         for latest in (False, True):
             query, order = _proposal_heads_query(as_of=moment, market="TW", direction=direction,
-                                                symbol="ZZ1", latest_events=latest)
-            assert list(db.scalars(query.with_only_columns(projection.c.revision_id)
+                                                symbol="ZZ1", latest_events=latest, postgres=True)
+            assert list(db.scalars(query.with_only_columns(query.selected_columns.revision_id)
                 .order_by(*(sort(col) for col, sort in order)).limit(2))) == expected
     entries = func.json_each('[{"v":10},{"v":2},{"v":"1"},{"v":false}]').table_valued("value")
     n = json_number(entries.c.value, "$.v")

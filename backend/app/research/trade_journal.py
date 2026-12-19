@@ -10,7 +10,8 @@ from dataclasses import dataclass
 import json
 from uuid import uuid4
 
-from sqlalchemy import Column, Integer, MetaData, String, Table, Text, UniqueConstraint, asc, case, desc, func, insert, literal_column, or_, select
+from sqlalchemy import Column, Integer, MetaData, String, Table, Text, UniqueConstraint, asc, case, desc, func, insert, literal_column, or_, select, true
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
@@ -223,11 +224,19 @@ _HEAD_FIELDS = (
     "$.strategy.screening.family", "$.strategy.screening.research_category", "$.strategy.screening.event_subtype",
     "$.strategy.screening.settings_revision",
 )
-_HEAD_FIELD_PATHS = {path: f"$[{i}]" for i, path in enumerate(_HEAD_FIELDS)}
+_HEAD_INDEX = {path: i for i, path in enumerate(_HEAD_FIELDS)}
 
 
 def _compact_head_field(columns, path):
-    position = _HEAD_FIELD_PATHS[path]
+    index = _HEAD_INDEX[path]
+    if isinstance(columns.fields.type, JSONB):
+        # Filters and the event key need text and a strictly typed direction.
+        # Keep JSON strings, booleans, fractions and null out of the integer key.
+        value = columns.fields[index]
+        if path == "$.strategy.direction":
+            return case((value.cast(String).in_(("-1", "0", "1")), value.astext.cast(Integer)))
+        return value.astext
+    position = f"$[{index}]"
     if path == "$.strategy.direction":
         return case((func.json_type(columns.fields, position) == "integer",
                      json_integer(columns.fields, position)))
@@ -286,7 +295,7 @@ def _proposal_heads_query(*, as_of: datetime,
                         event_subtype: str | None = None,
                         screening_settings_revision: str | None = None,
                         observations_only: bool = False, latest_events: bool = False,
-                        stock_page: tuple[str, ...] | None = None):
+                        stock_page: tuple[str, ...] | None = None, postgres: bool = False):
     """Latest-known eligible revisions and their existing proposal priority."""
     source = projection
     filters = [source.c.recorded_at <= utc_text(as_of)]
@@ -300,11 +309,10 @@ def _proposal_heads_query(*, as_of: datetime,
         filters.append(source.c.creation_id.in_(creation_ids))
     if after_creation_id is not None:
         filters.append(source.c.creation_id > after_creation_id)
-    if latest_events:
-        # Keep only compact columns through both ranking steps. Fetch the full
-        # projection after event collapse, never by random lookup for every head.
+    if latest_events or postgres:
+        # Carry only ranking and visibility fields until the page is known.
         compact = select(source.c.creation_id, source.c.revision_id, source.c.recorded_at,
-            source.c.fields, func.row_number().over(partition_by=source.c.creation_id,
+            source.c.origin, source.c.fields, func.row_number().over(partition_by=source.c.creation_id,
                 order_by=source.c.revision.desc()).label("head_rank")).where(*filters).subquery()
         source = compact
         query = select(source).where(source.c.head_rank == 1)
@@ -314,8 +322,17 @@ def _proposal_heads_query(*, as_of: datetime,
         query = select(source).join(heads, (source.c.creation_id == heads.c.creation_id)
             & (source.c.revision == heads.c.revision))
 
+    fields = source.c
+    if postgres:
+        # Parse a head once for filtering and ranking. OFFSET 0 stops the
+        # planner from inlining the cast into every event key and CASE.
+        decoded = (select(source.c.fields.cast(JSONB).label("fields"))
+                   .correlate(source).offset(0).lateral())
+        query = query.join_from(source, decoded, true())
+        fields = decoded.c
+
     def field(path):
-        return _compact_head_field(source.c, path)
+        return _compact_head_field(fields, path)
 
     def screen_right():
         return field("$.strategy.screening.right_trend.version").is_not(None) & (field("$.workflow_origin") == "OMI_SCREEN")
@@ -342,6 +359,7 @@ def _proposal_heads_query(*, as_of: datetime,
                 field("$.evidence.as_of_trade_date").desc(),
                 source.c.recorded_at.desc(), source.c.creation_id]).label("event_rank")).subquery()
         source = projection
+        fields = source.c
         unadopted_right = screen_right()
         query = select(source).where(source.c.revision_id.in_(
             select(ranked.c.revision_id).where(ranked.c.event_rank == 1)))
@@ -418,21 +436,27 @@ def list_proposal_heads(db: Session, *, as_of: datetime, limit: int, offset: int
         origins=origins, after_creation_id=after_creation_id, symbol=symbol, screening_family=screening_family,
         research_category=research_category, before_basis=before_basis, event_subtype=event_subtype,
         screening_settings_revision=screening_settings_revision, observations_only=observations_only,
-        latest_events=latest_events,
+        latest_events=latest_events, postgres=db.get_bind().dialect.name == "postgresql",
     )
-    page = query.with_only_columns(projection.c.revision_id).order_by(
+    heads = query.selected_columns
+    page = query.with_only_columns(heads.revision_id).order_by(
         *(order(column) for column, order in priority)).limit(limit).offset(offset)
-    if summaries:
-        query = page.with_only_columns(projection.c.summary_json)
-        if db.info.get("archive_read"):
-            from app.db.cold_read import journal_page
-            return tuple(read_summary(row.summary_json, as_of)
-                         for row in journal_page(db, query, projection, ["summary_json"]))
+    if summaries and not db.info.get("archive_read") and "summary_json" in heads:
+        query = page.with_only_columns(heads.summary_json)
         return tuple(read_summary(raw, as_of) for raw in db.scalars(query))
     # Load payloads only for selected revisions and preserve page ordering.
     ids = db.scalars(page).all()
     if not ids:
         return ()
+    if summaries:
+        # Resolve the visible page only once. An archive miss must fetch
+        # these exact immutable revisions, not rank the whole Journal again.
+        from app.db.cold_read import journal_page
+        query = select(projection.c.summary_json).where(projection.c.revision_id.in_(ids))
+        items = (read_summary(row.summary_json, as_of)
+                 for row in journal_page(db, query, projection, ["summary_json"]))
+        by_id = {item.revision_id: item for item in items}
+        return tuple(by_id[identity] for identity in ids)
     rows = db.execute(select(proposal_versions).where(proposal_versions.c.revision_id.in_(ids)))
     by_id = {row.revision_id: _decode(row) for row in rows}
     return tuple(by_id[identity] for identity in ids)
@@ -471,6 +495,7 @@ def list_stock_proposal_heads(
     query, priority = _proposal_heads_query(
         as_of=as_of, market=market, origin=origin, direction=direction, screening_family=screening_family,
         research_category=research_category, event_subtype=event_subtype, latest_events=latest_events,
+        postgres=db.get_bind().dialect.name == "postgresql",
     )
     heads = query.selected_columns
     priorities = [(column.label(f"priority_{i}"), order) for i, (column, order) in enumerate(priority)]

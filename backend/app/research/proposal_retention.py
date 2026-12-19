@@ -63,20 +63,27 @@ def _candidate_links(as_of, creation_id=None):
 
 def retirement_visible(heads, as_of):
     """Later explicit adoption/upgrade can restore visibility, including as-of pages."""
+    # Compact ranked heads omit large summaries. Resolve evidence only for
+    # retired immutable revisions instead of carrying every summary through sort.
+    reference = heads if "summary_json" in heads.c else projection.alias("retired_record")
     children = projection.alias("upgraded")
     upgraded = (
         select(children.c.revision_id)
         .where(
-            children.c.source_id == heads.c.creation_id,
-            children.c.source_hash == func.json_extract(heads.c.summary_json, "$.evidence_hash"),
+            children.c.source_id == reference.c.creation_id,
+            children.c.source_hash == func.json_extract(reference.c.summary_json, "$.evidence_hash"),
             children.c.recorded_at <= utc_text(as_of),
         )
-        .correlate(heads)
+        .correlate(reference)
         .exists()
     )
-    adopted = heads.c.creation_id.in_(_candidate_links(as_of))
+    adopted = reference.c.creation_id.in_(_candidate_links(as_of))
+    retired = select(retirements.c.revision_id)
+    if reference is not heads:
+        retired = retired.select_from(retirements.join(
+            reference, retirements.c.revision_id == reference.c.revision_id))
     return (
-        select(retirements.c.revision_id)
+        retired
         .where(
             retirements.c.revision_id == heads.c.revision_id,
             retirements.c.retired_at <= utc_text(as_of),

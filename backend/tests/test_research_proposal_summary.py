@@ -50,6 +50,37 @@ def test_summary_scope_filters_pagination_and_empty_result(api):
     assert len(client.get(PREFIX + "/ai", origin="AI_NOMINATION").body["items"]) == 1
 
 
+def test_archive_summary_loads_only_the_selected_revisions_in_page_order(api, engine, monkeypatch):
+    from sqlalchemy.orm import Session
+    from app.db import cold_read
+    from app.research import trade_journal
+
+    client, clock, statements = api
+    for symbol in ("2330", "3231", "2454"):
+        assert client.post(PREFIX, creation_body(symbol=symbol, workflow_origin="AI_NOMINATION")).status_code == 201
+    clock["readonly"] = True
+    filters = dict(as_of=clock["now"], market="TW", ai_scope=True, latest_events=True, summaries=True, limit=2)
+    with Session(engine) as db:
+        expected = trade_journal.list_proposal_heads(db, offset=1, **filters)
+        assert len(expected) == 2
+        calls = []
+
+        def archive(session, query, table, fields):
+            assert fields == ["summary_json"] and table is trade_journal.projection
+            assert "row_number" not in str(query).lower()
+            rows = session.execute(query).all()
+            calls.append(len(rows))
+            return sorted(rows, key=lambda row: json.loads(row.summary_json)["creation_id"], reverse=True)
+
+        monkeypatch.setattr(cold_read, "journal_page", archive)
+        db.info["archive_read"] = True
+        statements.clear()
+        assert trade_journal.list_proposal_heads(db, offset=1, **filters) == expected
+        assert sum("row_number" in sql.lower() for sql in statements) == 1
+        assert trade_journal.list_proposal_heads(db, offset=3, **filters) == ()
+        assert calls == [2]
+
+
 @pytest.mark.parametrize("snapshot", [None, [], {"price_map": []},
     {"price_map": {"payload": []}, "assessment": []},
     {"assessment": {"status": [], "reason_codes": "not-a-list"}},

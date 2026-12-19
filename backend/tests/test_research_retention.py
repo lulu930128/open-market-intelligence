@@ -218,6 +218,7 @@ def test_retention_status_http_is_pure_and_does_not_open_database(monkeypatch):
 
 
 def test_old_receipt_and_later_adoption(database, monkeypatch):
+    from sqlalchemy import select
     from app.config import settings
     monkeypatch.setattr(settings, "tw_screen_reclamation_enabled", False)
     from app.research.candidate_store import candidates
@@ -234,6 +235,12 @@ def test_old_receipt_and_later_adoption(database, monkeypatch):
     with Session(database) as db:
         assert journal.list_proposal_heads(db, as_of=local(16, 14), limit=20, offset=0) == ()
         assert journal.list_proposal_heads(db, as_of=local(16, 15), limit=20, offset=0) == (head,)
+        # The PostgreSQL page ranks immutable IDs without carrying summaries.
+        p = journal.projection.c
+        compact = select(p.creation_id, p.revision_id).subquery()
+        for hour, expected in ((14, [head.revision_id]), (15, [])):
+            retired = retention.retirement_visible(compact, local(16, hour))
+            assert list(db.scalars(select(compact.c.revision_id).where(retired))) == expected
 
 
 def test_us_thanksgiving_and_early_close(database):
