@@ -15,11 +15,11 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ArgumentError
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import NullPool
-from starlette.requests import Request
 
 from app.config import settings
 from app.db.models import Base
 from app.db.admission import EngineAdmission
+from app.history_request import ArchiveRead
 
 
 connect_args = {}
@@ -189,22 +189,14 @@ def init_db() -> None:
     Base.metadata.create_all(bind=engine)
 
 
-def get_db(request: Request = None) -> Generator[Session, None, None]:
-    factory = None
-    if request is not None and request.method == "GET" and settings.market_history_cold_enabled:
-        path = request.url.path
-        market = path.startswith(("/api/market/", "/api/us-market/", "/api/jp-market/",
-                                  "/api/kr-market/", "/api/crypto-market/", "/api/resource-market/"))
-        explicit = any(request.query_params.get(k) for k in (
-            "to_date", "end_time", "end_date", "trade_date", "as_of", "day", "report_date"))
-        if ((market and (explicit or "/history" in path)) or
-                path.startswith(("/api/research/trade-proposals", "/api/system/provider-events")) or
-                (path.rstrip("/") == "/api/jobs" and request.query_params.get("status") in ("success","error"))):
-            from app.db.cold_read import HistoricalQuery
+def _historical_session() -> Session:
+    from app.db.cold_read import HistoricalQuery
 
-            def factory():
-                return SessionLocal(query_cls=HistoricalQuery, info={"archive_read": True})
-    yield from get_draining_db(session_factory=factory)
+    return SessionLocal(query_cls=HistoricalQuery, info={"archive_read": True})
+
+
+def get_db(archive_read: ArchiveRead = False) -> Generator[Session, None, None]:
+    yield from get_draining_db(session_factory=_historical_session if archive_read else None)
 
 
 # API/startup scopes retain cancellation and lazy-construction ownership.

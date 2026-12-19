@@ -20,6 +20,32 @@ from app.db.models import MonthlyRevenue
 from app.config import settings
 
 
+def test_history_http_opt_in_is_per_request_and_never_a_public_flag(monkeypatch):
+    from fastapi import Depends, FastAPI
+    from app.db import session
+    from app.db.cold_read import HistoricalQuery
+    from test_research_trade_journal_http import OfflineClient, PREFIX
+
+    app = FastAPI()
+
+    @app.api_route("/{path:path}", methods=["GET", "POST"])
+    def mode(db=Depends(session.get_db)):
+        return [db.info.get("archive_read", False), isinstance(db.query(MonthlyRevenue), HistoricalQuery)]
+
+    client = OfflineClient(app)
+    monkeypatch.setattr(settings, "market_history_cold_enabled", True)
+    for path, params in (
+        (PREFIX, {}), ("/api/market/history", {}), ("/api/us-market/bars", {"to_date": "2026-12-18"}),
+        ("/api/jobs", {"status": "success"}), ("/api/system/provider-events", {}),
+    ):
+        assert client.get(path, **params).body == [True, True]
+        assert client.request("POST", path, params=params).body == [False, False]
+    assert client.get("/api/market/bars", archive_read="true").body == [False, False]
+    assert client.get("/api/jobs", status="running").body == [False, False]
+    monkeypatch.setattr(settings, "market_history_cold_enabled", False)
+    assert client.get(PREFIX).body == [False, False]
+
+
 @pytest.mark.parametrize("owned", [True, False])
 def test_snapshot_reader_join_and_fail_closed(tmp_path, monkeypatch, caplog, owned):
     from concurrent.futures import Future
