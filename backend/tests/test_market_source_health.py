@@ -240,12 +240,23 @@ class TaiwanSourceHealthTests(unittest.TestCase):
                 source_id=1,
                 method="GET",
                 fetched_at=updated_at,
+                status_code=200,
+                parser_version="twse_stock_day_v1",
+                content_hash="released-20260612",
             )
         )
         self.db.add(
             MarketDailyPrice(
                 source_id=1,
                 raw_result_id=1,
+                canonical_market="TW",
+                venue="TWSE",
+                instrument_type="stock",
+                trade_volume=100_000,
+                official=True,
+                authority="exchange",
+                finalization="final",
+                release_status="released",
                 open_price=2300,
                 high_price=2320,
                 low_price=2290,
