@@ -50,6 +50,31 @@ def assert_nomination_recovery_json_contract(db):
     assert ids(basis, jobs[1].id, 1) == [jobs[5].id]
     assert ids(basis - timedelta(days=1), jobs[1].id, 1) == [jobs[7].id]
 
+    # A strategy-only backlog must not consume the next recovery page.
+    def watch(state, reasons, **extra):
+        return json.dumps({"status": "watching", "screening": {"state": state, "basis_date": str(basis)},
+                           "price_research": {"status": "data_unknown", "reason_codes": reasons}, **extra})
+
+    strategy = "CONSOLIDATION_DIRECTION_UNCONFIRMED"
+    payloads = [
+        watch("watching", [strategy]),
+        watch("invalidated", ["SNAPSHOT_REVISION_STALE"]),
+        watch("expired", []),
+        watch("triggered", [strategy, "LEFT_TRUE_STRUCTURE_ZONE_MISSING"]),
+        watch("watching", ["PRICE_MAP_NOT_READY"], map_review=None),
+        watch("watching", [strategy, "PRICE_MAP_NOT_READY"]),
+        watch("watching", ["FUTURE_INPUT_GAP"]),
+        watch("watching", []),
+        watch("expired", [strategy], status="data_blocked"),
+    ]
+    page = [JobRun(job_type=program.JOB_TYPE, target=prefix + f"map-{i}", status="success",
+                   request_json="{}", result_json=value) for i, value in enumerate(payloads)]
+    db.add_all(page)
+    db.flush()
+    assert ids(basis, jobs[-1].id, 1) == [page[5].id]
+    assert ids(basis, jobs[-1].id, len(page)) == [j.id for j in page[5:]]
+    assert ids(basis - timedelta(days=1), jobs[-1].id, len(page)) == [page[-1].id]
+
 
 def test_nomination_recovery_json_contract(engine):
     JobRun.__table__.create(engine)
@@ -90,6 +115,30 @@ def test_recovery_page_yields_before_next_row_and_resumes_without_losing_cursor(
         empty = program.resume_ready_analyses(db, basis=DECISION.date(), after_id=last["after_id"], should_yield=lambda n: True)
         assert empty == {"after_id": 0, "inspected": 0, "job_ids": [], "yielded": False}
         assert calls == ["0", "1", "2"]
+
+
+def test_recovery_skips_bounded_empty_ranges_and_never_skips_unvisited_jobs(engine, monkeypatch):
+    JobRun.__table__.create(engine)
+    monkeypatch.setattr(program, "_RECOVERY_SCAN_LIMIT", 3)
+    calls = []
+    monkeypatch.setattr(journal, "read_journal_head", lambda db, *, creation_id, **kw: calls.append(creation_id))
+    with Session(engine) as db:
+        rows = [JobRun(job_type=program.JOB_TYPE, target=str(i), status="success", request_json="{}",
+                       result_json=json.dumps({"status": "data_blocked" if i in (3, 4, 6) else "nominated"}))
+                for i in range(7)]
+        db.add_all(rows)
+        db.commit()
+        ids = [r.id for r in rows]
+        def take(after_id, **kwargs):
+            return program.resume_ready_analyses(db, basis=DECISION.date(), after_id=after_id, **kwargs)
+
+        assert take(0) == {"after_id": ids[2], "inspected": 0, "job_ids": [], "yielded": True}
+        assert take(ids[2], should_yield=lambda _: True)["after_id"] == ids[2]
+        assert take(ids[2], limit=1)["after_id"] == ids[3]
+        assert take(ids[3], should_yield=lambda n: n == 1)["after_id"] == ids[4]
+        assert take(ids[4])["after_id"] == ids[6]
+        assert take(ids[6])["after_id"] == 0
+        assert calls == ["3", "4", "6"]
 
 
 def test_recovery_reuses_only_stable_measured_hint_and_never_overwrites_another_result(engine, monkeypatch):

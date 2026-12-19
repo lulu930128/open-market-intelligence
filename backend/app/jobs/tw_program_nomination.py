@@ -485,11 +485,22 @@ def _admit_analysis(db, head, previous):
         return jobs.serialize_job(job)
 
 
-def _recovery_jobs(db, *, basis, after_id, limit):
+_RECOVERY_SCAN_LIMIT = 4096
+
+
+def _recovery_scan_end(db, after_id):
+    # Bound JSON decoding even when an entire run of old jobs is ineligible.
+    # A sparse global job sequence must not create empty ID-only windows.
+    return (db.query(JobRun.id).filter(JobRun.job_type == JOB_TYPE, JobRun.id > after_id)
+            .order_by(JobRun.id).offset(_RECOVERY_SCAN_LIMIT - 1).limit(1).scalar())
+
+
+def _recovery_jobs(db, *, basis, after_id, limit, through_id=None):
     """A single ordered page, even when adjacent jobs contain invalid JSON."""
-    from sqlalchemy import case, exists, func, or_, select, true
+    from sqlalchemy import case, exists, func, literal, or_, select, true
     from sqlalchemy.orm import aliased
     from app.db.query_expressions import parsed_json_document
+    from app.research.screening_contract import CLOSED_OBSERVATION_STATES, STRATEGY_ONLY_MAP_REASONS
 
     newer = aliased(JobRun)
     rows = db.query(JobRun).filter(
@@ -498,9 +509,13 @@ def _recovery_jobs(db, *, basis, after_id, limit):
             newer.job_type == JOB_TYPE, newer.target == JobRun.target, newer.id > JobRun.id,
         )),
     )
+    if through_id is not None:
+        # Newer attempts beyond this page still supersede earlier work.
+        rows = rows.filter(JobRun.id <= through_id)
     raw = JobRun.result_json
     document = parsed_json_document(db, raw)
     if db.get_bind().dialect.name == "postgresql":
+        from sqlalchemy.dialects.postgresql import JSONB
         # Both possible matches require one of these exact ASCII strings.
         # Escaped spellings still take the full JSON path. Never qualify by text.
         possible = or_(func.strpos(raw, str(basis)) > 0, func.strpos(raw, '"data_blocked"') > 0,
@@ -513,25 +528,40 @@ def _recovery_jobs(db, *, basis, after_id, limit):
         value = decoded.c.receipt
         status = value["status"].astext
         price_status = value[("price_research", "status")].astext
-        review = value["map_review"].astext
+        reviewed = value["map_review"].is_not(None)
         screening_date = value[("screening", "basis_date")].astext
+        state = value[("screening", "state")].astext
+        reasons = value[("price_research", "reason_codes")]
+        strategy_only = ((func.jsonb_typeof(reasons) == "array") & (reasons != literal([], type_=JSONB))
+                         & reasons.contained_by(literal(sorted(STRATEGY_ONLY_MAP_REASONS), type_=JSONB)))
     else:
         status = func.json_extract(document, "$.status")
         price_status = func.json_extract(document, "$.price_research.status")
-        review = func.json_extract(document, "$.map_review")
+        reviewed = func.json_type(document, "$.map_review").is_not(None)
         screening_date = func.json_extract(document, "$.screening.basis_date")
+        state = func.json_extract(document, "$.screening.state")
+        path = "$.price_research.reason_codes"
+        codes = func.json_each(document, path).table_valued("type", "value")
+        other_code = exists(select(1).select_from(codes).where(or_(
+            codes.c.type != "text", codes.c.value.not_in(STRATEGY_ONLY_MAP_REASONS),
+        )).correlate(JobRun))
+        strategy_only = (func.json_array_length(document, path) > 0) & ~other_code
+    # Only skip conclusively closed/strategy-only watches before LIMIT. Keep
+    # mixed, missing and unknown reasons for the normal owner readiness check.
+    open_watch = or_(state.is_(None), state.not_in(CLOSED_OBSERVATION_STATES))
     return rows.filter(or_(
         JobRun.status == "error",
         status == "data_blocked",
-        (status == "watching") & (price_status == "data_unknown") & review.is_(None)
-        & (screening_date == str(basis)),
+        (status == "watching") & (price_status == "data_unknown") & ~reviewed
+        & (screening_date == str(basis)) & open_watch & ~func.coalesce(strategy_only, False),
     )).order_by(JobRun.id).limit(max(limit, 1)).populate_existing().all()
 
 
 @_page_inputs()
 def resume_ready_analyses(db, *, basis, after_id=0, limit=10, should_yield=None):
     """Rotate bounded existing jobs; only the command owner may enqueue recovery."""
-    rows = _recovery_jobs(db, basis=basis, after_id=after_id, limit=limit)
+    through_id = _recovery_scan_end(db, after_id)
+    rows = _recovery_jobs(db, basis=basis, after_id=after_id, limit=limit, through_id=through_id)
     receipts, cursor, inspected, yielded = [], after_id, 0, False
     for row in rows:
         if should_yield and should_yield(inspected):
@@ -564,7 +594,13 @@ def resume_ready_analyses(db, *, basis, after_id=0, limit=10, should_yield=None)
             raise
         if receipt["id"] != row.id:
             receipts.append(receipt["id"])
-    return {"after_id": cursor if rows else 0, "job_ids": list(dict.fromkeys(receipts)),
+    if not yielded and len(rows) < max(limit, 1) and through_id is not None:
+        # Exhausted this slice, not the ledger. A full or interrupted page
+        # must resume immediately after its last inspected candidate instead.
+        cursor, yielded = through_id, True
+    elif not rows:
+        cursor = 0
+    return {"after_id": cursor, "job_ids": list(dict.fromkeys(receipts)),
             "inspected": inspected, "yielded": yielded}
 
 

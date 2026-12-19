@@ -247,19 +247,22 @@ class PriceResearch(ScreeningInput):
     limitations: tuple[str, ...] = ("PRICE_RESEARCH_IS_NOT_TRADE_ELIGIBILITY", "NET_COSTS_AND_KGI_FEASIBILITY_UNKNOWN", "NO_AUTOMATIC_STOP_WIDENING")
 
 
+CLOSED_OBSERVATION_STATES = frozenset({"invalidated", "expired"})
+STRATEGY_ONLY_MAP_REASONS = frozenset({"CONSOLIDATION_DIRECTION_UNCONFIRMED"} | {
+    f"{side}_{reason}" for side in ("LEFT", "RIGHT", "CONSOLIDATION")
+    for reason in ("TRUE_STRUCTURE_ZONE_MISSING", "VALID_STRUCTURAL_STOP_UNKNOWN", "SECOND_STRUCTURE_UNKNOWN")
+})
+
+
 def observation_map_demand(state, price_status, reasons):
     """Only a live research question with an input gap needs a new publication."""
-    if state in {"invalidated", "expired"}:
+    if state in CLOSED_OBSERVATION_STATES:
         return "not_required_closed"
     if price_status == "available":
         return "frozen_available"
     if price_status != "data_unknown":
         return "not_requested"
-    strategy_only = {"CONSOLIDATION_DIRECTION_UNCONFIRMED"} | {
-        f"{side}_{reason}" for side in ("LEFT", "RIGHT", "CONSOLIDATION")
-        for reason in ("TRUE_STRUCTURE_ZONE_MISSING", "VALID_STRUCTURAL_STOP_UNKNOWN", "SECOND_STRUCTURE_UNKNOWN")
-    }
-    blockers = set(reasons) - strategy_only
+    blockers = set(reasons) - STRATEGY_ONLY_MAP_REASONS
     if not blockers and reasons:
         return "strategy_condition_unresolved"
     if blockers and all(code.startswith(("SNAPSHOT_", "PRICE_MAP_")) or code.endswith("_PRICE_MAP_UNKNOWN")
