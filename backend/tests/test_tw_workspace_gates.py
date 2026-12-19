@@ -15,7 +15,7 @@ from sqlalchemy import text
 
 from app.db.models import StockMaster, RawFetchResult, SourceRegistry
 from app.db.session import get_db
-from app.market.trading_calendar import TAIWAN_TZ, is_taiwan_trading_day
+from app.market.trading_calendar import TAIWAN_TZ, is_taiwan_trading_day, taiwan_presentation_session
 from app.market.tw_market_dashboard import _dashboard_intraday_chart, build_tw_stock_research, search_tw_dashboard_symbols
 from app.market.tw_market_dashboard_schemas import TaiwanDashboardIntradayChartRead, TaiwanStockResearchRead
 from app.market.tw_workspace_research import project_tw_workspace_research, WORKSPACE_RESEARCH_MAX_BYTES, TaiwanResearchProjectionTooLarge
@@ -348,7 +348,10 @@ def test_chart_projects_resolver_coverage_before_display_slice(db):
                 "current_cumulative_volume_complete": False}
     history = {"points": points, "series_coverage": coverage, "cache_trade_date": "2026-10-08",
                "cache_latest_time": points[-1]["time"], "limitations": ["opening unknown"], "resolved_health": {"status": "partial"}}
-    with patch("app.market.tw_market_dashboard.get_market_intraday_history", return_value=history) as read:
+    with (
+        patch("app.market.tw_market_dashboard.get_market_intraday_history", return_value=history) as read,
+        patch("app.market.tw_market_dashboard.taiwan_presentation_session", return_value=taiwan_presentation_session(at)),
+    ):
         chart, _ = _dashboard_intraday_chart(db, stock_id="00631L", bars=20)
     assert chart["series_coverage"] is coverage
     model = TaiwanDashboardIntradayChartRead.model_validate(chart)

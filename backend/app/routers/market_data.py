@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from typing import Literal
+from datetime import date
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
@@ -17,6 +18,39 @@ from app.market_data.eod_coverage_schemas import (
 
 
 router = APIRouter()
+
+
+@router.get("/archive/bars/{region}")
+def read_archived_observations(
+    region: Literal["US", "TW"], day: date, interval: Literal["1m", "1d"],
+    symbol: str = Query(min_length=1, max_length=32),
+):
+    """Raw archive observations by provider. No live selection, adjustments or refresh."""
+    from app.db.cold_catalog import observations
+    try:
+        return observations(region, symbol, day, interval)
+    except LookupError:
+        raise HTTPException(status_code=404, detail="No archived partition") from None
+    except (OSError, ValueError, RuntimeError, TypeError):
+        raise HTTPException(status_code=503, detail="Archive unavailable or changed") from None
+
+
+@router.get("/archive/{dataset}")
+def read_archived_dataset(
+    dataset: str, after: str | None = Query(default=None, max_length=80),
+    limit: int = Query(default=50, ge=1, le=200),
+    generation: str | None = Query(default=None, pattern="^[a-f0-9]{64}$"),
+):
+    """Read a frozen archive page. Never refresh or substitute current market data."""
+    from app.db.cold_catalog import page
+    try:
+        return page(dataset, after=after, limit=limit, generation=generation)
+    except FileExistsError:
+        raise HTTPException(status_code=409, detail="Archive generation changed") from None
+    except LookupError:
+        raise HTTPException(status_code=404, detail="Unknown archive dataset") from None
+    except (OSError, ValueError, RuntimeError, TypeError):
+        raise HTTPException(status_code=503, detail="Archive unavailable or changed") from None
 
 
 @router.get("/eod-coverage", response_model=EODCoverageListRead)

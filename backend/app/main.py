@@ -1,4 +1,5 @@
 import logging
+import sys
 import time
 import uuid
 
@@ -9,6 +10,7 @@ from fastapi.responses import FileResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.config import PROJECT_ROOT
+from app.db.market_history import prepare_owned_history_reader
 from app.errors import (
     http_exception_handler,
     unhandled_exception_handler,
@@ -48,6 +50,10 @@ from app.version import PROJECT_VERSION
 
 FAVICON_PATH = PROJECT_ROOT / "frontend" / "src" / "app" / "favicon.ico"
 request_logger = logging.getLogger("app.requests")
+
+# The Windows owner starts its blocking control reader immediately after this import.
+if sys.platform == "win32" and getattr(sys.modules.get("_omi_owned_release"), "verified", False):
+    prepare_owned_history_reader()
 
 
 app = FastAPI(

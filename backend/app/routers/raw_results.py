@@ -36,7 +36,7 @@ def get_raw_result(
     db: Session = Depends(get_db),
 ):
     try:
-        raw_result = service.get_raw_result(db, raw_result_id)
+        raw_result = service.get_raw_result_detail(db, raw_result_id)
     except service.SourceNotFoundError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,

@@ -6,11 +6,14 @@ from hashlib import sha256
 from html.parser import HTMLParser
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import re
 from typing import Any
 from urllib.parse import urljoin, urlsplit
 
 from app.config import settings
+from app.us_market.ownership_13f_storage import archive_root
+from app.us_market.sec_ownership.archive import file_sha256, verified_copy
 from app.us_market.errors import USMarketDataFetchError
 from app.us_market.providers import sec as sec_provider
 
@@ -152,8 +155,8 @@ def parse_13f_manifest_html(html: str, *, base_url: str) -> list[Form13FManifest
     return sorted(by_url.values(), key=lambda entry: entry.source_window_start, reverse=True)
 
 
-def _cache_path() -> Path:
-    return Path(settings.us_sec_ownership_cache_path) / "archives" / "form-13f" / "manifest.json"
+def manifest_cache_path(*, legacy: bool = False) -> Path:
+    return archive_root(legacy=legacy) / "manifest.json"
 
 
 def _payload(entries: list[Form13FManifestEntry], *, source_url: str) -> dict[str, Any]:
@@ -171,6 +174,13 @@ def _payload(entries: list[Form13FManifestEntry], *, source_url: str) -> dict[st
     return body
 
 
+def preserve_manifest(source: Path, directory: Path, *, stage: bool) -> dict:
+    digest = file_sha256(source)
+    target = directory / "manifests" / f"{digest}.json"
+    action = verified_copy(source, target, digest, stage)
+    return {"sha256": digest, "path": str(target), "action": action}
+
+
 def refresh_13f_manifest() -> dict[str, Any]:
     html, source_url = sec_provider.fetch_sec_13f_dataset_manifest_html(
         sec_user_agent=_sec_user_agent(),
@@ -178,16 +188,26 @@ def refresh_13f_manifest() -> dict[str, Any]:
     )
     entries = parse_13f_manifest_html(html, base_url=source_url)
     body = _payload(entries, source_url=source_url)
-    path = _cache_path()
+    path = manifest_cache_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    incoming = path.with_name("manifest.incoming.json")
-    incoming.write_text(json.dumps(body, ensure_ascii=False, indent=2), encoding="utf-8")
-    incoming.replace(path)
+    with TemporaryDirectory(dir=path.parent) as temp:
+        incoming = Path(temp) / "manifest.json"
+        incoming.write_text(json.dumps(body, ensure_ascii=False, indent=2), encoding="utf-8")
+        if settings.us_sec_13f_cold_enabled:
+            if path.is_file():
+                preserve_manifest(path, path.parent, stage=True)
+            preserve_manifest(incoming, path.parent, stage=True)
+        incoming.replace(path)
     return body
 
 
 def load_cached_13f_manifest() -> dict[str, Any] | None:
-    path = _cache_path()
+    try:
+        path = manifest_cache_path()
+    except (OSError, ValueError):
+        path = manifest_cache_path(legacy=True)
+    if not path.is_file():
+        path = manifest_cache_path(legacy=True)
     if not path.is_file():
         return None
     try:
@@ -210,7 +230,10 @@ def load_cached_13f_manifest() -> dict[str, Any] | None:
     ]
     if len(parsed_entries) != len(entries):
         raise USMarketDataFetchError("SEC Form 13F manifest cache contains malformed entries.")
-    return _payload(parsed_entries, source_url=str(payload.get("source_url") or "")) | {
+    rebuilt = _payload(parsed_entries, source_url=str(payload.get("source_url") or ""))
+    if payload.get("manifest_sha256") != rebuilt["manifest_sha256"] or payload.get("entry_count") != len(entries):
+        raise USMarketDataFetchError("SEC Form 13F manifest checksum or count mismatch.")
+    return rebuilt | {
         "checked_at": payload.get("checked_at"),
         "manifest_sha256": payload.get("manifest_sha256"),
     }

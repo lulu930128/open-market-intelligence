@@ -15,6 +15,7 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ArgumentError
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import NullPool
+from starlette.requests import Request
 
 from app.config import settings
 from app.db.models import Base
@@ -188,8 +189,22 @@ def init_db() -> None:
     Base.metadata.create_all(bind=engine)
 
 
-def get_db() -> Generator[Session, None, None]:
-    yield from get_draining_db()
+def get_db(request: Request = None) -> Generator[Session, None, None]:
+    factory = None
+    if request is not None and request.method == "GET" and settings.market_history_cold_enabled:
+        path = request.url.path
+        market = path.startswith(("/api/market/", "/api/us-market/", "/api/jp-market/",
+                                  "/api/kr-market/", "/api/crypto-market/", "/api/resource-market/"))
+        explicit = any(request.query_params.get(k) for k in (
+            "to_date", "end_time", "end_date", "trade_date", "as_of", "day", "report_date"))
+        if ((market and (explicit or "/history" in path)) or
+                path.startswith(("/api/research/trade-proposals", "/api/system/provider-events")) or
+                (path.rstrip("/") == "/api/jobs" and request.query_params.get("status") in ("success","error"))):
+            from app.db.cold_read import HistoricalQuery
+
+            def factory():
+                return SessionLocal(query_cls=HistoricalQuery, info={"archive_read": True})
+    yield from get_draining_db(session_factory=factory)
 
 
 # API/startup scopes retain cancellation and lazy-construction ownership.
@@ -355,11 +370,11 @@ async def drain_session_scopes(*, deadline: float) -> SessionDrainResult:
         await asyncio.sleep(min(0.01, max(0.0, deadline - time.monotonic())))
 
 
-def get_draining_db() -> Generator[Session, None, None]:
+def get_draining_db(*, session_factory=None) -> Generator[Session, None, None]:
     """Canonical API dependency; terminal closure returns 503 before construction."""
     from fastapi import HTTPException
 
-    scope = owned_session("api_request")
+    scope = owned_session("api_request", session_factory=session_factory)
     try:
         db = scope.__enter__()
     except SessionAdmissionClosed as exc:

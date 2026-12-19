@@ -504,6 +504,7 @@ class USIntradayMarketPlatform:
                 results[symbol] = self._resolve_cached_quote(identities[symbol], requirement, reader, profile)
         return results
 
+    @exchange_calendar_read_scope()
     def refresh_quote(self, *, symbol: str, now: datetime | None = None, require_live: bool = False, max_provider_calls: int | None = None, profile: USIntradayOperationProfile = US_RECURRING_INTRADAY_PROFILE) -> USIntradayPlatformResult:
         if max_provider_calls is not None and max_provider_calls < 1:
             raise ValueError("max_provider_calls must be positive")

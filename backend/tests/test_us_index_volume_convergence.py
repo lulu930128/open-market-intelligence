@@ -48,8 +48,12 @@ from app.us_market.intraday_maintenance import (
     rollback_us_index_intraday_volume_repair,
 )
 from app.us_market.intraday_repository import USIntradayBarRepository
+from app.us_market.intraday_acquisition import USIntradayAcquisitionExecutor
+from app.us_market.intraday_platform import USIntradayMarketPlatform
 from app.us_market.intraday_transaction import USIntradayBarTransaction
 from app.us_market.market_data.descriptors import YAHOO_INTRADAY_RESOURCE_ID
+from app.us_market.market_indices import _item_from_truth
+from app.us_market.market_truth import read_us_market_truth_bundle, read_us_market_truth_snapshot
 from app.us_market.providers.canonical import canonical_yahoo_chart_payload
 
 
@@ -213,6 +217,62 @@ def test_canonical_provider_module_imports_in_fresh_process() -> None:
     assert completed.returncode == 0, completed.stderr
 
 
+def test_latest_index_minute_requires_eligible_lineage_even_when_newer_rows_exist() -> None:
+    start = datetime(2026, 9, 1, 14, 30, tzinfo=UTC)
+    instrument = _instrument()
+    with _db() as db:
+        reader = USIntradayBarRepository(db)
+        fields = dict(symbol=instrument.symbol, market=instrument.venue,
+                      trade_volume=None, volume_status="not_applicable")
+        _persisted_row(db, **fields, start_at=start + timedelta(minutes=1))
+        assert reader.latest_bar_time(instrument=instrument) is None
+        _persisted_row(db, **fields, start_at=start, with_lineage=True)
+        assert reader.latest_bar_time(instrument=instrument) == start
+
+
+@pytest.mark.parametrize("first_minute", [0, 1])
+def test_premarket_index_close_requires_all_prior_regular_minutes(first_minute) -> None:
+    symbol = "^GSPC"
+    session_open = datetime(2026, 8, 31, 13, 30, tzinfo=UTC)
+    fetched = session_open + timedelta(hours=7)
+    evaluated = datetime(2026, 9, 1, 12, tzinfo=UTC)
+    payload = _yahoo_payload(symbol, session_open, 0)
+    result = payload["chart"]["result"][0]
+    # Include the separate 16:00 boundary tick in both fixtures.
+    result["timestamp"] = [int(session_open.timestamp()) + minute * 60
+                           for minute in range(first_minute, 391)]
+    for values in result["indicators"]["quote"][0].values():
+        values *= len(result["timestamp"])
+    with _db() as db:
+        acquisition = USIntradayAcquisitionExecutor(
+            fetchers={YAHOO_INTRADAY_RESOURCE_ID: lambda *_: (payload, "https://fixture.invalid/index")},
+            clock=lambda: fetched,
+        )
+        platform = USIntradayMarketPlatform(db, acquisition=acquisition)
+        written = platform.refresh_intraday_bars(symbol=symbol, bars=1000, now=fetched, max_provider_calls=1)
+        assert written.result.persistence.observations_written == len(result["timestamp"])
+        strict = read_us_market_truth_snapshot(db, symbol=symbol, evaluated_at=evaluated, latest_completed_session=True)
+        assert strict.headline_observation is None
+        bundle = read_us_market_truth_bundle(db, symbol=symbol, evaluated_at=evaluated, requested_scope="all")
+        snapshot = bundle.snapshot
+        assert bundle.series.expected_trade_date == evaluated.date()
+        assert bundle.series.latest_available_trade_date == session_open.date()
+        assert bundle.series.trade_date is None and not bundle.series.current_session_satisfied
+        assert not bundle.series.regular_points
+        assert not bundle.series.pre_market_points and not bundle.series.after_hours_points
+        assert not bundle.series.close_boundary_events
+        index = _item_from_truth(symbol=symbol, label="S&P 500", snapshot=snapshot)
+        assert not index.current_for_requested_session and not index.decision_usable
+        assert snapshot.current_observation is None and index.change is None
+        if first_minute:
+            assert index.value is None and not index.facts_usable
+        else:
+            assert index.facts_usable
+            assert index.event_at == session_open + timedelta(minutes=389)
+            assert index.close_evidence_kind.value == "finalized_regular_interval_close"
+            assert "FINALIZED_INTERVAL_CLOSE_LIMITED" in index.limitations
+
+
 def test_yahoo_index_volume_is_not_applicable_without_changing_stock_volume() -> None:
     start_at = datetime(2026, 9, 1, 14, 30, tzinfo=UTC)
     fetched_at = start_at + timedelta(minutes=2)
@@ -347,7 +407,7 @@ def test_repository_neutralizes_legacy_index_volume() -> None:
     ) == ()
 
 
-def test_index_volume_repair_is_bounded_idempotent_and_reversible() -> None:
+def test_index_volume_repair_is_bounded_idempotent_and_reversible(tmp_path) -> None:
     db = _db()
     start_at = datetime(2026, 9, 1, 14, 30, tzinfo=UTC)
     bad_index = _persisted_row(
@@ -374,8 +434,7 @@ def test_index_volume_repair_is_bounded_idempotent_and_reversible() -> None:
         trade_volume=12_345,
         volume_status="observed",
     )
-    manifest = Path(__file__).with_name(".tmp-index-volume-repair.json")
-    manifest.unlink(missing_ok=True)
+    manifest = tmp_path / "index-volume-repair.json"
 
     dry_run = repair_us_index_intraday_volume_semantics(db)
     assert dry_run["planned_row_count"] == 1

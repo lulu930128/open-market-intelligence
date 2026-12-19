@@ -18,6 +18,7 @@ from app.market.daily_ohlcv_platform import (
     project_taiwan_latest_daily_evidence,
 )
 from app.db.models import StockMaster
+from app.market.exchange_calendar_cache import exchange_calendar_read_scope
 from app.market.daily_price_candidates import TaiwanCompletedDailyCandidateReader
 from app.market.daily_price_repository import TaiwanOfficialDailyBarRepository
 from app.market.public_quote_repository import TaiwanPublicQuoteRepository
@@ -359,7 +360,7 @@ def read_taiwan_watchlist_instrument_states(
     ids = tuple(dict.fromkeys(normalize_taiwan_instrument_id(item) for item in instrument_ids))
     if not ids:
         return {}
-    with db.no_autoflush:
+    with db.no_autoflush, exchange_calendar_read_scope():
         masters = {row.stock_id: row for row in db.query(StockMaster).filter(StockMaster.stock_id.in_(ids)).all()}
         instruments = []
         for symbol in ids:
@@ -382,14 +383,27 @@ def read_taiwan_watchlist_instrument_states(
                 ), reader=daily_reader,
             )) for item in active
         }
-        quote_repository = TaiwanPublicQuoteRepository(db)
-        quote_repository.preload_quote_candidates(active, requested_at=requested_at)
-        quote_reader = TaiwanPublicQuoteCandidateReader(quote_repository)
         phase = taiwan_market_session_phase(requested_at)
-        closes = read_taiwan_session_closes(db, instruments=active, requested_at=requested_at) if phase in {
+        states = {}
+        if phase in {"post_close", "market_closed"}:
+            # As in the single reader, only the selected official close is
+            # terminal. Other daily outcomes may still need quote/close facts.
+            for item in active:
+                projected = project_taiwan_watchlist_instrument_state(
+                    item, requested_at=requested_at, daily=daily[item.symbol], quote=None, session_close=None,
+                )
+                if projected["status"] == "official_close":
+                    states[item.symbol] = projected
+        pending = tuple(item for item in active if item.symbol not in states)
+        if not pending:
+            return states
+        quote_repository = TaiwanPublicQuoteRepository(db)
+        quote_repository.preload_quote_candidates(pending, requested_at=requested_at)
+        quote_reader = TaiwanPublicQuoteCandidateReader(quote_repository)
+        closes = read_taiwan_session_closes(db, instruments=pending, requested_at=requested_at) if phase in {
             "close_resolution", "post_close", "market_closed",
         } else {}
-        return {
+        states.update({
             item.symbol: project_taiwan_watchlist_instrument_state(
                 item, requested_at=requested_at,
                 quote=project_taiwan_public_last_trade_quote(gateway.resolve_quote(
@@ -400,8 +414,9 @@ def read_taiwan_watchlist_instrument_states(
                 )),
                 session_close=project_taiwan_session_close(closes[item.symbol]) if item.symbol in closes else None,
                 daily=daily.get(item.symbol),
-            ) for item in active
-        }
+            ) for item in pending
+        })
+        return {item.symbol: states[item.symbol] for item in active}
 
 
 __all__ = [

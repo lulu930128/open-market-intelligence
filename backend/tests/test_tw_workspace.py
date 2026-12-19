@@ -137,6 +137,57 @@ def test_selected_watchlist_sql_budget_does_not_grow_per_symbol(db):
         event.remove(db.bind, "before_cursor_execute", record)
 
 
+def test_released_watchlist_only_loads_quotes_for_unresolved_symbols(db):
+    symbols = seed(db, 3)
+    from app.market.providers.tw_official_daily import TWSE_DAILY_PARSER_VERSION
+    for row in db.query(MarketDailyPrice):
+        row.official, row.finalization, row.release_status = True, "final", "released"
+        row.authority, row.canonical_market, row.venue = "exchange", "TW", "TWSE"
+        row.instrument_type = "etf" if row.stock_id == symbols[0] else "stock"
+        raw = db.get(RawFetchResult, row.raw_result_id)
+        raw.status_code, raw.parser_version = 200, TWSE_DAILY_PARSER_VERSION
+    # One latest-day receipt is absent and another has an unusable close.
+    missing = db.query(MarketDailyPrice).filter_by(stock_id=symbols[1], trade_date=DAY).one()
+    db.delete(missing)
+    db.query(MarketDailyPrice).filter_by(stock_id=symbols[2], trade_date=DAY).one().close_price = None
+    db.commit()
+    clock = at(16, 30)
+    expected = {symbol: read_taiwan_watchlist_instrument_state(db, instrument_id=symbol, requested_at=clock)
+                for symbol in symbols}
+    preload = TaiwanPublicQuoteRepository.preload_quote_candidates
+    with patch.object(TaiwanPublicQuoteRepository, "preload_quote_candidates", autospec=True,
+                      side_effect=preload) as quotes:
+        actual = read_taiwan_watchlist_instrument_states(db, instrument_ids=symbols, requested_at=clock)
+    assert actual == expected
+    assert actual[symbols[0]]["status"] == "official_close"
+    assert list(actual) == list(symbols)
+    assert tuple(item.symbol for item in quotes.call_args.args[1]) == symbols[1:]
+
+
+def test_batch_replays_distinct_visible_raw_receipts_without_per_symbol_selects(db):
+    symbols = seed(db, 27)
+    for row in db.query(TaiwanStockQuoteSnapshot).filter_by(quote_time=at(10)):
+        original = db.get(RawFetchResult, row.raw_result_id)
+        raw = RawFetchResult(source_id=original.source_id, fetched_at=original.fetched_at,
+                             parser_version=original.parser_version, content_hash=row.stock_id, raw_text="{}")
+        db.add(raw)
+        db.flush()
+        row.raw_result_id = raw.id
+    db.commit()
+    db.expunge_all()
+    statements = []
+    def record(_conn, _cursor, statement, _params, _context, _many):
+        statements.append(statement)
+    event.listen(db.bind, "before_cursor_execute", record)
+    try:
+        result = read_taiwan_watchlist_instrument_states(db, instrument_ids=symbols, requested_at=at(10, 4))
+    finally:
+        event.remove(db.bind, "before_cursor_execute", record)
+    assert list(result) == list(symbols)
+    assert not any(stmt.startswith("SELECT raw_fetch_result.raw_text ") for stmt in statements)
+    assert all(item["price"] == 102 for item in result.values())
+
+
 def test_header_uses_summary_and_aggregate_without_materializing_universe(db):
     for provider, clock in [("first", at(10)), ("second", at(10, 4))]:
         db.add(TaiwanIntradayStockState(provider=provider, market="TWSE", stock_id="2330", trade_date=DAY,

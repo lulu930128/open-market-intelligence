@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Load, Session
 
 from app.db.models import USStockMaster, USWatchlistGroup, USWatchlistItem
 from app.us_market.errors import (
@@ -224,7 +224,10 @@ def _us_watchlist_item_to_dict(
         .filter(USStockMaster.symbol == item.symbol)
         .first()
     )
+    return _project_watchlist_item(item, stock)
 
+
+def _project_watchlist_item(item: USWatchlistItem, stock: USStockMaster | None) -> dict:
     return {
         "id": item.id,
         "group_id": item.group_id,
@@ -264,7 +267,10 @@ def list_us_watchlist_items(
     limit: int = 100,
     offset: int = 0,
 ) -> list[dict]:
-    query = db.query(USWatchlistItem)
+    query = (db.query(USWatchlistItem, USStockMaster)
+             .outerjoin(USStockMaster, USStockMaster.symbol == USWatchlistItem.symbol)
+             .options(Load(USStockMaster).load_only(
+                 USStockMaster.security_name, USStockMaster.exchange, USStockMaster.asset_type)))
 
     if group_id is not None:
         get_us_watchlist_group(db, group_id)
@@ -291,7 +297,7 @@ def list_us_watchlist_items(
         .all()
     )
 
-    return [_us_watchlist_item_to_dict(db, item) for item in items]
+    return [_project_watchlist_item(item, stock) for item, stock in items]
 
 
 def list_us_watchlist_symbols(

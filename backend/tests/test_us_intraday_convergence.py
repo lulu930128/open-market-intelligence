@@ -28,6 +28,25 @@ def _seed_revalidated_daily_reference(db, *, trade_date, close_price):
     db.commit()
 
 
+def test_weekly_chart_pins_calendar_for_one_read_and_observes_the_next_revision():
+    with _db() as db:
+        _seed_revalidated_daily_reference(db, trade_date=date(2026, 10, 1), close_price=198)
+        calendars = [
+            {"markets": {"us": {"verified_years": [2026], "holidays": days}}}
+            for days in ({}, {"2026-10-06": "fixture closure"})
+        ]
+        with patch("app.market.exchange_calendar_cache.read_exchange_calendar_cache",
+                   side_effect=calendars) as lookup:
+            charts = [
+                read_us_daily_ohlcv_chart(db, symbol="AAPL", timeframe="weekly", bars=104, now=START)
+                for _ in calendars
+            ]
+        assert lookup.call_count == 2
+        assert charts[0]["points"] == charts[1]["points"]
+        assert date(2026, 10, 6) in charts[0]["missing_trade_dates"]
+        assert date(2026, 10, 6) not in charts[1]["missing_trade_dates"]
+
+
 def platform_fixture(db, counts, calls, now=AFTER_HOURS):
     def fetch(_route, requirement):
         symbol = requirement.target.instrument.symbol

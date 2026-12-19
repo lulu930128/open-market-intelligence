@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
+import os
+from tempfile import NamedTemporaryFile
 from pathlib import Path, PurePosixPath
 import shutil
 import stat
@@ -161,3 +163,39 @@ __all__ = [
     "validate_zip_archive",
     "write_bounded_stream",
 ]
+
+
+def file_sha256(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def verified_copy(source: Path, target: Path, expected: str, stage: bool) -> str:
+    if not source.is_file() or source.resolve() == target.resolve():
+        raise ValueError(f"Missing or overlapping source: {source}")
+    if file_sha256(source) != expected:
+        raise ValueError(f"Source digest mismatch: {source}")
+    if target.exists() or not stage:
+        if file_sha256(target) != expected:
+            raise ValueError(f"Target digest conflict: {target}")
+        return "already_verified"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(dir=target.parent, prefix=".omi-precopy-", suffix=".part", delete=False) as out:
+        tmp = Path(out.name)
+    try:
+        with source.open("rb") as stream, tmp.open("wb") as out:
+            shutil.copyfileobj(stream, out, 1024 * 1024)
+            out.flush()
+            os.fsync(out.fileno())
+        if file_sha256(tmp) != expected:
+            raise ValueError(f"Copied digest mismatch: {source}")
+        # Link within the destination volume. Atomic publication cannot replace a rival file.
+        try:
+            os.link(tmp, target)
+        except FileExistsError:
+            if file_sha256(target) != expected:
+                raise ValueError(f"Concurrent target conflict: {target}") from None
+            return "already_verified"
+        return "copied"
+    finally:
+        tmp.unlink(missing_ok=True)

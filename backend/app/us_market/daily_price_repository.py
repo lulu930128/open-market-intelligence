@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+from collections import namedtuple
 from datetime import datetime, time, timezone
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
 from pydantic import ValidationError
-from sqlalchemy.orm import Load, Session
+from sqlalchemy.orm import Bundle, Session
 
+from app.db.market_history import history_rows
 from app.db.models import RawFetchResult, SourceRegistry, USDailyPrice
 from app.market_data.candidate_repository import (
     CandidateReadLimitExceeded,
@@ -38,19 +40,51 @@ from app.us_market.trading_calendar import us_session_close_time
 US_EASTERN = ZoneInfo("America/New_York")
 
 
+class _CandidateColumns(Bundle):
+    """Return plain immutable fields instead of tracking thousands of ORM entities."""
+
+    def __init__(self, name, model, fields):
+        self.record = namedtuple(name, fields)
+        super().__init__(name, *(getattr(model, field) for field in self.record._fields))
+
+    def create_row_processor(self, query, procs, labels):
+        record = self.record
+        first, *rest = procs
+
+        def project(row):
+            identity = first(row)
+            # An outer join with no matching receipt/source must remain absent.
+            return None if identity is None else record(identity, *(get(row) for get in rest))
+
+        return project
+
+
+_DAILY_FIELDS = _CandidateColumns("daily", USDailyPrice, (
+    "id", "symbol", "provider", "trade_date", "currency", "open_price", "high_price", "low_price",
+    "close_price", "trade_volume", "trade_volume_decimal", "volume_unit", "volume_status",
+    "authority", "finalization", "price_basis", "event_at", "source_id", "raw_result_id",
+    "raw_payload_hash", "raw_contract_version",
+))
+_RECEIPT_FIELDS = _CandidateColumns("receipt", RawFetchResult, (
+    "id", "source_id", "fetched_at", "parser_version", "content_hash",
+))
+_SOURCE_FIELDS = _CandidateColumns("source", SourceRegistry, ("id", "source_type", "source_name"))
+
+
 def _aware_utc(value: datetime) -> datetime:
     if value.tzinfo is None or value.utcoffset() is None:
         return value.replace(tzinfo=timezone.utc)
     return value.astimezone(timezone.utc)
 
 
-def _load_bounded_candidate_rows(rows_query, *, max_rows: int):
+def _load_bounded_candidate_rows(rows_query, *, max_rows: int, start=None, end=None):
     """Return every candidate or reject overflow, without one query per provider.
 
     The fetch order cannot affect provider selection. The gateway receives
     the same sorted set only after the complete request fits its row bound.
     """
-    rows = rows_query.limit(max_rows + 1).all()
+    rows = history_rows(rows_query.limit(max_rows + 1), region="US", start=start, end=end,
+                        anchor=USDailyPrice.trade_date, slots=[(0, USDailyPrice)])
     if len(rows) > max_rows:
         raise CandidateReadLimitExceeded(
             "US daily candidate read exceeded max_rows; narrow the requested range"
@@ -107,19 +141,7 @@ class USDailyBarRepository:
 
     def _candidate_rows(self):
         return (
-            self._db.query(USDailyPrice, RawFetchResult, SourceRegistry)
-            .options(
-                # Eligibility and lineage need receipt metadata, not the payload
-                # repeated by every joined Daily row. Reject deferred IO here.
-                Load(RawFetchResult).load_only(
-                    RawFetchResult.id,
-                    RawFetchResult.source_id,
-                    RawFetchResult.fetched_at,
-                    RawFetchResult.parser_version,
-                    RawFetchResult.content_hash,
-                    raiseload=True,
-                )
-            )
+            self._db.query(_DAILY_FIELDS, _RECEIPT_FIELDS, _SOURCE_FIELDS).select_from(USDailyPrice)
             .outerjoin(RawFetchResult, RawFetchResult.id == USDailyPrice.raw_result_id)
             .outerjoin(SourceRegistry, SourceRegistry.id == USDailyPrice.source_id)
         )
@@ -132,7 +154,7 @@ class USDailyBarRepository:
                  .filter(USDailyPrice.symbol.in_(aliases),
                          USDailyPrice.trade_date.between(start_date, end_date),
                          us_daily_visible_receipt_filter(available_at)))
-        rows = _load_bounded_candidate_rows(query, max_rows=max_rows * len(keys))
+        rows = _load_bounded_candidate_rows(query, max_rows=max_rows * len(keys), start=start_date, end=end_date)
         # The query returned a stable order. Coalesce legacy aliases into that
         # same order before passing the complete per-instrument set to the reader.
         canonical = {key: symbol for symbol, candidates in keys.items() for key in candidates}
@@ -240,7 +262,7 @@ class USDailyBarRepository:
             rows_query = rows_query.filter(us_daily_visible_receipt_filter(query.available_at))
         rows = _load_bounded_candidate_rows(
             rows_query,
-            max_rows=query.max_rows,
+            max_rows=query.max_rows, start=query.start_date, end=query.end_date,
         )
 
         return self._decode_rows(query, rows)
@@ -252,6 +274,8 @@ class USDailyBarRepository:
         raw_ids: dict[tuple[str, str], list[int]] = {}
         rejections: list[CandidateRowRejection] = []
         accepted_keys: set[tuple[str, str, object]] = set()
+        registered_providers = tuple(d.provider_key for d in self._descriptors
+                                     if instrument.instrument_type in d.instrument_types)
         for row, raw, source in rows:
             provider = str(row.provider or "").strip().lower()
             source_name = str(source.source_name if source is not None else "").strip()
@@ -261,8 +285,7 @@ class USDailyBarRepository:
                 raw,
                 source,
                 instrument_type=instrument.instrument_type,
-                registered_providers=tuple(d.provider_key for d in self._descriptors
-                                           if instrument.instrument_type in d.instrument_types),
+                registered_providers=registered_providers,
             )
             if issue is not None:
                 rejections.append(

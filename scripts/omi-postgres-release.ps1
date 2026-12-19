@@ -23,7 +23,24 @@ try {
         $options += @($AppliedReceipt, $RollbackReceipt)
     }
     if ($Action -eq 'RestoreTest') {
-        if (!$BackupDirectory) { throw 'Missing private backup directory' }
+        if (!$BackupDirectory) {
+            # Use the same host Settings as the backend, without opening the primary DB.
+            $backend = Join-Path $PSScriptRoot '..\backend'
+            $category = & $python -B -c "import sys; sys.path.insert(0, sys.argv[1]); from app.config import settings; print(settings.cold_category_path('backup'))" $backend
+            if ($LASTEXITCODE -or !$category -or !(Test-Path -LiteralPath $category -PathType Container)) {
+                throw 'Cold backup category unavailable'
+            }
+            $parent = Join-Path $category 'PostgreSQL'
+            [IO.Directory]::CreateDirectory($parent) | Out-Null
+            $BackupDirectory = Join-Path $parent ([guid]::NewGuid().ToString('N'))
+            $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+            $acl = [Security.AccessControl.DirectorySecurity]::new()
+            $acl.SetAccessRuleProtection($true, $false)
+            $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+                $sid, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
+            [IO.Directory]::CreateDirectory($BackupDirectory, $acl) | Out-Null
+            Write-Output "BackupDirectory=$BackupDirectory"
+        }
         $options += @((Get-Item -LiteralPath $BackupDirectory).FullName)
     }
     & $python -B -u (Join-Path $PSScriptRoot 'omi_postgres_release.py') @options

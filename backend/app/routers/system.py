@@ -1,5 +1,7 @@
 import sys
 from time import perf_counter
+from datetime import date
+from typing import Literal
 
 from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi.responses import JSONResponse
@@ -41,6 +43,18 @@ def _us_canonical_shadow_symbol_count() -> int:
             if item.strip()
         }
     )
+
+
+@router.get("/market-history")
+def market_history_readback(region: Literal["TW", "US"], day: date,
+                            interval: Literal["1m", "1d"], symbol: str = Query(min_length=1, max_length=32),
+                            venue: Literal["TWSE", "TPEX"] = "TWSE", db: Session = Depends(get_db)):
+    from fastapi import HTTPException
+    from app.market_history_diagnostics import inspect_history
+    try:
+        return inspect_history(db, region=region, symbol=symbol, day=day, interval=interval, venue=venue)
+    except (ValueError, LookupError):
+        raise HTTPException(status_code=422, detail="Invalid historical date or instrument") from None
 
 
 @router.get("/health")

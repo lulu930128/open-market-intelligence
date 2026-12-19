@@ -5,6 +5,7 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 from itertools import groupby
 import json
+import os
 from pathlib import Path
 from typing import Any, Iterable
 from uuid import uuid4
@@ -13,6 +14,7 @@ from sqlalchemy import func, insert
 from sqlalchemy.orm import Session
 
 from app.config import settings
+from app.us_market.ownership_13f_storage import holdings_read_path, is_cold_native
 from app.db.models import (
     USSec13FFiling,
     USSec13FManager,
@@ -164,7 +166,7 @@ def _aggregate_rows(
     if manager_id is not None and not normalized_symbols:
         mapping_join = "LEFT JOIN identifier_map m ON m.cusip = h.cusip"
     return iter_13f_parquet_context(
-        [Path(item.holdings_path) for item in partitions],
+        [holdings_read_path(item) for item in partitions],
         f"""
         SELECT
           m.symbol,
@@ -241,7 +243,7 @@ def _coverage(
             "computed_at": materialized.computed_at.isoformat(),
         }
     rows = query_13f_parquet_context(
-        [Path(item.holdings_path) for item in partitions],
+        [holdings_read_path(item) for item in partitions],
         """
         SELECT
           count(*)::BIGINT AS total_rows,
@@ -656,6 +658,41 @@ def recent_13f_reporting_window(contract: dict[str, Any], *, quarters: int, obse
                 "decision_usable": False, "evidence_role": "delayed_reported_holdings"}}
 
 
+def get_13f_storage_contract(db: Session) -> dict[str, Any]:
+    """Explicit diagnostic: inspect registered files and receipts, never hash or scan the tree."""
+    partitions = (
+        db.query(USSec13FWarehousePartition).filter_by(is_current=True)
+        .order_by(USSec13FWarehousePartition.period_key).all()
+    )
+    rows = []
+    counts = {"hdd": 0, "legacy": 0, "unavailable": 0}
+    for part in partitions:
+        selected = None
+        location = "unavailable"
+        try:
+            selected = holdings_read_path(part)
+            if part.status == "completed" and selected.is_file() and selected.stat().st_size == part.file_size_bytes:
+                location = "legacy"
+                if is_cold_native(part) or (settings.us_sec_13f_cold_enabled and selected != Path(part.holdings_path)):
+                    location = "hdd"
+        except (OSError, ValueError):
+            pass
+        counts[location] += 1
+        rows.append({"period_key": part.period_key, "rows": part.row_count, "location": location,
+                     "selected_path": str(selected) if selected is not None else None})
+    healthy = bool(rows) and not counts["unavailable"] and (not settings.us_sec_13f_cold_enabled or not counts["legacy"])
+    return {
+        "contract_version": CONTRACT_VERSION, "as_of": datetime.now(timezone.utc).isoformat(),
+        "status": "current" if healthy else "partial",
+        "warehouse": {"diagnostic": "registered_partition_read_paths", "pid": os.getpid(),
+                      "source_path": str(Path(__file__).resolve()), "cold_enabled": settings.us_sec_13f_cold_enabled,
+                      "cold_root": str(settings.omi_cold_storage_root) if settings.omi_cold_storage_root else None,
+                      "publication": str(settings.postgres_publication_id) if settings.postgres_publication_id else None,
+                      "partition_count": len(rows), "row_count": sum(item.row_count for item in partitions),
+                      "read_locations": counts, "partitions": rows},
+    }
+
+
 def get_13f_coverage_contract(db: Session) -> dict[str, Any]:
     partitions = _current_partitions(db)
     release_ids = [item.dataset_release_id for item in partitions]
@@ -702,7 +739,7 @@ def get_13f_coverage_contract(db: Session) -> dict[str, Any]:
             "partition_count": len(partitions),
             "row_count": sum(item.row_count for item in partitions),
             "file_size_bytes": sum(item.file_size_bytes for item in partitions),
-            "storage_budget_bytes": int(float(settings.us_sec_13f_storage_budget_gb) * 1024**3),
+            "storage_budget_bytes": None if settings.us_sec_13f_cold_enabled else int(float(settings.us_sec_13f_storage_budget_gb) * 1024**3),
             "manifest": {
                 "status": (
                     "missing"

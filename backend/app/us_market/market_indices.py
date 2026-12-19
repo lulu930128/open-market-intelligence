@@ -216,6 +216,10 @@ def _item_from_truth(
             and observation.trade_date == requested_close_date
             and observation.observation_id == close_evidence.observation_id
         )
+    elif observation is not None and observation.kind is USObservationKind.CLOSE:
+        candidate = evidence_by_id.get(snapshot.close_roles.latest_completed_id)
+        if candidate is not None and candidate.observation_id == observation.observation_id:
+            close_evidence = candidate
     decision_usable = bool(
         facts_usable
         and current_for_requested_session

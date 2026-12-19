@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-import hashlib
+import os
 from pathlib import Path
 import shutil
 from typing import Any, Iterable, Iterator
@@ -9,7 +9,7 @@ import zipfile
 
 import duckdb
 
-from .archive import extract_zip_member, validate_zip_archive
+from .archive import extract_zip_member, file_sha256, validate_zip_archive
 from .form13f import table_members
 
 
@@ -32,14 +32,6 @@ def _sql_literal(value: str | Path) -> str:
     return "'" + str(value).replace("'", "''") + "'"
 
 
-def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with Path(path).open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 def _configured_compression(value: str) -> str:
     normalized = str(value or "").strip().lower()
     if normalized not in {"zstd", "snappy", "gzip", "lz4_raw", "uncompressed"}:
@@ -59,6 +51,7 @@ def build_13f_holdings_parquet(
     max_uncompressed_bytes: int,
     min_free_space_bytes: int,
     compression: str = "zstd",
+    immutable: bool = False,
 ) -> Form13FParquetBuild:
     inventory = validate_zip_archive(
         archive_path,
@@ -92,7 +85,7 @@ def build_13f_holdings_parquet(
         staging / "SUBMISSION.tsv",
         max_bytes=max_uncompressed_bytes,
     )
-    temporary = destination.with_name(f"{destination.name}.part")
+    temporary = staging / "holdings.part" if immutable else destination.with_name(f"{destination.name}.part")
     temporary.unlink(missing_ok=True)
     compression_value = _configured_compression(compression)
 
@@ -217,10 +210,20 @@ def build_13f_holdings_parquet(
         raise ValueError(
             "13F Parquet contains invalid reported-value rows; release not promoted."
         )
-    temporary.replace(destination)
+    digest = file_sha256(temporary)
+    if immutable:
+        try:
+            os.link(temporary, destination)
+        except FileExistsError:
+            if file_sha256(destination) != digest:
+                raise ValueError("Existing cold holdings digest conflict") from None
+        finally:
+            temporary.unlink(missing_ok=True)
+    else:
+        temporary.replace(destination)
     return Form13FParquetBuild(
         holdings_path=destination,
-        holdings_sha256=_sha256_file(destination),
+        holdings_sha256=digest,
         file_size_bytes=destination.stat().st_size,
         row_count=int(summary[0]),
         distinct_cusip_count=int(summary[1]),

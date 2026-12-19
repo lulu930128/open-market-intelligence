@@ -2,9 +2,14 @@ from __future__ import annotations
 
 from pathlib import Path
 import shutil
+import runpy
+import sys
+from contextlib import redirect_stdout
+from io import StringIO
+import json
 import unittest
 from unittest.mock import Mock, patch
-from uuid import uuid4
+from tempfile import TemporaryDirectory
 import zipfile
 
 from sqlalchemy import create_engine
@@ -34,10 +39,9 @@ from app.us_market.ownership_13f_analytics import (
     rebuild_13f_symbol_quarter_projections,
 )
 from app.us_market.ownership_13f_mapping import _candidate_cusips, sync_13f_identifier_mappings
-from app.us_market.ownership_13f_service import ingest_13f_release
-
-
-FIXTURE_ROOT = Path(__file__).parent / "fixtures" / "us_sec"
+from app.us_market.ownership_13f_service import ingest_13f_release, sync_13f_release
+from app.us_market.ownership_13f_storage import archive_root, holdings_read_path, raw_release_path
+from app.us_market.sec_ownership.archive import file_sha256
 
 
 def _write_release(path: Path, *, invalid_value: bool = False) -> None:
@@ -80,6 +84,7 @@ def _write_release(path: Path, *, invalid_value: bool = False) -> None:
 
 class USSec13FEngineTests(unittest.TestCase):
     def setUp(self) -> None:
+        self.enterContext(patch.object(settings, "us_sec_13f_cold_enabled", False))
         self.engine = create_engine("sqlite:///:memory:")
         Base.metadata.create_all(bind=self.engine)
         self.db = Session(self.engine)
@@ -95,13 +100,87 @@ class USSec13FEngineTests(unittest.TestCase):
             )
         )
         self.db.commit()
-        self.root = FIXTURE_ROOT / f".{uuid4().hex}-13f-engine"
-        self.root.mkdir()
+        self.root = Path(self.enterContext(TemporaryDirectory(prefix="tmp-13f-engine-")))
 
     def tearDown(self) -> None:
         self.db.close()
         self.engine.dispose()
-        shutil.rmtree(self.root, ignore_errors=True)
+
+    def test_cold_revision_retains_sources_and_fails_closed(self) -> None:
+        cold = self.root / "cold"
+        for category in ("fundamentals", "raw"):
+            (cold / category).mkdir(parents=True)
+        period = "2026Q1"
+        url = "https://www.sec.gov/files/structureddata/data/form-13f-data-sets/2026q1_form13f.zip"
+        old = cold / "raw" / "US" / "SEC" / "archives" / "form-13f" / period / "form13f.zip"
+        old.parent.mkdir(parents=True)
+        _write_release(old)
+        old_digest = file_sha256(old)
+        revision = self.root / "revision.zip"
+        shutil.copyfile(old, revision)
+        with zipfile.ZipFile(revision, "a") as zipped:
+            zipped.writestr("README.txt", "republication")
+        broken = self.root / "invalid.zip"
+        _write_release(broken, invalid_value=True)
+
+        with (
+            patch.object(settings, "omi_cold_storage_root", cold),
+            patch.object(settings, "us_sec_13f_cold_enabled", True),
+            patch.object(settings, "us_sec_user_agent", "test test@example.com"),
+            patch.object(settings, "us_sec_13f_storage_budget_gb", 0),
+            patch.object(settings, "us_sec_ownership_min_free_space_gb", 0),
+            patch("app.us_market.ownership_13f_service._warehouse_usage_bytes", side_effect=AssertionError("tree scan")),
+            patch("app.us_market.ownership_13f_service.sec_provider.open_sec_dataset_stream") as fetch,
+        ):
+            ingest_13f_release(self.db, period_key=period, source_url=url, archive_path=old)
+            fetch.return_value.iter_content.return_value = [broken.read_bytes()]
+            with self.assertRaisesRegex(ValueError, "invalid reported-value"):
+                sync_13f_release(self.db, period_key=period, source_url=url, force_download=True)
+            current = self.db.query(USSec13FWarehousePartition).filter_by(is_current=True).one()
+            self.assertEqual(current.source_sha256, old_digest)
+            self.assertEqual(file_sha256(old), old_digest)
+            self.assertTrue(raw_release_path(archive_root(), period, file_sha256(broken)).is_file())
+            fetch.return_value.iter_content.return_value = [revision.read_bytes()]
+            updated_url = url.replace("/2026q1_", "/revised/2026q1_")
+            result = sync_13f_release(self.db, period_key=period, source_url=updated_url)
+            self.assertTrue(result["downloaded"])
+            current = self.db.query(USSec13FWarehousePartition).filter_by(is_current=True).one()
+            revised = raw_release_path(archive_root(), period, file_sha256(revision))
+            self.assertEqual(file_sha256(revised), file_sha256(revision))
+            self.assertEqual(file_sha256(old), old_digest)
+            replay = ingest_13f_release(self.db, period_key=period, source_url=updated_url, archive_path=revision)
+            self.assertTrue(replay["idempotent"])
+            from app.us_market.ownership_13f_manifest import refresh_13f_manifest
+            scripts = Path(__file__).resolve().parents[2] / "scripts"
+            html = f'<a href="{updated_url}">2026 Q1 revised</a>'
+            with (
+                patch("app.us_market.ownership_13f_manifest.sec_provider.fetch_sec_13f_dataset_manifest_html",
+                      return_value=(html, "https://www.sec.gov/")),
+                patch.object(settings, "us_sec_ownership_cache_path", self.root / "ssd"),
+                patch.object(sys, "path", [str(scripts), *sys.path]),
+                patch.object(sys, "argv", ["verify", "--verify-cold", "--require-full-history"]),
+                patch("app.db.session.SessionLocal", return_value=self.db),
+                redirect_stdout(StringIO()) as printed,
+            ):
+                refresh_13f_manifest()
+                rc = runpy.run_path(str(scripts / "verify-us-sec-13f-warehouse.py"))["main"]()
+                self.assertEqual(rc, 0, printed.getvalue())
+                self.assertEqual(json.loads(printed.getvalue())["completed_manifest_count"], 1)
+            stored = Path(current.holdings_path)
+            self.assertTrue(stored.is_absolute() and stored.is_file())
+            with patch("app.us_market.ownership_13f_storage.file_sha256", side_effect=AssertionError("read hash")):
+                self.assertEqual(holdings_read_path(current), stored)
+                with patch.object(settings, "us_sec_13f_cold_enabled", False):
+                    self.assertEqual(holdings_read_path(current), stored)
+                stored.with_suffix(".verified.json").unlink()
+                with self.assertRaises(FileNotFoundError):
+                    holdings_read_path(current)
+            missing = self.root / "unmounted"
+            with patch.object(settings, "omi_cold_storage_root", missing):
+                with self.assertRaises(FileNotFoundError):
+                    ingest_13f_release(self.db, period_key="2026Q2", source_url=url, archive_path=old)
+                self.assertFalse(missing.exists())
+            self.assertEqual(self.db.query(USSecDatasetRelease).count(), 3)
 
     def test_ingestion_promotes_partition_and_preserves_filing_semantics(self) -> None:
         archive = self.root / "release.zip"

@@ -11,9 +11,10 @@ from decimal import Decimal
 from zoneinfo import ZoneInfo
 
 from pydantic import ValidationError
-from sqlalchemy import and_, case, func, or_
-from sqlalchemy.orm import Load, Session
+from sqlalchemy import Integer, String, and_, case, column, func, or_, select, true, values
+from sqlalchemy.orm import Bundle, Load, Session
 
+from app.db.market_history import history_rows
 from app.db.models import (
     MarketIntradayBar,
     MarketIntradayBarLineage,
@@ -229,14 +230,30 @@ class USQuoteRepository:
             return
         rows = self._quote_rows(cutoff)
         model = USQuoteSnapshot
-        lane = case(*[(and_(model.provider == provider, model.symbol.in_(symbols)), limit)
-                      for (provider, limit), symbols in lanes.items()], else_=0)
-        ranked = (rows.with_entities(model.id.label("quote_id"), lane.label("budget"),
-            func.row_number().over(partition_by=(model.symbol, model.provider),
-                order_by=(model.event_at.desc(), model.id.desc())).label("position"))
-            .filter(model.symbol.in_(tuple(requirements)), model.provider.in_({p for p, _ in lanes}))
-            .subquery())
-        for row in rows.join(ranked, ranked.c.quote_id == model.id).filter(ranked.c.position <= ranked.c.budget):
+        if self._db.get_bind().dialect.name == "postgresql":
+            # Seek the existing provider/symbol/event index once per lane.
+            # Rank only cache-visible receipts, just as for a single quote.
+            budgets = values(
+                column("symbol", String), column("provider", String), column("budget", Integer),
+                name="quote_budgets",
+            ).data([(symbol, provider, limit)
+                    for (provider, limit), symbols in lanes.items() for symbol in symbols])
+            recent = (rows.with_entities(model.id.label("quote_id"))
+                      .filter(model.symbol == budgets.c.symbol, model.provider == budgets.c.provider)
+                      .order_by(model.event_at.desc(), model.id.desc()).limit(budgets.c.budget)
+                      .correlate(budgets).statement.lateral())
+            selected_ids = select(recent.c.quote_id).select_from(budgets.join(recent, true()))
+            selected = rows.filter(model.id.in_(selected_ids))
+        else:
+            lane = case(*[(and_(model.provider == provider, model.symbol.in_(symbols)), limit)
+                          for (provider, limit), symbols in lanes.items()], else_=0)
+            ranked = (rows.with_entities(model.id.label("quote_id"), lane.label("budget"),
+                func.row_number().over(partition_by=(model.symbol, model.provider),
+                    order_by=(model.event_at.desc(), model.id.desc())).label("position"))
+                .filter(model.symbol.in_(tuple(requirements)), model.provider.in_({p for p, _ in lanes}))
+                .subquery())
+            selected = rows.join(ranked, ranked.c.quote_id == model.id).filter(ranked.c.position <= ranked.c.budget)
+        for row in selected:
             self._preloaded[row[0].symbol][1].append(row)
 
     def read_quote_candidates(self, requirement: DataRequirementV2) -> QuoteCandidateBatch:
@@ -448,7 +465,7 @@ class USIntradayBarRepository:
         if not eligible_providers:
             return None
         latest = (
-            self._db.query(func.max(MarketIntradayBar.bar_time))
+            self._db.query(MarketIntradayBar.bar_time)
             .join(
                 MarketIntradayBarLineage,
                 MarketIntradayBarLineage.bar_id == MarketIntradayBar.id,
@@ -457,6 +474,10 @@ class USIntradayBarRepository:
             .filter(MarketIntradayBar.market == instrument.venue)
             .filter(MarketIntradayBar.interval == interval)
             .filter(MarketIntradayBar.provider.in_(eligible_providers))
+            # Walk the symbol/venue/interval time index from the newest row.
+            # MAX across the lineage join can probe every historical minute.
+            .order_by(MarketIntradayBar.bar_time.desc(), MarketIntradayBar.id.desc())
+            .limit(1)
             .scalar()
         )
         return _utc(latest) if latest is not None else None
@@ -481,21 +502,28 @@ class USIntradayBarRepository:
         if limit <= 0:
             return []
         query = (
+            # The decoder only consumes these scalar fields. Hydrating four ORM
+            # entities per minute competes with both readers and the materializer.
             self._db.query(
-                MarketIntradayBar,
-                MarketIntradayBarLineage,
-                RawFetchResult,
-                SourceRegistry,
+                Bundle("bar", MarketIntradayBar.id, MarketIntradayBar.provider,
+                       MarketIntradayBar.source, MarketIntradayBar.stock_id,
+                       MarketIntradayBar.symbol, MarketIntradayBar.market,
+                       MarketIntradayBar.interval, MarketIntradayBar.bar_time,
+                       MarketIntradayBar.open_price, MarketIntradayBar.high_price,
+                       MarketIntradayBar.low_price, MarketIntradayBar.close_price,
+                       MarketIntradayBar.trade_volume, MarketIntradayBar.volume_status,
+                       MarketIntradayBar.trade_value),
+                Bundle("lineage", MarketIntradayBarLineage.provider, MarketIntradayBarLineage.source,
+                       MarketIntradayBarLineage.raw_result_id, MarketIntradayBarLineage.source_interval,
+                       MarketIntradayBarLineage.raw_contract_version, MarketIntradayBarLineage.authority,
+                       MarketIntradayBarLineage.event_at, MarketIntradayBarLineage.received_at,
+                       MarketIntradayBarLineage.fetched_at, MarketIntradayBarLineage.finalization,
+                       MarketIntradayBarLineage.provider_timeframe),
+                Bundle("raw", RawFetchResult.id, RawFetchResult.source_id,
+                       RawFetchResult.parser_version, RawFetchResult.content_hash),
+                Bundle("source", SourceRegistry.id, SourceRegistry.source_name),
             )
-            .options(
-                Load(RawFetchResult).load_only(
-                    RawFetchResult.id,
-                    RawFetchResult.source_id,
-                    RawFetchResult.fetched_at,
-                    RawFetchResult.parser_version,
-                    RawFetchResult.content_hash,
-                )
-            )
+            .select_from(MarketIntradayBar)
             .join(
                 MarketIntradayBarLineage,
                 MarketIntradayBarLineage.bar_id == MarketIntradayBar.id,
@@ -529,14 +557,9 @@ class USIntradayBarRepository:
                     ),
                 )
             )
-        return (
-            query.order_by(
-                MarketIntradayBar.bar_time.desc(),
-                MarketIntradayBar.id.desc(),
-            )
-            .limit(limit)
-            .all()
-        )
+        page = query.order_by(MarketIntradayBar.bar_time.desc(), MarketIntradayBar.id.desc()).limit(limit)
+        return history_rows(page, region="US", start=request.start_at, end=request.end_at, anchor=MarketIntradayBar.bar_time,
+                            slots=[(0, MarketIntradayBar), (1, MarketIntradayBarLineage)])
 
     def read_bar_candidates(self, requirement: DataRequirementV2) -> BarCandidateBatch:
         if not isinstance(requirement.target, InstrumentTarget) or not isinstance(requirement.request, BarCapabilityRequest) or requirement.request.capability_id != "intraday.bars" or requirement.target.instrument.market is not Market.US:

@@ -11,6 +11,31 @@ DAY=date(2026,9,1)
 NOW=datetime(2026,9,1,9,5,tzinfo=TAIPEI)
 
 
+def test_close_index_only_skips_absent_members_and_rechecks_raw_bytes(monkeypatch):
+    from hashlib import sha256
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from collections import OrderedDict
+    from app.market import intraday_repository as repo
+    monkeypatch.setattr(repo, "_closing_members", OrderedDict())
+    loads = Mock(wraps=repo.json.loads)
+    monkeypatch.setattr(repo.json, "loads", loads)
+    body = repo.json.dumps(dict(market="TWSE", trade_date=DAY.isoformat(),
+                                component_stock_rows=[{"code": "2330"}, {"code": "2330"}]))
+    raw = SimpleNamespace(raw_text=body, content_hash=sha256(body.encode()).hexdigest(), error_message=None)
+    def read(symbol):
+        return repo._closing_payload(raw, SimpleNamespace(venue="TWSE", symbol=symbol), DAY.isoformat())
+    assert len(read("2330")["component_stock_rows"]) == 2
+    assert read("1102") is None and loads.call_count == 1
+    assert len(read("2330")["component_stock_rows"]) == 2 and loads.call_count == 2
+    raw.error_message = "must revalidate"
+    assert read("1102") is not None and loads.call_count == 3
+    raw.error_message = None
+    raw.raw_text += " "
+    with pytest.raises(ValueError, match="hash mismatch"):
+        read("1102")
+
+
 def quote(symbol='00981A', minute=2, *, volume=0, state=TradeObservationState.INDICATIVE_OBSERVED):
     instrument=INSTRUMENT.model_copy(update={'symbol':symbol})
     event=NOW.replace(minute=minute)

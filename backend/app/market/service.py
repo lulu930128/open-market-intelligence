@@ -6,6 +6,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
+from app.db.market_history import historical_page
 from app.db.models import (
     FinancialMetricQuarterly,
     InstitutionalTradeDaily,
@@ -535,7 +536,7 @@ def get_latest_stock_institutional_trade(db: Session, stock_id: str, *, to_date:
     return query.order_by(InstitutionalTradeDaily.trade_date.desc()).first()
 
 
-def list_stock_institutional_trade_history(db: Session, stock_id: str, from_date: date | None = None, to_date: date | None = None, limit: int = 250, ascending: bool = True, *, requested_at: datetime | None = None) -> list[InstitutionalTradeDaily]:
+def list_stock_institutional_trade_history(db: Session, stock_id: str, from_date: date | None = None, to_date: date | None = None, limit: int = 250, ascending: bool = True, *, requested_at: datetime | None = None, archived: bool = False) -> list[InstitutionalTradeDaily]:
     query = db.query(InstitutionalTradeDaily).filter(InstitutionalTradeDaily.stock_id == stock_id)
     if requested_at is not None:
         query = query.join(RawFetchResult, RawFetchResult.id == InstitutionalTradeDaily.raw_result_id).filter(
@@ -544,7 +545,11 @@ def list_stock_institutional_trade_history(db: Session, stock_id: str, from_date
         query = query.filter(InstitutionalTradeDaily.trade_date >= from_date)
     if to_date is not None:
         query = query.filter(InstitutionalTradeDaily.trade_date <= to_date)
-    rows = query.order_by(InstitutionalTradeDaily.trade_date.desc()).limit(limit).all()
+    page = query.order_by(InstitutionalTradeDaily.trade_date.desc()).limit(limit)
+    rows = (
+        historical_page(page, InstitutionalTradeDaily, InstitutionalTradeDaily.trade_date, from_date, to_date)
+        if archived else page.all()
+    )
     if ascending:
         rows.reverse()
     return rows
@@ -614,6 +619,7 @@ def list_stock_margin_trade_history(
     ascending: bool = True,
     *,
     requested_at: datetime | None = None,
+    archived: bool = False,
 ) -> list[MarginTradingDaily]:
     query = db.query(MarginTradingDaily).filter(MarginTradingDaily.stock_id == stock_id)
     if requested_at is not None:
@@ -626,10 +632,10 @@ def list_stock_margin_trade_history(
     if to_date is not None:
         query = query.filter(MarginTradingDaily.trade_date <= to_date)
 
+    page = query.order_by(MarginTradingDaily.trade_date.desc()).limit(limit)
     rows = (
-        query.order_by(MarginTradingDaily.trade_date.desc())
-        .limit(limit)
-        .all()
+        historical_page(page, MarginTradingDaily, MarginTradingDaily.trade_date, from_date, to_date)
+        if archived else page.all()
     )
 
     if ascending:
@@ -807,6 +813,8 @@ def list_stock_monthly_revenue_history(
     to_date: date | None = None,
     limit: int = 120,
     ascending: bool = True,
+    *,
+    archived: bool = False,
 ) -> list[MonthlyRevenue]:
     query = db.query(MonthlyRevenue).filter(MonthlyRevenue.stock_id == stock_id)
 
@@ -816,7 +824,11 @@ def list_stock_monthly_revenue_history(
     if to_date is not None:
         query = query.filter(MonthlyRevenue.period <= to_date)
 
-    rows = query.order_by(MonthlyRevenue.period.desc()).limit(limit).all()
+    page = query.order_by(MonthlyRevenue.period.desc()).limit(limit)
+    rows = (
+        historical_page(page, MonthlyRevenue, MonthlyRevenue.period, from_date, to_date)
+        if archived else page.all()
+    )
 
     if ascending:
         rows.reverse()

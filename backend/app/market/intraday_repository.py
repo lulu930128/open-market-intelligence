@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections import defaultdict, namedtuple
+from collections import OrderedDict, defaultdict, namedtuple
+from threading import Lock
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from hashlib import sha256
@@ -12,6 +13,7 @@ from pydantic import ValidationError
 from sqlalchemy import case, func, inspect, select, text
 from sqlalchemy.orm import Bundle, Session, load_only
 
+from app.db.market_history import history_rows
 from app.db.models import (
     MarketIntradayBar,
     MarketIntradayBarLineage,
@@ -298,6 +300,38 @@ def _legacy_closing_receipt_time(payload, row, instrument, close, confirmed_at, 
     if not receipt_time or datetime.fromisoformat(receipt_time) != fetched_at:
         return None
     return receipt_time
+
+
+_closing_members = OrderedDict()
+_closing_members_lock = Lock()
+
+
+def _closing_payload(raw, instrument, day):
+    """Index absence only. Always verify bytes, and reparse every possible match."""
+    digest = sha256(raw.raw_text.encode()).hexdigest()
+    if digest != raw.content_hash:
+        raise ValueError("Closing receipt hash mismatch")
+    if not raw.error_message:
+        with _closing_members_lock:
+            indexed = _closing_members.get(digest)
+        if indexed is not None:
+            venue, trade_date, codes = indexed
+            if venue != instrument.venue or trade_date != day or instrument.symbol not in codes:
+                return None
+    payload = json.loads(raw.raw_text)
+    venue, trade_date = payload.get("market"), payload.get("trade_date")
+    rows = payload.get("component_stock_rows")
+    if (not raw.error_message and isinstance(venue, str) and len(venue) <= 12
+            and isinstance(trade_date, str) and len(trade_date) <= 10
+            and isinstance(rows, list) and len(rows) <= 5000
+            and all(isinstance(row, dict) and isinstance(row.get("code"), str)
+                    and len(row["code"]) <= 20 for row in rows)):
+        codes = frozenset(row["code"] for row in rows)
+        with _closing_members_lock:
+            _closing_members[digest] = (venue, trade_date, codes)
+            if len(_closing_members) > 128:
+                _closing_members.popitem(last=False)
+    return payload if venue == instrument.venue and trade_date == day else None
 
 
 def _closing_total_verdict(payload, row, instrument, close, confirmed_at, fetched_at, last, price, lots):
@@ -891,11 +925,11 @@ class TaiwanIntradayBarRepository:
         ).order_by(RawFetchResult.id.desc()).all()
         for (raw_id,) in ids:
             raw = self._db.get(RawFetchResult, raw_id)
-            if not raw.raw_text or sha256(raw.raw_text.encode()).hexdigest() != raw.content_hash:
+            if not raw.raw_text:
                 return None
             try:
-                payload = json.loads(raw.raw_text)
-                if payload.get("market") != instrument.venue or payload.get("trade_date") != close.date().isoformat():
+                payload = _closing_payload(raw, instrument, close.date().isoformat())
+                if payload is None:
                     continue
                 if raw.error_message:
                     signature = "1 validation error for MarketBreadthObservation\n  Value error, completed-session breadth cannot be provisional ["
@@ -1038,7 +1072,9 @@ class TaiwanIntradayBarRepository:
             .limit(request.max_bars * requirement.bounds.max_candidates + 1)
         )
         rows = (_sqlite_session_rows(self._db, query, bar_columns, lineage_columns)
-                if self._db.get_bind().dialect.name == "sqlite" else query.all())
+                if self._db.get_bind().dialect.name == "sqlite" else
+                history_rows(query, region="TW", start=request.start_at, end=request.end_at, anchor=bar.bar_time,
+                             slots=[(0, bar), (1, lineage)]))
         if len(rows) > request.max_bars * requirement.bounds.max_candidates:
             raise ValueError("intraday repository read exceeded bounded candidate rows")
         receipt_ids = sorted({lineage.raw_result_id for _, lineage, _ in rows if lineage.raw_result_id is not None})

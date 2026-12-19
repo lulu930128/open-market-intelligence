@@ -914,6 +914,8 @@ def _read_components(
     *,
     symbol: str,
     evaluated_at: datetime,
+    include_latest_series_date: bool = False,
+    latest_completed_session: bool = False,
 ) -> _USMarketTruthComponents:
     intraday_platform = USIntradayMarketPlatform(db)
     calendar = build_us_calendar_status(evaluated_at)
@@ -921,9 +923,6 @@ def _read_components(
     expected_trade_date = expected_us_intraday_trade_date(
         market_phase=market_phase,
         now=evaluated_at,
-    )
-    latest_trade_date = intraday_platform.latest_intraday_trade_date(
-        symbol=symbol,
     )
     target_trade_date = (
         expected_trade_date
@@ -937,28 +936,41 @@ def _read_components(
         bars=1000,
         now=evaluated_at,
     )
+    needs_stale_fallback = expected_trade_date is not None and not bars_read.result.resolved.bars
+    # Only the chart exposes the latest stored date. A headline with a
+    # selected bar needs no independent search across the symbol's history.
+    latest_trade_date = (
+        intraday_platform.latest_intraday_trade_date(symbol=symbol)
+        if include_latest_series_date or needs_stale_fallback else None
+    )
+    daily_read = USDailyOhlcvPlatform(db).read(symbol=symbol, bars=30, now=evaluated_at)
     if (
-        expected_trade_date is not None
-        and not bars_read.result.resolved.bars
+        needs_stale_fallback
         and latest_trade_date is not None
         and latest_trade_date != expected_trade_date
     ):
-        # Preserve one bounded stale-status observation without projecting a
-        # prior session as Today's series.
+        # A prior-session index interval close requires its whole regular
+        # session for continuity. A lone 16:00 boundary tick cannot prove it.
+        # Keep the single stale observation for other dates and strict daily reads.
+        fallback_bars = 1
+        if (not latest_completed_session
+                and quote_read.identity.instrument.instrument_type is InstrumentType.INDEX
+                and latest_trade_date == latest_completed_us_intraday_trade_date(now=evaluated_at)):
+            daily_close = _daily_close_evidence(
+                daily_read.result.resolved, target_dates={latest_trade_date}, evaluated_at=evaluated_at,
+            )
+            if _resolve_role(daily_close, trade_date=latest_trade_date) is None:
+                fallback_bars = 1000
         bars_read = intraday_platform.read_intraday_bars_for_trade_date(
             symbol=symbol,
             trade_date=latest_trade_date,
-            bars=1,
+            bars=fallback_bars,
             now=evaluated_at,
         )
     return _USMarketTruthComponents(
         quote_read=quote_read,
         bars_read=bars_read,
-        daily_read=USDailyOhlcvPlatform(db).read(
-            symbol=symbol,
-            bars=30,
-            now=evaluated_at,
-        ),
+        daily_read=daily_read,
         latest_intraday_trade_date=latest_trade_date,
     )
 
@@ -1400,6 +1412,7 @@ def _compose_us_intraday_series_projection(
     )
 
 
+@exchange_calendar_read_scope()
 def read_us_market_truth_snapshot(
     db: Session,
     *,
@@ -1412,6 +1425,7 @@ def read_us_market_truth_snapshot(
         db,
         symbol=symbol,
         evaluated_at=evaluated_at,
+        latest_completed_session=latest_completed_session,
     )
     return _compose_us_market_truth_snapshot(
         components=components,
@@ -1453,6 +1467,7 @@ def read_us_market_truth_bundle(
         db,
         symbol=symbol,
         evaluated_at=evaluated_at,
+        include_latest_series_date=True,
     )
     snapshot = _compose_us_market_truth_snapshot(
         components=components,

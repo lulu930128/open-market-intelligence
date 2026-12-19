@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.market.ohlc_overlay import aggregate_ohlc_points
 from app.market.calendar_status import build_us_calendar_status
+from app.market.exchange_calendar_cache import exchange_calendar_read_scope
 from app.us_market.daily_ohlcv_platform import USDailyOhlcvPlatform
 from app.us_market.intraday_platform import USIntradayMarketPlatform
 from app.us_market.historical_intraday import regular_intraday_coverage
@@ -142,6 +143,7 @@ def _project_overlay_period(overlay: dict, *, daily_points: list[dict], timefram
     }
 
 
+@exchange_calendar_read_scope()
 def read_us_daily_ohlcv_chart(
     db: Session,
     *,

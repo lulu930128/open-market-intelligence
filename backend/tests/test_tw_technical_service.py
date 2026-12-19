@@ -211,6 +211,29 @@ def _series_with_current_partial(
     )
 
 
+def test_input_recheck_preserves_fingerprint_and_full_quality_in_same_scope():
+    from app.market.technical_read_contract import technical_input_fingerprint
+    from app.market.tw_bar_service import taiwan_bar_read_scope
+    from app.market.tw_daily_day_state import TaiwanDailyDayState, TaiwanDailyState
+
+    series = _series()
+    missing = TaiwanDailyDayState(
+        instrument=series.instrument, trade_date=series.bars[-1].start_at.date(),
+        state=TaiwanDailyState.MISSING_EVIDENCE, market_open=None,
+        expected_session=True, blockers=("MISSING_EVIDENCE",),
+    )
+    series = series.model_copy(update={"day_states": (missing,)})
+    service = TaiwanTechnicalService()
+    with taiwan_bar_read_scope():
+        compact = service.calculate(series, include_day_state_details=False)
+        full = service.calculate(series)
+    assert full.input_quality["day_states"] == [missing.model_dump(mode="json")]
+    assert full.input_quality["day_state_blockers"]
+    assert compact.input_quality == {**full.input_quality, "day_states": [], "day_state_blockers": []}
+    assert compact.model_copy(update={"input_quality": full.input_quality}) == full
+    assert technical_input_fingerprint(series, full) == technical_input_fingerprint(series, compact)
+
+
 def test_technical_uses_exact_bar_series_identity_and_backend_math() -> None:
     bars = _series()
 

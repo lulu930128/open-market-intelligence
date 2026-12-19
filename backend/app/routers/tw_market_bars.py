@@ -7,6 +7,7 @@ from datetime import datetime
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
+from app.db.market_history import historical_request
 from app.db.session import get_db
 from app.market.tw_bar_contracts import (
     TaiwanBarSeriesRead,
@@ -64,15 +65,16 @@ def _read_taiwan_bars(
                 },
             )
         return series
-    return service.read_scoped_bars(
-        instrument_id=instrument_id,
-        interval=interval,
-        from_time=from_time,
-        to_time=to_time,
-        limit=limit,
-        include_partial=include_partial,
-        session_scope=session_scope,
-    )
+    with historical_request(db, "TW", to_time):
+        return service.read_scoped_bars(
+            instrument_id=instrument_id,
+            interval=interval,
+            from_time=from_time,
+            to_time=to_time,
+            limit=limit,
+            include_partial=include_partial,
+            session_scope=session_scope,
+        )
 
 
 @router.get(

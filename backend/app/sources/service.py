@@ -120,6 +120,14 @@ def list_source_raw_results(
     )
 
 
+def get_raw_result_detail(db: Session, raw_result_id: int):
+    """Only the explicit detail projection may read archived text."""
+    from app.raw_results.archive import archived_detail
+
+    detail = archived_detail(db, raw_result_id)
+    return detail if detail is not None else get_raw_result(db, raw_result_id)
+
+
 def get_raw_result(db: Session, raw_result_id: int) -> RawFetchResult:
     raw_result = (
         db.query(RawFetchResult)

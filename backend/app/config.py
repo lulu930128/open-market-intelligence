@@ -13,6 +13,9 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_DB_PATH = PROJECT_ROOT / "data" / "open_market_intelligence.db"
 
 
+DEFAULT_COLD_STORAGE_ROOT = Path(r"E:\data\Open Market Intelligence") if os.name == "nt" else None
+
+
 def _clean_secret(value: str | None) -> str | None:
     if value is None:
         return None
@@ -73,6 +76,12 @@ class Settings(BaseSettings):
     us_sec_ownership_cache_path: Path = (
         DEFAULT_DB_PATH.parent / "cache" / "us_sec" / "ownership"
     )
+    # Resolve categories only inside an explicit cold-storage operation.
+    omi_cold_storage_root: Path | None = DEFAULT_COLD_STORAGE_ROOT
+    market_history_cold_enabled: bool = False
+    raw_response_cold_enabled: bool = False
+    us_sec_13f_cold_enabled: bool = False
+
     us_sec_13f_warehouse_path: Path = (
         DEFAULT_DB_PATH.parent / "cache" / "us_sec" / "ownership" / "warehouse" / "form-13f"
     )
@@ -590,6 +599,16 @@ class Settings(BaseSettings):
         hide_input_in_errors=True,
     )
 
+    def cold_category_path(
+        self, category: Literal["history", "fundamentals", "raw", "research", "backup", "reports"]
+    ) -> Path:
+        if category not in {"history", "fundamentals", "raw", "research", "backup", "reports"}:
+            raise ValueError("Unknown cold storage category")
+        root = self.omi_cold_storage_root
+        if root is None or not root.is_absolute():
+            raise ValueError("Absolute OMI_COLD_STORAGE_ROOT required")
+        return root / category
+
     @model_validator(mode="after")
     def _bind_main_database(self):
         from sqlalchemy.engine import make_url
@@ -627,6 +646,9 @@ class Settings(BaseSettings):
             if not Path(packaged).is_absolute():
                 raise ValueError("PACKAGED_SQLITE_ABSOLUTE_PATH_REQUIRED")
             self.database_url = f"sqlite:///{Path(packaged).as_posix()}"
+        # An isolated database may inherit the host dotenv but never its production HDD.
+        if self.postgres_publication_id is None and self.omi_cold_storage_root == DEFAULT_COLD_STORAGE_ROOT:
+            self.us_sec_13f_cold_enabled = False
         return self
 
     @property

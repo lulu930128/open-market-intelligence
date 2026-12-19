@@ -8,6 +8,7 @@ from dataclasses import dataclass, replace
 from datetime import date, datetime, timezone
 from decimal import Decimal
 import json
+from collections.abc import Iterable
 
 from sqlalchemy import and_, func, inspect, or_
 from sqlalchemy.orm import Session, load_only, defer
@@ -82,6 +83,17 @@ def _quantity_from_lots(value: int | None) -> Quantity | None:
         original_unit=QuantityUnit.BOARD_LOT,
         scale=Decimal(1000),
     )
+
+
+def _preload_quote_replay_texts(db: Session, receipts: Iterable[tuple[str, RawFetchResult | None]]) -> None:
+    """Hydrate the deferred text for selected quote decoders once per distinct receipt."""
+    ids = sorted({raw.id for provider, raw in receipts
+                  if provider in {"twse_mis", "fugle_marketdata"} and raw is not None
+                  and "raw_text" in inspect(raw).unloaded})
+    for offset in range(0, len(ids), 400):
+        db.query(RawFetchResult).options(load_only(RawFetchResult.id, RawFetchResult.raw_text)).filter(
+            RawFetchResult.id.in_(ids[offset:offset + 400])
+        ).all()
 
 
 class TaiwanPublicQuoteRepository:
@@ -236,7 +248,7 @@ class TaiwanPublicQuoteRepository:
                            if binding.descriptor.capability_id == TW_QUOTE_SNAPSHOT_CAPABILITY_ID),
                           key=lambda binding: binding.descriptor.priority)
         visible = self._db.query(model.id.label("id"), model.stock_id, model.market,
-            model.provider, model.source, model.trade_date,
+            model.provider, model.source, model.trade_date, model.last_price,
             func.row_number().over(
                 partition_by=(model.stock_id, model.market, model.provider, model.source),
                 order_by=(model.quote_time.desc(), model.id.desc()),
@@ -254,7 +266,7 @@ class TaiwanPublicQuoteRepository:
                                visible.c.source == b.source) for b in bindings))
         latest = self._db.query(visible).filter(
             or_(and_(visible.c.source_rank == 1, registered), visible.c.global_rank <= 8),
-        ).subquery()
+        ).cte()
         actual = self._db.query(model.id.label("id"),
             func.row_number().over(
                 partition_by=(model.stock_id, model.market, model.provider, model.source),
@@ -262,7 +274,7 @@ class TaiwanPublicQuoteRepository:
             ).label("ordinal"),
         ).join(latest, and_(model.stock_id == latest.c.stock_id, model.market == latest.c.market,
             model.provider == latest.c.provider, model.source == latest.c.source,
-            model.trade_date == latest.c.trade_date, latest.c.source_rank == 1,
+            model.trade_date == latest.c.trade_date, latest.c.source_rank == 1, latest.c.last_price.is_(None),
         )).outerjoin(RawFetchResult, RawFetchResult.id == model.raw_result_id).filter(
             model.trade_state == TradeObservationState.TRADE_OBSERVED.value, model.last_price.isnot(None),
             or_(model.received_at.is_(None), model.received_at <= _as_utc(requested_at)),
@@ -283,6 +295,16 @@ class TaiwanPublicQuoteRepository:
                 by_symbol[row.stock_id].append(row)
                 self._lineage_batch[row.id] = (raw, source) if raw is not None and source is not None else None
         self._quote_rows_batch = by_symbol
+        # Only these decoders replay the raw receipt. Hydrate the selected
+        # observations and their latest status messages together, leaving
+        # unselected history and unrelated provider payloads deferred.
+        receipts = []
+        for pool in by_symbol.values():
+            selected, latest_rows = self._select_preloaded_quote_rows(pool, max_candidates=8)
+            for row in (*selected, *latest_rows.values()):
+                if lineage := self._lineage_batch[row.id]:
+                    receipts.append((row.provider, lineage[0]))
+        _preload_quote_replay_texts(self._db, receipts)
         for venue in sorted({item.venue for item in instruments}):
             self._price_states_batch.update(read_current_stock_price_states(
                 self._db, venue=venue, requested_at=requested_at,
@@ -587,6 +609,10 @@ class TaiwanPublicQuoteRepository:
             ).outerjoin(RawFetchResult, RawFetchResult.id == TaiwanStockQuoteSnapshot.raw_result_id).outerjoin(
                 SourceRegistry, SourceRegistry.id == TaiwanStockQuoteSnapshot.source_id,
             ).filter(ranked.c.ordinal == 1).all()
+            _preload_quote_replay_texts(self._db, (
+                (row.provider, raw) for row, raw, source in rows
+                if source is not None and row.market == chunk[row.stock_id].venue
+            ))
             for row, raw, source in rows:
                 instrument = chunk[row.stock_id]
                 if row.market != instrument.venue:
@@ -936,6 +962,7 @@ def _load_current_stock_price_states(
              TaiwanStockQuoteSnapshot.provider == "twse_mis",
              TaiwanStockQuoteSnapshot.source == "twse_mis_quote_depth").all()
     repository = TaiwanPublicQuoteRepository(db)
+    _preload_quote_replay_texts(db, ((row.provider, raw) for row, raw, source in rows if source is not None))
     for row, raw, source in rows:
         instrument = InstrumentKey(market=Market.TW, venue=venue,
             symbol=row.stock_id, instrument_type=InstrumentType.STOCK)

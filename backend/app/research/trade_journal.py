@@ -172,11 +172,13 @@ def list_versions(db: Session, *, creation_id: str, as_of: datetime) -> tuple[Pr
     """Only versions already recorded by the requested knowledge time are visible."""
     # History reads the same immutable fields on both sides of migration 0107.
     columns = proposal_versions.c
-    rows = db.execute(select(columns.creation_id, columns.revision_id, columns.supersedes,
+    from app.db.cold_read import journal_page
+    query = select(columns.creation_id, columns.revision_id, columns.supersedes,
                              columns.payload_hash, columns.payload_json).where(
         proposal_versions.c.creation_id == creation_id,
         proposal_versions.c.recorded_at <= utc_text(as_of),
-    ).order_by(proposal_versions.c.revision)).all()
+    ).order_by(proposal_versions.c.revision)
+    rows = journal_page(db, query, proposal_versions, list(query.selected_columns.keys()))
     versions = []
     if not rows and expired(db, creation_id):
         raise ScreenExpiredError("RESEARCH_SCREEN_EXPIRED")
@@ -421,7 +423,12 @@ def list_proposal_heads(db: Session, *, as_of: datetime, limit: int, offset: int
     page = query.with_only_columns(projection.c.revision_id).order_by(
         *(order(column) for column, order in priority)).limit(limit).offset(offset)
     if summaries:
-        return tuple(read_summary(raw, as_of) for raw in db.scalars(page.with_only_columns(projection.c.summary_json)))
+        query = page.with_only_columns(projection.c.summary_json)
+        if db.info.get("archive_read"):
+            from app.db.cold_read import journal_page
+            return tuple(read_summary(row.summary_json, as_of)
+                         for row in journal_page(db, query, projection, ["summary_json"]))
+        return tuple(read_summary(raw, as_of) for raw in db.scalars(query))
     # Load payloads only for selected revisions and preserve page ordering.
     ids = db.scalars(page).all()
     if not ids:

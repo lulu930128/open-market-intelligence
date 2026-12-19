@@ -1807,7 +1807,7 @@ def get_stock_institutional_trade_history(
     )
     del lookback_days, include_today, sleep_seconds
 
-    return list_stock_institutional_trade_history(db=db, stock_id=stock_id, from_date=from_date, to_date=to_date, limit=limit, ascending=True)
+    return list_stock_institutional_trade_history(archived=True, db=db, stock_id=stock_id, from_date=from_date, to_date=to_date, limit=limit, ascending=True)
 
 
 @router.get(
@@ -1961,6 +1961,7 @@ def get_stock_margin_trade_history(
     del lookback_days, include_today, sleep_seconds
 
     return list_stock_margin_trade_history(
+        archived=True,
         db=db,
         stock_id=stock_id,
         from_date=from_date,
@@ -2106,6 +2107,7 @@ def get_stock_monthly_revenue_history_api(
     del backfill_months, sleep_seconds
 
     return list_stock_monthly_revenue_history(
+        archived=True,
         db=db,
         stock_id=stock_id,
         from_date=from_date,

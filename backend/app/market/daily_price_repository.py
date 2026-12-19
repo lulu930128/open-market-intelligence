@@ -22,6 +22,7 @@ from sqlalchemy import and_, case, func, or_, select, union_all
 from sqlalchemy.orm import Session, aliased, load_only
 
 from app.db.query_expressions import time_text
+from app.db.market_history import history_daily_revisions, history_rows
 from app.db.models import (
     MarketDailyPrice,
     MarketDailyPriceRevision,
@@ -550,57 +551,71 @@ class TaiwanOfficialDailyBarRepository:
         ):
             raise ValueError("latest daily batch requires at most 100 stocks/ETFs")
         self._latest_batch = {item.symbol: [] for item in instruments}
-        price = self._price_rows(symbols=tuple(item.symbol for item in instruments), end_date=end_date)
+        self._latest_batch_dates.clear()
         for venue in sorted({item.venue for item in instruments}):
             members = [item for item in instruments if item.venue == venue]
             bindings = _bindings_for_instrument(members[0])
             sources = tuple(item.source_name for item in bindings)
-            latest_query = self._db.query(
-                price.stock_id.label("symbol"),
-                func.max(price.trade_date).label("trade_date"),
-            ).join(RawFetchResult, RawFetchResult.id == price.raw_result_id).join(
-                SourceRegistry, SourceRegistry.id == price.source_id,
-            ).filter(
-                price.stock_id.in_([item.symbol for item in members]),
-                price.trade_date <= end_date,
-                SourceRegistry.source_name.in_(sources),
-                taiwan_official_daily_release_qualified_filter(price, allow_early_regular=self._allow_early_regular),
-            )
-            if self._available_at is not None:
-                latest_query = latest_query.filter(RawFetchResult.fetched_at <= self._available_at)
-            latest = latest_query.group_by(price.stock_id).subquery()
-            ranked_query = self._db.query(
-                price.id.label("id"),
-                latest.c.trade_date.label("latest_date"),
-                func.row_number().over(
-                    partition_by=price.stock_id,
-                    order_by=price.id.asc(),
-                ).label("ordinal"),
-            ).join(latest, and_(
-                price.stock_id == latest.c.symbol,
-                price.trade_date >= latest.c.trade_date,
-            )).join(SourceRegistry, SourceRegistry.id == price.source_id).outerjoin(
-                RawFetchResult, RawFetchResult.id == price.raw_result_id,
-            ).filter(price.trade_date <= end_date, SourceRegistry.source_name.in_(sources))
-            if self._available_at is not None:
-                ranked_query = ranked_query.filter(or_(
-                    RawFetchResult.fetched_at <= self._available_at,
-                    and_(RawFetchResult.id.is_(None), price.updated_at <= self._available_at),
-                ))
-            ranked = ranked_query.subquery()
-            rows = self._db.query(
-                price, RawFetchResult, SourceRegistry, MarketDailyPriceLineage,
-                ranked.c.latest_date,
-            ).options(load_only(*_RAW_FETCH_LINEAGE_COLUMNS)).join(
-                ranked, ranked.c.id == price.id,
-            ).outerjoin(RawFetchResult, RawFetchResult.id == price.raw_result_id).join(
-                SourceRegistry, SourceRegistry.id == price.source_id,
-            ).outerjoin(MarketDailyPriceLineage, MarketDailyPriceLineage.daily_price_id == price.id).filter(
-                ranked.c.ordinal <= len(bindings) + 129,
-            ).order_by(price.trade_date.asc(), price.id.asc()).all()
-            for row, raw, source, lineage, latest_date in rows:
-                self._latest_batch[row.stock_id].append((row, raw, source, lineage))
-                self._latest_batch_dates[row.stock_id] = latest_date
+            symbols = [item.symbol for item in members]
+            # Most latest-day requests already have a released receipt. Rank
+            # only that day's visible revisions first. For misses the original
+            # full-history query still includes all newer rejected candidates.
+            for start_date in (end_date, None):
+                self._preload_latest_stock_window(symbols, sources, end_date, start_date)
+                symbols = [symbol for symbol in symbols if symbol not in self._latest_batch_dates]
+                if not symbols:
+                    break
+
+    def _preload_latest_stock_window(
+        self, symbols: list[str], sources: tuple[str, ...], end_date: date, start_date: date | None,
+    ) -> None:
+        price = self._price_rows(symbols=symbols, start_date=start_date, end_date=end_date)
+        latest_query = self._db.query(
+            price.stock_id.label("symbol"),
+            func.max(price.trade_date).label("trade_date"),
+        ).join(RawFetchResult, RawFetchResult.id == price.raw_result_id).join(
+            SourceRegistry, SourceRegistry.id == price.source_id,
+        ).filter(
+            price.stock_id.in_(symbols),
+            price.trade_date <= end_date,
+            SourceRegistry.source_name.in_(sources),
+            taiwan_official_daily_release_qualified_filter(price, allow_early_regular=self._allow_early_regular),
+        )
+        if self._available_at is not None:
+            latest_query = latest_query.filter(RawFetchResult.fetched_at <= self._available_at)
+        latest = latest_query.group_by(price.stock_id).subquery()
+        ranked_query = self._db.query(
+            price.id.label("id"),
+            latest.c.trade_date.label("latest_date"),
+            func.row_number().over(
+                partition_by=price.stock_id,
+                order_by=price.id.asc(),
+            ).label("ordinal"),
+        ).join(latest, and_(
+            price.stock_id == latest.c.symbol,
+            price.trade_date >= latest.c.trade_date,
+        )).join(SourceRegistry, SourceRegistry.id == price.source_id).outerjoin(
+            RawFetchResult, RawFetchResult.id == price.raw_result_id,
+        ).filter(price.trade_date <= end_date, SourceRegistry.source_name.in_(sources))
+        if self._available_at is not None:
+            ranked_query = ranked_query.filter(or_(
+                RawFetchResult.fetched_at <= self._available_at,
+                and_(RawFetchResult.id.is_(None), price.updated_at <= self._available_at),
+            ))
+        ranked = ranked_query.subquery()
+        rows = self._db.query(
+            price, RawFetchResult, SourceRegistry, MarketDailyPriceLineage,
+            ranked.c.latest_date,
+        ).options(load_only(*_RAW_FETCH_LINEAGE_COLUMNS)).join(
+            ranked, ranked.c.id == price.id,
+        ).outerjoin(RawFetchResult, RawFetchResult.id == price.raw_result_id).join(
+            SourceRegistry, SourceRegistry.id == price.source_id,
+        ).outerjoin(MarketDailyPriceLineage, MarketDailyPriceLineage.daily_price_id == price.id).filter(
+            ranked.c.ordinal <= len(sources) + 129,
+        ).order_by(price.trade_date.asc(), price.id.asc()).all()
+        for row, raw, source, lineage, latest_date in rows:
+            self._latest_batch[row.stock_id].append((row, raw, source, lineage))
+            self._latest_batch_dates[row.stock_id] = latest_date
 
     def _latest_candidate_rows(self, instrument, end_date, source_names, max_rows, *, observed_only=False):
         # Discover the latest N stored dates through the symbol/date indexes
@@ -889,7 +904,11 @@ class TaiwanOfficialDailyBarRepository:
                     ),
                 )
             )
-        return stored_query.order_by(price.trade_date.asc(), price.id.asc()).limit(limit).all()
+        page = stored_query.order_by(price.trade_date.asc(), price.id.asc()).limit(limit)
+        if price is not MarketDailyPrice:
+            return history_daily_revisions(page, MarketDailyPrice, MarketDailyPriceRevision, end)
+        return history_rows(page, region="TW", start=start, end=end, anchor=price.trade_date,
+                            slots=[(0, price), (3, MarketDailyPriceLineage)])
 
     def _daily_rows_for_window(self, query, sources):
         instrument = query.instrument

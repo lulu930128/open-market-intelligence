@@ -4,7 +4,6 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
-from uuid import uuid4
 
 import pytest
 from sqlalchemy import create_engine, text
@@ -363,8 +362,7 @@ def test_snapshot_is_deterministic_and_rejects_undated_hint(monkeypatch) -> None
             )
 
         def latest_intraday_trade_date(self, *, symbol: str):
-            assert symbol == "AAPL"
-            return date(2026, 8, 31)
+            raise AssertionError("A populated headline must not scan stored session history")
 
         def read_intraday_bars_for_trade_date(
             self,
@@ -808,9 +806,9 @@ def test_after_hours_comparison_never_falls_back_to_prior_day_or_hint(
 
 
 def test_sqlite_bundle_reads_one_wal_generation_under_concurrent_writer(
-    monkeypatch,
+    monkeypatch, tmp_path,
 ) -> None:
-    database_path = Path(__file__).parent / f".us_truth_snapshot_{uuid4().hex}.db"
+    database_path = tmp_path / "us_truth_snapshot.db"
     engine = create_engine(f"sqlite:///{database_path.as_posix()}")
     with engine.begin() as connection:
         connection.exec_driver_sql("PRAGMA journal_mode=WAL")

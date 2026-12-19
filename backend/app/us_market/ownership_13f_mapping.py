@@ -8,6 +8,7 @@ from typing import Any, Iterable
 from sqlalchemy.orm import Session
 
 from app.config import settings
+from app.us_market.ownership_13f_storage import holdings_read_path
 from app.db.models import (
     USSec13FWarehousePartition,
     USSecurityIdentifierMap,
@@ -45,7 +46,7 @@ def _current_paths(db: Session) -> list[str]:
         .order_by(USSec13FWarehousePartition.period_key.asc())
         .all()
     )
-    return [item.holdings_path for item in partitions]
+    return [str(holdings_read_path(item)) for item in partitions]
 
 
 def _candidate_cusips(

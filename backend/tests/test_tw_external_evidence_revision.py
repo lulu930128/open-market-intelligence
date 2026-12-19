@@ -50,7 +50,7 @@ def provider():
         "coverage_end": "2026-08-31", "entries": [{"event_id": "receipt:original:suspension", "stock_id": "1102",
         "market": "TWSE", "event_type": "suspension", "status": "suspended", "start_date": "2026-08-03",
         "end_date": "2026-08-05", "lineage": lineage}], "evidence_windows": [{
-        "window_id": "receipt:original:coverage", "stock_id": "1102", "start_date": "2026-08-01",
+        "window_id": "receipt:original:coverage", "stock_id": "1102", "market": "TWSE", "start_date": "2026-08-01",
         "end_date": "2026-08-31", "complete": True, "event_types": ["ex_dividend", "capital_reduction", "price_basis_change"],
         "lineage": deepcopy(lineage)}], "raw_receipts": [{"receipt_id": "receipt:original",
         "content_hash": digest, "raw_text": raw_text, "url": events.PROVIDER_CONFIG[KEY]["source_url"],
@@ -97,7 +97,8 @@ def test_identical_qualified_result_new_receipt_is_stable_but_pit_still_uses_act
     earlier_cutoff = NOW - timedelta(hours=1)
     earlier = events.read_taiwan_instrument_event_evidence(instrument=INSTRUMENT, available_at=earlier_cutoff)
     visible = events.read_taiwan_instrument_event_evidence(instrument=INSTRUMENT, available_at=NOW)
-    assert not earlier["events"] and earlier["limitations"] == ("INSTRUMENT_EVENT_EVIDENCE_INVALID",)
+    # A receipt selected after the cutoff is invisible, including its diagnostics.
+    assert not earlier["events"] and not earlier["windows"] and earlier["limitations"] == ()
     assert len(visible["events"]) == len(visible["windows"]) == 1
     assert visible["events"][0]["lineage"].fetched_at == NOW
     assert events.taiwan_corporate_event_semantic_revision(available_at=earlier_cutoff) != before
@@ -258,7 +259,7 @@ def test_calendar_source_identity_remains_a_dependency(caches, identity):
     assert read_price_map_external_revision() != before
 
 
-def test_published_ready_empty_partial_headers_survive_metadata_but_rebuild_on_real_change(caches, sessions):
+def test_published_ready_empty_partial_headers_revalidate_unrelated_instrument_change(caches, sessions):
     from app.jobs.taiwan_price_map_snapshot_scheduler import produce_taiwan_price_map_snapshots
     from test_tw_price_map_screening import seed, payload, NOW as SNAPSHOT_NOW
     from app.db.models import TaiwanPriceMapSnapshot
@@ -280,7 +281,8 @@ def test_published_ready_empty_partial_headers_survive_metadata_but_rebuild_on_r
     write_event(caches[0], provider())
     assert read_price_map_external_revision() != before
     changed = produce_taiwan_price_map_snapshots(session_factory=sessions, builder=build, clock=lambda: SNAPSHOT_NOW)
-    assert changed["published"] == 3
+    # The new evidence belongs to 1102, outside the three seeded symbols.
+    assert changed["published"] == 0 and changed["equivalent_revisions"] == 3
     with sessions() as db:
         assert all(row.corporate_revision == read_price_map_external_revision()
                    for row in db.query(TaiwanPriceMapSnapshot).all())
@@ -385,5 +387,5 @@ def test_bounded_history_refresh_does_not_rebuild_published_ready_partial_empty(
     events.refresh_taiwan_price_basis_events(instrument=INSTRUMENT,
         start_date=date(2026, 10, 30), end_date=date(2026, 10, 31))
     changed = produce_taiwan_price_map_snapshots(session_factory=sessions, builder=build, clock=lambda: SNAPSHOT_NOW)
-    assert changed["published"] == 3
+    assert changed["published"] == 0 and changed["equivalent_revisions"] == 3
     assert fetch.call_count == 2

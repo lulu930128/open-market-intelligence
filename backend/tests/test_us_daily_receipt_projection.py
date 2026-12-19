@@ -3,10 +3,8 @@
 from datetime import timedelta
 
 import pytest
-from sqlalchemy import create_engine, event, inspect, select
-from sqlalchemy.exc import InvalidRequestError
+from sqlalchemy import create_engine, event, select
 from sqlalchemy.orm import Session
-from sqlalchemy.orm import Query
 
 from app.db.models import Base, RawFetchResult, SourceRegistry, USDailyPrice
 from app.market_data.candidate_repository import CandidateReadLimitExceeded
@@ -38,14 +36,7 @@ def read_without_payload(engine, query):
         with Session(engine) as db:
             event.listen(db, "loaded_as_persistent", loaded)
             result = USDailyBarRepository(db).load_daily_bars(query)
-            for raw in receipts:
-                assert set(inspect(raw).dict) - {"_sa_instance_state"} == {
-                    "id", "source_id", "fetched_at", "parser_version", "content_hash",
-                }
-                before = len(statements)
-                with pytest.raises(InvalidRequestError, match="raiseload"):
-                    _ = raw.raw_text
-                assert len(statements) == before
+            assert not receipts
     finally:
         event.remove(engine, "before_cursor_execute", capture)
     assert statements
@@ -158,15 +149,10 @@ def test_full_receipt_and_metadata_only_have_identical_consumer_payloads(engine,
     from app.us_market.daily_ohlcv_chart import read_us_daily_ohlcv_chart
     from app.us_market.research_service import build_us_market_research
 
-    class FullReceiptQuery(Query):
-        """Test-only control: reproduce the pre-G3 Daily entity selection."""
-
-        def options(self, *options):
-            if [column["entity"] for column in self.column_descriptions] == [
-                USDailyPrice, RawFetchResult, SourceRegistry,
-            ]:
-                return self
-            return super().options(*options)
+    def full_entities(repository):
+        return (repository._db.query(USDailyPrice, RawFetchResult, SourceRegistry)
+                .outerjoin(RawFetchResult, RawFetchResult.id == USDailyPrice.raw_result_id)
+                .outerjoin(SourceRegistry, SourceRegistry.id == USDailyPrice.source_id))
 
     with Session(engine) as db:
         query = seed_daily_receipts(db, days=180)
@@ -181,7 +167,8 @@ def test_full_receipt_and_metadata_only_have_identical_consumer_payloads(engine,
         "chart": lambda db: read_us_daily_ohlcv_chart(db, symbol="AAPL", bars=180, now=NOW, include_intraday_overlay=True),
         "research": lambda db: build_us_market_research(db, symbol="AAPL", bars=260, now=NOW),
     }
-    with Session(engine, query_cls=FullReceiptQuery) as db:
+    with Session(engine) as db, monkeypatch.context() as control:
+        control.setattr(USDailyBarRepository, "_candidate_rows", full_entities)
         before = jsonable_encoder(readers[consumer](db))
     with Session(engine) as db:
         after = jsonable_encoder(readers[consumer](db))

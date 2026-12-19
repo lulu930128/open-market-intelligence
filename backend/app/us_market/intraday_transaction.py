@@ -412,6 +412,35 @@ class USIntradayBarTransaction:
         connection.execute(MarketIntradayBarLineage.__table__.insert(), lineages)
         connection.execute(USIntradayObservationState.__table__.insert(), states)
 
+    def _write_pg_observations(self, connection, existing, observations):
+        """Apply validated receipt clocks under the existing US bars reservation."""
+        table = USIntradayObservationState.__table__
+        inserts, groups = [], {}
+        for bar_id, fetched_at, content_hash in observations:
+            if bar_id in existing:
+                groups.setdefault((fetched_at, content_hash), []).append(bar_id)
+            else:
+                inserts.append(dict(bar_id=bar_id, observed_fetched_at=fetched_at,
+                                    observed_content_hash=content_hash))
+        # RETURNING enables insertmanyvalues for this non-generated primary
+        # key. Verify the actual identities before committing the receipt.
+        if inserts:
+            inserted = connection.execute(table.insert().returning(table.c.bar_id), inserts)
+            if set(inserted.scalars()) != {item["bar_id"] for item in inserts}:
+                raise ValueError("US_OBSERVATION_INSERT_IDENTITY_MISMATCH")
+        for (fetched_at, content_hash), ids in groups.items():
+            for start in range(0, len(ids), 1000):
+                chunk = ids[start:start + 1000]
+                changed = connection.execute(
+                    table.update().where(table.c.bar_id.in_(chunk))
+                    .values(observed_fetched_at=fetched_at, observed_content_hash=content_hash)
+                    .returning(table.c.bar_id)
+                )
+                if set(changed.scalars()) != set(chunk):
+                    raise ValueError("US_OBSERVATION_UPDATE_IDENTITY_MISMATCH")
+                for bar_id in chunk:
+                    self._db.expire(existing[bar_id])
+
     def _persist_bar_acquisition_attempt(
         self, requirement: DataRequirementV2, acquisition: BarAcquisitionResult, *, retry_snapshot: bool, batch_requirements=None,
         timings=None,
@@ -556,6 +585,8 @@ class USIntradayBarTransaction:
             if row_records:
                 self._db.flush()
             updated_at = utc_now()
+            batch_clocks = connection.dialect.name == "postgresql" and not has_pending_work
+            observations = []
             for record, source_id, raw_id, content_hash, row, lineage, is_unchanged, advance_observation in row_records:
                 fields = record.lineage
                 parser = fields["raw_contract_version"]
@@ -572,7 +603,10 @@ class USIntradayBarTransaction:
                         or lineage.raw_contract_version.startswith(f"{parser}+")
                     )
                 )
-                if advance_observation or not (is_unchanged and lineage_compatible):
+                needs_clock = advance_observation or not (is_unchanged and lineage_compatible)
+                if needs_clock and batch_clocks:
+                    observations.append((row.id, fields["fetched_at"], content_hash))
+                elif needs_clock:
                     state = states_by_bar_id.get(row.id)
                     if state is None:
                         state = USIntradayObservationState(bar_id=row.id)
@@ -602,6 +636,8 @@ class USIntradayBarTransaction:
             # failure can be rolled back and retried without guessing whether
             # commit started. No commit-phase error is eligible for recovery.
             self._db.flush()
+            if observations:
+                self._write_pg_observations(connection, states_by_bar_id, observations)
             commit_started = True
             commit_at = monotonic()
             self._db.commit()

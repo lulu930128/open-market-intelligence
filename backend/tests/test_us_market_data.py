@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event
 from sqlalchemy.orm import Session
 
 from app.ai import agentic_tools
@@ -1559,6 +1559,31 @@ class USMarketStorageIsolationTests(unittest.TestCase):
         self.assertEqual(self.db.query(USWatchlistItem).count(), 1)
         self.assertEqual(self.db.query(WatchlistGroup).count(), 0)
         self.assertEqual(self.db.query(WatchlistItem).count(), 0)
+
+    def test_us_watchlist_items_preserve_missing_master_and_page_order_in_one_read(self):
+        group = USWatchlistGroup(group_name="Test")
+        self.db.add(group)
+        self.db.flush()
+        self.db.add_all([
+            USStockMaster(symbol="KNOWN", security_name="Known", exchange="NYSE", asset_type="stock"),
+            USWatchlistItem(group_id=group.id, symbol="SKIP", priority=1),
+            USWatchlistItem(group_id=group.id, symbol="MISSING", priority=2),
+            USWatchlistItem(group_id=group.id, symbol="KNOWN", priority=3),
+        ])
+        self.db.commit()
+        statements = []
+
+        def capture(conn, cursor, sql, params, context, many):
+            statements.append(sql)
+
+        event.listen(self.engine, "before_cursor_execute", capture)
+        try:
+            items = list_us_watchlist_items(self.db, offset=1, limit=2)
+        finally:
+            event.remove(self.engine, "before_cursor_execute", capture)
+        self.assertEqual([(item["symbol"], item["security_name"], item["exchange"]) for item in items],
+                         [("MISSING", None, None), ("KNOWN", "Known", "NYSE")])
+        self.assertEqual(len(statements), 1)
 
     @patch("app.us_market.catalog_sync.fetch_yahoo_chart_payload")
     def test_create_us_watchlist_item_discovers_missing_stock_from_yahoo(self, mock_fetch) -> None:

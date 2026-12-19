@@ -1667,6 +1667,10 @@ class JPMarketDataTests(unittest.TestCase):
         self.assertTrue(overview["refresh_recommended"])
 
     def test_read_jp_stock_context_returns_local_evidence_pack(self) -> None:
+        # Keep both the receipt and the 90-bar chart window on the fixture date.
+        as_of = datetime(2026, 6, 19, 8, tzinfo=timezone.utc)
+        self.enterContext(patch("app.jp_market.service.utc_now", return_value=as_of))
+        self.enterContext(patch("app.ai.agentic_tools._now", return_value=as_of))
         self.db.add(
             JPStockMaster(
                 symbol="7203.T",

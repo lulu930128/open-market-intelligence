@@ -5,6 +5,7 @@ from datetime import date, datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, status
 from sqlalchemy.orm import Session
 
+from app.db.market_history import historical_request
 from app.db.session import get_db
 from app.us_market.classification_sync import USSicSyncRequest, USSicCoverageSyncRequest
 from app.jobs import backfill_tasks
@@ -156,6 +157,7 @@ from app.us_market.watchlist_store import (
 from app.us_market.ownership_service import read_insider_transactions
 from app.us_market.ownership_13f_analytics import (
     get_13f_coverage_contract,
+    get_13f_storage_contract,
     get_13f_symbol_contract,
 )
 
@@ -1137,14 +1139,15 @@ def list_us_daily_history(
     db: Session = Depends(get_db),
 ):
     try:
-        return read_us_daily_ohlcv_history(
-            db=db,
-            symbol=symbol,
-            from_date=from_date,
-            to_date=to_date,
-            limit=limit,
-            offset=offset,
-        )
+        with historical_request(db, "US", to_date):
+            return read_us_daily_ohlcv_history(
+                db=db,
+                symbol=symbol,
+                from_date=from_date,
+                to_date=to_date,
+                limit=limit,
+                offset=offset,
+            )
     except LookupError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -1305,10 +1308,11 @@ def get_us_intraday_trend_api(
     trade_date: date | None = None,
 ):
     try:
-        return get_us_intraday_trend(
-            symbol=symbol, session_scope=session_scope, interval=interval, db=db,
-            since_revision=since_revision, trade_date=trade_date,
-        )
+        with historical_request(db, "US", trade_date):
+            return get_us_intraday_trend(
+                symbol=symbol, session_scope=session_scope, interval=interval, db=db,
+                since_revision=since_revision, trade_date=trade_date,
+            )
     except (LookupError, ValueError) as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
@@ -1607,7 +1611,9 @@ def get_us_sec_institutional_holdings(
     "/sec/ownership/coverage",
     response_model=USSec13FCoverageRead,
 )
-def get_us_sec_13f_coverage(db: Session = Depends(get_db)):
+def get_us_sec_13f_coverage(db: Session = Depends(get_db), storage_only: bool = False):
+    if storage_only:
+        return get_13f_storage_contract(db)
     return get_13f_coverage_contract(db)
 
 

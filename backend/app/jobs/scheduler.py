@@ -17,6 +17,7 @@ from app.config import PROJECT_ROOT, settings
 from app.db.session import SessionLocal
 from app.db.models import JobRun
 from app.jobs import backfill_tasks, service as job_service
+from app.jobs.history_archive import add_history_archive_job
 from app.jobs.eod_coverage import enqueue_eod_coverage_reconcile, us_eod_publication_due
 from app.jobs.job_types import (
     JP_SCHEDULED_WATCHLIST_RESOURCE_REFRESH_JOB_TYPE,
@@ -5168,6 +5169,7 @@ def start_scheduler() -> Any | None:
     add_position_management_job(scheduler)
     add_native_portfolio_job(scheduler)
     add_research_retention_job(scheduler)
+    add_history_archive_job(scheduler)
     add_exit_plan_job(scheduler)
     scheduler.start()
     job_service.attach_tpex_retry_scheduler(scheduler)

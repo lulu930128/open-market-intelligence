@@ -2,12 +2,17 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import json
+import re
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, Callable
 
 from sqlalchemy.orm import Session
 
 from app.config import settings
+from app.us_market.ownership_13f_storage import (
+    archive_root, check_cold_writer, cold_warehouse, holdings_read_path, mark_verified, preserve_source_reference, raw_release_path, warehouse_relative,
+)
 from app.db.models import (
     USSec13FWarehousePartition,
     USSecDatasetRelease,
@@ -18,7 +23,7 @@ from app.us_market.errors import USMarketConfigurationError, USMarketDataFetchEr
 from app.us_market.ownership_13f_store import persist_13f_release_metadata
 from app.us_market import ownership_13f_analytics, ownership_13f_manifest
 from app.us_market.providers import sec as sec_provider
-from app.us_market.sec_ownership.archive import validate_zip_archive, write_bounded_stream
+from app.us_market.sec_ownership.archive import file_sha256, validate_zip_archive, verified_copy, write_bounded_stream
 from app.us_market.sec_ownership.form13f import FORM13F_PARSER_VERSION
 from app.us_market.sec_ownership.form13f_warehouse import (
     WAREHOUSE_SCHEMA_VERSION,
@@ -59,7 +64,10 @@ def _warehouse_usage_bytes(root: Path) -> int:
 
 
 def _partition_is_valid(partition: USSec13FWarehousePartition) -> bool:
-    path = Path(partition.holdings_path)
+    try:
+        path = holdings_read_path(partition)
+    except FileNotFoundError:
+        return False
     return (
         partition.status == "completed"
         and path.is_file()
@@ -112,6 +120,7 @@ def ingest_13f_release(
     force: bool = False,
     progress_callback: ProgressCallback | None = None,
 ) -> dict[str, Any]:
+    check_cold_writer(db)
     normalized_period = str(period_key or "").strip().upper()
     if not normalized_period or len(normalized_period) > 40:
         raise ValueError("period_key must be a non-empty value of at most 40 characters.")
@@ -126,6 +135,15 @@ def ingest_13f_release(
         max_archive_bytes=int(settings.us_sec_ownership_max_archive_bytes),
         max_uncompressed_bytes=int(settings.us_sec_ownership_max_uncompressed_bytes),
     )
+    relative = warehouse_relative(normalized_period, inventory.sha256)
+    cold = settings.us_sec_13f_cold_enabled
+    warehouse_root = cold_warehouse() if cold else Path(settings.us_sec_13f_warehouse_path)
+    if cold:
+        raw = raw_release_path(archive_root(), normalized_period, inventory.sha256)
+        if archive.resolve() != raw.resolve():
+            verified_copy(archive, raw, inventory.sha256, True)
+        archive = raw
+        preserve_source_reference(normalized_period, inventory.sha256, source)
     release = (
         db.query(USSecDatasetRelease)
         .filter(
@@ -153,6 +171,9 @@ def ingest_13f_release(
         db.commit()
         db.refresh(release)
     else:
+        source_url_changed = release.source_url != source
+        if cold and source_url_changed:
+            preserve_source_reference(normalized_period, inventory.sha256, release.source_url)
         release.source_url = source
         release.source_size_bytes = inventory.archive_size_bytes
         release.checked_at = now
@@ -162,7 +183,9 @@ def ingest_13f_release(
             .filter(USSec13FWarehousePartition.dataset_release_id == release.id)
             .first()
         )
-        if not force and existing_partition is not None and _partition_is_valid(existing_partition):
+        if not force and existing_partition is not None and existing_partition.is_current and _partition_is_valid(existing_partition):
+            if source_url_changed:
+                db.commit()
             return {
                 "status": "current",
                 "idempotent": True,
@@ -179,38 +202,39 @@ def ingest_13f_release(
         release.error_summary = None
         db.commit()
 
-    warehouse_root = Path(settings.us_sec_13f_warehouse_path)
-    destination = (
-        warehouse_root
-        / f"period_key={normalized_period}"
-        / f"release={inventory.sha256}"
-        / "holdings.parquet"
-    )
-    staging = warehouse_root / ".staging" / f"{normalized_period}-{inventory.sha256[:12]}"
+    destination = warehouse_root / relative
+    staging_parent = warehouse_root / ".staging"
+    staging_parent.mkdir(parents=True, exist_ok=True)
     try:
         if progress_callback:
             progress_callback(1, 4, f"Building SEC 13F Parquet partition for {normalized_period}.")
-        build = build_13f_holdings_parquet(
-            archive_path=archive,
-            output_path=destination,
-            staging_dir=staging,
-            dataset_release_id=release.id,
-            period_key=normalized_period,
-            source_sha256=inventory.sha256,
-            max_archive_bytes=int(settings.us_sec_ownership_max_archive_bytes),
-            max_uncompressed_bytes=int(settings.us_sec_ownership_max_uncompressed_bytes),
-            min_free_space_bytes=max(
-                int(float(settings.us_sec_ownership_min_free_space_gb) * 1024**3), 0
-            ),
-            compression=settings.us_sec_13f_parquet_compression,
-        )
-        budget_bytes = max(int(float(settings.us_sec_13f_storage_budget_gb) * 1024**3), 1)
-        usage_bytes = _warehouse_usage_bytes(warehouse_root)
-        if usage_bytes > budget_bytes:
-            destination.unlink(missing_ok=True)
-            raise ValueError(
-                f"SEC 13F warehouse usage {usage_bytes} exceeds the configured budget {budget_bytes}."
+        with TemporaryDirectory(dir=staging_parent) as staging:
+            build = build_13f_holdings_parquet(
+                archive_path=archive,
+                output_path=destination,
+                staging_dir=Path(staging),
+                dataset_release_id=release.id,
+                period_key=normalized_period,
+                source_sha256=inventory.sha256,
+                max_archive_bytes=int(settings.us_sec_ownership_max_archive_bytes),
+                max_uncompressed_bytes=int(settings.us_sec_ownership_max_uncompressed_bytes),
+                min_free_space_bytes=max(
+                    int(float(settings.us_sec_ownership_min_free_space_gb) * 1024**3), 0
+                ),
+                compression=settings.us_sec_13f_parquet_compression,
+                immutable=cold,
             )
+        budget_bytes = usage_bytes = None
+        if cold:
+            mark_verified(destination, build.holdings_sha256)
+        else:
+            budget_bytes = max(int(float(settings.us_sec_13f_storage_budget_gb) * 1024**3), 1)
+            usage_bytes = _warehouse_usage_bytes(warehouse_root)
+            if usage_bytes > budget_bytes:
+                destination.unlink(missing_ok=True)
+                raise ValueError(
+                    f"SEC 13F warehouse usage {usage_bytes} exceeds the configured budget {budget_bytes}."
+                )
 
         if progress_callback:
             progress_callback(2, 4, f"Persisting SEC 13F filing metadata for {normalized_period}.")
@@ -355,45 +379,50 @@ def sync_13f_release(
     force_rebuild: bool = False,
     progress_callback: ProgressCallback | None = None,
 ) -> dict[str, Any]:
+    check_cold_writer(db)
     normalized_period = str(period_key or "").strip().upper()
-    archive = (
-        Path(settings.us_sec_ownership_cache_path)
-        / "archives"
-        / "form-13f"
-        / normalized_period
-        / "form13f.zip"
+    if not re.fullmatch(r"[A-Z0-9_-]{1,40}", normalized_period):
+        raise ValueError("Invalid 13F archive period")
+    root = archive_root()
+    current = (
+        db.query(USSecDatasetRelease)
+        .join(USSec13FWarehousePartition)
+        .filter(USSecDatasetRelease.period_key == normalized_period,
+                USSec13FWarehousePartition.is_current.is_(True))
+        .first()
     )
+    archive = root / normalized_period / "form13f.zip"
+    if current:
+        archive = raw_release_path(root, normalized_period, current.source_sha256)
     downloaded = False
-    if force_download or not archive.is_file():
+    if force_download or not archive.is_file() or (current and current.source_url != source_url):
         if progress_callback:
             progress_callback(0, 5, f"Downloading official SEC 13F archive for {normalized_period}.")
-        response = sec_provider.open_sec_dataset_stream(
-            url=source_url,
-            resource="sec_13f",
-            target=normalized_period,
-            sec_user_agent=_sec_user_agent(),
-            timeout_seconds=max(int(settings.us_market_http_timeout_seconds), 1),
-        )
-        incoming = archive.with_name("form13f.incoming.zip")
-        try:
-            write_bounded_stream(
-                response.iter_content(chunk_size=1024 * 1024),
-                incoming,
-                max_bytes=int(settings.us_sec_ownership_max_archive_bytes),
+        archive.parent.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=archive.parent) as temp:
+            response = sec_provider.open_sec_dataset_stream(
+                url=source_url, resource="sec_13f", target=normalized_period,
+                sec_user_agent=_sec_user_agent(), timeout_seconds=max(int(settings.us_market_http_timeout_seconds), 1),
             )
-            validate_zip_archive(
+            incoming = Path(temp) / "form13f.zip"
+            try:
+                write_bounded_stream(response.iter_content(chunk_size=1024 * 1024), incoming,
+                                     max_bytes=int(settings.us_sec_ownership_max_archive_bytes))
+            finally:
+                response.close()
+            inventory = validate_zip_archive(
                 incoming,
                 max_archive_bytes=int(settings.us_sec_ownership_max_archive_bytes),
                 max_uncompressed_bytes=int(settings.us_sec_ownership_max_uncompressed_bytes),
             )
-            archive.parent.mkdir(parents=True, exist_ok=True)
-            incoming.replace(archive)
-            downloaded = True
-        except Exception:
-            incoming.unlink(missing_ok=True)
-            raise
-    elif progress_callback:
-        progress_callback(1, 5, f"Using validated local SEC 13F archive for {normalized_period}.")
+            archive = raw_release_path(root, normalized_period, inventory.sha256)
+            verified_copy(incoming, archive, inventory.sha256, True)
+        downloaded = True
+    else:
+        if current and file_sha256(archive) != current.source_sha256:
+            raise ValueError(f"Cached SEC archive digest mismatch: {normalized_period}")
+        if progress_callback:
+            progress_callback(1, 5, f"Using validated local SEC 13F archive for {normalized_period}.")
     result = ingest_13f_release(
         db,
         period_key=normalized_period,
@@ -423,6 +452,7 @@ def sync_13f_history(
     rebuild_projections: bool = True,
     progress_callback: ProgressCallback | None = None,
 ) -> dict[str, Any]:
+    check_cold_writer(db)
     if max_releases < 1 or max_releases > 60:
         raise ValueError("max_releases must be between 1 and 60.")
     manifest = (
