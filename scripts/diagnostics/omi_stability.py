@@ -20,8 +20,11 @@ def catalog(data):
         if (plan["archived"] and not plan["has_outstanding_orders"] and not plan["protection_enabled"]
                 and plan["managed_quantity_upper"] == 0 and plan["managed_quantity"] == 0):
             continue
-        plans.append(dict(symbol=plan["plan"]["symbol"], **fields(plan,
-            "state entry_filled managed_quantity protection_enabled protection_ready "
+        # A completed Taiwan plan may still be ARMED in the journal. Preserve
+        # the execution owner's classification even during an inventory outage.
+        plans.append(dict(symbol=plan["plan"]["symbol"], history_only=plan.get("history_only"),
+            entry_state=plan.get("entry_state"), **fields(plan,
+            "state archived entry_filled managed_quantity managed_quantity_upper protection_enabled protection_ready "
             "tp_working_quantity stop_monitoring_ready stop_triggered has_outstanding_orders reasons")))
     positions = [row for row in data["positions"] if not row["retired"] or row["broker_reported_quantity"]]
     return {

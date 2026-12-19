@@ -27,6 +27,21 @@ class StabilityTests(unittest.TestCase):
         self.assertEqual(result["observed"], [])
         self.assertNotIn("secret", str(result))
 
+    def test_armed_history_and_unknown_exposure_remain_distinguishable(self):
+        plan = dict(plan={"symbol": "2330", "account_ref": "secret"}, state="ARMED", archived=False,
+                    entry_filled=10, managed_quantity=None, managed_quantity_upper=None,
+                    protection_enabled=False, protection_ready=False, tp_working_quantity=0,
+                    stop_monitoring_ready=False, stop_triggered=False, has_outstanding_orders=False,
+                    reasons=["SESSION_UNAVAILABLE"])
+        plans = [dict(plan, history_only=True, entry_state="STOP"),
+                 dict(plan, history_only=False, entry_state="FILLED", protection_enabled=True), plan]
+        rows = tool.catalog({"plans": plans, "positions": []})["plans"]
+        self.assertEqual([(p["history_only"], p["entry_state"]) for p in rows],
+                         [(True, "STOP"), (False, "FILLED"), (None, None)])
+        self.assertIsNone(rows[1]["managed_quantity_upper"])
+        self.assertFalse(rows[1]["stop_monitoring_ready"])
+        self.assertNotIn("secret", str(rows))
+
     def test_roster_requires_membership_and_complete_page(self):
         data = dict(basis="2026-12-16", session_recorded=True, has_more=False,
                     session={"enabled_stock_ids": ["A", "B"]},
