@@ -50,6 +50,9 @@ def order_price(value):
     return ("0", "MKT") if value == "市價" else (str(decimal(value)), None)
 
 
+from market_sessions.us import US_MARKET_TIMEZONE, regular_window
+
+
 def _source_timestamp(raw, received_at, market):
     stamp = get(raw, "datetime")
     if isinstance(stamp, datetime):
@@ -65,18 +68,21 @@ def _source_timestamp(raw, received_at, market):
     time_basis = "SOURCE_TIMESTAMP"
     if observed.tzinfo is None:
         if market == "US":
-            # The SDK does not document this string's timezone. Use the live
-            # callback receipt explicitly; never label an assumed NY clock as fact.
-            observed = received_at
-            time_basis = "LOCAL_CALLBACK_RECEIPT"
+            # USQuote v1 wall clock matched New York across the recorded regular
+            # session. Retain this evidential basis, and independently require
+            # regular session, contemporaneous receipt and advancing volume.
+            require(len(str(stamp)) == 14 and str(stamp).isdigit(), "SOURCE_TIME_ZONE_UNPROVEN")
+            observed = observed.replace(tzinfo=US_MARKET_TIMEZONE)
+            time_basis = "USQUOTE_NY_WALL_CLOCK"
         else:
             observed = observed.replace(tzinfo=timezone(timedelta(hours=8)))
     return observed.astimezone(timezone.utc), time_basis, str(stamp)
 
 
-def price_timestamp(raw, received_at, *, market="TW"):
+def price_timestamp(raw, received_at, *, market="TW", fixed_plan=False):
     observed, time_basis, stamp = _source_timestamp(raw, received_at, market)
-    require(0 <= (received_at - observed).total_seconds() <= 5, "PRICE_STALE_OR_FUTURE")
+    age = (received_at - observed).total_seconds()
+    require(age >= 0 and (fixed_plan or age <= 5), "PRICE_STALE_OR_FUTURE")
     return observed, time_basis, stamp
 
 
@@ -99,9 +105,15 @@ def tw_price_symbol(raw):
     return symbol
 
 
-def price_session_flags(raw, received_at):
-    observed, _, _ = price_timestamp(raw, received_at)
-    require(0 <= decimal(get(raw, "delay_time")) <= 5, "PRICE_DELAYED_OR_NO_TRADE")
+def _quote_delay(raw, fixed_plan):
+    delay = decimal(get(raw, "delay_time"))
+    require(delay >= 0 and (fixed_plan or delay <= 5), "PRICE_DELAYED_OR_NO_TRADE")
+    return delay
+
+
+def price_session_flags(raw, received_at, *, fixed_plan=False):
+    observed, _, _ = price_timestamp(raw, received_at, fixed_plan=fixed_plan)
+    _quote_delay(raw, fixed_plan)
     require(all(get(raw, field) in (0, 1, "0", "1", False, True) for field in ("simtrade", "suspend")),
         "PRICE_MAPPING_UNAVAILABLE")
     symbol = tw_price_symbol(raw)
@@ -109,15 +121,27 @@ def price_session_flags(raw, received_at):
         "simtrade": get(raw, "simtrade") in (1, "1", True), "suspend": get(raw, "suspend") in (1, "1", True)}
 
 
-def price_observation(raw, received_at, *, market="TW"):
-    """Only fresh formal trades can trigger; never substitute receipt for TW time."""
+def us_quote_time(raw, processed, received, *, fixed_plan=False):
+    us_symbol(get(raw, "symbol"))
+    observed, basis, text = price_timestamp(raw, processed, market="US", fixed_plan=fixed_plan)
+    window = regular_window(observed.astimezone(US_MARKET_TIMEZONE).date())
+    require(window and window[0] <= observed < window[1] and window[0] <= received < window[1],
+            "US_REGULAR_SESSION_REQUIRED")
+    require(get(raw, "trading_session") in (None, "", "REGULAR"), "US_SESSION_UNQUALIFIED")
+    return observed, basis, text
+
+
+def price_observation(raw, received_at, *, market="TW", regular_only=True, quote_time=None, fixed_plan=False):
+    """Preserve both clocks. Only the fixed plan callback admits delayed prints."""
     formal = (get(raw, "simtrade") in (None, 0, "0", False, "False") if market == "US"
               else get(raw, "simtrade") in (0, "0", False))
-    require(formal and get(raw, "suspend") in (0, "0", False),
+    require(formal and (get(raw, "suspend") in (0, "0", False) or market == "US" and get(raw, "suspend") is None),
             "PRICE_NOT_FORMAL_TRADE")
-    require(0 <= decimal(get(raw, "delay_time")) <= 5 and decimal(get(raw, "volume")) > 0,
-            "PRICE_DELAYED_OR_NO_TRADE")
-    observed, time_basis, source_time_raw = price_timestamp(raw, received_at, market=market)
+    delay = _quote_delay(raw, fixed_plan)
+    require(decimal(get(raw, "volume")) > 0, "PRICE_DELAYED_OR_NO_TRADE")
+    observed, time_basis, source_time_raw = quote_time or (
+        us_quote_time(raw, received_at, received_at, fixed_plan=fixed_plan) if market == "US" and regular_only
+        else price_timestamp(raw, received_at, market=market, fixed_plan=fixed_plan))
     symbol = get(raw, "symbol") if market == "US" else tw_price_symbol(raw)
     if market == "US":
         us_symbol(symbol)
@@ -125,9 +149,10 @@ def price_observation(raw, received_at, *, market="TW"):
     total = whole(get(raw, "total_volume"))
     require(total > 0, "PRICE_NO_TRADE_PROGRESS")
     require(price > 0 and (market == "US" or get(raw, "odd_lot") in (True, False, 0, 1, "0", "1")), "PRICE_MAPPING_UNAVAILABLE")
-    return {"symbol": symbol, "price": str(price), "odd_lot": False if market == "US" else get(raw, "odd_lot") in (True, 1, "1"),
+    return {**({"best_bid_price": str(get(raw, "best_bid_price")), "best_bid_volume": str(get(raw, "best_bid_volume"))} if market == "US" else {}),
+            "symbol": symbol, "price": str(price), "odd_lot": False if market == "US" else get(raw, "odd_lot") in (True, 1, "1"),
             "observed_at": observed.isoformat(), "received_at": received_at.isoformat(),
-            "total_volume": total, "age_seconds": (received_at - observed).total_seconds(),
+            "total_volume": total, "delay_time": str(delay), "age_seconds": (received_at - observed).total_seconds(),
             "source_precision": "SECOND" if len(source_time_raw) == 14 and source_time_raw.isdigit() else "SOURCE_FORMAT",
             "time_basis": time_basis, "source_time_raw": source_time_raw, "source_symbol": get(raw, "symbol"),
             "source": "KGI.USQuote.set_cb_all" if market == "US" else "KGI.Quote.set_cb_all"}
@@ -489,6 +514,12 @@ class KgiSessionOwner:
                     value = kgi_us.callback_observation(event, self._binding.us)
                 except Exception as exc:
                     value = exc.code if isinstance(exc, ExecutionRejected) else "US_CALLBACK_UNQUALIFIED"
+                    if value == "US_FILL_ID_UNQUALIFIED" and get(event, "order_id"):
+                        fields = {name: str(get(event, source) or "") for name, source in
+                                  (("OrderNo", "order_id"), ("orig_seqnum", "org_seqnum"),
+                                   ("symbol", "symbol"), ("trade_date", "ts"), ("exe_price", "price"),
+                                   ("exe_qty", "quantity"))}
+                        value = ReportDiagnostic("SubOrder.set_event", 0, value, fields, True, None)
                 if self.market == "US":
                     kind = label(get(event, "task"))
                     self.callback_counts["deal" if kind == "Deal" else "order" if kind in {"NewOrder", "CancelOrder"} else "other"] += 1
@@ -662,10 +693,12 @@ class KgiSessionOwner:
             contract = kgi_us.instrument_snapshot(b.api.SubOrder.contract("dic"), command.symbol)
             return kgi_us.order_arguments(command, b.us, contract, b.sdk, native_session=b.native_session)
 
-    def us_submit(self, command):
+    def us_submit(self, command, *, before_send=None):
         with self._lock:
             args = self.us_admit(command)
             b = self._us_active()
+            if before_send is not None and not before_send():
+                return Submission("", False, "US_CAPACITY_OR_PLAN_CHANGED_NOT_SENT")
             trade = b.api.SubOrder.create_order(**args)
             oid, original, rejected = kgi_us.submission_identity(trade)
             self._us_pending[command.execution_id] = trade
@@ -712,14 +745,11 @@ class KgiSessionOwner:
                         isinstance(exc, (TimeoutError, ConnectionError)) else "SDK_READ_FAILED"))
                     continue
                 for index, row in enumerate(rows):
-                    if source == "SubAccount.OrderReport":
-                        try:
-                            totals.append(kgi_us.order_total(row, b.us))
-                        except ValueError:
-                            pass  # The ordinary report path below retains the diagnostic.
                     try:
                         require(source == "SubAccount.OrderReport", "US_FILL_ID_UNQUALIFIED")
-                        observations.append(kgi_us.report_observation(row, b.us))
+                        total = kgi_us.order_total(row, b.us)
+                        totals.append(total)
+                        observations.append(kgi_us.report_observation(row, b.us, total=total))
                     except ValueError as exc:
                         reason = exc.code if isinstance(exc, ExecutionRejected) else "US_REPORT_TIME_INVALID"
                         diagnostics.append(kgi_us.diagnostic(row, b.us, source, index, reason))
@@ -727,6 +757,18 @@ class KgiSessionOwner:
                                           else "AVAILABLE", len(rows)))
             return QueryBatch(tuple(observations), frozenset(), 0, diagnostics=tuple(diagnostics),
                               sources=tuple(sources), us_order_totals=tuple(totals))
+
+    def us_position_cross_check(self):
+        with self._lock:
+            rows = records(self._us_active().api.SubOrder.get_position(), {"symbol", "market", "quantity_td"})
+            result = {}
+            for row in rows:
+                if label(row["market"]) == "US":
+                    symbol = row["symbol"]
+                    us_symbol(symbol)
+                    require(symbol not in result, "US_POSITION_AMBIGUOUS")
+                    result[symbol] = whole(row["quantity_td"])
+            return result
 
     def us_positions(self):
         """Selected SubAccount position report. No sellable or completeness inference."""
@@ -739,7 +781,8 @@ class KgiSessionOwner:
             for index, row in enumerate(rows):
                 try:
                     require(row.get("market", "US") == "US", "US_POSITION_MARKET_MISMATCH")
-                    require(row.get("customer_id", b.us.account_id) == b.us.account_id, "BROKER_ACCOUNT_MISMATCH")
+                    require("customer_id" not in row or b.us.report_account_matches(row["customer_id"]) is True,
+                            "BROKER_ACCOUNT_MISMATCH")
                     symbol = row.get("symbol")
                     us_symbol(symbol)
                     quantity = decimal(row["Qty"])
@@ -1560,8 +1603,8 @@ class UsSessionView:
     def watch_price(self, symbol, odd_lot=False):
         return self.owner.watch_us_price(symbol)
 
-    def submit(self, command):
-        return self.owner.us_submit(command)
+    def submit(self, command, **kwargs):
+        return self.owner.us_submit(command, **kwargs)
 
     def pending_returns(self):
         return self.owner.us_pending_returns()

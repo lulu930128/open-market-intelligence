@@ -1456,10 +1456,11 @@ EXIT_PLAN_TOOL = {
 
 # This stdio adapter has no trusted app-origin mutation channel.
 TRADE_PLAN_READ = {
-    "name": "omi.trade_plans", "title": "讀取台股交易計畫與券商持倉",
+    "name": "omi.trade_plans", "title": "讀取台美股交易計畫與券商持倉",
     "description": "唯讀。保留未對帳、未管理量、逐筆控制回執與委託狀態。變更請使用交易工作台。",
     "inputSchema": {"type": "object", "additionalProperties": False,
-                    "properties": {"plan_id": {"type": "string", "pattern": "^[A-Za-z0-9_:-][A-Za-z0-9_:.-]*$"}}},
+                    "properties": {"market": {"type": "string", "enum": ["TW", "US"]},
+                                   "plan_id": {"type": "string", "pattern": "^[A-Za-z0-9_:-][A-Za-z0-9_:.-]*$"}}},
     "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
 }
 
@@ -2277,7 +2278,7 @@ def _call_exit_plan(arguments):
 
 def _call_tool(name: str, arguments: dict[str, Any]) -> Any:
     if name == "omi.trade_plans":
-        if set(arguments) - {"plan_id"}:
+        if set(arguments) - {"plan_id", "market"}:
             raise ValueError("Read only.")
         path = "/api/research/conditional-candidates/trade-plans"
         if "plan_id" in arguments:
@@ -2285,7 +2286,21 @@ def _call_tool(name: str, arguments: dict[str, Any]) -> Any:
             if not isinstance(pid, str) or pid in (".", ".."):
                 raise ValueError("Invalid plan_id.")
             path += "/" + quote(pid, safe="")
-        return _api_get(path)
+        market = arguments.get("market", "TW")
+        if market not in ("TW", "US"):
+            raise ValueError("Invalid market.")
+        if market == "TW":
+            return _api_get(path)
+        result = _api_get(path, {"market": market})
+        if not isinstance(result, dict):
+            raise RuntimeError("TRADE_SCOPE_MISMATCH")
+        if "plan_id" in arguments:
+            scoped = isinstance(result.get("plan"), dict) and result["plan"].get("market") == market
+        else:
+            scoped = result.get("market") == market and result.get("contract") == "omi.trade-plans.v1"
+        if not scoped:
+            raise RuntimeError("TRADE_SCOPE_MISMATCH")
+        return result
     if name == "omi.exit_plan":
         return _call_exit_plan(arguments)
     if name in WORKSPACE_ROUTES:

@@ -10,8 +10,10 @@ type Spec = {
   plan_id: string;
   account_ref: string;
   symbol: string;
-  venue: "TWSE" | "TPEX";
-  lot: "Common" | "Odd";
+  market?: "US";
+  settlement_mode?: "MUT" | "TWD";
+  venue: "TWSE" | "TPEX" | "US";
+  lot: "Common" | "Odd" | "Shares";
   position_type: "cash" | "short_selling";
   quantity: number;
   entry_limit: string | null;
@@ -38,8 +40,9 @@ type Plan = {
   managed_quantity_upper: number | null;
   stop_monitoring_ready: boolean;
   stop_monitoring_evidence?: {
-    quote_lot?: "Common" | "Odd";
-    execution_lot?: "Common" | "Odd";
+    qualified_within_5s?: boolean;
+    quote_lot?: "Common" | "Odd" | "Shares";
+    execution_lot?: "Common" | "Odd" | "Shares";
   };
   tp_working_quantity: number;
   revision: number;
@@ -65,13 +68,14 @@ type Plan = {
     condition: string;
     price: string;
     quantity: number;
-    filled_shares: number;
+    filled_shares: number | null;
     state: string;
     submit_stage: string;
     cancel_stage: string | null;
     reconcile_required: boolean;
     trade_date?: string;
     rod_expired?: boolean;
+    rod_local_release?: boolean;
     terminal_proven?: boolean;
     rollover_fill_gap?: string | null;
     fills: unknown[];
@@ -82,6 +86,8 @@ type Position = Pick<Spec, "symbol" | "position_type"> & {
   disputed_quantity: number | null;
   last_verified_quantity: number | null;
   broker_reported_quantity: number | null;
+  broker_raw_quantity?: number | null;
+  included_sell_quantity?: number;
   managed_quantity: number | null;
   unmanaged_quantity: number | null;
   open_order_reserved_quantity: number | null;
@@ -91,6 +97,8 @@ type Position = Pick<Spec, "symbol" | "position_type"> & {
   unmanaged_state: string | null;
 };
 type Catalog = {
+  contract: string;
+  market?: "TW" | "US";
   account_ref: string | null;
   positions: Position[];
   plans: Plan[];
@@ -112,13 +120,12 @@ type Pending = {
   action: Action | "create";
   body: Record<string, unknown>;
 };
-const prefix = "omi.tw.trade.pending.v1";
-const storageKey = (account: string, pid: string) =>
+const pendingKey = (prefix: string, account: string, pid: string) =>
   [prefix, encodeURIComponent(account), encodeURIComponent(pid)].join("/");
-function pendingFor(account: string) {
+function storedPending(prefix: string, account: string) {
   return Object.fromEntries(
     Object.keys(localStorage)
-      .filter((k) => k.startsWith(storageKey(account, "")))
+      .filter((k) => k.startsWith(pendingKey(prefix, account, "")))
       .map((k) => [k, localStorage.getItem(k)!]),
   );
 }
@@ -129,6 +136,8 @@ function sameSpec(a: Spec, b: Spec) {
     "account_ref",
     "symbol",
     "venue",
+    "market",
+    "settlement_mode",
     "lot",
     "position_type",
     "quantity",
@@ -153,7 +162,7 @@ function sameSpec(a: Spec, b: Spec) {
 function terms(p: Spec) {
   return [
     p.symbol,
-    p.venue,
+    [p.venue, p.settlement_mode].filter(Boolean).join(" / "),
     p.position_type === "cash" ? "現股" : "融券",
     p.lot,
     p.quantity + " 股",
@@ -169,7 +178,19 @@ function terms(p: Spec) {
 }
 
 export default function TradePlans() {
+  const [market, setMarket] = useState<"TW" | "US">("TW");
+  return <><label>交易計畫市場 <select value={market} onChange={e => setMarket(e.target.value as "TW" | "US")}>
+    <option value="TW">台股</option><option value="US">美股</option>
+  </select></label><MarketPlans key={market} market={market} /></>;
+}
+function MarketPlans({ market }: { market: "TW" | "US" }) {
+  const us = market === "US";
+  const prefix = us ? "omi.us.trade.pending.v1" : "omi.tw.trade.pending.v1";
+  const storageKey = (account: string, pid: string) => pendingKey(prefix, account, pid);
+  const pendingFor = (account: string) => storedPending(prefix, account);
+  const scoped = (path: string) => us ? path + "?market=US" : path;
   const [data, setData] = useState<Catalog>();
+  const [readAt, setReadAt] = useState("");
   const [draft, setDraft] = useState<Spec>();
   const [editing, setEditing] = useState<Plan>();
   const [busy, setBusy] = useState(false);
@@ -181,8 +202,13 @@ export default function TradePlans() {
     setBusy(true);
     setError("");
     try {
-      const next = await fetchJson<Catalog>(base);
+      const next = await fetchJson<Catalog>(scoped(base));
+      if (next.market !== market || next.contract !== "omi.trade-plans.v1" ||
+          next.plans.some(p => (p.plan.market ?? "TW") !== market)) {
+        throw new Error("TRADE_SCOPE_MISMATCH");
+      }
       setData(next);
+      setReadAt(new Date().toLocaleString("zh-TW", { hour12: false }));
       if (editing && next.plans.some(p => p.plan.plan_id === editing.plan.plan_id && p.history_only)) {
         setEditing(undefined);
         setDraft(undefined);
@@ -233,7 +259,9 @@ export default function TradePlans() {
       }
       setUnknown(pendingFor(account));
     } catch (e) {
-      setError(String(e));
+      // A failed refresh cannot leave the previous account's controls actionable.
+      setData(undefined);
+      setError("持倉與計畫讀取失敗，請重新讀取後再操作。" + String(e));
     } finally {
       setBusy(false);
     }
@@ -276,12 +304,11 @@ export default function TradePlans() {
     setBusy(true);
     setError("");
     try {
-      await requestJson(
-        action === "create"
-          ? base
-          : base + "/" + encodeURIComponent(pid) + "/" + action,
+      const applied = await requestJson<Plan>(
+        scoped(action === "create" ? base : base + "/" + encodeURIComponent(pid) + "/" + action),
         { method: "POST", body: JSON.stringify(body) },
       );
+      if (us && applied?.plan?.market !== "US") throw new Error("TRADE_SCOPE_MISMATCH");
       await read();
     } catch (e) {
       if (
@@ -304,10 +331,11 @@ export default function TradePlans() {
       account_ref: data.account_ref,
       plan_id: crypto.randomUUID(),
       symbol: pos?.symbol ?? "",
-      venue: "TWSE",
+      ...(us ? {market: "US" as const, settlement_mode: "MUT" as const} : {}),
+      venue: us ? "US" : "TWSE",
       position_type: pos?.position_type ?? "cash",
-      lot: "Common",
-      quantity: pos?.unmanaged_quantity ?? 1000,
+      lot: us ? "Shares" : "Common",
+      quantity: pos?.unmanaged_quantity ?? (us ? 1 : 1000),
       entry_limit: pos ? null : "",
       position_id: pos?.position_id ?? null,
       stop_loss: null,
@@ -323,11 +351,10 @@ export default function TradePlans() {
     spec.account_ref !== data?.account_ref ||
     !!unknown[storageKey(spec.account_ref, spec.plan_id)];
   return (
-    <section className={styles.section} aria-label="台股交易計畫">
-      <h2>台股交易計畫與券商持倉</h2>
+    <section className={styles.section} aria-label={us ? "美股交易計畫" : "台股交易計畫"}>
+      <h2>{us ? "美股" : "台股"}交易計畫與券商持倉</h2>
       <p>
-        固定限價
-        ROD，期限只管進場。停損以合格成交觸發，按跌停賣出或漲停回補，可能無法成交。
+        固定限價 ROD，期限只管進場。{us ? "美股交易日台灣時間 18:00 起可預掛進場及停利。正常盤收盤滿一小時，已受理且無成交疑義的日單在 OMI 釋放未成交餘量。停損只由正常盤合格成交觸發，以美元限價賣出，可能無法成交。" : "停損以合格成交觸發，按跌停賣出或漲停回補，可能無法成交。"}
       </p>
       <div className={styles.actions}>
         <button disabled={busy} onClick={read}>
@@ -351,14 +378,18 @@ export default function TradePlans() {
         <>
           <p>
             帳戶 <code>{data.account_ref ?? "未連線"}</code>
+            {" · "}讀取時間 {readAt}（手動更新）
           </p>
+          {data.positions.some(x => x.broker_reported_quantity == null && x.state === "RECONCILING") && (
+            <p role="status">部分庫存尚未核對，未知股數不代表已清倉。上次股數僅供參考。</p>
+          )}
           <div className={styles.tableWrap}>
             <table>
               <thead>
                 <tr>
                   {[
                     "部位",
-                    "券商股數",
+                    us ? "核對後持股" : "券商股數",
                     "可確認管理",
                     "待對帳",
                     "未分配",
@@ -378,6 +409,12 @@ export default function TradePlans() {
                     </td>
                     <td>
                       {num(x.broker_reported_quantity)}
+                      {us && !!x.included_sell_quantity && (
+                        <small>
+                          （券商回報 {num(x.broker_raw_quantity ?? null)} 股，另有
+                          {x.included_sell_quantity} 股已掛賣）
+                        </small>
+                      )}
                       {x.broker_reported_quantity == null &&
                         "（上次 " + num(x.last_verified_quantity) + "）"}
                     </td>
@@ -431,11 +468,17 @@ export default function TradePlans() {
                       {num(p.managed_quantity)} 至 {num(p.managed_quantity_upper)}
                     </p>
                     <p>
-                      保護{p.protection_enabled ? "開啟" : "關閉"} · 停損監看
-                      {p.stop_monitoring_ready ? "就緒" : "未就緒"} · 已掛停利{" "}
-                      {p.tp_working_quantity} 股 ·{" "}
-                      {p.protection_ready ? "已就緒" : "未證實就緒"}{" "}
-                      {p.stop_triggered && "停損已觸發"} {p.reasons.join("、")}
+                      保護規則{p.protection_enabled ? "開啟" : "關閉"}
+                      {p.protection_enabled && p.managed_quantity === 0 && "（目前未管理任何股數）"}
+                      {" · "}已掛停利 {num(p.tp_working_quantity)} 股{" · "}
+                      <strong>{p.stop_triggered ? "停損已觸發" : !p.plan.stop_loss ? "未設定停損" :
+                        p.stop_monitoring_ready ? "停損監看就緒" : "停損監看未就緒"}</strong>
+                      {p.reasons.includes("SESSION_UNAVAILABLE") && "（交易連線尚不可用）"}
+                      {p.reasons.includes("STOP_TICK_UNQUALIFIED") && "（尚無符合條件的成交）"}
+                      {p.plan.stop_loss && !p.stop_triggered && p.stop_monitoring_ready &&
+                        p.stop_monitoring_evidence?.qualified_within_5s === false &&
+                        "（讀取時沒有 5 秒內的合格成交）"}
+                      {" "}{p.reasons.join("、")}
                     </p>
                     {p.plan.stop_loss && (
                       <p>
@@ -444,12 +487,12 @@ export default function TradePlans() {
                           ? "整股成交"
                           : p.stop_monitoring_evidence?.quote_lot === "Odd"
                             ? "零股成交"
-                            : "未提供"}
+                            : p.stop_monitoring_evidence?.quote_lot === "Shares" ? "美股正常盤成交" : "未提供"}
                         {" · "}計畫委託{" "}
                         {(p.stop_monitoring_evidence?.execution_lot ?? p.plan.lot) ===
                         "Odd"
                           ? "零股"
-                          : "整股"}
+                          : us ? "股" : "整股"}
                       </p>
                     )}
                     <div className={styles.actions}>
@@ -503,16 +546,18 @@ export default function TradePlans() {
                       {o.action === "Buy" ? "買進" : "賣出"}
                     </b>{" "}
                     {o.condition} {o.purpose} {o.quantity} 股 × {o.price} ·{" "}
-                    {o.state} · 成交 {o.filled_shares} · {o.submit_stage}{" "}
+                    {o.rod_local_release && "最後回報 "}{o.state} · 成交 {num(o.filled_shares)} · {o.submit_stage}{" "}
                     {o.cancel_stage}{" "}
                     {o.rod_expired ? (
                       <>
                         {o.trade_date} ROD 已到期
                         {o.rollover_fill_gap
                           ? "，待對帳"
-                          : o.reconcile_required && !o.terminal_proven
-                            ? "，歷史終態未確認"
-                            : null}
+                          : o.rod_local_release
+                            ? "，OMI 已釋放未成交餘量，券商終態未確認"
+                            : o.reconcile_required && !o.terminal_proven
+                              ? "，歷史終態未確認"
+                              : null}
                       </>
                     ) : (
                       o.reconcile_required && "待對帳"
@@ -564,8 +609,7 @@ export default function TradePlans() {
                     })
                   }
                 >
-                  <option>TWSE</option>
-                  <option>TPEX</option>
+                  {us ? <option>US</option> : <><option>TWSE</option><option>TPEX</option></>}
                 </select>
               </label>
               <label>
@@ -581,7 +625,7 @@ export default function TradePlans() {
                   }
                 >
                   <option value="cash">現股做多</option>
-                  <option value="short_selling">融券放空</option>
+                  {!us && <option value="short_selling">融券放空</option>}
                 </select>
               </label>
               <label>
@@ -592,10 +636,12 @@ export default function TradePlans() {
                     setDraft({ ...draft, lot: e.target.value as Spec["lot"] })
                   }
                 >
-                  <option value="Common">整股</option>
-                  <option value="Odd">零股</option>
+                  {us ? <option value="Shares">股</option> : <><option value="Common">整股</option><option value="Odd">零股</option></>}
                 </select>
               </label>
+              {us && <label>交割幣別<select value={draft.settlement_mode} disabled={!!editing}
+                onChange={e => setDraft({...draft, settlement_mode: e.target.value as "MUT" | "TWD"})}>
+                <option>MUT</option><option>TWD</option></select></label>}
               <label>
                 目標股數
                 <input

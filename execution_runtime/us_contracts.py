@@ -97,6 +97,12 @@ class UsAccountBinding:
     trade_date: str | None = None
     report_timezone: str | None = None
     current_day: object = field(default=None, repr=False, compare=False)
+    report_customer_id: str | None = field(default=None, repr=False)
+
+    def report_account_matches(self, supplied):
+        if not isinstance(supplied, str) or not supplied:
+            return None
+        return supplied == (self.report_customer_id or self.account_id)
 
     def validate(self):
         identifier(self.account_id)

@@ -1,5 +1,5 @@
 """Public USQuote v1 evidence only. No order, strategy, journal or login capability."""
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from decimal import Decimal, InvalidOperation
 import re
 from threading import Lock
@@ -70,11 +70,16 @@ def normalize(raw, received, previous, last_source):
     progress = total is not None and previous is not None and total > previous
     offsets = clock_offsets(raw["datetime"], received)
     age = (offsets or {}).get("explicit_offset")
-    source = datetime.fromisoformat(raw["datetime"]).astimezone(timezone.utc) if age is not None else None
+    basis = "EXPLICIT_OFFSET"
+    if age is None and raw["datetime"] and len(raw["datetime"]) == 14 and raw["datetime"].isdigit():
+        age = (offsets or {}).get("America/New_York")
+        basis = "USQUOTE_NY_WALL_CLOCK"
+    source = received - timedelta(seconds=age) if age is not None else None
     ordered = source is not None and last_source is not None and source >= last_source
     result = {"received_at": received.isoformat(), "source_time": raw["datetime"],
               "candidate_age_seconds": offsets, "source_nondecreasing": ordered if source is not None else None,
               "eligible_regular_stop": False, "stop_reason": "SESSION_UNPROVEN_OBSERVATION_ONLY",
+              "source_time_basis": basis if age is not None else None,
               "session_code": raw["trading_session"], "session": "UNKNOWN",
               "cumulative_progress": progress, "native_trade": None, "qualified_trade": None}
     for name in ("close", "volume", "total_volume", "delay_time", "best_bid_price",
@@ -85,24 +90,21 @@ def normalize(raw, received, previous, last_source):
                                     and (number(raw["close"]) or 0) > 0)
     if not progress:
         result["reason"] = "BASELINE_OR_NO_VOLUME_PROGRESS"
-    elif raw["suspend"] is None:
-        result["reason"] = "SUSPEND_FLAG_UNAVAILABLE"
+    elif age is not None and -1 < age < 0 and basis == "USQUOTE_NY_WALL_CLOCK":
+        result["reason"] = "AWAITING_SOURCE_SECOND"
     elif raw["simtrade"] not in (None, "0", "False"):
         result["reason"] = "SIMULATED_OR_UNKNOWN"
     else:
         try:
-            trade = price_observation(raw, received, market="US")
+            trade = price_observation(raw, received, market="US", regular_only=False)
         except (ValueError, ArithmeticError, RuntimeError) as exc:
             result["reason"] = getattr(exc, "code", type(exc).__name__)
         else:
             result["native_trade"] = trade
-            if trade["time_basis"] != "SOURCE_TIMESTAMP":
-                result["reason"] = "SOURCE_TIME_ZONE_UNPROVEN"
+            if not ordered:
+                result["reason"] = "SOURCE_BASELINE_OR_REGRESSION"
             else:
-                if not ordered:
-                    result["reason"] = "SOURCE_BASELINE_OR_REGRESSION"
-                else:
-                    result.update(qualified_trade=trade["price"], reason="FRESH_TRADE_PROGRESS")
+                result.update(qualified_trade=trade["price"], reason="FRESH_TRADE_PROGRESS")
     if source is not None and age >= 0:
         last_source = source if last_source is None else max(last_source, source)
     return result, total if previous is None else max(previous, total or 0), last_source

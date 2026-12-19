@@ -11,6 +11,24 @@ from test_owned_lifecycle_convergence import CS_SETUP
 from test_runtime_launcher_recovery import _run_isolated_launcher
 
 
+@pytest.mark.parametrize("at_head,complete,matches,reason", [
+    (True, False, False, "LIVE_BINDING_OBSERVATION_INCOMPLETE"),
+    (True, True, False, "SCHEMA_OR_BINDING_INCOMPATIBLE"),
+    (False, False, False, "SCHEMA_OR_BINDING_INCOMPATIBLE"),
+    (True, True, True, "COMPATIBLE"),
+])
+def test_postgres_bootstrap_binding_observation(tmp_path, monkeypatch, at_head, complete, matches, reason):
+    monkeypatch.setattr(migrations, "inspect_postgres_publication", lambda *_: {"revision": "current"})
+    monkeypatch.setattr(maintenance, "get_head_revision", lambda _: "current" if at_head else "other")
+    monkeypatch.setattr(maintenance, "read_runtime", lambda _: {})
+    monkeypatch.setattr(maintenance, "runtime_summary", lambda *a, **kw: dict(
+        database_configuration_match=matches, binding_observation_complete=complete, backend_pid=None, owner_id=None))
+    proof = maintenance.start_compatibility(database_url="postgresql://localhost/fixture",
+        lock_path=tmp_path / "schema.lock", publication_id="fixture", base_url="http://127.0.0.1:1")
+    assert proof["reason"] == reason
+    assert proof["compatible"] is (reason == "COMPATIBLE")
+
+
 @pytest.mark.parametrize("revision,upgrade,expected", [
     ("HEAD", False, True), ("HEAD", True, False),
     ("20261009_0092", False, False), ("20261009_0092", True, True),

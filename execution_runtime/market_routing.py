@@ -21,7 +21,7 @@ _parser = cache(parser)
 
 
 _DESK = {"desk-stage-executions", "desk-order", "desk-cancel", "desk-protection", "desk-protection-draft"}
-_TW = {"trade-status", "trade-change", "trade-market", "protection-catalog", "protection-market",
+_TW = {"trade-market", "protection-catalog", "protection-market",
        "desk-statement", "strategy-management", "strategy-manage-daily", "exit-plan-create",
        "exit-plan-list", "exit-plan-status", "exit-plan-market", "exit-plan-arm",
        "exit-plan-pause", "exit-plan-evaluate"}
@@ -90,6 +90,8 @@ def _command(request, selected, lookup):
         if market is None:  # Legacy desk-order may contain only the execution ID.
             market = selected or lookup("execution", args.execution_id)
             request = {**request, "request": {**body, "argv": [*argv, "--market", market]}}
+    elif name in {"trade-status", "trade-change"}:
+        market = selected or "TW"
     elif name in _TW:
         market = "TW"
     elif name == "desk-submit":

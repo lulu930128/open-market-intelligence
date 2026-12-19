@@ -221,6 +221,9 @@ function Build-FrontendStandalone {
 }
 
 function Copy-AppFiles {
+    foreach ($file in @("market_sessions\__init__.py", "market_sessions\us.py", "backend\market_sessions\__init__.py")) {
+        Copy-RequiredFile -Source (Join-Path $repoRoot $file) -Destination (Join-Path $packageRoot $file)
+    }
     Copy-Directory -Source (Join-Path $repoRoot "backend\app") -Destination (Join-Path $packageRoot "backend\app")
     Copy-Directory -Source (Join-Path $repoRoot "backend\alembic") -Destination (Join-Path $packageRoot "backend\alembic")
     Copy-RequiredFile -Source (Join-Path $repoRoot "backend\requirements.txt") -Destination (Join-Path $packageRoot "backend\requirements.txt")

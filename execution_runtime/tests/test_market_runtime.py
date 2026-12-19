@@ -70,7 +70,8 @@ class MarketRuntimeTests(unittest.TestCase):
                 if symbol != "IGNORED":
                     super().subscribe_all(symbol)
         quote = SelectiveQuote()
-        now = [NOW]
+        # The shared Taiwan fixture is still the previous evening in New York.
+        now = [NOW.replace(hour=14)]
         broker = FakeUs()
         cols = {"symbol", "currency", "Qty", "buyqty"}
         def positions(*rows):

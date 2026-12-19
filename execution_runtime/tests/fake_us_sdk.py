@@ -58,6 +58,7 @@ class FakeUs:
             return None
         if self.mode == "pending":
             trade.order.order_id = ""
+            self.rows[-1]["orderno"] = ""
         if self.event:
             self.event(self.order_event(original))
         return trade

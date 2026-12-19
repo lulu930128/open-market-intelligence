@@ -174,6 +174,12 @@ class NativeSessionFactory:
 
     def _bind_us(self, api, sdk, accounts):
         us_account = select_account(accounts, self.settings.us_account, market="US")
+        # The SDK's set_SubAccount indexes all discovered rows by account, so
+        # duplicate short accounts with different branches are ambiguous.
+        brokers = {r.get("broker_id") for r in accounts if isinstance(r, dict) and r.get("account") == us_account}
+        require(len(brokers) == 1, "KGI_US_ACCOUNT_BINDING_AMBIGUOUS")
+        broker_id = next(iter(brokers))
+        customer = broker_id + us_account if isinstance(broker_id, str) and broker_id else None
         require(self._selected_us_account in {None, us_account}, "KGI_US_RECONNECT_ACCOUNT_CHANGED")
         require(callable(getattr(api, "set_SubAccount", None)), "KGI_US_INTERFACE_UNAVAILABLE")
         api.set_SubAccount(us_account)
@@ -184,7 +190,7 @@ class NativeSessionFactory:
                 and all(hasattr(getattr(sdk, "Currency", None), name) for name in ("TWD", "MUT")),
                 "KGI_US_INTERFACE_UNAVAILABLE")
         self._selected_us_account = us_account
-        return UsAccountBinding(us_account, "PRODUCTION")
+        return UsAccountBinding(us_account, "PRODUCTION", report_customer_id=customer)
 
     def prepare_us_probe(self, binding):
         """Explicit read-only discovery inside the existing owner's SDK lane.

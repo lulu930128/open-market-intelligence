@@ -4,6 +4,71 @@ from .inventory import _number
 from .review import stamp
 
 
+def us_order_balance(snapshot, account, generation, day, symbol):
+    """Pair only scoped cumulative orders with the subsequent position read."""
+    if not snapshot or snapshot[:2] != (generation, day):
+        return None
+    batch = snapshot[2]
+    # An unqualified broker timestamp is fine for cumulative totals. A row
+    # that could not even be parsed as a total invalidates this calculation.
+    if not any(s.source == "SubAccount.OrderReport" and s.status in ("AVAILABLE", "PARTIAL")
+               and s.row_count == len(batch.us_order_totals) for s in batch.sources):
+        return None
+    orders = {}
+    origins = {}
+    for e in batch.us_order_totals:
+        if e["symbol"] != symbol or e["report_date"] != day:
+            continue
+        oid, origin = e["broker_order_id"], e["original_order_id"]
+        if e["account_id"] != account or origins.setdefault(origin, oid) != oid:
+            return None
+        previous = orders.setdefault(oid, e)
+        if previous != e:
+            # Some reports include both the accepted order and its cancellation.
+            if previous["cancelled"] == e["cancelled"] or any(
+                previous.get(k) != e.get(k) for k in (
+                    "original_order_id", "action", "quantity", "price", "settlement_mode",
+                    "cumulative_filled", "rejected", "expired",
+                )
+            ):
+                return None
+            if e["cancelled"]:
+                orders[oid] = e
+    net = reserved = 0
+    for e in orders.values():
+        filled = e["cumulative_filled"]
+        net += filled if e["action"] == "Buy" else -filled
+        if e["action"] == "Sell" and not (e["cancelled"] or e.get("expired") or e.get("rejected")):
+            reserved += e["quantity"] - filled
+    return dict(day=day, net=net, reserved=reserved)
+
+
+def us_position_balance(fact, prior, balance, pending_sell):
+    """Preserve Qty as a dispatch ceiling even when it excludes working sells."""
+    raw = fact.get("quantity")
+    if raw is None:
+        return fact, None
+    anchor = prior.get("us_opening")
+    if balance and fact["limits"]["Shares"] == raw:
+        day, net, reserved = balance["day"], balance["net"], balance["reserved"]
+        opening = anchor["shares"] if anchor and anchor["day"] == day else 0
+        expected = opening + net
+        if not reserved and not pending_sell and raw >= net and (not anchor or anchor["day"] != day or raw == expected):
+            return fact, dict(day=day, shares=raw - net)
+        if reserved and raw + reserved == expected:
+            return dict(fact, quantity=expected, included_sell_quantity=reserved,
+                        quantity_basis="SubAccount.StockPositionReport.Qty+OrderReport.OPEN_SELL"), anchor
+        if raw == expected and (reserved or not pending_sell):
+            return fact, anchor
+    # A drop with incomplete order evidence must never irreversibly retire
+    # protected shares. A later complete receipt can resolve the ambiguity.
+    if (pending_sell or (balance and (balance["reserved"] or raw < balance["net"]))
+            or prior.get("included_sell_quantity")) and raw < prior.get("last", 0):
+        return dict(fact, quantity=None, limits={"Shares": None},
+                    reasons=["US_POSITION_RESERVATION_UNRESOLVED"]), anchor
+    return fact, anchor
+
+
 def facts(receipt):
     if (
         not receipt
@@ -12,6 +77,17 @@ def facts(receipt):
     ):
         return {}
     rows = {}
+    if receipt.get("market") == "us":
+        typed = receipt.get("typed_quantities", {})
+        for item in receipt["positions"]:
+            symbol, qty = item["symbol"], item["quantity"]
+            key = symbol, "cash"
+            verified = key not in rows and item["account_verified"] and qty >= 0 and qty == int(qty)
+            qty = int(qty) if verified else None
+            rows[key] = dict(quantity=qty, limits={"Shares": qty if typed.get(symbol) == qty else None},
+                             quantity_basis="SubAccount.StockPositionReport.Qty", reported=qty,
+                             positive=bool(qty), reasons=[] if verified else ["US_POSITION_AMBIGUOUS"])
+        return rows
     for item in receipt["positions"]:
         if not item["account_verified"] or item.get("market") != "tw":
             continue

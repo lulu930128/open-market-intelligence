@@ -119,7 +119,8 @@ def test_book_activity_time_and_release():
     result = observe(rt, "NVDA", 1, wait=during)
     assert not delivered and q.removed == ["qtAllv1.US.NVDA"] and q.labels == {"qtTickv1.US.NVDA"}
     assert result["book_count"] == 10 and result["trade_activity_count"] == 8
-    assert result["qualified_count"] == 1
+    assert result["qualified_count"] == 2
+    assert result["callbacks"][2]["normalized"]["reason"] == "FRESH_TRADE_PROGRESS"
     assert set(result["callbacks"][6]["normalized"]["candidate_age_seconds"]) == {
         "America/New_York", "UTC", "Asia/Taipei"}
     assert result["callbacks"][4]["normalized"]["reason"] == "SOURCE_BASELINE_OR_REGRESSION"

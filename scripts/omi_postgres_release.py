@@ -38,7 +38,7 @@ def save(path, data):
 
 def archive(directory):
     files = {}
-    for folder in ("backend/app", "backend/alembic", "backend/postgres", "scripts"):
+    for folder in ("backend/app", "backend/alembic", "backend/postgres", "backend/market_sessions", "market_sessions", "scripts"):
         for source in (ROOT / folder).rglob("*"):
             if not source.is_file() or "__pycache__" in source.parts or source.suffix.lower() not in (
                 ".py", ".sql", ".ini", ".ps1", ".vbs", ".cs", ".yaml", ".toml", ".json", ".csv", ".txt"

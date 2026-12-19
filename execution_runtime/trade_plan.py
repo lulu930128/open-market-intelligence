@@ -4,6 +4,8 @@ from datetime import date, timedelta
 from dataclasses import dataclass, field
 
 from execution.validation import identifier, integer, require
+from .us_contracts import UsCommand, us_symbol
+from .us_plan import preorder_allowed, sell_limit, valid_limit, validate_session
 from .contracts import Command, command_from, day, decimal, digest
 from .protection import in_window, order_terms, validate_market
 from .review import stamp
@@ -11,19 +13,26 @@ from .review import stamp
 
 def normalize(value):
     p = dict(value)
-    for key in ("plan_id", "account_ref", "symbol"):
+    us = p.get("market") == "US"
+    for key in ("plan_id", "account_ref"):
         identifier(p[key])
-    require(
-        p["venue"] in ("TWSE", "TPEX") and p["position_type"] in ("cash", "short_selling"),
-        "INVALID_TRADE_SCOPE",
-    )
-    require(
-        p["lot"] in ("Common", "Odd") and (p["lot"] == "Common" or p["position_type"] == "cash"),
-        "UNSUPPORTED_CREDIT_LOT",
-    )
+    if us:
+        us_symbol(p["symbol"])
+        require((p["venue"], p["position_type"], p["lot"]) == ("US", "cash", "Shares")
+                and p.get("settlement_mode") in ("MUT", "TWD"), "INVALID_US_TRADE_SCOPE")
+    else:
+        identifier(p["symbol"])
+        require(
+            p["venue"] in ("TWSE", "TPEX") and p["position_type"] in ("cash", "short_selling"),
+            "INVALID_TRADE_SCOPE",
+        )
+        require(
+            p["lot"] in ("Common", "Odd") and (p["lot"] == "Common" or p["position_type"] == "cash"),
+            "UNSUPPORTED_CREDIT_LOT",
+        )
     integer(p["quantity"], positive=True)
     unit = 1000 if p["lot"] == "Common" else 1
-    require(p["quantity"] % unit == 0 and (unit > 1 or p["quantity"] < 1000), "INVALID_LOT_QUANTITY")
+    require(p["quantity"] % unit == 0 and (us or unit > 1 or p["quantity"] < 1000), "INVALID_LOT_QUANTITY")
     for key in ("entry_limit", "position_id", "stop_loss", "research_id", "valid_until"):
         p.setdefault(key, None)
     p.setdefault("targets", [])
@@ -41,7 +50,7 @@ def normalize(value):
         require(day(p["valid_until"]) >= p["valid_from"], "INVALID_PLAN_DATES")
     require(
         set(p)
-        == set(
+        == ({"market", "settlement_mode"} if us else set()) | set(
             "plan_id account_ref symbol venue position_type lot quantity valid_from valid_until until_cancelled entry_limit position_id stop_loss targets research_id".split()
         ),
         "INVALID_PLAN_FIELDS",
@@ -99,7 +108,8 @@ class Trade:
         if not m or m["trade_date"] != today or not self.authorized:
             return None
         entry = purpose == "ENTRY"
-        if entry and (not self.entry_active(today) or not in_window(m, p["lot"], now)):
+        us = p.get("market") == "US"
+        if entry and (not self.entry_active(today) or not us and not in_window(m, p["lot"], now)):
             return None
         if not entry and (not self.protection or (purpose == "STOP") != self.stopped):
             return None
@@ -111,6 +121,15 @@ class Trade:
             if self.stopped
             else p["targets"][int(purpose.split(":")[1])]["limit_price"]
         )
+        if us:
+            preorder = (entry or purpose.startswith("TP:")) and preorder_allowed(m, now)
+            if not (in_window(m, "Shares", now) or preorder) or quantity % m["board_lot"]:
+                return None
+            if self.stopped:
+                target = sell_limit(self.trigger, m.get("bid"), now)
+            if target is None or not valid_limit(target):
+                return None
+            return dict(action=action, condition="CASH", lot="Shares", quantity=quantity, price=target)
         terms = order_terms(m, quantity, action, now, target=target)
         if (
             not terms
@@ -127,6 +146,12 @@ class Trade:
         token = "plan-" + digest(
             [account, self.spec["plan_id"], self.revision, purpose, today, len(self.claims)]
         )
+        if self.spec.get("market") == "US":
+            c = UsCommand(account, today, token, token, self.key[0], terms["action"], quantity, terms["price"],
+                          self.spec["settlement_mode"], self.market["environment"], self.market["instrument_revision"],
+                          strategy_id=self.spec["plan_id"], revision=self.revision)
+            c.validate()
+            return c
         c = Command(account, today, token, token, self.spec["symbol"], revision=self.revision, **terms)
         c.validate()
         return c
@@ -144,7 +169,7 @@ def replay(records, *, initial=None):
             continue
         t = plans[pid]
         if action == "market":
-            validate_market(event["market"], t.key[0])
+            (validate_session if t.spec.get("market") == "US" else validate_market)(event["market"], t.key[0])
             t.market = event["market"]
         elif action == "stop":
             require(t.authorized and not t.stopped, "INVALID_STOP")

@@ -22,7 +22,8 @@ class ApplicationSource(importlib.abc.MetaPathFinder, importlib.abc.Loader):
         self.files = {}
         self.entry_digest = hashlib.sha256(Path(__file__).read_bytes()).digest()
         digest = hashlib.sha256()
-        paths = sorted((ROOT / "backend" / "app").rglob("*.py"), key=lambda path: path.as_posix())
+        paths = sorted((*((ROOT / "backend" / "app").rglob("*.py")),
+                        *((ROOT / "market_sessions").rglob("*.py"))), key=lambda path: path.as_posix())
         for path in paths:
             # lstat exposes reparse attributes on both Python 3.11 and 3.13.
             # Do not treat an unavailable attribute or failed stat as safe.
@@ -60,9 +61,10 @@ class ApplicationSource(importlib.abc.MetaPathFinder, importlib.abc.Loader):
         sys.meta_path.insert(0, self)
 
     def find_spec(self, fullname, path=None, target=None):
-        if fullname != "app" and not fullname.startswith("app."):
+        package = fullname.partition(".")[0]
+        if package not in {"app", "market_sessions"}:
             return None
-        base = "backend/" + fullname.replace(".", "/")
+        base = ("backend/" if package == "app" else "") + fullname.replace(".", "/")
         name = base + "/__init__.py" if base + "/__init__.py" in self.files else base + ".py"
         if name not in self.files:
             # Existing namespace packages remain supported, but only snapshot

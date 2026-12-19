@@ -199,13 +199,13 @@ class ExitPlanService:
     def deliver_protection_market(self, now):
         return deliver_protection_market(self.db, control=self.control, now=now, acquire_missing=True, completion_clock=self.clock)
 
-    def trade_status(self, plan_id=None):
-        return command(self.control, ["trade-status", *([plan_id] if plan_id else [])])
+    def trade_status(self, plan_id=None, *, market="TW"):
+        return command(self.control, ["trade-status", *([plan_id] if plan_id else [])], market=market)
 
-    def trade_change(self, plan_id, action, value):
+    def trade_change(self, plan_id, action, value, *, market="TW"):
         if action == "revise-draft":
-            require_draft_revisions(self.control)
-        return command(self.control, ["trade-change", plan_id, action, "--value", json.dumps(value, allow_nan=False)])
+            require_draft_revisions(self.control, market)
+        return command(self.control, ["trade-change", plan_id, action, "--value", json.dumps(value, allow_nan=False)], market=market)
 
     def create(self, value):
         return command(self.control, ["exit-plan-create", "--plan-json", json.dumps(value, allow_nan=False)])

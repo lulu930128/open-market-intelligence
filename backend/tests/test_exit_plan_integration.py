@@ -1,9 +1,6 @@
 """Offline Backend -> CLI -> original Runtime/Journal/KGI owner integration."""
 
-import asyncio
-# Windows creates a loopback socketpair for ASGI event-loop wakeups. Create
-# it before the network guard; all application code executes under the guard.
-ASGI_LOOP = asyncio.new_event_loop()
+from offline_plan_http import OfflineClient
 import g3_offline_guard
 g3_offline_guard.install()
 
@@ -17,7 +14,6 @@ from unittest.mock import patch
 import unittest
 
 from fastapi import FastAPI
-import asyncio
 import json
 
 from app.market.trading_calendar import taiwan_order_acceptance_window
@@ -36,32 +32,6 @@ def official_quote(now, *, upper="300", authority=AuthorityClass.EXCHANGE, day=N
         instrument_type=InstrumentType.STOCK), lineage=lineage, trade_date=day or (now + timedelta(hours=8)).date(),
         previous_close="200", price_limits=SessionPriceLimits(trade_date=day or (now + timedelta(hours=8)).date(),
             lower="180", upper=upper, lineage=lineage))
-
-
-class OfflineClient:
-    def __init__(self, app):
-        self.app = app
-
-    def request(self, method, path, body=None):
-        messages = []
-        async def run():
-            async def receive():
-                return {"type": "http.request", "body": json.dumps(body).encode() if body is not None else b"", "more_body": False}
-            async def send(message):
-                messages.append(message)
-            await self.app({"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1",
-                "method": method, "scheme": "http", "path": path, "raw_path": path.encode(),
-                "query_string": b"", "headers": [(b"content-type", b"application/json")],
-                "client": ("offline", 1), "server": ("offline", 80)}, receive, send)
-        ASGI_LOOP.run_until_complete(run())
-        return SimpleNamespace(status_code=messages[0]["status"],
-            json=lambda: json.loads(b"".join(m.get("body", b"") for m in messages[1:])))
-
-    def get(self, path):
-        return self.request("GET", path)
-
-    def post(self, path, *, json):
-        return self.request("POST", path, json)
 
 
 class ExitPlanIntegrationTests(unittest.TestCase):
@@ -240,10 +210,6 @@ class ExitPlanIntegrationTests(unittest.TestCase):
                              (launch.main, ["--connect", "--probe", "--enable-exit-plan-effects"])):
             with self.assertRaises(SystemExit):
                 runner(argv)
-
-
-def tearDownModule():
-    ASGI_LOOP.close()
 
 
 if __name__ == "__main__":

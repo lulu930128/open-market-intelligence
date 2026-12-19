@@ -9,6 +9,8 @@ from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import patch
 
+import pytest
+
 from execution_runtime.runtime import ExecutionRuntime
 from .fake_sdk import ACCOUNT, NOW, Frame, FakeSession
 from .test_exit_plan import DatedBroker
@@ -270,7 +272,7 @@ class Lifecycle(unittest.TestCase):
             feed(9441, simtrade=1)
             feed(9441, suspend=1)
             feed(9441, volume=0)
-            feed(9441, delay_time=5.001)
+            feed(9441, delay_time=-1)
             feed(9441, datetime=observed - timedelta(seconds=1))
             feed(9441, datetime=observed - timedelta(days=1))
             for volume in (1, 2):
@@ -497,7 +499,7 @@ class Lifecycle(unittest.TestCase):
                 yield con
 
         with patch.object(self.r, "_transaction", side_effect=wait_for_db):
-            feed(107, price="79")
+            feed(107, price="79", observed=self.now - timedelta(seconds=6), delay_time=60)
         view = self.r.trade_status("p")
         self.assertTrue(view["stop_triggered"])
         trigger = view["trigger"]
@@ -1138,3 +1140,70 @@ class Lifecycle(unittest.TestCase):
         trigger = self.r.trade_status("p")["trigger"]
         self.assertEqual((trigger["price"], trigger["received_at"]), ("79", original.isoformat()))
         self.assertEqual(self.pump()["orders"][-1]["price"], "70")
+
+
+@pytest.mark.parametrize("seconds", [5.027, 15, 30, 60, 125])
+@pytest.mark.parametrize("delay", ["source", "sdk", "both"])
+@pytest.mark.parametrize("lot,shares,units", [("Common", 2000, 2), ("Odd", 23, 23)])
+def test_delayed_tw_stop(lot, shares, units, seconds, delay):
+    from .test_native_prices import tick
+
+    d = Lifecycle()
+    d.native = True
+    d.setUp()
+    try:
+        d.qty = shares
+        d.r.query()
+        pos = d.r.trade_status()["positions"][0]
+        d.create(position_id=pos["position_id"], entry_limit=None, lot=lot, quantity=shares, targets=[])
+        d.change("arm")
+        d.publish()
+        d.r._watch_strategy_prices()
+        source = d.now - timedelta(seconds=seconds if delay != "sdk" else 0)
+        sdk = seconds if delay != "source" else 0
+
+        def feed(total, price, **changes):
+            d.quote_callback(tick(**(dict(symbol=d.symbol, odd_lot=False, close=price,
+                datetime=source, total_volume=total, delay_time=sdk) | changes)))
+
+        feed(100, "79")  # initial mixed-stream snapshot
+        feed(100, "79")
+        feed(101, "79", volume=0)
+        feed(101, "79", trading_session="PRE")
+        feed(101, "79", datetime=source.replace(hour=0))
+        feed(101, "79", datetime=d.now + timedelta(minutes=2))
+        feed(101, "79", simtrade=1)
+        feed(101, "79", suspend=1)
+        feed(101, "79", datetime=source - timedelta(days=1))
+        feed(101, "79", datetime=source - timedelta(seconds=1))
+        feed(101, "89")
+        assert d.r.price_source_status()["rejections"]["PRICE_OUT_OF_ORDER"] == 1
+        before = d.pump()
+        assert not before["stop_triggered"] and not d.broker.attempts
+        d.now += timedelta(seconds=125)
+        idle = d.r.trade_status("p")
+        assert idle["stop_monitoring_ready"] and not idle["stop_monitoring_evidence"]["qualified_within_5s"]
+        source += timedelta(seconds=125)
+        feed(102, "80")
+        assert d.r._protection_pending.is_set()
+        feed(102, "80")
+        feed(103, "89")
+        view = d.pump()
+        assert view["trigger"]["price"] == "80"
+        assert view["trigger"]["total_volume"] == 102
+        assert view["trigger"]["age_seconds"] == (seconds if delay != "sdk" else 0)
+        assert float(view["trigger"]["delay_time"]) == sdk
+        assert before["stop_monitoring_ready"]
+        assert not before["stop_monitoring_evidence"]["qualified_within_5s"]
+        assert not d.r.price_source_status(d.symbol, False)["native_qualified"]
+        d.r.query()
+        assert d.r.trade_status("p")["orders"][-1]["state"] == "ACCEPTED"
+        d.pump()
+        assert d.broker.attempts == [dict(action="Sell", symbol=d.symbol, qty=units,
+            price=70, time_in_force="ROD", order_cond="CASH", odd_lot=lot, name="omiexecution")]
+        with d.r._journal.connection(readonly=True) as con:
+            assert sum(e["action"] == "stop" for _, e in d.r._trade_records(con)) == 1
+            assert con.execute("SELECT count(*) FROM journal WHERE kind='PROTECTION_COORDINATION_STARTED'").fetchone()[0] == 1
+        assert d.r.verify()
+    finally:
+        d.doCleanups()

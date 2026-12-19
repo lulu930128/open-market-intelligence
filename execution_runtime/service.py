@@ -20,6 +20,7 @@ from .research_management import CONTRACTS as RESEARCH_MANAGEMENT_CONTRACTS
 def source_identity():
     paths = sorted((ROOT / "execution_runtime").glob("*.py"))
     paths += [ROOT / "execution" / name for name in ("contracts.py", "order_reducer.py", "validation.py")]
+    paths += sorted((ROOT / "market_sessions").glob("*.py"))
     body = {p.relative_to(ROOT).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest() for p in paths}
     return hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
 

@@ -38,7 +38,7 @@ function MarketConnection({ market, name }: { market: Market; name: string }) {
       {monitor?.market === market ? <>
         {monitor.inventory_status === "unavailable" ? "庫存未核實" : <>庫存回報 {monitor.inventory_received_at ?? "時間未知"} ·
           已觀察持倉報價 {monitor.observed_held_quote_count} 組 · 訂閱 {monitor.registered_held_quote_count} 組 ·
-          合格成交 {monitor.qualified_held_quote_count} 組</>}
+          5 秒內合格成交 {monitor.qualified_held_quote_count} 組</>}
         {monitor.reported_buy_quote_count > 0 && <> · 當日買進待核對 {monitor.reported_buy_quote_count} 組</>}
         {monitor.last_observed_quote_count > 0 && <> · 前次觀察 {monitor.last_observed_quote_count} 組</>}
         <br />監控快照 {monitor.as_of}，庫存回報可能不完整。監控不代表已授權出場。

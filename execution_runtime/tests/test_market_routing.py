@@ -81,8 +81,11 @@ def test_unavailable_duplicate_and_unknown_never_dispatch(tmp_path):
         assert dispatch(command("desk-cancel", "--execution-id", identity))["code"] == reason
     assert dispatch(command("desk-order", "--market", "US", "--execution-id", "same", market="TW")
                     )["code"] == "COMMAND_MARKET_MISMATCH"
-    assert dispatch(command("trade-status", market="US"))["code"] == "COMMAND_MARKET_MISMATCH"
     call.assert_not_called()
+    for market in ("US", "TW"):
+        assert dispatch(command("trade-status", "same", market=market))["ok"]
+        call.assert_called_once_with(market, command("trade-status", "same"))
+        call.reset_mock()
     only_tw, disabled = regional(tmp_path, ("TW",))
     assert disabled(command("desk-cancel", "--execution-id", "same"))["code"] == "AMBIGUOUS_MARKET_IDENTITY"
     only_tw.assert_not_called()

@@ -163,8 +163,10 @@ namespace Omi.OwnedShutdown {
             }
         }
         public static string ApplicationRelease(string repo) {
-            var paths = Directory.GetFiles(Path.Combine(repo, "backend", "app"), "*.py", SearchOption.AllDirectories);
-            Array.Sort(paths, (left, right) => StringComparer.Ordinal.Compare(left.Replace('\\', '/'), right.Replace('\\', '/')));
+            var paths = new List<string>(Directory.GetFiles(Path.Combine(repo, "backend", "app"), "*.py", SearchOption.AllDirectories));
+            var sessions = Path.Combine(repo, "market_sessions");
+            if (Directory.Exists(sessions)) paths.AddRange(Directory.GetFiles(sessions, "*.py", SearchOption.AllDirectories));
+            paths.Sort((left, right) => StringComparer.Ordinal.Compare(left.Replace('\\', '/'), right.Replace('\\', '/')));
             using (var bytes = new MemoryStream()) using (var sha = SHA256.Create()) {
                 foreach (var path in paths) {
                     RejectReparse(path);

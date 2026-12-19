@@ -4,6 +4,8 @@ The public US Deal/ExecReport has no qualified stable fill ID. Such evidence is
 quarantined, never converted into a fabricated canonical fill.
 """
 
+from datetime import datetime
+
 from execution.validation import identifier, integer, require
 from .contracts import Observation, ReportDiagnostic, decimal, digest
 from .us_contracts import UsBrokerKey, UsCommand, UsObservation, us_symbol
@@ -100,10 +102,10 @@ def callback_observation(raw, context):
                        price=str(decimal(get(raw, "price"))), original_id=original)
 
 
-def report_observation(row, context):
+def report_observation(row, context, *, total=None):
     require(row.get("market") == "US", "US_REPORT_MARKET_MISMATCH")
     # Do not accept a missing account merely because the query was scoped.
-    require(row.get("customer_id") == context.account_id, "BROKER_ACCOUNT_MISMATCH")
+    require(context.report_account_matches(row.get("customer_id")) is True, "BROKER_ACCOUNT_MISMATCH")
     stamp = context.timestamp(row.get("trade_date"))
     # Binding date semantics are not certified in production. Offline fixtures
     # explicitly qualify the date; reject other-day rows instead of relabeling.
@@ -120,12 +122,12 @@ def report_observation(row, context):
     require(row.get("trade_currency") == "USD" and row.get("settle_currency") in {"TWD", "MUT"},
             "US_REPORT_CURRENCY_INVALID")
     require(str(row.get("action")) == "0", "US_OPERATION_RESULT_UNQUALIFIED")
-    require(str(row.get("order_err_code")) == "0", "BROKER_REPORT_ERROR")
-    require(str(row.get("sales_status_code")) == "2", "US_ORDER_NOT_CONFIRMED")
+    terms = total if total is not None else order_total(row, context)
+    require(terms.get("rejected") or str(row.get("sales_status_code")) == "2", "US_ORDER_NOT_CONFIRMED")
     # Filled quantity remains a reported aggregate until stable fill evidence is
     # available. Never insert an artificial delta into the canonical fill table.
     require(whole(row.get("exe_qty")) == 0, "US_FILL_ID_UNQUALIFIED")
-    return UsObservation(key, "ACCEPTED", "SubAccount.OrderReport", stamp, symbol, action,
+    return UsObservation(key, "REJECTED" if terms.get("rejected") else "ACCEPTED", "SubAccount.OrderReport", stamp, symbol, action,
                        "CASH", "Shares", quantity=whole(row.get("qty")),
                        price=str(decimal(row.get("price"))), original_id=original,
                        settlement_mode=row["settle_currency"])
@@ -133,13 +135,13 @@ def report_observation(row, context):
 
 def diagnostic(row, context, source, index, reason):
     fields = {key: str(row[key]) if row[key] is not None else None for key in
-              ("orderno", "orig_seqnum", "symbol", "market", "action", "sales_status_code",
+              ("orderno", "orig_seqnum", "symbol", "market", "action", "trade_date", "create_time", "BuySell", "price", "qty", "exe_price", "sales_status_code",
                "order_err_code", "exe_status_code", "exe_qty", "trade_currency", "settle_currency") if key in row}
     # Existing diagnostic correlation uses OrderNo. This is a projection alias,
     # never an assertion that the US payload used the TW schema.
     fields["OrderNo"] = fields.get("orderno")
     supplied = row.get("customer_id")
-    matches = supplied == context.account_id if type(supplied) is str and supplied else None
+    matches = context.report_account_matches(supplied)
     return ReportDiagnostic(source, index, reason, fields, matches, None)
 
 
@@ -149,21 +151,33 @@ def order_total(row, context):
     The runtime joins this to its persisted original ID and broker order ID;
     it is never treated as a uniquely identified execution or invented fill.
     """
-    require(row.get("customer_id") == context.account_id and row.get("market") == "US", "BROKER_ACCOUNT_MISMATCH")
+    require(context.report_account_matches(row.get("customer_id")) is True, "BROKER_ACCOUNT_MISMATCH")
+    require(row.get("market") == "US", "US_REPORT_MARKET_MISMATCH")
     original, oid = row.get("orig_seqnum"), row.get("orderno")
     identifier(original, "US_ORIGIN_ID_UNAVAILABLE")
     identifier(oid, "US_ORDER_ID_UNAVAILABLE")
-    require(str(row.get("order_err_code")) == "0" and str(row.get("sales_status_code")) == "2", "US_ORDER_NOT_CONFIRMED")
     action = str(row.get("action"))
-    require(action in {"0", "1"}, "US_OPERATION_RESULT_UNQUALIFIED")
+    error, status = str(row.get("order_err_code")), str(row.get("sales_status_code"))
+    rejected = action == "0" and status == "3" and error.isascii() and error.isdecimal() and int(error) != 0
+    require(rejected or (error == "0" and status in ("2", "4")), "US_ORDER_NOT_CONFIRMED")
+    require(action in {"0", "1"} and (action == "0" or str(row.get("sales_status_code")) == "2"),
+            "US_OPERATION_RESULT_UNQUALIFIED")
     side = {"B": "Buy", "S": "Sell"}.get(row.get("BuySell"))
     require(side is not None, "UNSUPPORTED_ACTION")
     require(row.get("trade_currency") == "USD" and row.get("settle_currency") in {"TWD", "MUT"}, "US_REPORT_CURRENCY_INVALID")
     quantity, filled = whole(row.get("qty")), whole(row.get("exe_qty"))
-    require(0 <= filled <= quantity, "OVERFILL")
+    require(quantity > 0 and 0 <= filled <= quantity and not (rejected and filled), "US_REPORT_QUANTITY_CONFLICT")
+    try:
+        report_date = datetime.strptime(row["trade_date"], "%Y/%m/%d %H:%M:%S").date().isoformat()
+    except (TypeError, ValueError, KeyError):
+        raise ValueError("US_REPORT_DATE_UNQUALIFIED") from None
     return {"account_id": context.account_id, "broker_order_id": oid, "original_order_id": original,
+        "report_date": report_date, "broker_error_code": error, "sales_status_code": status, "action_code": action,
+        "account_basis": "BOUND_BROKER_AND_ACCOUNT" if context.report_customer_id else "EXACT_ACCOUNT",
+        **({"rejected": True} if rejected else {}),
         "symbol": row.get("symbol"), "action": side, "quantity": quantity, "price": str(decimal(row.get("price"))),
         "settlement_mode": row["settle_currency"], "cumulative_filled": filled, "cancelled": action == "1",
+        **({"expired": True} if str(row.get("sales_status_code")) == "4" else {}),
         "source": "SubAccount.OrderReport", "source_time_raw": str(row.get("trade_date") or ""),
         "time_basis": "LOCAL_QUERY_RECEIPT", "fill_history_complete": False}
 

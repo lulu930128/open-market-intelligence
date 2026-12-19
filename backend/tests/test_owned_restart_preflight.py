@@ -89,7 +89,17 @@ def test_application_import_uses_the_captured_bytes(tmp_path, monkeypatch):
     app.mkdir(parents=True)
     sample = app / "sample.py"
     sample.write_text("VALUE = 'captured'\n", encoding="utf-8")
+    sessions = tmp_path / "market_sessions"
+    sessions.mkdir()
+    (sessions / "__init__.py").write_text("", encoding="utf-8")
+    calendar = sessions / "us.py"
+    calendar.write_text("VALUE = 'calendar'\n", encoding="utf-8")
     snapshot = module.ApplicationSource()
+    calendar.write_text("raise RuntimeError('late calendar')\n", encoding="utf-8")
+    assert module.ApplicationSource().release_id != snapshot.release_id
+    captured_calendar = importlib.util.module_from_spec(snapshot.find_spec("market_sessions.us"))
+    snapshot.exec_module(captured_calendar)
+    assert captured_calendar.VALUE == "calendar"
     sample.write_text("raise RuntimeError('late disk code')\n", encoding="utf-8")
     captured_spec = snapshot.find_spec("app.sample")
     loaded = importlib.util.module_from_spec(captured_spec)

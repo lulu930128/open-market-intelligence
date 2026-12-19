@@ -1,9 +1,9 @@
-"""TW execution transport. Consent and effects belong to the Native Journal."""
+"""Regional execution transport. Consent and effects belong to the Native Journal."""
 
 from datetime import date
 from typing import Annotated, Literal
 
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
 from .exit_plans import ExitConsent, StrictInput, invoke
@@ -37,8 +37,21 @@ class TradeSpec(StrictInput):
     research_id: str | None = None
 
 
+class UsTradeSpec(TradeSpec):
+    market: Literal["US"]
+    symbol: str = Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9._/-]+$")
+    venue: Literal["US"]
+    lot: Literal["Shares"]
+    position_type: Literal["cash"]
+    settlement_mode: Literal["MUT", "TWD"]
+
+
+PlanSpec = TradeSpec | UsTradeSpec
+Market = Literal["TW", "US"]
+
+
 class Revision(ExitConsent):
-    plan: TradeSpec
+    plan: PlanSpec
     reason: str = Field(min_length=1)
 
 
@@ -64,7 +77,7 @@ class TradeOrder(ReadModel):
     lot: str
     price: str
     quantity: int
-    filled_shares: int
+    filled_shares: int | None
     state: str
     submit_stage: str
     cancel_stage: str | None
@@ -74,8 +87,8 @@ class TradeOrder(ReadModel):
 
 
 class TradePlan(ReadModel):
-    created_spec: TradeSpec
-    plan: TradeSpec
+    created_spec: PlanSpec
+    plan: PlanSpec
     revision: int
     digest: str
     state: str
@@ -121,6 +134,7 @@ class Position(ReadModel):
 
 
 class Catalog(ReadModel):
+    market: Market = "TW"
     contract: Literal["omi.trade-plans.v1"]
     account_ref: str | None
     plans: list[TradePlan]
@@ -128,28 +142,34 @@ class Catalog(ReadModel):
 
 
 @router.get("")
-def catalog() -> Catalog:
-    return invoke(None, "trade_status")
+def catalog(market: Market = "TW") -> Catalog:
+    return invoke(None, "trade_status", market=market)
 
 
 @router.get("/{plan_id}")
-def detail(plan_id: Identity) -> TradePlan:
-    return invoke(None, "trade_status", plan_id)
+def detail(plan_id: Identity, market: Market = "TW") -> TradePlan:
+    return invoke(None, "trade_status", plan_id, market=market)
 
 
 @router.post("", status_code=201)
-def create(value: TradeSpec) -> TradePlan:
-    return invoke(None, "trade_change", value.plan_id, "create", value.model_dump(mode="json"))
+def create(value: PlanSpec, market: Market = "TW") -> TradePlan:
+    if getattr(value, "market", "TW") != market:
+        raise HTTPException(422, detail="TRADE_SCOPE_MISMATCH")
+    return invoke(None, "trade_change", value.plan_id, "create", value.model_dump(mode="json"), market=market)
 
 
 @router.post("/{plan_id}/revise-draft")
-def revise_draft(plan_id: Identity, value: Revision) -> TradePlan:
-    return invoke(None, "trade_change", plan_id, "revise-draft", value.model_dump(mode="json"))
+def revise_draft(plan_id: Identity, value: Revision, market: Market = "TW") -> TradePlan:
+    if getattr(value.plan, "market", "TW") != market:
+        raise HTTPException(422, detail="TRADE_SCOPE_MISMATCH")
+    return invoke(None, "trade_change", plan_id, "revise-draft", value.model_dump(mode="json"), market=market)
 
 
 @router.post("/{plan_id}/revise")
-def revise(plan_id: Identity, value: Revision) -> TradePlan:
-    return invoke(None, "trade_change", plan_id, "revise", value.model_dump(mode="json"))
+def revise(plan_id: Identity, value: Revision, market: Market = "TW") -> TradePlan:
+    if getattr(value.plan, "market", "TW") != market:
+        raise HTTPException(422, detail="TRADE_SCOPE_MISMATCH")
+    return invoke(None, "trade_change", plan_id, "revise", value.model_dump(mode="json"), market=market)
 
 
 @router.post("/{plan_id}/{action}")
@@ -157,5 +177,6 @@ def change(
     plan_id: Identity,
     action: Literal["arm", "resume", "pause", "cancel", "delete", "enable-protection", "disable-protection"],
     value: ExitConsent,
+    market: Market = "TW",
 ) -> TradePlan:
-    return invoke(None, "trade_change", plan_id, action, value.model_dump(mode="json"))
+    return invoke(None, "trade_change", plan_id, action, value.model_dump(mode="json"), market=market)

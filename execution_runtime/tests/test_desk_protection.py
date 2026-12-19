@@ -167,6 +167,13 @@ class DeskProtectionTests(unittest.TestCase):
                             "datetime": now[0], "delay_time": "0.001", "volume": 1, "suspend": False,
                             "simtrade": False, "odd_lot": market == "TW"}, target.session.generation)
                         idle(runtime)
+                    if market == "US":
+                        # The shared Taiwan fixture clock is outside the US regular session.
+                        tick("11", 1)
+                        tick("12", 2)
+                        self.assertEqual(len(factory.us.attempts), 1)
+                        self.assertEqual(runtime.desk_order(market, eid)["protection"]["reserved_exit_quantity"], 0)
+                        now[0] = NOW.replace(hour=14)
                     tick("11", 1)
                     tick("12", 2)
                     status = runtime.desk_order(market, eid)["protection"]

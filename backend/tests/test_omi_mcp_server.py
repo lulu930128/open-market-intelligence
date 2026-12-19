@@ -25,6 +25,17 @@ class OmiMcpServerPayloadTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.server = load_server_module()
 
+    def test_regional_trade_plan_read_rejects_unscoped_response(self):
+        server = self.server
+        for args, body in [({}, {"market":"US", "contract":"omi.trade-plans.v1"}),
+                           ({"plan_id":"same"}, {"plan":{"market":"US"}})]:
+            with patch.object(server, "_api_get", return_value=body) as get:
+                self.assertEqual(server._call_tool("omi.trade_plans", {"market":"US", **args}), body)
+                self.assertEqual(get.call_args.args[-1], {"market":"US"})
+            with patch.object(server, "_api_get", return_value={"plan":{}}):
+                with self.assertRaisesRegex(RuntimeError, "TRADE_SCOPE_MISMATCH"):
+                    server._call_tool("omi.trade_plans", {"market":"US", **args})
+
     def test_transport_errors_preserve_machine_code_and_origin(self):
         server = self.server
         for error, code, stage in (

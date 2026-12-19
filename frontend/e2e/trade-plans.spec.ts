@@ -36,6 +36,8 @@ test("部分對帳與授權遺失回應依原回執恢復", async ({ page }) => 
     requests,
   };
   const catalog = {
+    contract: "omi.trade-plans.v1",
+    market: "TW",
     account_ref: "fake",
     plans: [
       plan,

@@ -1,16 +1,18 @@
-"""TW methods of ExecutionRuntime. All effects use its lane, transaction and sender."""
+"""Trade Plan methods of ExecutionRuntime. All effects use its lane, transaction and sender."""
 
 from collections import defaultdict
 from copy import deepcopy
 import json
 
+from market_sessions.us import US_MARKET_TIMEZONE
 from execution.validation import identifier, require
 from .contracts import BrokerKey, command_from, command_payload, decimal, digest
-from .position import allocate, exit_side, facts, scope
+from .position import allocate, exit_side, facts, scope, us_position_balance
 from .protection import needs_reconciliation, occupied, validate_market, in_window
 from .review import stamp
 from .storage import state_from
 from .trade_plan import normalize, replay
+from .us_plan import sell_limit, session_evidence
 
 
 def pending(c, order):
@@ -18,6 +20,24 @@ def pending(c, order):
 
 
 class TradeLifecycle:
+    def _plan_day(self):
+        if self.market == "US":
+            return self._now().astimezone(US_MARKET_TIMEZONE).date().isoformat()
+        return self.trade_date
+
+    def _preorder_periods(self, con):
+        """Publish connection demand with committed US rules. Status never opens the Journal."""
+        periods = set()
+        for t in self._trades(con).values():
+            if not t.authorized or t.stopped:
+                continue
+            if t.protection and t.spec["targets"] and self._plan_lineage(con, t):
+                # Entry expiry and pause do not disable protection on existing shares.
+                periods.add(("", None))
+            elif t.state == "ARMED" and not t.ended and t.spec["entry_limit"]:
+                periods.add((t.spec["valid_from"], t.spec["valid_until"]))
+        return tuple(periods)
+
     def _entry_can_still_fill(self, con, command):
         order = self._exit_order_status(con, command.execution_id)
         return pending(command, order) or needs_reconciliation(order)
@@ -90,10 +110,14 @@ class TradeLifecycle:
         self._append(
             con, "TRADE_PLAN", None, dict(version=1, plan_id=pid, action=action, **fields), occurred_at=at
         )
-        if action in ("arm", "revise", "enable-protection", "disable-protection", "stop", "end"):
+        if (action in ("arm", "revise", "enable-protection", "disable-protection", "stop", "end")
+                or self.market == "US" and action in ("pause", "resume", "cancel", "delete")):
             self._stop_rule_changes.add(con)
 
     def _current_inventory(self):
+        if self.market == "US":
+            r = self._monitor_inventory()
+            return r if self._desired == "ONLINE" and r and not r.get("error") else {}
         r = (self._cash_inventory or {}).get("receipt")
         if (
             r
@@ -107,6 +131,8 @@ class TradeLifecycle:
         return {}
 
     def _account_ref(self, con):
+        if self.market == "US" and self.account_id:
+            return digest(["KGI", "US", self.account_id])
         current = self._current_inventory().get("account_ref")
         if current:
             return current
@@ -213,6 +239,11 @@ class TradeLifecycle:
         for key in sorted(set(observed) | set(old) | set(owners) | set(unassigned)):
             prior = old.get(key, {})
             fact = observed.get(key, {})
+            opening = None
+            if self.market == "US" and fact:
+                balance = receipt.get("order_balances", {}).get(key[0])
+                pending_sell = receipt.get("sell_pending", {}).get(key[0], True)
+                fact, opening = us_position_balance(fact, prior, balance, pending_sell)
             qty = fact.get("quantity")
             retired = dict(prior.get("retired", {}))
             amounts = {k: max(0, n - retired.get(k, 0)) for k, (n, _) in owners[key].items()}
@@ -263,6 +294,10 @@ class TradeLifecycle:
                 conflict=conflict,
                 **bounds,
             )
+            if opening is not None:
+                state["us_opening"] = opening
+            if self.market == "US" and (fact.get("included_sell_quantity") or prior.get("included_sell_quantity")):
+                state["included_sell_quantity"] = fact.get("included_sell_quantity", 0)
             if unassigned[key] or prior.get("unattributed_exit_shares"):
                 state["unattributed_exit_shares"] = dict(unassigned[key])
             if record and qty is not None and any(prior.get(k) != v for k, v in state.items()):
@@ -286,7 +321,7 @@ class TradeLifecycle:
             if known:
                 free -= disputed_legacy
             result[key] = dict(
-                position_id="pos-" + digest([account, "tw", key, epoch]),
+                position_id="pos-" + digest([account, self.market.lower(), key, epoch]),
                 account_ref=account,
                 symbol=key[0],
                 position_type=key[1],
@@ -334,10 +369,13 @@ class TradeLifecycle:
                 passive_lineage={k: amounts[k] for k in passive} if known else {},
                 retired=retired,
             )
+            if self.market == "US":
+                result[key].update(broker_raw_quantity=fact.get("reported"),
+                                   included_sell_quantity=fact.get("included_sell_quantity", 0))
         return result
 
     def _record_inventory(self):
-        if self.market != "TW" or not self._current_inventory().get("account_ref"):
+        if not self._current_inventory().get("account_ref"):
             return
         with self._transaction() as con:
             trades = self._trades(con)
@@ -357,6 +395,7 @@ class TradeLifecycle:
                     and not pos["pending_inventory"].get("plan/" + pid)
                 ):
                     self._trade_event(con, pid, "end", reason="BROKER_POSITION_CLOSED")
+        return positions
 
     def _exit_commands_by_scope(self, con):
         result = defaultdict(list)
@@ -378,6 +417,31 @@ class TradeLifecycle:
                 identity = BrokerKey(self.account_id, c.trade_date, order["broker_order_id"]).identity
                 bound[identity] = c
             amounts[identity] = 0 if c.execution_id == exclude else pending(c, order)
+        if self.market == "US":
+            snapshot = self._us_order_snapshot
+            if not snapshot or snapshot[:2] != (self.session.generation, self.trade_date):
+                return sum(amounts.values()), False
+            batch = snapshot[2]
+            if not any(x.source == "SubAccount.OrderReport" and x.status in ("AVAILABLE", "PARTIAL") for x in batch.sources):
+                return sum(amounts.values()), False
+            totals = {}
+            for e in batch.us_order_totals:
+                if e["symbol"] == key[0] and e["action"] == "Sell":
+                    totals.setdefault((e["broker_order_id"], e["original_order_id"]), []).append(e)
+            for d in batch.diagnostics:
+                if d.account_matches is False or d.fields.get("symbol") not in (None, "", key[0]):
+                    continue
+                if d.source == "SubAccount.OrderReport" and not any(
+                        e["broker_order_id"] == d.fields.get("OrderNo") and
+                        e["original_order_id"] == d.fields.get("orig_seqnum") for e in batch.us_order_totals):
+                    return sum(amounts.values()), False
+            for (oid, origin), rows in totals.items():
+                if any(c for c in commands.get(key, ()) if
+                       self._row(con, c.execution_id)["broker_id"] == oid and self._us_origin(con, c.execution_id) == origin):
+                    continue
+                if not (all(e.get("rejected") for e in rows) or any(e["cancelled"] or e.get("expired") for e in rows)):
+                    amounts[(oid, origin)] = max(e["quantity"] for e in rows) - max(e["cumulative_filled"] for e in rows)
+            return sum(amounts.values()), True
         evidence = self._cash_inventory or {}
         if (
             evidence.get("generation") != self.session.generation
@@ -427,6 +491,11 @@ class TradeLifecycle:
         reserved, verified = self._reservations(con, key, exclude=exclude, commands=commands)
         if not verified or pos["reconciliation_status"] == "UNKNOWN":
             return reserved, None
+        if self.market == "US":
+            free = max(0, pos["broker_reported_quantity"] - reserved)
+            if pos.get("included_sell_quantity"):
+                free = min(free, pos["broker_raw_quantity"])
+            return reserved, free
         sold = self._cash_sold_since(
             con, key[0], (self._cash_inventory or {}).get("journal_seq", 0), kind=key[1]
         )
@@ -495,13 +564,17 @@ class TradeLifecycle:
             entry = "STOP" if t.stopped else t.ended
         elif t.spec["position_id"]:
             entry = "HELD"
-        elif t.expired(self.trade_date):
+        elif t.expired(self._plan_day()):
             entry = "EXPIRED"
         elif any(o["rollover_fill_gap"] for o in orders if o["purpose"] == "ENTRY"):
             entry = "RECONCILING"
         elif reserved and entered + reserved > t.spec["quantity"]:
             entry = "RECONCILING"
             reasons.append("ENTRY_RESERVATION_EXCEEDS_TARGET")
+        elif self.market == "US" and reserved and any(
+            o["purpose"] == "ENTRY" and needs_reconciliation(o) for o in orders
+        ):
+            entry = "RECONCILING"
         elif reserved:
             entry = "WAITING_FILL"
         elif not remaining:
@@ -523,16 +596,40 @@ class TradeLifecycle:
             for o in orders
         ):
             reasons.append("BROKER_REJECTED_WAITING_NEW_REVISION_OR_SESSION")
-        if managed and not pos.get("limits", {}).get(t.spec["lot"]):
+        if managed and not pos.get("limits", {}).get(t.spec["lot"]) and not pos.get("included_sell_quantity"):
             reasons.append("EXIT_CAPACITY_UNAVAILABLE")
-        stop_evidence = self._tw_stop_price_evidence(t.key[0], t.spec["lot"], now)
+            monitoring_blocked |= self.market == "US"
+        if self.market == "US" and managed and self._physical_free(con, pos)[1] is None:
+            reasons.append("US_OPEN_ORDER_RESERVATIONS_UNVERIFIED")
+            monitoring_blocked = True
+        if self.market == "US":
+            tick = self._prices.get((t.key[0], False))
+            _, meta = self._tick_provenance.get((t.key[0], False), (None, {}))
+            stop_evidence = dict(symbol=t.key[0], quote_lot="Shares", execution_lot="Shares",
+                                 qualified_within_5s=self._fresh_native_trade(tick, now),
+                                 stop_signal_qualified=self._stop_stream_ready(tick, now),
+                                 session_basis="US_REGULAR_CALENDAR", session_generation=meta.get("session_generation"),
+                                 quote_epoch=meta.get("quote_epoch"), trade_progress=bool(tick and tick["trade_progress"]),
+                                 last_observation={k:tick.get(k) for k in ("source", "price", "observed_at", "received_at",
+                                     "qualified_at", "total_volume", "time_basis", "delay_time", "age_seconds")} if tick else None,
+                                 best_bid=self._current_us_bid(t.key[0], now),
+                                 bid_freshness_basis="CALLBACK_RECEIPT", bid_max_age_seconds=5)
+        else:
+            stop_evidence = self._tw_stop_price_evidence(t.key[0], t.spec["lot"], now)
+        if self.market == "US" and t.stopped:
+            price = sell_limit(t.trigger, self._current_us_bid(t.key[0], now), now)
+            stop_evidence.update(user_floor_usd="0.50" if decimal(t.trigger["price"]) >= 1 else "0.000001",
+                                 candidate_limit_usd=price, route_unverified=True)
+            stop_reserved = sum(pending(c, o) for (purpose, c), o in zip(t.claims, orders) if purpose == "STOP")
+            if managed and managed > stop_reserved and price is None:
+                reasons.append("US_STOP_FRESH_BID_REQUIRED")
         stop_evidence["exit_capacity"] = {
             "lot_limit_shares": pos.get("limits", {}).get(t.spec["lot"]),
             "managed_shares": managed,
-            "basis": "BROKER_MIN_SALEQTY_AORDQTY_BEFORE_LOCAL_RESERVATIONS",
+            "basis": "SCOPED_POSITION_AND_ORDER_RESERVATIONS" if self.market == "US" else "BROKER_MIN_SALEQTY_AORDQTY_BEFORE_LOCAL_RESERVATIONS",
         }
         if managed and t.spec["stop_loss"] and not t.stopped:
-            if not stop_evidence["qualified_within_5s"]:
+            if not stop_evidence["stop_signal_qualified"]:
                 monitoring_blocked = True
                 reasons.append("STOP_TICK_UNQUALIFIED")
         working = sum(
@@ -555,6 +652,8 @@ class TradeLifecycle:
             reasons.append("PARTIAL_ALLOCATION_DISPUTED")
         if pos.get("pending_inventory", {}).get(key):
             reasons.append("FILL_AWAITING_INVENTORY")
+        reported_orders = [dict(o, filled_shares=None) if o.get("fill_status") == "UNQUALIFIED" else o
+                           for o in orders]
         return dict(
             plan=t.spec,
             created_spec=t.submitted,
@@ -578,7 +677,7 @@ class TradeLifecycle:
             stop_monitoring_ready=stop_ready,
             stop_monitoring_evidence=stop_evidence,
             tp_working_quantity=working,
-            tp_orders=[o for o in orders if o["purpose"].startswith("TP:")],
+            tp_orders=[o for o in reported_orders if o["purpose"].startswith("TP:")],
             protection_ready=bool(enabled and managed and (stop_ready or working >= managed)),
             stop_triggered=t.stopped,
             trigger=t.trigger,
@@ -589,12 +688,11 @@ class TradeLifecycle:
             archived=t.state == "ARCHIVED",
             history_only=history_only,
             reasons=reasons,
-            orders=orders,
+            orders=reported_orders,
             market_evidence=t.market,
         )
 
     def trade_status(self, plan_id=None):
-        require(self.market == "TW", "TW_REQUIRED")
         with self._journal.connection(readonly=True) as con:
             con.execute("BEGIN")
             trades = self._trades(con)
@@ -612,14 +710,13 @@ class TradeLifecycle:
                     executable_quantity=min(free, max(limits)) if free is not None and limits else None,
                 )
             return dict(
-                contract="omi.trade-plans.v1",
+                contract="omi.trade-plans.v1", market=self.market,
                 account_ref=self._account_ref(con),
                 positions=list(positions.values()),
                 plans=[self._trade_view(con, pid, t, positions) for pid, t in trades.items()],
             )
 
     def trade_change(self, pid, action, value):
-        require(self.market == "TW", "TW_REQUIRED")
         identifier(pid)
         draft_only = action == "revise-draft"
         with self._transaction() as con:
@@ -627,6 +724,7 @@ class TradeLifecycle:
             t = trades.get(pid)
             if action == "create":
                 spec = normalize(value)
+                require(spec.get("market", "TW") == self.market, "TRADE_SCOPE_MISMATCH")
                 require(
                     spec["plan_id"] == pid and spec["account_ref"] == self._account_ref(con),
                     "TRADE_SCOPE_MISMATCH",
@@ -664,20 +762,26 @@ class TradeLifecycle:
                         if any(value["plan"].get(k) != t.spec.get(k) for k in ("quantity", "entry_limit")):
                             pos = self._allocations(con, trades).get(t.key, {})
                             require(not self._trade_history_only(con, pid, t, pos), "NEW_EXPOSURE_REQUIRES_NEW_PLAN")
-                        require(value["plan"]["account_ref"] == t.spec["account_ref"], "TRADE_SCOPE_MISMATCH")
+                        require(value["plan"].get("market", "TW") == self.market and
+                                value["plan"]["account_ref"] == t.spec["account_ref"], "TRADE_SCOPE_MISMATCH")
                         entered = sum(
                             o["filled_shares"] for o in self._trade_orders(con, t) if o["purpose"] == "ENTRY"
                         )
                         require(value["plan"]["quantity"] >= entered, "TARGET_BELOW_FILLED")
-                        if t.expired(self.trade_date) and t.authorized and not t.ended:
+                        if t.expired(self._plan_day()) and t.authorized and not t.ended:
                             self._trade_event(con, pid, "end", reason="EXPIRED")
                     if action in ("arm", "resume"):
+                        # US entry consent can precede login. The Journal binds the account,
+                        # while allocation and dispatch still require current broker inventory.
+                        account = self._current_inventory().get("account_ref")
+                        if self.market == "US" and t.spec["entry_limit"]:
+                            require(bool(self.account_id) and t.spec["account_ref"] == self._account_ref(con),
+                                    "TRADE_SCOPE_MISMATCH")
+                            require(account is None or account == t.spec["account_ref"], "TRADE_SCOPE_MISMATCH")
+                        else:
+                            require(account == t.spec["account_ref"], "TRADE_SCOPE_MISMATCH")
                         require(
-                            t.spec["account_ref"] == self._current_inventory().get("account_ref"),
-                            "TRADE_SCOPE_MISMATCH",
-                        )
-                        require(
-                            not t.expired(self.trade_date) and not t.ended and not t.stopped, "ENTRY_ENDED"
+                            not t.expired(self._plan_day()) and not t.ended and not t.stopped, "ENTRY_ENDED"
                         )
                         if action == "arm" and t.spec["position_id"]:
                             pos = self._allocations(con, trades).get(t.key, {})
@@ -700,6 +804,7 @@ class TradeLifecycle:
         with self._transaction() as con:
             trades = self._trades(con)
             t = trades[pid]
+            require(self.market == "TW", "NATIVE_US_MARKET_EVIDENCE_REQUIRED")
             validate_market(evidence, t.key[0])
             require(
                 evidence["trade_date"] == self.trade_date
@@ -735,13 +840,13 @@ class TradeLifecycle:
                 continue
             _, meta = self._tick_provenance[key]
             self._trade_event(con, pid, "stop", tick={
-                **tick, "quote_lot": "Common", "execution_lot": t.spec["lot"],
+                **tick, "quote_lot": "Shares" if self.market == "US" else "Common", "execution_lot": t.spec["lot"],
                 "stop_loss": t.spec["stop_loss"], "quote_epoch": meta["quote_epoch"],
                 "tick_id": meta["tick_id"], "volume": meta["volume"], "delay_time": meta["delay_time"],
                 "session_generation": self.session.generation if generation is None else generation,
             })
             self._stop_transactions.add(con)
-            self._transaction_plan_stops.setdefault(con, set()).add(pid)
+            self._transaction_plan_stops.setdefault(con, {})[pid] = tick["symbol"]
 
     def _trade_candidate(self, con, pid, t, positions, *, exclude=None, now):
         if not t.authorized or t.spec["account_ref"] != self._current_inventory().get("account_ref"):
@@ -761,6 +866,9 @@ class TradeLifecycle:
         }
         managed = (pos or {}).get("allocations", {}).get("plan/" + pid, 0)
         reserved = sum(pending(c, o) for purpose, c, o in rows if purpose != "ENTRY")
+        if self.market == "US" and t.stopped and any(pending(c,o) or needs_reconciliation(o)
+                                                       for purpose,c,o in rows if purpose != "STOP"):
+            return None
         free = max(0, managed - reserved)
         if free:
             free = min(free, self._physical_free(con, pos, exclude=exclude)[1] or 0)
@@ -784,11 +892,16 @@ class TradeLifecycle:
                 terms = t.terms(purpose, size, self.trade_date, now)
                 if not terms:
                     continue
+                if self.market == "US":
+                    size = min(size, pos["limits"].get("Shares") or 0)
+                    if size:
+                        return purpose, size
+                    continue
                 lot = "Odd" if terms["lot"].startswith("Odd") else "Common"
                 size = min(size, pos["limits"].get(lot) or 0)
                 if size and (lot == "Odd" or size >= 1000):
                     return purpose, size
-        if "ENTRY" in rejected or not t.entry_active(self.trade_date) or self._protection_pending.is_set():
+        if "ENTRY" in rejected or not t.entry_active(self._plan_day()) or self._protection_pending.is_set():
             return None
         if any(o["filled_shares"] for purpose, _, o in rows if purpose != "ENTRY"):
             return None
@@ -803,12 +916,15 @@ class TradeLifecycle:
     def _trade_pre_send(self, pid, purpose, command):
         if not self.session.connected or not self.session.date_matches() or self._desired != "ONLINE":
             return False
-        if purpose != "ENTRY":
+        if self.market != "US" and purpose != "ENTRY":
             self._refresh_cash_inventory(credit_subtotal=True)
         with self._transaction() as con:
             trades = self._trades(con)
             t = trades[pid]
             now = self._now()
+            if self.market == "US" and purpose == "STOP":
+                if sell_limit(t.trigger, self._current_us_bid(command.symbol, now), now) != command.price:
+                    return False
             if t.revision != command.revision or self.trade_date != command.trade_date:
                 return False
             candidate = self._trade_candidate(
@@ -821,8 +937,10 @@ class TradeLifecycle:
 
     def _coordinate_trade(self, pid, *, priority_stop):
         # Each pass consumes a durable transition, a terminal proof, or returns.
+        fresh_exit_capacity = False
         while self.session.connected and self.session.date_matches() and self._desired == "ONLINE":
             cancel = None
+            refresh = False
             with self._transaction() as con:
                 trades = self._trades(con)
                 t = trades[pid]
@@ -837,7 +955,7 @@ class TradeLifecycle:
                 if not t.ended:
                     reason = (
                         "EXPIRED"
-                        if t.expired(self.trade_date)
+                        if t.expired(self._plan_day())
                         else "EXIT_FILLED"
                         if any(o["filled_shares"] for purpose, _, o in rows if purpose != "ENTRY")
                         else None
@@ -855,7 +973,7 @@ class TradeLifecycle:
                 revision = self._last_rule_revision(t)
                 for purpose, c, o in rows:
                     if purpose == "ENTRY":
-                        obsolete = (not t.entry_active(self.trade_date) or c.revision < revision
+                        obsolete = (not t.entry_active(self._plan_day()) or c.revision < revision
                                     or exposure[purpose] > t.spec["quantity"])
                     else:
                         obsolete = not t.protection or (managed is not None and reserved > managed)
@@ -866,6 +984,7 @@ class TradeLifecycle:
                     if (
                         obsolete
                         and pending(c, o)
+                        and not (self.market == "US" and o["rod_expired"])
                         and c.trade_date == self.trade_date
                         and o["broker_order_id"]
                         and o["cancel_stage"] in (None, "NOT_SENT")
@@ -880,7 +999,11 @@ class TradeLifecycle:
                 candidate = self._trade_candidate(con, pid, t, positions, now=now)
                 if cancel and (not candidate or candidate[0] != "STOP"):
                     candidate = None
-                if candidate:
+                if candidate and self.market == "US" and candidate[0] != "ENTRY" and not fresh_exit_capacity:
+                    # Refresh before choosing the final bid. The broker reads can
+                    # take longer than the entire quote freshness window.
+                    refresh = True
+                elif candidate:
                     purpose, amount = candidate
                     command = t.command(self.account_id, purpose, amount, self.trade_date, now)
                     if not command:
@@ -896,6 +1019,12 @@ class TradeLifecycle:
                     )
                 elif not cancel:
                     return
+            if refresh:
+                self._refresh_us_capacity()
+                self._prepare_trade_market(pid, t)
+                fresh_exit_capacity = True
+                continue
+            fresh_exit_capacity = False
             if candidate:
                 result = self._dispatch_claimed(
                     command, readback=False, before_send=lambda: self._trade_pre_send(pid, purpose, command)
@@ -907,7 +1036,14 @@ class TradeLifecycle:
                 if result["cancel_stage"] == "NOT_SENT":
                     return
                 self.query(urgent=True, wake_coordinator=False)
-                self._refresh_cash_inventory(credit_subtotal=True)
+                if self.market == "US":
+                    self._refresh_us_monitor()
+                    if t.stopped:
+                        # A book update during TP cancellation can supply the
+                        # first usable bid. Reprice before testing residual terms.
+                        self._prepare_trade_market(pid, t)
+                else:
+                    self._refresh_cash_inventory(credit_subtotal=True)
 
     @staticmethod
     def _last_rule_revision(t):
@@ -921,7 +1057,24 @@ class TradeLifecycle:
         for pid, t in sorted(trades.items(), key=lambda pair: not pair[1].stopped):
             if t.authorized and (t.stopped or not priority_stop):
                 if priority_stop:
+                    self._prepare_trade_market(pid, t)
                     self._coordinate_trade(pid, priority_stop=True)
                 else:
                     with self.operation("_coordinate_strategies", blocking=False, background=True):
+                        self._prepare_trade_market(pid, t)
                         self._coordinate_trade(pid, priority_stop=False)
+
+    def _prepare_trade_market(self, pid, t):
+        if self.market != "US":
+            return
+        now = self._now()
+        bid = self._current_us_bid(t.key[0], now) if t.stopped else None
+        instrument = self._quote_owner.us_instrument(t.key[0])
+        m = session_evidence(t, instrument, self.environment, now, bid)
+        if m and (not t.market or any(t.market.get(k) != v for k, v in m.items() if k != "evaluated_at")):
+            with self._transaction() as con:
+                self._trade_event(con, pid, "market", market=m)
+
+    def _refresh_us_capacity(self):
+        self.query(urgent=True, wake_coordinator=False)
+        self._refresh_us_monitor()

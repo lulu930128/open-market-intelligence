@@ -528,10 +528,14 @@ def start_compatibility(*, database_url: str, lock_path: Path, database: Path | 
         except (SQLAlchemyError, PostgresError, RuntimeError):
             return dict(result, reason="POSTGRESQL_PUBLICATION_NOT_ATTESTED")
         summary = runtime_summary(read_runtime(base_url) if base_url else {}, None, publication=publication)
-        compatible = (publication["revision"] == get_head_revision(database_url)
-                      and (not base_url or summary["database_configuration_match"]))
+        head = get_head_revision(database_url)
+        at_head = publication["revision"] == head
+        compatible = at_head and (not base_url or summary["database_configuration_match"])
+        incomplete = at_head and base_url and not summary["binding_observation_complete"]
         return dict(result, compatible=bool(compatible), configured_target=None,
-                    reason="COMPATIBLE" if compatible else "SCHEMA_OR_BINDING_INCOMPATIBLE",
+                    reason=("COMPATIBLE" if compatible else "LIVE_BINDING_OBSERVATION_INCOMPLETE"
+                            if incomplete else "SCHEMA_OR_BINDING_INCOMPATIBLE"),
+                    schema_generation={"current": publication["revision"], "head": head},
                     backend_pid=summary["backend_pid"], owner_id=summary["owner_id"])
     if (target.drivername not in {"sqlite", "sqlite+pysqlite"} or target.query or
             target.username or target.password or target.host or not target.database):
