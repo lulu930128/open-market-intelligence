@@ -6,6 +6,7 @@ import pytest
 from app.ai.market_context.taiwan_projection import _compact_index_quote
 from app.jobs import taiwan_price_map_snapshot_scheduler as producer
 from test_ai_implemented_feature_contracts import public, response_for
+from test_tw_corporate_required_scope import cache  # noqa: F401
 from test_tw_index_truth_convergence import _calendar, _snapshot
 from test_tw_price_map_screening import NOW, payload, seed, sessions
 
@@ -27,7 +28,8 @@ def test_official_index_quote_clock_does_not_borrow_intraday_candidate():
 
 @pytest.mark.parametrize("seconds_per_build,expected_first", [(0, 50), (10, 5)])
 def test_scheduled_rollover_uses_capacity_and_resumes_with_deadline(
-        sessions, monkeypatch, seconds_per_build, expected_first):
+        sessions, monkeypatch, cache, seconds_per_build, expected_first):
+    # The synthetic sequence includes real delisted symbols. Keep all 60 in this capacity test.
     scheduled = []
     scheduler = SimpleNamespace(add_job=lambda func, **kw: scheduled.append((func, kw)))
     monkeypatch.setattr(producer.settings, "enable_taiwan_price_map_snapshot_scheduler", True)
