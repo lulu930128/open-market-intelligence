@@ -66,7 +66,7 @@ def health_check():
     )
     us_daily_rollout = us_daily_rollout_snapshot()
     fugle_health = summarize_fugle_realtime_runtime()
-    us_intraday = us_intraday_materializer_runtime_summary()
+    us_intraday = us_intraday_materializer_runtime_summary(for_health=True)
     equity_run = (us_intraday.get("runs_by_lane", {}).get("equity_active") or {}).get("intraday.bars") or {}
     equity_selection = equity_run.get("selection") or {}
     dynamic_equity = settings.enable_us_dynamic_equity_materializer_universe

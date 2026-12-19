@@ -11,6 +11,38 @@ from app.routers.system import health_check, liveness_check, readiness_check
 
 
 class SystemHealthTests(unittest.TestCase):
+    def test_completed_us_session_keeps_health_within_launcher_read_limit(self):
+        from fastapi.encoders import jsonable_encoder
+        from fastapi.responses import JSONResponse
+        from app.us_market import intraday_materializer as owner
+
+        symbols = {f"S{i}": {"status": "complete", "coverage": {"detail": "x" * 2800}}
+                   for i in range(375)}
+        run = dict(lane_id="equity_eod", status="partial", succeeded_count=374, failed_count=1,
+                   postconditions_by_symbol=symbols)
+        symbols["S374"] = {"status": "unknown"}
+        with unittest.mock.patch.object(owner, "_LAST_RUNS", {("equity_eod", "intraday.bars"): run}):
+            health = health_check()
+            self.assertLess(len(JSONResponse(jsonable_encoder(health)).body), 1024 * 1024)
+            runtime = health["runtime"]
+            self.assertIn("database_binding", runtime)
+            materializer = runtime["us_intraday_materializer"]
+            for summary in (materializer["last_intraday_run"],
+                            materializer["runs_by_lane"]["equity_eod"]["intraday.bars"]):
+                self.assertEqual(summary["postconditions_count"], 375)
+                self.assertTrue(summary["postconditions_truncated"])
+                self.assertEqual(len(summary["postconditions_by_symbol"]), 20)
+                self.assertEqual(summary["failed_count"], 1)
+                self.assertEqual(summary["status"], "partial")
+            full = owner.us_intraday_materializer_runtime_summary()["last_intraday_run"]
+            self.assertEqual(full["postconditions_by_symbol"], symbols)
+            self.assertEqual(len(symbols), 375)
+
+            symbols["S0"] = {"status": "partial", "detail": "長" * 40000}
+            bounded = health_check()["runtime"]["us_intraday_materializer"]["last_intraday_run"]
+            self.assertTrue(bounded["postconditions_truncated"])
+            self.assertNotIn("S0", bounded["postconditions_by_symbol"])
+
     def test_probe_timings_split_checkout_from_query_without_leaking_failures(self):
         from fastapi import Response
         from time import perf_counter

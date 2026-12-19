@@ -866,24 +866,48 @@ def _finish_run(
     return result
 
 
-def _latest_run(capability: USMaterializerCapability) -> dict[str, Any]:
+def _run_summary(run: dict[str, Any], *, for_health: bool) -> dict[str, Any]:
+    """Bound both copies of the EOD detail in health without changing the run receipt."""
+    details = run.get("postconditions_by_symbol")
+    if not for_health or not isinstance(details, dict):
+        return deepcopy(run)
+    # CheckStart accepts at most 1 MiB for the entire health response.
+    # As in the EOD scheduler, counts describe the full run, not the sample.
+    sample = {}
+    remaining = 64 * 1024 - 2
+    for symbol, item in details.items():
+        if len(sample) == 20:
+            break
+        size = len(json.dumps({symbol: item}, ensure_ascii=False, default=str).encode("utf-8"))
+        if size > remaining:
+            break
+        remaining -= size
+        sample[symbol] = item
+    return deepcopy({
+        **run, "postconditions_by_symbol": sample, "postconditions_count": len(details),
+        "postconditions_truncated": len(sample) < len(details),
+    })
+
+
+def _latest_run(capability: USMaterializerCapability, *, for_health: bool) -> dict[str, Any]:
     matching = [
         value
         for (_lane_id, stored_capability), value in _LAST_RUNS.items()
         if stored_capability == capability
     ]
-    return deepcopy(max(matching, key=lambda item: str(item.get("started_at") or ""))) if matching else {}
+    latest = max(matching, key=lambda item: str(item.get("started_at") or ""), default={})
+    return _run_summary(latest, for_health=for_health)
 
 
-def us_intraday_materializer_runtime_summary() -> dict[str, Any]:
+def us_intraday_materializer_runtime_summary(*, for_health: bool = False) -> dict[str, Any]:
     with _LAST_RUNS_LOCK:
         return {
             "contract_version": "omi.us.intraday_materializer.runtime.v1",
-            "last_quote_run": _latest_run("quote.snapshot"),
-            "last_intraday_run": _latest_run("intraday.bars"),
+            "last_quote_run": _latest_run("quote.snapshot", for_health=for_health),
+            "last_intraday_run": _latest_run("intraday.bars", for_health=for_health),
             "runs_by_lane": {
                 lane_id: {
-                    capability: deepcopy(value)
+                    capability: _run_summary(value, for_health=for_health)
                     for (stored_lane, capability), value in _LAST_RUNS.items()
                     if stored_lane == lane_id
                 }
