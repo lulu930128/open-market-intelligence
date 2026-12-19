@@ -207,16 +207,25 @@ def test_compact_quantity_jobs_preserves_every_pollable_id_and_range():
 
 def test_tpex_due_wakeup_needs_no_other_worker(monkeypatch):
     from apscheduler.schedulers.background import BackgroundScheduler
+    from app.jobs.resumption import describe
     from threading import Event
     from time import time
     fired = Event()
     scheduler = BackgroundScheduler()
     monkeypatch.setattr(service, "_resume_ready_tasks", fired.set)
-    retry = {"checkpoint": {"owner": "tpex_price_month", "state": {"results": [{"provider_retry_at": time() + .15}]}}}
+    day = date(2024, 5, 7)
+    args = ("3105", day, day, None, 0.8, False, True)
+    retry = describe(backfill_tasks.run_tpex_daily_price_job, args, "default")
+    retry["checkpoint"] = {
+        "owner": "tpex_price_month",
+        "state": {"results": [{"provider_retry_at": time() + .15}]},
+    }
     monkeypatch.setattr(service, "_paused_tasks", {123: retry})
-    scheduler.start()
+    scheduler.start(paused=True)
     try:
         service.attach_tpex_retry_scheduler(scheduler)
+        assert [job.id for job in scheduler.get_jobs()] == ["tpex_daily_retry_123"]
+        scheduler.resume()
         assert fired.wait(3)
         assert not scheduler.get_jobs()
     finally:
