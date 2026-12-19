@@ -35,6 +35,7 @@ from app.market_data.contracts import InstrumentKey, InstrumentType
 logger = logging.getLogger(__name__)
 AUDIT_PREFIX = "tw-coverage-audit:"
 _WAITING_EVIDENCE = "WAITING_FOR_NEW_MINUTE_EVIDENCE"
+_EMPTY_REPAIR_MINUTES = (15, 30, 60)
 SLICE_SIZE = 32
 AUDIT_HISTORY_PAGE = 16
 FREEZE_SLICE_SIZE = 128
@@ -741,6 +742,69 @@ def _process_backlog(db, target, now, reread, enqueuer, background_slots, frozen
         _settle_backlog(db, target, now, reread, enqueuer, slots, frozen, budget, reads)
 
 
+def _empty_repair_backoff(db, item, job, now):
+    """Pace only consecutive, unchanged, empty prior-day *provider* acquisitions.
+
+    Rechecking local coverage stays on its normal clock. Do not infer no trade
+    from missing minutes, or use attempted admissions as proof of empty data.
+    """
+    if (job.status != "error" or job.ended_at is None or item.trade_date >= now.astimezone(TAIWAN_TZ).date()
+            or not now - timedelta(minutes=_EMPTY_REPAIR_MINUTES[-1]) < _aware(job.ended_at) <= now):
+        return False
+    coverage = json.loads(item.coverage_json)
+    revision = coverage.get("snapshot_revision")
+    expected = coverage.get("target_expected_bucket_count")
+    if not isinstance(revision, str) or not revision or type(expected) is not int or expected <= 0:
+        return False
+
+    def still_missing(data):
+        return (data.get("reread_trade_date") == item.trade_date.isoformat()
+                and data.get("reread_ready") is False and data.get("coverage_status") == "missing"
+                and data.get("snapshot_revision") == revision
+                and type(data.get("target_expected_bucket_count")) is int and data["target_expected_bucket_count"] == expected
+                and all(type(data.get(k)) is int and data[k] == 0
+                        for k in ("current_session_bar_count", "target_covered_bucket_count")))
+
+    seen_ids = set()
+
+    def empty_receipt(row):
+        request = materialization_request(row)
+        if (not request or request["consumer"] != "completed_session_repair"
+                or request.get("mode") != "completed_session_repair" or request.get("repair_days")
+                or request["trade_date"] != item.trade_date.isoformat() or request["stock_id"] != item.stock_id
+                or row.status != "error" or row.ended_at is None
+                or not now - timedelta(hours=6) <= _aware(row.ended_at) <= _aware(job.ended_at)):
+            return False
+        try:
+            data = json.loads(row.result_json or "{}")
+        except ValueError:
+            return False
+        ids = data.get("last_raw_result_ids") if isinstance(data, dict) else None
+        if (not isinstance(ids, list) or not ids or not all(type(i) is int and i > 0 for i in ids)
+                or not seen_ids.isdisjoint(ids)):
+            return False
+        seen_ids.update(ids)
+        return (still_missing(data)
+                and data.get("reason_code") == "COMPLETED_SESSION_COVERAGE_INCOMPLETE"
+                and type(data.get("external_call_count")) is int and data["external_call_count"] > 0
+                and all(type(data.get(k)) is int and data[k] == 0 for k in ("provider_failure_count", "bars_written_count"))
+                and isinstance(data.get("last_acquisition_limitations"), list)
+                and "PROVIDER_RETURNED_NO_BARS" in data["last_acquisition_limitations"])
+
+    if not still_missing(coverage) or not empty_receipt(job):
+        return False
+    # Exact indexed range, including intervening successes or other consumers.
+    with db.no_autoflush:
+        previous = db.query(JobRun).filter_by(job_type=JOB_TYPE, target=job.target).filter(
+            JobRun.id < job.id).order_by(JobRun.id.desc()).limit(len(_EMPTY_REPAIR_MINUTES)).all()
+    for prior, minutes in zip(previous, _EMPTY_REPAIR_MINUTES):
+        if not empty_receipt(prior):
+            break
+        if now < _aware(job.ended_at) + timedelta(minutes=minutes):
+            return True
+    return False
+
+
 def _settle_backlog(db, target, now, reread, enqueuer, slots, frozen, budget, reads):
     for entry in reads:
         if isinstance(entry, _ReadyPage):
@@ -784,6 +848,10 @@ def _settle_backlog(db, target, now, reread, enqueuer, slots, frozen, budget, re
             retry_after = result.get("retry_not_before_at")
             if retry_after and _aware(datetime.fromisoformat(retry_after)) > now:
                 item.next_check_at = _aware(datetime.fromisoformat(retry_after)).astimezone(TAIWAN_TZ)
+                db.commit()
+                continue
+            if repairable and not was_active and _empty_repair_backoff(db, item, job, now):
+                item.last_reason = "WAITING_AFTER_REPEATED_EMPTY_RECEIPTS"
                 db.commit()
                 continue
         db.commit()

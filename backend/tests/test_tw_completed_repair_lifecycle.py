@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import importlib.util
 import json
 from pathlib import Path
@@ -21,7 +21,6 @@ DAY = datetime(2026, 9, 21, 15, tzinfo=TAIWAN_TZ)
 
 
 def check_repair_metrics(db):
-    from datetime import timezone
     day = DAY.date().replace(year=2028, month=5, day=23)
     target = f"{demand.PREFIX}TW:TWSE:4623:{day}:tw.intraday.1m:1m"
     now = datetime(2028, 5, 23, 8, tzinfo=timezone.utc)
@@ -189,6 +188,99 @@ def test_restart_with_canonical_evidence_does_not_fetch(harness):
     result = h.run(DAY + timedelta(minutes=10))
     assert result["repair_complete"] and result["completed_repair_count"] == 1
     assert len(h.calls) == 1
+
+
+def _empty_receipts(h, count, *, change=None):
+    h.add("2344")
+    now = DAY.replace(day=22, hour=8)
+    coverage = dict(reread_trade_date=str(DAY.date()), current_session_bar_count=0,
+                    reread_ready=False, coverage_status="missing", target_expected_bucket_count=265,
+                    target_covered_bucket_count=0, snapshot_revision="still-empty")
+    with h.factory() as db:
+        for i in range(count):
+            at = now - timedelta(minutes=5 * (count - i))
+            job, _ = h.enqueue(db, requested_at=at, stock_id="2344", trade_date=str(DAY.date()),
+                               consumer="completed_session_repair")
+            job.ended_at = at.astimezone(timezone.utc)
+            job.status = "error"
+            result = dict(coverage, external_call_count=1, provider_failure_count=0,
+                          bars_written_count=0, last_raw_result_ids=[i + 1],
+                          last_acquisition_limitations=["PROVIDER_RETURNED_NO_BARS"],
+                          reason_code="COMPLETED_SESSION_COVERAGE_INCOMPLETE")
+            if change and i == count - 2:
+                change(job, result)
+            job.result_json = json.dumps(result)
+            db.commit()
+        db.add(Item(trade_date=DAY.date(), stock_id="2344", scanned_at=at, last_job_id=job.id,
+                    acquisition_lane="repair", attempt_count=99))
+        db.commit()
+    h.calls.clear()
+    return now, coverage
+
+
+@pytest.mark.parametrize("count,minutes", [(2, 15), (3, 30), (4, 60), (5, 60)])
+def test_consecutive_empty_receipts_defer_only_provider_until_fixed_deadline(harness, monkeypatch, count, minutes):
+    h = harness
+    now, coverage = _empty_receipts(h, count)
+    monkeypatch.setattr(scheduler, "_reread", lambda *_: coverage)
+    assert h.run(now)["pending_repair_count"] == 1
+    assert not h.calls
+    with h.factory() as db:
+        item = db.get(Item, (DAY.date(), "2344"))
+        assert item.attempt_count == 99 and item.last_reason == "WAITING_AFTER_REPEATED_EMPTY_RECEIPTS"
+        assert item.next_check_at == (now + timedelta(minutes=5)).replace(tzinfo=None)
+    deadline = now + timedelta(minutes=minutes - 5)
+    h.run(deadline - timedelta(minutes=5))
+    assert not h.calls
+    h.run(deadline)
+    assert len(h.calls) == 1
+
+
+@pytest.mark.parametrize("change", [
+    lambda job, result: result.update(last_raw_result_ids=[]),
+    lambda job, result: result.update(last_raw_result_ids=[2]),
+    lambda job, result: result.update(last_raw_result_ids=[False]),
+    lambda job, result: result.update(provider_failure_count=1),
+    lambda job, result: result.update(snapshot_revision="different"),
+    lambda job, result: result.update(target_covered_bucket_count=1),
+    lambda job, result: result.update(current_session_bar_count=False),
+    lambda job, result: result.update(reread_trade_date="2026-09-18"),
+    lambda job, result: setattr(job, "status", "success"),
+    lambda job, result: setattr(job, "request_json", job.request_json.replace("completed_session_repair", "operator", 1)),
+])
+def test_attempt_count_and_unrelated_receipts_do_not_throttle(harness, monkeypatch, change):
+    h = harness
+    now, coverage = _empty_receipts(h, 2, change=change)
+    monkeypatch.setattr(scheduler, "_reread", lambda *_: coverage)
+    h.run(now)
+    assert len(h.calls) == 1
+
+
+def test_empty_receipts_never_delay_canonical_completion(harness, monkeypatch):
+    h = harness
+    now, coverage = _empty_receipts(h, 4)
+    monkeypatch.setattr(scheduler, "_reread", lambda *_: coverage)
+    h.run(now)
+    coverage.update(reread_ready=True, current_session_bar_count=265, coverage_status="ready")
+    assert h.run(now + timedelta(minutes=5))["completed_repair_count"] == 1
+    assert not h.calls
+
+
+@pytest.mark.parametrize("same_day", [True, False])
+def test_empty_receipts_require_prior_day_and_unchanged_reread(harness, same_day):
+    h = harness
+    now, coverage = _empty_receipts(h, 2)
+    with h.factory() as db:
+        item = db.get(Item, (DAY.date(), "2344"))
+        job = db.get(JobRun, item.last_job_id)
+        if same_day:
+            now = DAY.replace(hour=23, minute=59)
+            for row in db.query(JobRun):
+                row.ended_at = (now - timedelta(minutes=5)).astimezone(timezone.utc)
+        else:
+            coverage["snapshot_revision"] = "local-data-changed"
+        item.coverage_json = json.dumps(coverage)
+        assert not repair._empty_repair_backoff(db, item, job, now)
 
 
 def test_same_window_restart_uses_remaining_budget(harness):
