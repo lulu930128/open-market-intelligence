@@ -351,7 +351,17 @@ def _date(value: Any) -> date | None:
     return None
 
 
-def _issues(counter: Counter[str]) -> tuple[OfficialDailyParseIssue, ...]:
+def _issues(
+    counter: Counter[str],
+    targets: frozenset[str] | None,
+    records: list[OfficialDailyRecord],
+    rejected: list[OfficialDailyRejectedRow],
+) -> tuple[OfficialDailyParseIssue, ...]:
+    if targets:
+        # A matched row can prove identity without qualifying as a price bar.
+        missing = targets.difference(row.symbol for row in records).difference(row.symbol for row in rejected)
+        if missing:
+            counter["TARGET_SYMBOL_NOT_FOUND"] += len(missing)
     return tuple(
         OfficialDailyParseIssue(reason_code=code, count=count)
         for code, count in sorted(counter.items())
@@ -463,16 +473,12 @@ def parse_twse_official_daily_payload(
             continue
         seen.add(key)
         records.append(record)
-    if target_symbols is not None:
-        missing_targets = target_symbols - {record.symbol for record in records}
-        if missing_targets:
-            issues["TARGET_SYMBOL_NOT_FOUND"] += len(missing_targets)
     return OfficialDailyParseResult(
         venue="TWSE",
         input_row_count=len(payload),
         matched_row_count=matched,
         records=tuple(records),
-        issues=_issues(issues),
+        issues=_issues(issues, target_symbols, records, rejected_rows),
         rejected_rows=tuple(rejected_rows),
     )
 
@@ -597,16 +603,12 @@ def parse_twse_rwd_official_daily_payload(
             continue
         seen.add(key)
         records.append(record.model_copy(update={"trading_scope": "regular_session"}) if regular_only else record)
-    if target_symbols is not None:
-        missing_targets = target_symbols - {record.symbol for record in records}
-        if missing_targets:
-            issues["TARGET_SYMBOL_NOT_FOUND"] += len(missing_targets)
     return OfficialDailyParseResult(
         venue="TWSE",
         input_row_count=len(rows),
         matched_row_count=matched,
         records=tuple(records),
-        issues=_issues(issues),
+        issues=_issues(issues, target_symbols, records, rejected_rows),
         rejected_rows=tuple(rejected_rows),
     )
 
@@ -729,16 +731,12 @@ def _parse_tpex_daily_rows(rows, payload_date, target_symbols) -> OfficialDailyP
             continue
         seen.add(key)
         records.append(record)
-    if target_symbols is not None:
-        missing_targets = target_symbols - {record.symbol for record in records}
-        if missing_targets:
-            issues["TARGET_SYMBOL_NOT_FOUND"] += len(missing_targets)
     return OfficialDailyParseResult(
         venue="TPEX",
         input_row_count=len(rows),
         matched_row_count=matched,
         records=tuple(records),
-        issues=_issues(issues),
+        issues=_issues(issues, target_symbols, records, rejected_rows),
         rejected_rows=tuple(rejected_rows),
     )
 

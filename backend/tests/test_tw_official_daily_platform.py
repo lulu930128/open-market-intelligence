@@ -44,6 +44,7 @@ from app.market.providers.tw_official_daily import (
     TWSE_DAILY_RESOURCE_ID,
     TWSE_RWD_DAILY_RESOURCE_ID,
     TW_OFFICIAL_DAILY_DESCRIPTORS,
+    parse_tpex_dated_daily_payload,
     parse_tpex_official_daily_payload,
     parse_tpex_issued_shares_payload,
     parse_twse_rwd_official_daily_payload,
@@ -1015,6 +1016,39 @@ def test_empty_success_payload_is_missing_not_a_fake_zero_bar(db: Session) -> No
     assert db.query(RawFetchResult).count() == 1
     assert db.query(MarketDailyPrice).count() == 0
     assert db.query(DataQualityCheck).one().status == "warning"
+
+
+@pytest.mark.parametrize("parser, payload", [
+    (parse_twse_official_daily_payload, [
+        dict(Code="2330", Date="20260824", OpeningPrice="--", HighestPrice="--",
+             LowestPrice="--", ClosingPrice="--", TradeVolume="177"),
+    ]),
+    (parse_twse_rwd_official_daily_payload, {
+        "stat": "OK", "date": "20260824", "tables": [{
+            "fields": ["證券代號", "證券名稱", "成交股數", "成交筆數", "成交金額",
+                       "開盤價", "最高價", "最低價", "收盤價", "漲跌(+/-)", "漲跌價差"],
+            "data": [["2330", "sample", "177", "9", "10,849", "--", "--", "--", "--", "", ""]],
+        }],
+    }),
+    (parse_tpex_dated_daily_payload, {
+        "stat": "ok", "date": "20260824", "tables": [{
+            "date": "20260824",
+            "fields": ["代號", "名稱", "收盤", "漲跌", "開盤", "最高", "最低", "均價", "成交股數", "成交金額(元)", "成交筆數"],
+            "data": [["2330", "sample", " ---", "--- ", "---", "---", "---", "61.29", "177", "10,849", "9"]],
+        }],
+    }),
+])
+def test_missing_prices_do_not_count_as_a_missing_symbol(parser, payload):
+    raw = json.dumps(payload)
+    invalid = parser(raw, target_symbols=frozenset({"2330"}))
+    assert invalid.matched_row_count == 1 and not invalid.records
+    assert [item.symbol for item in invalid.rejected_rows] == ["2330"]
+    assert {issue.reason_code: issue.count for issue in invalid.issues} == {"REQUIRED_OHLC_MISSING": 1}
+    mixed = parser(raw, target_symbols=frozenset({"2330", "9999"}))
+    assert {issue.reason_code: issue.count for issue in mixed.issues} == {
+        "REQUIRED_OHLC_MISSING": 1, "TARGET_SYMBOL_NOT_FOUND": 1,
+    }
+    assert mixed.rejected_rows == invalid.rejected_rows and not mixed.records
 
 
 def test_partially_invalid_target_rows_remain_explicit(db: Session) -> None:
