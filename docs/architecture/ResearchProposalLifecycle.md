@@ -36,6 +36,9 @@ MCP model 使用固定 `/ai` research routes；交易管理依現行 OMI_search 
 `scenarios`。Backend 先套用既有 head、事件去重及篩選規則，以每股最優先的情境決定股票順序。
 `limit`、`offset` 及 `has_more` 以股票計算，分頁沿用第一頁的 `as_of` 固定 Journal 讀取時間。
 各情境保有獨立的原摘要與 `creation_id`，沿原單筆 detail API 讀取完整凍結內容。
+台美股一般、分股與 AI 研究清單在分頁前依證據交易日由新到舊排序，歷史補算不會因較晚寫入而排到新交易日之前。
+同日保留既有最新事件的右側接近度優先規則，再依寫入時間降序與 creation_id 升序排列。
+讀取時間仍限制可見版本。首筆只代表篩選範圍內排序最前的資料，仍須核對交易日、證據及限制。
 AI `/ai` 清單預設 summary，以避免每頁重送所有 frozen snapshot；MCP 僅轉送投影選項。
 既有完整清單仍可明確指定 `view=full`，一般 HTTP 清單缺省維持 full；
 單筆 detail／revisions／mutation receipt 形狀與 evidence bytes 不變。台美股共用同一投影。

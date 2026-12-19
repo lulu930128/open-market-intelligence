@@ -399,6 +399,49 @@ def test_stock_grouped_summary_pages_full_groups_and_keeps_existing_views(api, e
     assert_read_only(statements)
 
 
+@pytest.mark.parametrize("market", ["TW", "US"])
+@pytest.mark.parametrize("latest", ["true", "false"])
+def test_backfill_cannot_displace_current_research_before_pagination(api, engine, market, latest):
+    from app.research import trade_journal as journal
+    from app.research.screening_contract import ScreeningSignal
+    from app.research.trade_proposal import ObservationStrategy
+
+    client, clock, statements = api
+    today = evidence().as_of_trade_date
+    with Session(engine) as db:
+        for symbol, days in (("1111", 0), ("2222", 0), ("3333", 1)):
+            clock["now"] += timedelta(seconds=1)
+            basis = today - timedelta(days=days)
+            signal = None if market == "US" else ScreeningSignal(
+                family="range", research_category="CONSOLIDATION_LONG", direction=1,
+                settings_revision="fixture", event_id=symbol, state="watching", label=symbol,
+                basis_date=basis, anchor_start=basis, anchor_end=basis, rank_value=0,
+                metrics={}, reason_codes=(), counter_evidence=(),
+            )
+            journal.create_observation(
+                db, symbol=symbol, market=market, creation_id=symbol, now=clock["now"],
+                evidence=evidence().model_copy(update={"market": market, "as_of_trade_date": basis}),
+                strategy=ObservationStrategy(
+                    version="us.research.observation.v1" if market == "US" else "tw.research.observation.v2",
+                    direction=1, screening=signal, thesis="frozen"),
+            )
+        db.commit()
+
+    clock["readonly"] = True
+    statements.clear()
+    for offset, expected in enumerate(("2222", "1111", "3333")):
+        params = dict(market=market, origin="OMI_SCREEN", latest_events=latest, limit=1, offset=offset)
+        summary = client.get(PREFIX + "/ai", **params).body
+        full = client.get(PREFIX + "/ai", view="full", **params).body
+        grouped = client.get(PREFIX, view="stock_grouped_summary", **params).body
+        assert summary["items"][0]["symbol"] == expected
+        assert full["items"][0]["proposal"]["symbol"] == expected
+        assert grouped["items"][0]["symbol"] == expected
+        assert summary["has_more"] == grouped["has_more"] == (offset < 2)
+        assert not summary["execution_ready"]
+    assert_read_only(statements)
+
+
 def test_grouped_pagination_keeps_snapshot_after_another_stock_arrives(api):
     client, clock, _ = api
     first_stock = create(api, symbol="2330")

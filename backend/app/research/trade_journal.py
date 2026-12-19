@@ -387,14 +387,14 @@ def _proposal_heads_query(*, as_of: datetime,
             query = query.where(category.in_(("AI_NOMINATION", "PROGRAM_NOMINATION", "OMI_SCREEN")))
     if after_creation_id is not None:
         # Maintenance uses a stable key, so deletion cannot shift an offset
-        # past unseen heads. Public list ordering remains unchanged.
+        # past unseen heads.
         query = query.where(source.c.creation_id > after_creation_id)
         priority = [(source.c.creation_id, asc)]
-    elif before_basis or stock_page is not None:
-        priority = [(field("$.evidence.as_of_trade_date"), desc), (source.c.recorded_at, desc), (source.c.creation_id, asc)]
     else:
-        priority = []
-        if latest_events:
+        # A historical reconstruction can be recorded after today's scan.
+        # Rank by evidence session before paging, including grouped stock pages.
+        priority = [(field("$.evidence.as_of_trade_date"), desc)]
+        if latest_events and not before_basis and stock_page is None:
             proximity = field("$.strategy.screening.right_trend.proximity_fraction")
             valid = unadopted_right & (field("$.strategy.screening.right_trend.proximity_status") == "valid") & proximity.is_not(None)
             priority.extend([(case((valid, 0), (unadopted_right, 2), else_=1), asc),
