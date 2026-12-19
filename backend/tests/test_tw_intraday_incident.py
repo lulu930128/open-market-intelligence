@@ -131,10 +131,16 @@ def test_scheduler_commits_index_and_atomically_publishes_breadth(monkeypatch, j
             # Force pending market rows to SQLite before the failure. Rollback
             # must still remove them, not merely discard unflushed ORM objects.
             db.flush()
+            assert db.query(TaiwanMarketMinuteState).count() == 2
             raise RuntimeError("fixture stock persistence failed")
         monkeypatch.setattr(scheduler, "persist_taiwan_intraday_stock_states", fail)
     try:
-        getattr(scheduler, f"collect_taiwan_market_{job}_summary")()
+        collect = getattr(scheduler, f"collect_taiwan_market_{job}_summary")
+        if fail_stock:
+            with pytest.raises(RuntimeError, match="fixture stock persistence failed"):
+                collect()
+        else:
+            collect()
         with Session(engine) as reread:
             assert reread.query(TaiwanMarketMinuteState).count() == expected_count
     finally:
