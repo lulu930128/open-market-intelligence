@@ -49,6 +49,13 @@ AI `/ai` 清單預設 summary，以避免每頁重送所有 frozen snapshot；MC
 
 研究頁的美股自選股面板顯示 backend-owned 排程與同一工作進度，明確 POST 可啟動掃描與補值；GET 輪詢不做補值。提案旁提供明確刪除確認，成功才更新清單，失敗／未知先重新讀取，不自動重送。清單／監控等 GET 不寫入或觸發 scan。
 
+## 從掃描核對到 AI 證據
+
+1. 先按市場核對預期的已完成交易日及掃描範圍。台股分開看全市場初篩、流動性通過數、有效評估與待補資料。美股分開看自選股處理數、資料受阻與提名。固定研究另按凍結名單核對。`NO_SETUP` 代表已有評估但未達條件，資料受阻的成員仍屬缺口。
+2. OMI_search 以 `omi_list_research_proposals` 指定 `market`、`origin=PROGRAM_NOMINATION` 和 `view=summary`。只統計目標 `as_of_trade_date`，分別按 `creation_id` 和 `market + symbol` 去重。AI 分頁可能跨越寫入時間，需精確比對時核對各頁 `as_of`，使用同一讀取時間的 Journal 重建。歷史提案會依保留政策退場，現存筆數無法還原當天首次提名量。
+3. 以 `omi_read_research_proposal` 指定 `id=creation_id` 及 `read_scope=ai`，比對 `revision_id`、`evidence_hash`、方向及證據日期。版本不同時重新讀取摘要。另查 `omi_ask` 可指定 `mode=data_only`、`realtime_policy=cache_only`、`refresh_policy.mode=off` 並關閉外部取得、寫入及 LLM。只核對台股完整日線時，`technical.indicators` 可選 `intervals=["1d"]`、`include_partial=false`。保留各週期限制，單次日線可用不代表週、月線齊備。
+4. `facts_ready`、研究資格、交易資格、使用者授權與停損監控各自核對。計畫啟用後仍要看券商回報、庫存對帳、行情與 `stop_monitoring_ready`。只供歷史查閱的計畫排除於當前監控數，未知數量保留未知。執行邊界見 [Live Execution Runtime](LiveExecutionRuntime.md)。
+
 ## 台美股自動研究的保留期限
 
 2026-11-21 修訂。政策由 `research.proposal_retention` 判定，`jobs.research_retention` 是唯一的自動清理 owner。
