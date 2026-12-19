@@ -200,6 +200,12 @@ class TradeLifecycle:
         receipt = self._current_inventory()
         account = self._account_ref(con)
         observed = facts(receipt)
+        # Allocation events record changes, not repeat confirmations. Keep the
+        # display timestamp separate from every ownership / dispatch input.
+        display_key = f"position-observations.v1/{self.market}/{account}"
+        saved = con.execute("SELECT value FROM metadata WHERE key=?", (display_key,)).fetchone()
+        observations = json.loads(saved[0]) if saved else {}
+        changed = False
         old = {}
         for row in con.execute("SELECT payload FROM journal WHERE kind='POSITION_ALLOCATION' ORDER BY seq"):
             item = json.loads(row[0])
@@ -313,6 +319,19 @@ class TradeLifecycle:
                     ),
                 )
             known = qty is not None
+            observation_key = json.dumps(key)
+            cached = observations.get(observation_key, {})
+            verified_at = prior.get("received_at")
+            if cached.get("quantity") == last and cached.get("at"):
+                verified_at = cached["at"]
+            if known:
+                verified_at = receipt["received_at"]
+                if record and verified_at and (
+                    not cached or stamp(verified_at) > stamp(cached["at"])
+                    or (verified_at == cached["at"] and qty != cached["quantity"])
+                ):
+                    observations[observation_key] = {"quantity": qty, "at": verified_at}
+                    changed = True
             managed = sum(n for k, n in amounts.items() if owners[key][k][1]) if known else None
             free = qty - bounds["pool"] if known else None
             # Individually ambiguous shares cannot be sold as unmanaged stock.
@@ -327,6 +346,7 @@ class TradeLifecycle:
                 position_type=key[1],
                 broker_reported_quantity=qty,
                 last_verified_quantity=last,
+                last_verified_at=verified_at,
                 managed_quantity=managed,
                 unmanaged_quantity=free,
                 unmanaged_protection_enabled=False,
@@ -372,6 +392,10 @@ class TradeLifecycle:
             if self.market == "US":
                 result[key].update(broker_raw_quantity=fact.get("reported"),
                                    included_sell_quantity=fact.get("included_sell_quantity", 0))
+        if changed:
+            con.execute("INSERT INTO metadata(key,value) VALUES (?,?) "
+                        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                        (display_key, json.dumps(observations, separators=(",", ":"))))
         return result
 
     def _record_inventory(self):

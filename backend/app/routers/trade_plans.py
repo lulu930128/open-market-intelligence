@@ -123,6 +123,7 @@ class Position(ReadModel):
     pending_inventory: dict[str, int]
     disputed_quantity: int | None
     last_verified_quantity: int | None
+    last_verified_at: str | None = None
     unmanaged_quantity: int | None
     open_order_reserved_quantity: int | None
     executable_quantity: int | None

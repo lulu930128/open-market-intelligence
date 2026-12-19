@@ -43,6 +43,8 @@ class Lifecycle(unittest.TestCase):
             )
 
         def inventory(mode):
+            if self.qty is None:
+                return None
             row = dict(
                 Symbol=self.symbol,
                 NETQTY0=self.qty,
@@ -78,6 +80,29 @@ class Lifecycle(unittest.TestCase):
         self.r._strategy_stop.set()
         self.r._strategy_wake.set()
         self.r._strategy_worker.join()
+
+    def test_repeated_observation_survives_restart_without_authorizing_sales(self):
+        def cash():
+            return next(p for p in self.r.trade_status()["positions"]
+                        if p["symbol"] == self.symbol and p["position_type"] == "cash")
+
+        self.qty = 2000
+        self.r.refresh_inventory()
+        first = cash()["last_verified_at"]
+        self.now += timedelta(hours=4)
+        self.r.refresh_inventory()
+        close = cash()["last_verified_at"]
+        self.assertNotEqual(first, close)
+        self.r.close()
+        self.now += timedelta(days=1)
+        self.qty = None
+        self.open()
+        self.r.refresh_inventory()
+        cached = cash()
+        self.assertEqual((cached["last_verified_quantity"], cached["last_verified_at"]), (2000, close))
+        self.assertIsNone(cached["broker_reported_quantity"])
+        self.assertIsNone(cached["executable_quantity"])
+        self.assertIsNone(cached["managed_quantity"])
 
     def create(self, **changes):
         spec = dict(
