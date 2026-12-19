@@ -80,6 +80,69 @@ def _yahoo_payload() -> dict:
     }
 
 
+@pytest.mark.parametrize("symbol,external", [("BRK.B", "BRK-B"), ("BRK.A", "BRK-A")])
+def test_yahoo_share_class_stays_bound_to_the_requested_listing(monkeypatch, symbol, external):
+    from types import SimpleNamespace
+    from app.us_market import sources
+    from app.us_market.providers import yahoo
+    from app.us_market.providers.canonical import replay_equity_history_start
+    from test_us_daily_ohlcv_acquisition import _yahoo_payload as daily_payload
+    instrument = _instrument().model_copy(update={"symbol": symbol, "venue": "NYSE"})
+    fetched = datetime(2026, 8, 21, 17, tzinfo=NEW_YORK)
+    payload = _yahoo_payload()
+    payload["chart"]["result"][0]["meta"]["symbol"] = external
+
+    def fetch(url, **kwargs):
+        assert url.endswith("/" + external)
+        assert kwargs["target"] == symbol
+        return SimpleNamespace(json=lambda: payload, url=url)
+
+    monkeypatch.setattr(yahoo, "provider_get", fetch)
+    body, url = yahoo.fetch_yahoo_chart_payload(symbol=symbol, range_value="1d", interval="1m", timeout_seconds=3)
+    batch = canonical_yahoo_chart_payload(instrument=instrument, payload=body, fetched_at=fetched, interval="1m")
+    assert batch.bars and all(bar.instrument.symbol == symbol for bar in batch.bars)
+    assert sources.parse_yahoo_symbol_record(body, symbol=symbol).symbol == symbol
+    assert sources.parse_yahoo_intraday_prices(body, symbol=symbol)["stock_id"] == symbol
+    daily = daily_payload(external)
+    result = daily["chart"]["result"][0]
+    result["meta"].update(instrumentType="EQUITY", firstTradeDate=result["timestamp"][0],
+                          exchangeTimezoneName="America/New_York")
+    assert sources.parse_yahoo_daily_prices(daily, symbol=symbol)[0].symbol == symbol
+    args = dict(instrument=instrument, provider="yahoo_chart", body=daily, fetched_at=fetched,
+                first=fetched.date(), start=fetched.date())
+    link = url + "?range=10y&interval=1d&includePrePost=false"
+    assert replay_equity_history_start(url=link, **args).instrument.symbol == symbol
+    assert replay_equity_history_start(url=link.replace(external, "OTHER"), **args) is None
+    legacy = link.replace(external, symbol)
+    assert replay_equity_history_start(url=legacy, **args) is None
+    result["meta"]["symbol"] = symbol
+    assert replay_equity_history_start(url=legacy, **args).instrument.symbol == symbol
+
+
+def test_yahoo_mapping_does_not_remap_units_warrants_or_change_storage_identity():
+    from app.us_market.symbols import us_symbol_storage_candidates, yahoo_chart_symbol
+    for symbol in ("AAC.U", "AAC.W", "ABC.B", "BRK-B", "^GSPC"):
+        assert yahoo_chart_symbol(symbol) == symbol
+    assert us_symbol_storage_candidates("BRK.B") == ("BRK.B",)
+    assert us_symbol_storage_candidates("BRK-B") == ("BRK-B",)
+
+
+@pytest.mark.parametrize("received", ["BRK-A", "OTHER", None])
+def test_yahoo_share_class_rejects_ambiguous_or_cross_class_metadata(received):
+    from app.us_market import sources
+    from app.us_market.errors import USMarketDataFetchError
+    instrument = _instrument().model_copy(update={"symbol": "BRK.B", "venue": "NYSE"})
+    body = _yahoo_payload()
+    body["chart"]["result"][0]["meta"]["symbol"] = received
+    with pytest.raises(ValueError, match="symbol"):
+        canonical_yahoo_chart_payload(instrument=instrument, payload=body,
+            fetched_at=datetime(2026, 8, 21, 17, tzinfo=NEW_YORK), interval="1m")
+    for parse in (sources.parse_yahoo_symbol_record, sources.parse_yahoo_intraday_prices,
+                  sources.parse_yahoo_daily_prices):
+        with pytest.raises(USMarketDataFetchError, match="symbol"):
+            parse(body, symbol="BRK.B")
+
+
 def test_yahoo_intraday_converts_sessions_lineage_and_quote() -> None:
     fetched_at = datetime(2026, 8, 21, 17, 0, tzinfo=NEW_YORK)
     batch = canonical_yahoo_chart_payload(

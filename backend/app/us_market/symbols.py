@@ -14,6 +14,12 @@ US_SYMBOL_ALIASES = {
     "VIX": "^VIX",
 }
 US_INDEX_SYMBOLS = frozenset(US_SYMBOL_ALIASES.values())
+_YAHOO_CHART_SHARE_CLASSES = {"BRK.A": "BRK-A", "BRK.B": "BRK-B"}
+
+
+def yahoo_chart_symbol(symbol: str) -> str:
+    """Provider spelling only. Other suffixes may be warrants, units or exchange identifiers."""
+    return _YAHOO_CHART_SHARE_CLASSES.get(symbol, symbol)
 
 
 def normalize_fred_series_id(value: str) -> str:

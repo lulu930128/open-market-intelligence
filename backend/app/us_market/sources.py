@@ -12,7 +12,7 @@ from typing import Any
 
 from app.us_market.errors import USMarketDataFetchError
 from app.us_market.providers import alphavantage, finra, fred, nasdaq, sec, yahoo
-from app.us_market.symbols import normalize_us_symbol
+from app.us_market.symbols import normalize_us_symbol, yahoo_chart_symbol
 from app.us_market.trading_calendar import (
     US_PRE_MARKET_OPEN_TIME,
     US_SESSION_OPEN_TIME,
@@ -694,6 +694,15 @@ def parse_alphavantage_daily_prices(
     return sorted(records, key=lambda item: item.trade_date)
 
 
+def _yahoo_listing_symbol(meta: dict[str, Any], symbol: str) -> str:
+    expected = yahoo_chart_symbol(symbol)
+    if expected != symbol:
+        if str(meta.get("symbol") or "").strip().upper() != expected:
+            raise USMarketDataFetchError("Yahoo chart symbol does not match the requested share class.")
+        return symbol
+    return normalize_us_symbol(meta.get("symbol") or symbol)
+
+
 def parse_yahoo_daily_prices(
     payload: dict[str, Any],
     *,
@@ -721,6 +730,7 @@ def parse_yahoo_daily_prices(
     adjusted_closes = adjusted_values.get("adjclose") or []
     payload_hash = _payload_hash(payload)
     normalized_symbol = normalize_us_symbol(symbol)
+    _yahoo_listing_symbol(meta, normalized_symbol)
     records: list[USDailyPriceRecord] = []
 
     for index, timestamp in enumerate(timestamps):
@@ -769,7 +779,7 @@ def parse_yahoo_symbol_record(
     if not isinstance(meta, dict):
         raise USMarketDataFetchError("Yahoo chart payload does not contain symbol metadata.")
 
-    discovered_symbol = normalize_us_symbol(meta.get("symbol") or normalized_symbol)
+    discovered_symbol = _yahoo_listing_symbol(meta, normalized_symbol)
     if not discovered_symbol:
         raise USMarketDataFetchError("Yahoo chart payload does not contain a symbol.")
 
@@ -851,6 +861,7 @@ def parse_yahoo_intraday_prices(
     indicators = result.get("indicators") or {}
     quote_values = (indicators.get("quote") or [{}])[0]
     meta = result.get("meta") or {}
+    _yahoo_listing_symbol(meta, normalized_symbol)
     offset = int(meta.get("gmtoffset") or 0)
     tz = timezone(timedelta(seconds=offset))
 

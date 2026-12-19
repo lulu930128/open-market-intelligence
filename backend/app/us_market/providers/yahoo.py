@@ -5,7 +5,7 @@ from typing import Any
 from urllib.parse import quote
 
 from app.us_market.errors import USMarketDataFetchError
-from app.us_market.symbols import normalize_us_symbol
+from app.us_market.symbols import normalize_us_symbol, yahoo_chart_symbol
 
 from ._http import get as provider_get
 
@@ -34,7 +34,7 @@ def fetch_yahoo_chart_payload(
         period = {"period1": int(start_at.timestamp()), "period2": int(end_at.timestamp())}
     normalized_symbol = normalize_us_symbol(symbol)
     response = provider_get(
-        YAHOO_CHART_URL.format(symbol=quote(normalized_symbol, safe="")),
+        YAHOO_CHART_URL.format(symbol=quote(yahoo_chart_symbol(normalized_symbol), safe="")),
         provider=PROVIDER_NAME,
         resource=resource,
         target=normalized_symbol,

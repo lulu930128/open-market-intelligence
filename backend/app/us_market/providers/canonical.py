@@ -27,6 +27,7 @@ from app.market_data.contracts import (
 )
 from app.market_data.integration_contracts import ProviderTimeframe
 from app.us_market.market_data.massive_symbols import massive_index_provider_symbol
+from app.us_market.symbols import yahoo_chart_symbol
 from app.us_market.trading_calendar import (
     is_us_historical_daily_receipt,
     us_session_close_time,
@@ -286,20 +287,25 @@ def replay_equity_history_start(*, instrument, provider, body, url, fetched_at, 
     endpoint, _, query = url.partition("?")
     params = parse_qs(query, strict_parsing=True, keep_blank_values=True)
     if provider == "yahoo_chart":
-        if (endpoint != YAHOO_CHART_URL.format(symbol=quote(symbol, safe=""))
+        # Old receipts can use the exact listing spelling. The URL and
+        # metadata must always attest the same share class and spelling.
+        wire_symbol = (symbol if endpoint == YAHOO_CHART_URL.format(symbol=quote(symbol, safe=""))
+                       else yahoo_chart_symbol(symbol))
+        if (endpoint != YAHOO_CHART_URL.format(symbol=quote(wire_symbol, safe=""))
                 or params != {"range": ["10y"], "interval": ["1d"], "includePrePost": ["false"]}
                 or body["chart"].get("error") is not None or len(body["chart"]["result"]) != 1):
             return None
         result = body["chart"]["result"][0]
         meta = result["meta"]
         stamp = meta["firstTradeDate"]
-        if (meta["symbol"] != symbol or meta["currency"] != "USD" or meta["instrumentType"] != "EQUITY"
+        if (meta["symbol"] != wire_symbol or meta["currency"] != "USD" or meta["instrumentType"] != "EQUITY"
                 or meta["exchangeTimezoneName"] != "America/New_York" or type(stamp) is not int
                 or datetime.fromtimestamp(stamp, US_EASTERN).date() != first
                 or min(result["timestamp"]) != result["timestamp"][0]
                 or datetime.fromtimestamp(result["timestamp"][0], US_EASTERN).date() != first):
             return None
-        batch = canonical_yahoo_chart_payload(instrument=instrument, payload=body, fetched_at=fetched_at, interval="1d")
+        batch = canonical_yahoo_chart_payload(instrument=instrument, payload=body, fetched_at=fetched_at,
+                                             interval="1d", provider_symbol=wire_symbol)
     elif provider == "alpaca":
         if (endpoint != ALPACA_STOCK_BARS_URL.format(symbol=quote(symbol, safe=""))
                 or set(params) != {"timeframe", "start", "end", "limit", "feed", "adjustment", "sort"}
@@ -345,9 +351,11 @@ def canonical_yahoo_chart_payload(
     if not isinstance(result, Mapping):
         raise ValueError("Yahoo chart payload has no result")
     meta = result.get("meta") if isinstance(result.get("meta"), Mapping) else {}
-    expected_symbol = str(provider_symbol or instrument.symbol).strip().upper()
-    payload_symbol = str(meta.get("symbol") or expected_symbol).strip().upper()
-    if payload_symbol != expected_symbol:
+    chart_symbol = yahoo_chart_symbol(instrument.symbol)
+    expected_symbol = str(provider_symbol or chart_symbol).strip().upper()
+    mapped = chart_symbol != instrument.symbol
+    payload_symbol = str(meta.get("symbol") or ("" if mapped else expected_symbol)).strip().upper()
+    if payload_symbol != expected_symbol or (mapped and expected_symbol not in (instrument.symbol, chart_symbol)):
         raise ValueError("Yahoo payload symbol does not match the provider symbol")
     timestamps = result.get("timestamp")
     indicators = result.get("indicators")
