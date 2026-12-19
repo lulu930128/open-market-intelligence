@@ -1,5 +1,35 @@
 # 台股研究方向與特殊事件篩選
 
+## 台股日 K Vegas Tunnel
+
+台股圖表與中線輪巡共用 `market.tw_vegas`。以最近 936 根完成日 K 為上限，從基準日向前取交易日連續、價格基礎已確認且技術可用的區段。EMA 用各週期 SMA 起算。訊號用公司行動調整後的 OHLC，畫在原價圖表時將通道換回當日價格尺度。缺口後重新暖機。
+
+- 169 根可畫短帶，170 根可比較前後收盤。昨日收盤在昨日上緣或以下、今日收盤站上今日上緣為突破。昨日在帶上、今日最低價落入帶內且收回上緣之上為回踩。可見計算區段內曾突破且其後收盤持續在帶上，標為突破後回踩。
+- 滿 676 根才有長帶權重。收盤 > EMA576 > EMA676 加一級，上方長帶下緣距收盤 0～5% 降一級。長帶不足保留空值，與中性同順位，同級依代號排列。
+- `GET /api/market/bars/{instrument_id}/vegas` 讀日線。中線掃描 `GET /api/research/trade-proposals/vegas?signal=pullback` 或 `breakout` 讀最近應發布日的中線 checkpoint，依當日輪巡已評估範圍呈現，排除待重驗來源。舊紀錄缺 Vegas 時列為未評估。此篩選獨立於 Journal 提案及七方向資格，長帶不足不觸發補件。
+
+### 第三方歷史研究
+
+研究頁的台、美股「第三方歷史研究」讀取有日期的本機快照，與台股中線輪巡分開列示。匯入命令
+`scripts/import-vegas-history.py TW` 或 `US` 依已發布主庫的股票名單取得 Yahoo Chart 五年日線。
+美股範圍限 active、非測試、stock 且代號為 1～5 個英文字母。原始回應和雜湊留在
+`data/vegas-research/{市場}/{基準日}/`，同日續跑略過已取得檔案。
+
+`scripts/publish-vegas-study.py TW YYYY-MM-DD` 或 `US YYYY-MM-DD` 唯讀檢查該批資料。
+加 `--publish` 才寫入內容定址的合格日 K，並以單次檔案替換發布該市場的 `latest.json`。
+比對代號、市場、時區、幣別及基準日，排除未完成日期、無效 OHLC、缺價、無量及交易日缺口。
+基準日須有 OMI 對照價，近五個交易日有對照價時，Yahoo 收盤與 TW 交易所或 US Alpaca
+相差超過 0.0051 元即排除。歷史 OHLC 按 Adj Close／Close 比率換算，統一到基準日收盤尺度。
+
+台股另可重播本地 `TW/reports/{TWSE或TPEX}-YYYY-MM-DD.json.gz` 的整市場原始報表。
+各檔首行是含網址、取得時間和 SHA-256 的 JSON，後續為原始內容。驗證雜湊、原交易所 parser、
+市場和交易日後，只補至多兩個相鄰缺日，兩端原有交易日的 Yahoo／官方收盤比與還原因子須穩定。
+補件保留三份報表雜湊。圖表及排序沿用同一組 Vegas 計算。研究匯入不寫入主庫、Journal 或交易執行。
+
+唯讀路徑為 `GET /api/research/trade-proposals/vegas/history?market=TW&signal=breakout`
+及 `GET /api/research/trade-proposals/vegas/history/{symbol}?market=TW&basis=YYYY-MM-DD`。
+個股讀回核對快照日期、檔案雜湊及重算後的最後一筆訊號，圖表使用最近 260 根合格日 K。
+
 ## 盤後固定研究股
 
 一般市場掃描與特殊固定觀察名單是不同研究需求。固定成員逐有效交易日完整研究，不因一般流動性、交易資格或無進場訊號省略；缺資料由原 owner 補齊並接續同一義務。完成以正式研究結果讀回為準，見 [Quality Bar](../product/QualityBar.md)。

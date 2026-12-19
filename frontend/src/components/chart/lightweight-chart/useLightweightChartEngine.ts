@@ -44,6 +44,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 type SeriesDataUpdater = (nextSeriesData: BuiltSeriesData) => void;
 
 type UseLightweightChartEngineArgs = {
+  vegasPoints?: import("@/components/stock-detail/VegasTunnel").VegasPoint[];
   activeIndicators: IndicatorSettings;
   benchmarkLabel?: string;
   chartSeriesKey: string;
@@ -65,6 +66,7 @@ type UseLightweightChartEngineArgs = {
 };
 
 export function useLightweightChartEngine({
+  vegasPoints,
   activeIndicators,
   benchmarkLabel,
   chartSeriesKey,
@@ -411,6 +413,21 @@ export function useLightweightChartEngine({
       });
       registerSeriesDataUpdater((nextData) => candleSeries.setData(nextData.candles));
       mainSeriesRef.current = candleSeries;
+    }
+
+    if (vegasPoints?.length) {
+      // Include the SVG tunnel in the price pane's native visible-range autoscale.
+      const byDay = new Map(vegasPoints.map(point => [point.day, point]));
+      for (const field of ["ema144", "ema169", "ema576", "ema676"] as const) {
+        const bounds = chart.addSeries(LineSeries, {
+          color: "transparent", crosshairMarkerVisible: false,
+          priceLineVisible: false, lastValueVisible: false,
+        });
+        registerSeriesDataUpdater(data => bounds.setData(data.candles.flatMap(({ time }) => {
+          const value = byDay.get(String(time))?.[field];
+          return value == null ? [] : [{ time, value }];
+        })));
+      }
     }
 
     if (activeIndicators.volume) {
@@ -896,6 +913,7 @@ export function useLightweightChartEngine({
     chartSeriesKey,
     chartStyle,
     dateGranularity,
+    vegasPoints,
     downColor,
     height,
     maColors,

@@ -11,6 +11,7 @@ import SelectedDrawingMetricsCard from "@/components/chart/SelectedDrawingMetric
 import ChartDrawingLayer from "@/components/chart/lightweight-chart/ChartDrawingLayer";
 import { useChartDrawingInteraction } from "@/components/chart/lightweight-chart/useChartDrawingInteraction";
 import { useLightweightChartEngine } from "@/components/chart/lightweight-chart/useLightweightChartEngine";
+import { VegasOverlay } from "./stock-detail/VegasTunnel";
 import type { ChartPoint } from "@/types/market";
 import {
   type LineData,
@@ -169,6 +170,7 @@ function colorContrastRatio(foreground: string, background: string) {
 
 export default function LightweightKLineChart({
   chartData: sourceChartData,
+  vegasPoints,
   indicatorData = emptyIndicatorData,
   label,
   height = 720,
@@ -343,6 +345,7 @@ export default function LightweightKLineChart({
     restoreVisibleLogicalRange,
     updateVisibleLogicalRange,
   } = useLightweightChartEngine({
+    vegasPoints,
     activeIndicators,
     benchmarkLabel,
     chartSeriesKey,
@@ -2096,6 +2099,10 @@ export default function LightweightKLineChart({
           onPointerCancel={finishDrawingDrag}
           onPointerLeave={handleDrawingOverlayPointerLeave}
         >
+          <VegasOverlay points={vegasPoints} project={(day, price) => {
+            const pos = linePointToCoordinate({ time: chartTime(day, timeMode), value: price });
+            return pos && pos.x >= 0 && pos.x <= (chartRef.current?.timeScale().width() ?? 0) ? pos : null;
+          }} />
           <ChartStaticIndicatorLayer
             chartColors={omiChartColors}
             cloudPolygons={projectedCloudPolygons}

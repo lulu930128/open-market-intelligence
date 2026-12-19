@@ -8,6 +8,7 @@ import IntradayTrendChart, {
   type IntradayIndicatorSettings,
 } from "@/components/IntradayTrendChart";
 import PriceUpdatePulse from "@/components/PriceUpdatePulse";
+import { useVegasTunnel } from "@/components/stock-detail/VegasTunnel";
 import { taiwanIntradaySessionStats } from "@/components/chart/intradayPresentation";
 import ProfessionalChartPanel, {
   type ProfessionalChartStyle,
@@ -1060,6 +1061,11 @@ export default function StockDetailPanel({
     professionalChartData.length > 0 &&
     (professionalIsIntraday || currentChartReady);
   const professionalTimeframeLabel = t(`timeframes.${professionalTimeframe}`);
+  const vegas = useVegasTunnel(
+    !isIndexProduct && (chartFocusMode ? professionalTimeframe : effectiveTimeframe) === "daily"
+      ? stockId : null,
+    chartData.at(-1)?.time
+  );
   const latestProfessionalChart = professionalChartData[professionalChartData.length - 1] ?? null;
   const todayReferenceClose = resolvedTodayPreviousClose;
   const chartChangePct =
@@ -1633,8 +1639,10 @@ export default function StockDetailPanel({
 
           )}
 
+          {vegas.control}
           {chartFocusMode ? (
             <ProfessionalChartPanel
+              vegasPoints={vegas.points}
               title={`${stockId} ${
                 indexProduct?.stockName ?? stockName ?? stockInfo?.stock_name ?? ""
               }`}
@@ -1791,6 +1799,7 @@ export default function StockDetailPanel({
             </div>
           ) : currentChartReady ? (
             <StockKLineChart
+              vegasPoints={vegas.points}
               chartData={chartData}
               indicatorData={indicatorForTimeframe}
               label={timeframeLabel(t, effectiveTimeframe)}

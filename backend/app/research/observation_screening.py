@@ -13,6 +13,7 @@ from app.market.technical_read_contract import technical_input_fingerprint
 from app.market.trading_calendar import TAIWAN_TZ
 from app.market.tw_bar_service import TaiwanBarService, taiwan_bar_read_scope
 from app.market.tw_technical_service import TaiwanTechnicalService
+from app.market.tw_vegas import VEGAS_HISTORY, vegas_series
 from app.research.trade_proposal import (
     FrozenInput, EvidenceItem, ObservationStrategy, ProposalEvidence, canonical_json, content_hash,
 )
@@ -126,7 +127,8 @@ def reusable_observation_assessment(db, *, assessment, stock_id, basis, cutoff, 
         parameters=parameters, policy=policy, inputs_only=True, prior_assessment=assessment)
     if observed["decision_usable"] and assessment.get("dependency_fingerprint"):
         if observed["dependency_fingerprint"] == assessment["dependency_fingerprint"]:
-            return {**assessment, "input_revision": observed["input_revision"],
+            return {**assessment, **({"vegas": observed["vegas"]} if "vegas" in observed else {}),
+                    "input_revision": observed["input_revision"],
                     "external_revision": observed["external_revision"]}
     elif observed["decision_usable"] and all(observed[key] == assessment.get(key) for key in
                                             ("input_revision", "external_revision", "technical_revisions")):
@@ -192,11 +194,12 @@ def save_observation(db, *, stock_id, basis, cutoff, assessment, directions=("lo
             versions = trade_journal.list_versions(db, creation_id=identity, as_of=now)
             if versions and versions[-1].deleted_at is not None:
                 continue
-            frozen_assessment = assessment
+            # Vegas is a rotation filter, independent of proposal identity and evidence.
+            frozen_assessment = {k: v for k, v in assessment.items() if k != "vegas"}
             if any(s.event_history is not None for s in signals):
                 # Full event studies belong to their own frozen observation. Do not
                 # copy every study into every other direction's evidence payload.
-                frozen_assessment = {**assessment, "signals": [s.model_dump(mode="json", exclude={"event_history"}) for s in signals]}
+                frozen_assessment["signals"] = [s.model_dump(mode="json", exclude={"event_history"}) for s in signals]
             snapshot = {"request": {"nomination_origin": "OMI_SCREEN", "strategy_profile": "observation"},
                 "identity": {"market": "TW", "stock_id": stock_id, "stock_name": assessment.get("stock_name")},
                 "assessment": {"status": "observation_qualified", "reason_codes": []},
@@ -401,6 +404,12 @@ def _evaluate_screening(db, *, stock_id, basis, cutoff, parameters, policy, inpu
         signals = [s.model_copy(update={"event_history": research_history(signal=s,
             points=history_points[-config.history_sessions:], parameters=parameters, config=config, context=context)})
             if s.event_subtype else s for s in signals]
+    vegas = None
+    if mode == "current_basis" and (not inputs_only or "vegas" in prior):
+        history = bars if len(bars.bars) < seed_limit <= VEGAS_HISTORY else daily_series(VEGAS_HISTORY)
+        tunnel = vegas_series(history, basis)
+        vegas = {"sessions": tunnel.sessions, "revision": history.identity.series_revision,
+                 "latest": tunnel.points[-1].model_dump(mode="json") if tunnel.points else None}
     hint_changed = (revision != read_input_revisions(db, [stock_id]).get(stock_id, 0)
                     or external != read_price_map_external_revision())
     result = {"policy": DIRECTION_POLICY, "settings_revision": policy.revision,
@@ -415,6 +424,8 @@ def _evaluate_screening(db, *, stock_id, basis, cutoff, parameters, policy, inpu
         "extended_history_input": extended_history, "map_input": map_input, "map_read_mode": mode or "current_basis",
         "dependency_fingerprint": content_hash([policy.revision, parameters.revision,
             technical_input_fingerprint(bars, technical), journal_inputs, map_input, extended_history])}
+    if vegas is not None:
+        result["vegas"] = vegas
     if not missing and families and all(v["status"] in {"data_blocked", "disabled"} for v in families.values()) and any(v["status"] == "data_blocked" for v in families.values()):
         result.update(decision_usable=False, missing=sorted({r for v in families.values() for r in v["reasons"]}))
     if hint_changed:
@@ -422,7 +433,8 @@ def _evaluate_screening(db, *, stock_id, basis, cutoff, parameters, policy, inpu
             latest = _evaluate_screening(db, stock_id=stock_id, basis=basis, cutoff=cutoff, parameters=parameters,
                 policy=policy, inputs_only=True, prior_assessment=result)
             if latest["decision_usable"] and latest["dependency_fingerprint"] == result["dependency_fingerprint"]:
-                return jsonable_encoder({**result, "input_revision": latest["input_revision"],
+                return jsonable_encoder({**result, **({"vegas": latest["vegas"]} if "vegas" in latest else {}),
+                                         "input_revision": latest["input_revision"],
                                          "external_revision": latest["external_revision"]})
         result.update(decision_usable=False, signals=[], qualified_directions=[],
                       missing=[*result["missing"], "INPUT_REVISION_CHANGED_DURING_SCORE"])

@@ -3652,6 +3652,17 @@ def _probe_taiwan_swing_versions(state, basis, now, *, source_versions=None):
         state["version_sweep_policy"] = policy
 
 
+def read_vegas_screen(signal):
+    """Read the released session's rotation, including stocks with no Journal proposal."""
+    from app.market.taiwan_rules import expected_daily_research_date
+    from app.research.vegas_screen import project_screen
+
+    basis = expected_daily_research_date()
+    path = PROJECT_ROOT / "data" / "tw_swing_discovery_checkpoint" / "mid_swing" / f"{basis}.json"
+    state = _read_research_checkpoint(path) if path.is_file() else {}
+    return project_screen(state, basis, signal)
+
+
 def _checkpoint_observation_assessment(assessment):
     """Completed checkpoint projection; frozen Journal evidence is never edited."""
     if not assessment or assessment.get("checkpoint_projection"):
@@ -4618,6 +4629,8 @@ def _run_taiwan_research_checkpoint(directory, current_basis, historical, now, s
                         and all(prior.get(k) == assessment.get(k) for k in ("families", "qualified_directions", "signals"))):
                     # Keep the original evaluation/Journal timestamps. This turn
                     # verified the evidence, methods and eligible directions again.
+                    if "vegas" in assessment:
+                        item["observation_assessment"] = _checkpoint_observation_assessment(assessment)
                     item.update(quality_status="complete", detail_pending=False, operation_pending=False, retryable=False,
                         source_change_pending=False, input_revision=versions[symbol], version_recheck_reason="EQUIVALENT_RESEARCH_INPUTS",
                         reason="NO_SETUP" if item["detail_outcome"] == "valid_no_setup" else "RESEARCH_EVALUATED")

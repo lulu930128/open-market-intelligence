@@ -127,6 +127,30 @@ def get_retention_status():
     return retention_status()
 
 
+@router.get("/vegas/history")
+def get_vegas_history_screen(market: Literal["TW", "US"], signal: Literal["pullback", "breakout"]):
+    from app.research.vegas_history import screen_history
+    result = screen_history(market, signal)
+    if result is None:
+        raise HTTPException(404, detail="VEGAS_STUDY_UNAVAILABLE")
+    return result
+
+
+@router.get("/vegas/history/{symbol}")
+def get_vegas_history_chart(symbol: str, market: Literal["TW", "US"], basis: date):
+    from app.research.vegas_history import history_chart
+    result = history_chart(market, symbol, basis)
+    if result is None:
+        raise HTTPException(404, detail="VEGAS_HISTORY_UNAVAILABLE")
+    return result
+
+
+@router.get("/vegas")
+def get_vegas_screen(signal: Literal["pullback", "breakout"]):
+    from app.jobs.scheduler import read_vegas_screen
+    return read_vegas_screen(signal)
+
+
 @router.get("/fixed-postclose")
 def get_fixed_postclose(basis: date | None = None, stock_id: str | None = None,
                         market: Literal["TW", "US"] = "TW",

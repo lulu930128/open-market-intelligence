@@ -16,9 +16,18 @@ from app.market.tw_bar_contracts import (
     project_taiwan_chart_bar_series,
 )
 from app.market.tw_bar_service import TaiwanBarService
+from app.market.tw_vegas import VegasSeries, read_vegas
 
 
 router = APIRouter()
+
+
+@router.get("/bars/{instrument_id}/vegas", response_model=VegasSeries)
+def get_taiwan_vegas(instrument_id: str, db: Session = Depends(get_db)):
+    try:
+        return read_vegas(db, instrument_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 def _read_taiwan_bars(

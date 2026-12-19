@@ -63,6 +63,7 @@ type Props<TTimeframe extends string> = {
   emptyState?: ReactNode;
   chartData: ChartPoint[];
   indicatorData?: StockIndicatorPoint[];
+  vegasPoints?: import("./stock-detail/VegasTunnel").VegasPoint[];
   label: string;
   timeMode: ChartTimeMode;
   showMovingAverages: boolean;
@@ -111,6 +112,7 @@ export default function ProfessionalChartPanel<TTimeframe extends string>({
   eventMarkers,
   historyCounts,
   indicatorData,
+  vegasPoints,
   indicatorMenu,
   indicatorMenuOpen,
   indicatorParameters,
@@ -347,6 +349,7 @@ export default function ProfessionalChartPanel<TTimeframe extends string>({
           ].join(":")}
           chartData={chartData}
           indicatorData={indicatorData}
+          vegasPoints={vegasPoints}
           label={label}
           height={780}
           fillViewport

@@ -70,6 +70,7 @@ export type ChartTimeParts = {
 };
 
 export type LightweightKLineChartProps = {
+  vegasPoints?: import("@/components/stock-detail/VegasTunnel").VegasPoint[];
   chartData: ChartPoint[];
   indicatorData?: StockIndicatorPoint[];
   label: string;

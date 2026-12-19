@@ -8,6 +8,7 @@ import {
   useState,
 } from "react";
 import { StateSurface } from "@/components/LoadingPlaceholders";
+import { VegasOverlay, type VegasPoint } from "./stock-detail/VegasTunnel";
 import {
   placeChartEventMarker,
   type ChartEventMarker,
@@ -36,6 +37,7 @@ import {
 export * from "@/components/stock-k-line/indicatorCatalog";
 
 type Props = {
+  vegasPoints?: VegasPoint[];
   chartData: ChartPoint[];
   indicatorData?: StockIndicatorPoint[];
   label: string;
@@ -270,6 +272,7 @@ function labelPosition(
 }
 
 export default function StockKLineChart({
+  vegasPoints,
   chartData,
   indicatorData = [],
   label,
@@ -618,6 +621,12 @@ export default function StockKLineChart({
     ])
     .filter(validNumber);
 
+  const visibleDays = new Map(visibleData.map((point, index) => [point.time.slice(0, 10), index]));
+  for (const point of vegasPoints ?? []) {
+    if (!visibleDays.has(point.day)) continue;
+    priceValues.push(point.ema144, point.ema169);
+    if (point.ema576 !== null && point.ema676 !== null) priceValues.push(point.ema576, point.ema676);
+  }
   const minPrice = priceValues.length > 0 ? Math.min(...priceValues) : 0;
   const maxPrice = priceValues.length > 0 ? Math.max(...priceValues) : 1;
   const pricePadding = (maxPrice - minPrice || 1) * 0.08;
@@ -1354,6 +1363,10 @@ export default function StockKLineChart({
             strokeLinejoin="round"
           />
         ) : null}
+        <VegasOverlay points={vegasPoints} project={(day, price) => {
+          const index = visibleDays.get(day);
+          return index === undefined ? null : { x: getX(index), y: getPriceY(price) };
+        }} />
         {indicators.ema && ema12Path ? (
           <path
             d={ema12Path}
