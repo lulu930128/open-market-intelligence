@@ -3,7 +3,7 @@ from __future__ import annotations
 from app.us_market import intraday_read_model_cache as us_intraday_read_model_cache
 from app.us_market.market_data import legacy_compat as us_legacy_compat
 from copy import deepcopy
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 import unittest
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
@@ -16,6 +16,9 @@ from app.db.models import (
     Base,
     MacroSeriesObservation,
     MarketDailyPrice,
+    MarketIntradayBar,
+    MarketIntradayBarLineage,
+    SourceRegistry,
     StockMaster,
     SourceHealthSnapshot,
     USDailyPrice,
@@ -1389,6 +1392,71 @@ class USMarketStorageIsolationTests(unittest.TestCase):
         self.assertEqual(result["updated_count"], 0)
         self.assertEqual(row.short_volume, 250)
         self.assertEqual(row.raw_payload_hash, "new")
+
+    def test_sec_health_checks_only_visible_filing_for_the_issuer_but_counts_every_fact(self):
+        from app.us_market.source_health import _sec_facts_entry
+        now = datetime(2026, 9, 2, 14, tzinfo=timezone.utc)
+        self.db.add(USStockMaster(symbol="ABC", exchange="NASDAQ", cik="0000000011", asset_type="stock"))
+        for i, (cik, symbol, form, end, filed, accession) in enumerate([
+            ("11", "ABC", "10-Q", "06-30", "08-01", "q1"),
+            ("11", "ABC.A", "10-Q/A", "06-30", "08-02", "q2"),
+            ("11", "ABC.A", "10-Q/A", "06-30", "08-02", "q2"),
+            ("11", "ABC", "10-K", "12-31", "08-31", "future-period"),
+            ("11", "ABC", "10-K", "06-30", "09-03", "future-filing"),
+            ("11", "ABC", "8-K", "06-30", "08-31", "event"),
+            ("11", "ABC", "10-Q", "06-30", "08-31", None),
+            ("12", "ABC", "10-Q", "06-30", "09-01", "other-issuer"),
+        ]):
+            self.db.add(USSecCompanyFact(
+                fact_key=str(i), symbol=symbol, cik=cik.zfill(10), form=form, taxonomy="us-gaap",
+                tag="Revenue", unit="USD", period_end_date=date.fromisoformat("2026-" + end),
+                filed_date=date.fromisoformat("2026-" + filed), accession_number=accession,
+                fetched_at=now, source_url=f"https://example.test/{i}"))
+        self.db.commit()
+        entry = _sec_facts_entry(self.db, symbol="ABC", now=now)
+        self.assertEqual(entry.row_count, 7)
+        self.assertEqual(entry.latest_accession_number, "q2")
+        self.assertEqual(entry.latest_data_date, date(2026, 6, 30))
+        self.assertEqual(entry.source_url, "https://example.test/2")
+        self.assertEqual(_sec_facts_entry(self.db, symbol="ABC.A", now=now).row_count, 2)
+        self.assertEqual(_sec_facts_entry(self.db, symbol="NONE", now=now).row_count, 0)
+
+    def test_source_health_reads_all_minute_providers_once_and_preserves_ties(self):
+        from app.us_market.source_health import _realtime_entries
+        now = datetime(2026, 9, 2, 14, tzinfo=timezone.utc)
+        source = SourceRegistry(source_name="test-minute", source_type="test", category="market")
+        self.db.add(source)
+        for i, (symbol, interval, provider, age) in enumerate([
+            ("ABC", "1m", "alpaca", 20), ("ABC", "1m", "alpaca", 20),
+            ("ABC", "1m", "alpaca", 60), ("ABC", "1m", "yahoo_chart", 120),
+            ("XYZ", "1m", "alpaca", 0), ("ABC", "5m", "alpaca", 0),
+        ]):
+            bar = MarketIntradayBar(provider=provider, stock_id=symbol, interval=interval,
+                                    bar_time=now - timedelta(minutes=i), source="bars")
+            self.db.add(bar)
+            self.db.flush()
+            self.db.add(MarketIntradayBarLineage(
+                bar_id=bar.id, source_id=source.id, provider=provider, source="bars", authority="vendor",
+                raw_contract_version="v1", event_at=now - timedelta(seconds=age), received_at=now,
+                fetched_at=now - timedelta(seconds=i), finalization="final", source_interval=interval))
+        self.db.commit()
+        reads = []
+        @event.listens_for(self.engine, "before_cursor_execute")
+        def observe(conn, cursor, statement, parameters, context, executemany):
+            if "market_intraday_bar_lineage" in statement.lower():
+                reads.append(statement)
+
+        _realtime_entries(self.db, symbol="ABC", now=now, quote_only=True)
+        self.assertFalse(reads)
+        bars = {e.provider: e for e in _realtime_entries(self.db, symbol="ABC", now=now)
+                if e.resource == "intraday_bars"}
+        self.assertEqual(bars["alpaca"].row_count, 3)
+        self.assertEqual(bars["alpaca"].event_age_seconds, 20)
+        self.assertEqual(bars["alpaca"].latest_fetched_at, now - timedelta(seconds=1))
+        self.assertEqual(bars["yahoo_chart"].event_age_seconds, 120)
+        self.assertEqual(bars["twelve_data"].row_count, 0)
+        self.assertEqual(bars["twelve_data"].status, "empty")
+        self.assertEqual(len(reads), 1)
 
     def test_us_source_health_summarizes_provider_freshness(self) -> None:
         self.db.add(

@@ -245,6 +245,27 @@ def _configured_realtime_symbols(
     return tuple(ordered)[:max_targets]
 
 
+def _latest_minutes_by_provider(db: Session, symbol: str, providers: tuple[str, ...]):
+    """Count and select each provider's latest lineage from one symbol snapshot."""
+    if not providers:
+        return {}
+    lineage = MarketIntradayBarLineage
+    bar = MarketIntradayBar
+    ranked = (
+        db.query(
+            lineage.provider, lineage.event_at, lineage.fetched_at,
+            func.count().over(partition_by=lineage.provider).label("row_count"),
+            func.row_number().over(
+                partition_by=lineage.provider, order_by=(lineage.event_at.desc(), lineage.id.desc())
+            ).label("position"),
+        )
+        .join(bar, bar.id == lineage.bar_id)
+        .filter(bar.stock_id == symbol, bar.interval == "1m", lineage.provider.in_(providers))
+        .subquery()
+    )
+    return {row.provider: row for row in db.query(ranked).filter(ranked.c.position == 1)}
+
+
 def _realtime_entries(
     db: Session,
     *,
@@ -305,25 +326,14 @@ def _realtime_entries(
             )
         if quote_only:
             continue
-        for descriptor in US_INTRADAY_PROVIDER_DESCRIPTORS:
-            if is_index and "index" not in {
-                item.value for item in descriptor.instrument_types
-            }:
-                continue
-            query = (
-                db.query(MarketIntradayBarLineage)
-                .join(MarketIntradayBar, MarketIntradayBar.id == MarketIntradayBarLineage.bar_id)
-                .filter(
-                    MarketIntradayBar.stock_id == target_symbol,
-                    MarketIntradayBar.interval == "1m",
-                    MarketIntradayBarLineage.provider == descriptor.provider_key,
-                )
-            )
-            latest = query.order_by(
-                MarketIntradayBarLineage.event_at.desc(),
-                MarketIntradayBarLineage.id.desc(),
-            ).first()
-            row_count = query.count()
+        descriptors = tuple(
+            d for d in US_INTRADAY_PROVIDER_DESCRIPTORS
+            if not is_index or any(item.value == "index" for item in d.instrument_types)
+        )
+        minutes = _latest_minutes_by_provider(db, target_symbol, tuple(d.provider_key for d in descriptors))
+        for descriptor in descriptors:
+            latest = minutes.get(descriptor.provider_key)
+            row_count = latest.row_count if latest else 0
             event_age = _age_seconds(now, latest.event_at if latest else None)
             snapshot_age = _age_seconds(now, latest.fetched_at if latest else None)
             status = (
@@ -595,14 +605,24 @@ def _sec_facts_entry(
         )
 
     row_count = query.count()
-    latest = (
+    # Keep the issuer predicate inside the projection. Otherwise a top-one
+    # filing-date scan can walk other issuers' entire histories for an ETF
+    # with no qualifying filing. Only the health fields enter the sort.
+    visible = (
         observations.filter(USSecCompanyFact.form.in_(("10-K", "10-K/A", "10-Q", "10-Q/A")))
         .filter(USSecCompanyFact.accession_number.isnot(None))
+        .with_entities(
+            USSecCompanyFact.id, USSecCompanyFact.filed_date, USSecCompanyFact.accession_number,
+            USSecCompanyFact.fetched_at, USSecCompanyFact.period_end_date, USSecCompanyFact.source_url,
+        )
+        .offset(0)
+        .subquery()
+    )
+    latest = (
+        db.query(visible)
         .order_by(
-            USSecCompanyFact.filed_date.desc(),
-            USSecCompanyFact.accession_number.desc(),
-            USSecCompanyFact.fetched_at.desc(),
-            USSecCompanyFact.id.desc(),
+            visible.c.filed_date.desc(), visible.c.accession_number.desc(),
+            visible.c.fetched_at.desc(), visible.c.id.desc(),
         )
         .first()
     )
