@@ -4299,7 +4299,11 @@ def _run_taiwan_research_checkpoint(directory, current_basis, historical, now, s
     if size == 1 and primary:
         # A one-stock window cannot split. Alternate when both have work.
         due_capacity = int(bool((state.get("last_batch") or {}).get("new_stock_ids")))
-    window = set(ids[state["cursor"]:state["cursor"] + size]) if primary else set()
+    # A carried symbol can finish in the due lane before the primary cursor
+    # reaches it. Only unseen symbols belong to the first-pass window. The
+    # normal due, source-version and repair checks still own repeat work.
+    checked = set(state.get("checked_symbols", ()))
+    window = set(ids[state["cursor"]:state["cursor"] + size]) - checked if primary else set()
     due = [s for s in ids[offset:] + ids[:offset] if s in deferred and (
            _taiwan_swing_due(deferred[s], now) or continuing and _taiwan_accepted_detail_ready(deferred[s], now))
            and s not in window]
@@ -4346,8 +4350,12 @@ def _run_taiwan_research_checkpoint(directory, current_basis, historical, now, s
                   or deferred[s]["reason"] in {"UNFINISHED_BATCH", "TICK_TIME_BUDGET"}}
     if due:
         state["recheck_cursor"] = (ids.index(due[-1]) + 1) % len(ids)
-    fresh = ids[state["cursor"]:state["cursor"] + size - len(due)] if primary else []
-    state["cursor"] += len(fresh)
+    fresh = []
+    while state["cursor"] < len(ids) and len(fresh) < size - len(due):
+        symbol = ids[state["cursor"]]
+        state["cursor"] += 1
+        if symbol not in checked:
+            fresh.append(symbol)
     # A priority handoff can overlap the primary window (including carryover).
     # Advance the cheap cursor by the window, execute each stock only once.
     selected = list(dict.fromkeys([*due, *fresh]))

@@ -17,6 +17,29 @@ from test_taiwan_mid_swing_scheduler import harness, valid_result
 from test_multi_strategy_screening import frozen_signal
 
 
+def test_large_checkpoint_yields_between_rows_without_changing_json(tmp_path, monkeypatch):
+    path = tmp_path / "large.json"
+    state = {"deferred": {str(i): {"nested": [None, True, 1.125, "台股", {"value": "x" * 1024}]}
+                          for i in range(1024)}, "checkpoint": {"rows": [1, 2]}, "last": 12345678901234567890}
+    encoded = " \n " + json.dumps(state, ensure_ascii=False) + "\t"
+    path.write_text(encoded, encoding="utf-8")
+    decode = json.JSONDecoder.raw_decode
+    offsets = []
+    def track(self, doc, idx=0):
+        offsets.append(idx)
+        return decode(self, doc, idx)
+    monkeypatch.setattr(json.JSONDecoder, "raw_decode", track)
+    result = scheduler._read_research_checkpoint(path)
+    assert len(offsets) >= len(state["deferred"])
+    assert json.dumps(result) == json.dumps(state)
+    path.write_bytes(encoded.encode("utf-16"))
+    assert scheduler._read_research_checkpoint(path, historical_bytes=True) == state
+    for corrupt in (encoded + "{}", encoded[:-3], encoded.replace('"nested":', '"nested"', 1)):
+        path.write_text(corrupt, encoding="utf-8")
+        with pytest.raises(json.JSONDecodeError):
+            scheduler._read_research_checkpoint(path)
+
+
 def old_settings():
     raw = observation.TaiwanObservationSettings().model_dump(mode="json")
     raw.update(minimum_score=50., daily_weight=1., weekly_weight=1., factors={
@@ -110,6 +133,31 @@ def test_two_dates_progress_after_disk_reload_and_old_basis_finishes(harness, mo
     assert old["research_evaluation_context"]["mode"] == "historical_reconstruction"
     assert old["research_evaluation_context"]["knowledge_cutoff"] > old_basis
     assert old["progress"]["eligible_detail_remaining"] == 0
+    assert new["progress"]["considered"] == new["progress"]["universe"] == 8
+    assert all(item["research_attempts"] == 1 for item in new["deferred"].values())
+
+
+def test_first_pass_does_not_override_retry_deadline_of_an_early_due_turn(harness, monkeypatch):
+    harness.symbols = ["1000", "1001"]
+    monkeypatch.setattr(scheduler.settings, "taiwan_swing_research_batch_size", 1)
+    harness.discover.side_effect = lambda db, request: valid_result(request.stock_ids[0], no_setup=True)
+    harness.run()
+    state = harness.read()
+    # Simulate a carried symbol already checked ahead of the primary cursor.
+    retry_at = harness.now + timedelta(minutes=15)
+    state["checked_symbols"].append("1001")
+    state["deferred"]["1001"] = dict(reason="CURRENT_OFFICIAL_DAILY_NOT_QUALIFIED",
+        research_attempts=0, eod_qualified=False, next_check_at=retry_at.isoformat())
+    harness.path().write_text(json.dumps(state), encoding="utf-8")
+    harness.now += timedelta(minutes=5)
+    harness.run()
+    assert harness.read()["last_batch"]["stock_ids"] == []
+    assert harness.read()["status"] == "waiting_data"
+    harness.now = retry_at
+    harness.run()
+    assert harness.read()["last_batch"]["due_stock_ids"] == ["1001"]
+    assert harness.read()["progress"]["research_work_complete"]
+    assert harness.discover.call_count == 2
 
 
 def test_settings_change_keeps_original_work_and_both_revisions_finish(harness, monkeypatch):
