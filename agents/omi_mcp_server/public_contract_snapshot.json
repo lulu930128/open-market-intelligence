@@ -6626,6 +6626,7 @@
           "industry",
           "category",
           "listed_date",
+          "listing_source",
           "paid_in_capital",
           "issued_shares",
           "is_active",
@@ -6656,6 +6657,7 @@
           "industry",
           "category",
           "listed_date",
+          "listing_source",
           "established_date",
           "paid_in_capital",
           "issued_shares",
@@ -11410,10 +11412,10 @@
         "writes_cache": false
       }
     ],
-    "x-omi-capability-registry-digest": "60a7f4b7be76be4303f32a0fe09cd406eac64a6d83d74a61a720ef9e9f4a6d5c",
+    "x-omi-capability-registry-digest": "2753ef0ea5d881f02cc5bcf7053294849b48900a13e2a58f9f4f2f20774e83e9",
     "x-omi-capability-registry-version": "omi.capability.registry.v3",
     "x-omi-capability-selection-version": "omi.capability.selection.v2",
-    "x-omi-public-contract-digest": "60a7f4b7be76be4303f32a0fe09cd406eac64a6d83d74a61a720ef9e9f4a6d5c",
+    "x-omi-public-contract-digest": "2753ef0ea5d881f02cc5bcf7053294849b48900a13e2a58f9f4f2f20774e83e9",
     "x-omi-targets": [
       {
         "deprecated": false,
@@ -11766,7 +11768,7 @@
   ],
   "capability_registry_version": "omi.capability.registry.v3",
   "contract_version": "omi.decision.v4",
-  "digest": "60a7f4b7be76be4303f32a0fe09cd406eac64a6d83d74a61a720ef9e9f4a6d5c",
+  "digest": "2753ef0ea5d881f02cc5bcf7053294849b48900a13e2a58f9f4f2f20774e83e9",
   "schema_version": "omi.mcp.public_contract_snapshot.v1",
   "selection_version": "omi.capability.selection.v2",
   "target_types": [
