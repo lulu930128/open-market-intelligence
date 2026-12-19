@@ -127,6 +127,53 @@ def test_real_early_producer_requires_history_refresh_then_final_revision_and_co
         assert not any(s.lstrip().upper().startswith(('INSERT','UPDATE','DELETE')) for s in statements)
 
 
+def test_producer_rechecks_early_scope_with_current_revision_only_after_visible_final(sessions, cache):
+    from app.market.price_map_snapshot_repository import read_input_revisions, superseded_regular_map_tokens
+    from app.sources.defaults import TWSE_DAILY_TRADING_SOURCE_NAME
+    from test_tw_daily_candidate_repository import _source_and_raw
+
+    checked_events(cache)
+    with sessions() as db:
+        seed_history(db)
+        acquire(db, EARLY)
+
+    def produce(now):
+        return produce_taiwan_price_map_snapshots(session_factory=sessions, clock=lambda: now,
+            stock_ids=("1102",), batch_size=1, time_budget_seconds=45, allow_historical_repair=False)
+
+    assert produce(EARLY)["published"] == 1
+    with sessions() as db:
+        early = db.query(MarketDailyPrice).filter_by(stock_id="1102", trade_date=DAY).one()
+        source, raw = _source_and_raw(db, source_name=TWSE_DAILY_TRADING_SOURCE_NAME,
+                                      parser_type="twse_stock_day", priority=10)
+        raw.fetched_at, raw.status_code, raw.parser_version = FINAL.astimezone(timezone.utc), 200, "twse_stock_day_v1"
+        db.add(MarketDailyPrice(
+            stock_id="1102", source_id=source.id, raw_result_id=raw.id, trade_date=DAY,
+            open_price=early.open_price, high_price=early.high_price, low_price=early.low_price,
+            close_price=early.close_price, trade_volume=37_000_001, official=True,
+            authority="exchange", finalization="final", release_status="released",
+            canonical_market="TW", venue="TWSE", instrument_type="stock", reconciliation_status="pending"))
+        db.flush()
+        snapshot = db.get(TaiwanPriceMapSnapshot, ("1102", "daily"))
+        assert json.loads(snapshot.payload_json)["reference"]["release_status"] == "regular_research"
+        # A previous producer recorded the current generation but selected early RWD.
+        snapshot.input_revision = read_input_revisions(db, ["1102"])["1102"]
+        original = snapshot.claim_token
+        db.commit()
+    with sessions() as db:
+        assert superseded_regular_map_tokens(db, stock_ids=["1102"], basis_date=DAY,
+            cutoff=FINAL - timedelta(seconds=1)) == set()
+        assert superseded_regular_map_tokens(db, stock_ids=["1102"], basis_date=DAY, cutoff=FINAL) == {original}
+    assert produce(FINAL - timedelta(seconds=1))["attempted"] == 0
+    updated = produce(FINAL)
+    assert updated["published"] == 1, updated
+    with sessions() as db:
+        snapshot = db.get(TaiwanPriceMapSnapshot, ("1102", "daily"))
+        assert snapshot.claim_token != original
+        assert json.loads(snapshot.payload_json)["reference"]["official_final"]
+    assert produce(FINAL + timedelta(seconds=1))["attempted"] == 0
+
+
 def test_research_mode_keeps_a_real_required_history_gap_partial(sessions,cache):
     with sessions() as db:
         seed_history(db)

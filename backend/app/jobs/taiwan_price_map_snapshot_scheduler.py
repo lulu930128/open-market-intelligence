@@ -23,7 +23,7 @@ from app.db.models import TaiwanPriceMapSnapshot
 from app.market.price_map_snapshot_repository import (
     read_price_map_universe, snapshot_storage_available, read_price_map_external_revision,
     read_input_revisions, read_price_map_snapshots, snapshot_matches, read_price_map_dependency_fingerprint,
-    price_map_target_state_changed, read_price_map_publication_targets,
+    price_map_target_state_changed, read_price_map_publication_targets, superseded_regular_map_tokens,
 )
 from app.market.exchange_calendar_cache import exchange_calendar_read_scope
 from app.market.trading_calendar import TAIWAN_TZ
@@ -237,7 +237,8 @@ def produce_taiwan_price_map_snapshots(*, session_factory: Callable = SessionLoc
         states: Counter[str] = Counter()
         partials = []
         due = []
-        phase_transitions = set()
+        phase_transitions = (superseded_regular_map_tokens(db, stock_ids=selected, basis_date=basis, cutoff=now)
+                             if "daily" in timeframes else set())
         with _unrecorded_lock:
             abandoned = dict(_unrecorded_busy)
         today = now.astimezone(TAIWAN_TZ).date()
@@ -249,8 +250,8 @@ def produce_taiwan_price_map_snapshots(*, session_factory: Callable = SessionLoc
                                 if candidates else {})
             for stock_id in selected:
                 row = headers[timeframe].get(stock_id)
-                phase_changed = row is not None and price_map_target_state_changed(
-                    targets_by_token.get(row.claim_token), row.published_at, now)
+                phase_changed = row is not None and (row.claim_token in phase_transitions
+                    or price_map_target_state_changed(targets_by_token.get(row.claim_token), row.published_at, now))
                 if phase_changed:
                     phase_transitions.add(row.claim_token)
                 state = "not_computed" if row is None else row.status if snapshot_matches(row,

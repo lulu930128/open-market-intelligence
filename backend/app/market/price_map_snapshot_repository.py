@@ -13,6 +13,45 @@ from app.market.stock_price_map_schemas import METHODOLOGY_VERSION
 from app.market.tw_universe import list_taiwan_stock_universe
 
 
+def superseded_regular_map_tokens(db: Session, *, stock_ids, basis_date: date, cutoff: datetime) -> set[str]:
+    """Find daily publications that kept early scope despite an eligible full-day receipt."""
+    from app.db.models import MarketDailyPrice as Price
+    from app.market.daily_price_repository import TaiwanOfficialDailyBarRepository
+    from app.market.taiwan_rules import TAIWAN_DAILY_REGULAR_RESEARCH_RELEASE, taiwan_daily_price_release_at
+
+    if not stock_ids or cutoff < taiwan_daily_price_release_at(basis_date):
+        return set()
+    # Cheap discovery only. Use the canonical reader, not storage flags, for
+    # actual eligibility. Do not load every map or invalidate the whole roster.
+    early = TAIWAN_DAILY_REGULAR_RESEARCH_RELEASE
+    mixed = db.query(Price.stock_id).filter(
+        Price.trade_date == basis_date, Price.stock_id.in_(stock_ids),
+        Price.release_status.in_((early, "released")),
+    ).group_by(Price.stock_id).having(func.count(func.distinct(Price.release_status)) == 2).all()
+    if not mixed:
+        return set()
+    table = TaiwanPriceMapSnapshot
+    rows = db.query(table.stock_id, table.claim_token, table.payload_json).filter(
+        table.timeframe == "daily", table.basis_date == basis_date,
+        table.status.in_(("ready", "empty", "partial")), table.published_at <= cutoff,
+        table.stock_id.in_([stock_id for stock_id, in mixed]))
+    pending = {}
+    for stock_id, token, raw in rows:
+        try:
+            reference = json.loads(raw or "{}").get("reference") or {}
+            if reference.get("release_status") == early and reference.get("trade_date") == str(basis_date):
+                pending[stock_id] = token
+        except (ValueError, TypeError, AttributeError):
+            continue
+    symbols = tuple(pending)
+    repository = TaiwanOfficialDailyBarRepository(db, available_at=cutoff)
+    changed = set()
+    for start in range(0, len(symbols), 500):
+        daily = repository.load_market_universe(trade_date=basis_date, symbols=symbols[start:start + 500])
+        changed.update(pending[bar.instrument.symbol] for bar in daily.bars)
+    return changed
+
+
 def read_price_map_publication_targets(db: Session, *, timeframe: str, stock_ids) -> dict[str, date | None]:
     snapshot = TaiwanPriceMapSnapshot
     payload = case((func.json_valid(snapshot.payload_json) == 1, snapshot.payload_json))

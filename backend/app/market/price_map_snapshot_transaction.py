@@ -13,7 +13,7 @@ from app.db.models import TaiwanPriceMapSnapshot, TaiwanTechnicalInputRevision
 from app.market.stock_price_map_schemas import METHODOLOGY_VERSION, PRICE_MAP_VERSION
 from app.market.technical_parameters import TechnicalAnalysisParameters
 from app.market.price_map_snapshot_repository import (read_input_revisions, snapshot_matches,
-    price_map_target_state_changed, read_price_map_publication_targets)
+    price_map_target_state_changed, read_price_map_publication_targets, superseded_regular_map_tokens)
 from app.market.trading_calendar import TAIWAN_TZ
 
 
@@ -68,6 +68,10 @@ def claim_price_map_snapshot(db: Session, *, stock_id: str, timeframe: str, para
         dates = read_price_map_publication_targets(db, timeframe=timeframe, stock_ids=[stock_id])
         if row.claim_token not in dates or price_map_target_state_changed(dates[row.claim_token], row.published_at, now):
             skip = None
+    if (skip == "current_published" and timeframe == "daily"
+            and row.claim_token in superseded_regular_map_tokens(
+                db, stock_ids=[stock_id], basis_date=basis_date, cutoff=now)):
+        skip = None
     if skip:
         return None
     token = uuid4().hex
