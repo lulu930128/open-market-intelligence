@@ -49,6 +49,7 @@ def calculate_active_daily_indicators(
     requested_at: datetime | None = None,
     allow_early_regular: bool = False,
     price_view: str = "raw",
+    signal_tail: bool = False,
 ) -> list[Any]:
     resolved = parameters or get_technical_analysis_parameters()
     requested_at = requested_at or datetime.now(TAIWAN_TZ)
@@ -73,7 +74,12 @@ def calculate_active_daily_indicators(
         allow_early_regular=allow_early_regular,
         price_view=price_view, analysis_anchor=to_date,
     )
-    technical = TaiwanTechnicalService().calculate(bars, parameters=resolved, allow_early_regular=allow_early_regular)
+    # The signal owner consumes only the last pair. The canonical engine
+    # still checks all inputs and computes indicators over the full window.
+    projection = {"response_limit": 2, "include_day_state_details": False} if signal_tail else {}
+    technical = TaiwanTechnicalService().calculate(
+        bars, parameters=resolved, allow_early_regular=allow_early_regular, **projection,
+    )
     return [
         {
             **point,

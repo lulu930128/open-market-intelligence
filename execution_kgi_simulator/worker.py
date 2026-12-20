@@ -71,9 +71,8 @@ def main():
     from execution_kgi_simulator.inspection import inspect_sdk
     from execution_kgi_simulator.gates import preflight
     if args.mode == 'ContractTest':
-        temp = ROOT / '.tmp/kgi-official-simulator'
-        temp.mkdir(parents=True, exist_ok=True)
-        tempfile.tempdir = str(temp)
+        from scripts.validation.workspace import project_run
+        tempfile.tempdir = str(project_run())
         suite = unittest.defaultTestLoader.discover(str(ROOT / 'execution_kgi_simulator/tests'),
                                                   top_level_dir=str(ROOT))
         stream = io.StringIO()

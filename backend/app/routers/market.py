@@ -4,7 +4,7 @@ from decimal import Decimal
 import json
 from typing import Any, Literal
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 from app.market.daily_ohlcv_platform import (
@@ -73,10 +73,10 @@ from app.market.overnight_impact import (
     build_us_overnight_impact_report,
     ensure_current_us_overnight_impact_report,
 )
-from app.market.technical_report import build_stock_technical_report
+from app.market.technical_report import build_stock_technical_report, project_terminal_technical_report
 from app.market.next_session_plan import build_tw_stock_next_session_plan
 from app.market.next_session_plan_schemas import TaiwanNextSessionPlanRead
-from app.market.stock_price_map import read_tw_stock_price_map
+from app.market.price_map_horizons import read_horizon_map as read_tw_stock_price_map
 from app.market.stock_price_map_schemas import StockPriceMapRead
 from app.market.broker_branch import (
     BrokerBranchFetchError,
@@ -1225,6 +1225,8 @@ def get_stock_quote_depth(
     stock_id: str,
     refresh: bool = Query(default=False, deprecated=True),
     db: Session = Depends(get_db),
+    terminal_view: bool = False,
+    response: Response = None,
 ):
     try:
         _reject_get_side_effect_request(
@@ -1232,6 +1234,13 @@ def get_stock_quote_depth(
             read_path="/quote-depth/{stock_id}",
             command_path="POST /quote-depth/{stock_id}/refresh",
         )
+        if terminal_view:
+            from app.jobs.terminal_market_readers import try_terminal_quote
+            from app.routers.market_family_helpers import timed_terminal_read
+
+            projection = timed_terminal_read(response, lambda: try_terminal_quote(db, stock_id))
+            if projection is not None:
+                return projection
         return get_taiwan_stock_quote_depth(
             db=db,
             stock_id=stock_id,
@@ -1522,15 +1531,17 @@ def get_stock_technical_report(
     include_intraday: bool = True,
     include_volume_pace: bool = True,
     db: Session = Depends(get_db),
+    terminal_view: bool = False,
 ):
     try:
-        return build_stock_technical_report(
+        report = build_stock_technical_report(
             db=db,
             stock_id=stock_id,
             timeframe=timeframe,
             include_intraday=include_intraday,
             include_volume_pace=include_volume_pace,
         )
+        return project_terminal_technical_report(report) if terminal_view else report
     except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -1600,6 +1611,7 @@ def get_stock_price_map(
     candidate_close: float | None = Query(default=None, gt=0),
     timeframe: str = Query(default="daily", pattern="^(today|daily|weekly|monthly)$"),
     db: Session = Depends(get_db),
+    terminal_view: bool = False,
 ):
     try:
         return read_tw_stock_price_map(
@@ -1607,6 +1619,7 @@ def get_stock_price_map(
             stock_id=stock_id,
             candidate_close=candidate_close,
             timeframe=timeframe,
+            include_comparison=not terminal_view,
         )
     except ValueError as exc:
         raise HTTPException(

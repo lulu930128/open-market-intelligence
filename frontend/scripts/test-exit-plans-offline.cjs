@@ -4,11 +4,12 @@ const fs = require("node:fs");
 const path = require("node:path");
 const assert = require("node:assert/strict");
 const { webpack } = require("next/dist/compiled/webpack/webpack");
+const { testOutput } = require("./test-workspace.cjs");
 const { chromium } = require("@playwright/test");
 
 async function main() {
   const root = path.resolve(__dirname, "..");
-  const out = path.resolve(process.argv[2] || path.join(root, ".tmp/exit-plans-ui"));
+  const out = testOutput(process.argv[2] || "exit-plans-ui");
   fs.mkdirSync(out, { recursive: true });
   const component = path.join(root, "src/components/order-desk/ExitPlans.tsx");
   const entry = path.join(out, "entry.js");

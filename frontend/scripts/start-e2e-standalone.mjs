@@ -1,7 +1,7 @@
 import { cp, mkdir, stat } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-
+import workspace from "./test-workspace.cjs";
 
 function argumentValue(name, fallback) {
   const index = process.argv.indexOf(name);
@@ -17,11 +17,15 @@ async function exists(target) {
   }
 }
 
-const root = process.cwd();
+const suite = argumentValue("--suite", "smoke");
+if (!["smoke", "order-desk"].includes(suite)) throw new Error("Unknown preview");
+const root = workspace.playwrightPaths(suite).preview;
+workspace.configureTestApi(suite);
+if (suite === "order-desk") process.env.OMI_ORDER_DESK_FAKE_PORT = "38414";
 const standaloneRoot = path.join(root, ".next", "standalone");
 const serverPath = path.join(standaloneRoot, "server.js");
 if (!(await exists(serverPath))) {
-  throw new Error("Standalone build is missing. Run `npm run build` before production E2E.");
+  throw new Error("Run node scripts/test-frontend.mjs build or order-desk in this test workspace first.");
 }
 
 const staticSource = path.join(root, ".next", "static");

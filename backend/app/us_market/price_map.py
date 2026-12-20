@@ -3,6 +3,24 @@ from app.research.trade_proposal import PaperStrategy, PaperTarget
 from app.us_market.observation_research import SOURCE
 
 
+def confirmed_pivots(bars, frame):
+    levels = []
+    for i in range(2, len(bars) - 2):
+        bar = bars[i]
+        neighbors = bars[i - 2:i] + bars[i + 1:i + 3]
+        for side, field, compare in (("support", "low", min), ("resistance", "high", max)):
+            if bar[field] != compare([bar[field], *(p[field] for p in neighbors)]):
+                continue
+            if any(p[field] == bar[field] for p in neighbors):
+                continue
+            sign = 1 if side == "support" else -1
+            if any(sign * (p["close"] - bar[field]) < 0 for p in bars[i + 3:]):
+                continue
+            levels.append({"price": bar[field], "timeframe": frame, "method": "confirmed_five_bar_pivot",
+                "side": side, "date": bar["time"], "confirmed_at": bars[i + 2]["time"]})
+    return levels
+
+
 def build_price_map(assessment):
     if not assessment["decision_usable"]:
         return {"status": "data_blocked", "reason_codes": assessment["missing"], "zones": []}
@@ -15,19 +33,7 @@ def build_price_map(assessment):
     levels = []
     for frame in ("daily", "weekly"):
         bars = evidence[frame]
-        for i in range(2, len(bars) - 2):
-            bar = bars[i]
-            neighbors = bars[i - 2:i] + bars[i + 1:i + 3]
-            for side, field, compare in (("support", "low", min), ("resistance", "high", max)):
-                if bar[field] != compare([bar[field], *(p[field] for p in neighbors)]):
-                    continue
-                if any(p[field] == bar[field] for p in neighbors):
-                    continue
-                sign = 1 if side == "support" else -1
-                if any(sign * (p["close"] - bar[field]) < 0 for p in bars[i + 3:]):
-                    continue
-                levels.append({"price": bar[field], "timeframe": frame, "method": "confirmed_five_bar_pivot",
-                    "side": side, "date": bar["time"], "confirmed_at": bars[i + 2]["time"]})
+        levels.extend(confirmed_pivots(bars, frame))
         for name, value in evidence["latest_indicators"][frame].get("ma", {}).items():
             if value is not None and value > 0:
                 levels.append({"price": value, "timeframe": frame, "method": name,

@@ -12,6 +12,8 @@ import uuid
 
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from scripts.validation.workspace import run_output  # noqa: E402
 BACKEND = ROOT / "backend"
 if str(BACKEND) not in sys.path:
     sys.path.insert(0, str(BACKEND))
@@ -48,7 +50,7 @@ def main() -> int:
     if args.sessions < 1 or args.providers < 1:
         raise SystemExit("sessions and providers must be positive")
 
-    capacity_root = ROOT / ".tmp" / "tw-unified-bar-capacity"
+    capacity_root = run_output("tw-unified-bar-capacity")
     capacity_root.mkdir(parents=True, exist_ok=True)
     owned_directory = capacity_root / uuid.uuid4().hex
     owned_directory.mkdir()

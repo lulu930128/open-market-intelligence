@@ -26,9 +26,10 @@ from app.market.exchange_calendar_refresh import refresh_exchange_calendars
 from app.market.providers.twse import parse_twse_holiday_schedule
 from app.routers import market as market_router
 from app.us_market.providers.nyse import parse_nyse_market_holidays
+from scripts.validation.workspace import run_output
 
 
-TEST_TMP_ROOT = Path(__file__).resolve().parents[2] / ".tmp" / "calendar-tests"
+TEST_TMP_ROOT = run_output("calendar-tests")
 TEST_TMP_ROOT.mkdir(parents=True, exist_ok=True)
 
 

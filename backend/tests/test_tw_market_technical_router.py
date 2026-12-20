@@ -27,6 +27,34 @@ def _technical(bars):
     return SimpleNamespace(bar_series_revision=bars.identity.series_revision)
 
 
+@pytest.mark.parametrize("interval,terminal,compact", [
+    ("1d", False, False), ("1d", True, True), ("1w", True, True),
+    ("1mo", True, True), ("15m", True, False),
+])
+def test_terminal_omits_daily_details_only_after_canonical_calculation(
+    monkeypatch, interval, terminal, compact
+):
+    bars = _bars()
+    bars.day_states = ("retained evidence",)
+    bars.model_copy = lambda update: SimpleNamespace(**(vars(bars) | update))
+
+    def calculate(series, **kwargs):
+        assert series is bars and series.day_states
+        assert kwargs["include_day_state_details"] is (not compact)
+        return _technical(series)
+
+    monkeypatch.setattr(tw_chart_service, "TaiwanBarService",
+                        lambda db: SimpleNamespace(read_bars=lambda **kwargs: bars))
+    monkeypatch.setattr(tw_chart_service, "TaiwanTechnicalService", lambda: SimpleNamespace(calculate=calculate))
+    monkeypatch.setattr(tw_chart_service, "TaiwanChartBundleRead", lambda **kwargs: SimpleNamespace(**kwargs))
+    result = tw_market_technical.get_taiwan_chart_bundle(
+        instrument_id="2330", interval=interval, terminal_view=terminal, db=object(),
+    )
+    assert result.series_revision == result.technical.bar_series_revision == bars.identity.series_revision
+    assert result.bars.day_states == (() if compact else bars.day_states)
+    assert bars.day_states == ("retained evidence",)
+
+
 def test_chart_bundle_reads_bars_once_and_calculates_from_same_object(
     monkeypatch,
 ) -> None:

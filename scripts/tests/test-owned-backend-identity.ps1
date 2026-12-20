@@ -60,7 +60,8 @@ function Get-ListeningProcessIdsOnPort {
 function Stop-BackendService { throw 'REAL_STOP_FORBIDDEN' }
 function Start-Backend { throw 'REAL_START_FORBIDDEN' }
 
-$fixture = Join-Path $repo ('.tmp/owned-identity-' + [Guid]::NewGuid().ToString('N'))
+. (Join-Path $PSScriptRoot '../validation/test-workspace.ps1')
+$fixture = Join-Path (Get-OmiTestRun -ProjectRoot $repo) ('owned-identity-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $fixture | Out-Null
 $venv = Join-Path $fixture '.venv\Scripts\python.exe'
 $base = Join-Path $fixture 'base\python.exe'

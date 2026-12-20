@@ -19,8 +19,10 @@ from time import monotonic, sleep
 from typing import Callable
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "backend"))
 
+from scripts.validation.workspace import run_output  # noqa: E402
 from app.market.providers import twse_mis  # noqa: E402
 from app.market.providers.twse_mis_breadth_evidence import bounded_fetch, AcquisitionDeadlineExceeded  # noqa: E402
 from app.market.trading_calendar import taiwan_market_session_phase, taiwan_now  # noqa: E402
@@ -187,11 +189,12 @@ def main(argv=None) -> int:
     modes.add_argument("--live", action="store_true", help="Evaluate live admission; fail closed without shared guard")
     parser.add_argument("--rounds", type=int, choices=(1, 2), default=1)
     parser.add_argument("--venue", choices=("tse", "otc"), default="tse")
-    parser.add_argument("--output", type=Path, default=ROOT / ".tmp" / "tw-mis-z-probe")
+    parser.add_argument("--output", type=Path)
     args = parser.parse_args(argv)
-    output = args.output.resolve()
-    if not output.is_relative_to((ROOT / ".tmp").resolve()):
-        parser.error("All output must remain under the repository .tmp directory")
+    try:
+        output = run_output(args.output or "tw-mis-z-probe")
+    except (RuntimeError, ValueError) as exc:
+        parser.error(str(exc))
     now = datetime.now(timezone.utc)
     if args.live:
         phase = taiwan_market_session_phase(now)

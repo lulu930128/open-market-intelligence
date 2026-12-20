@@ -90,9 +90,12 @@ def test_real_fault_matrix(scenario, matrix):
     ROOT / "data/open_market_intelligence.db",
     ROOT / "data/open_market_intelligence.db-wal",
     ROOT / "data/open_market_intelligence.db-shm",
+    # Historical and production locations alike must be rejected before any file access.
     ROOT / ".tmp/g5a-preflight-20261009/backup/configured-canonical-20261009.sqlite3.partial",
     ROOT / ".tmp/g5a-preflight-20261009/backup/configured-canonical-20261009.sqlite3.partial-journal",
-    ROOT / ".tmp/us-r0-r5-20261009/r1c-not-uuid/source.sqlite3",
+    ROOT / "data/g5a-preflight-20261009/backup/configured-canonical-20261009.sqlite3.partial",
+    ROOT / "data/g5a-preflight-20261009/backup/configured-canonical-20261009.sqlite3.partial-journal",
+    supervisor.BASE / "r1c-not-uuid/source.sqlite3",
 ])
 def test_production_deny_before_metadata(monkeypatch, value):
     def forbidden(*args, **kwargs):

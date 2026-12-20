@@ -21,6 +21,9 @@ logs/*
 # Local scratch / browser automation state
 .tmp/
 tmp/
+/temp/
+# A local, hash-pinned simulator input. The test output tree is disposable.
+/execution_kgi_simulator/native/fixtures/sandbox_probe.exe
 
 # Local data
 data/*
@@ -74,6 +77,7 @@ build/
 # Misc
 .cache/
 .pytest_cache/
+.ruff_cache/
 pytest-cache-files-*/
 backend/pytest-cache-files-*/
 coverage/

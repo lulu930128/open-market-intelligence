@@ -26,6 +26,7 @@ from app.settings.schemas import (
     TechnicalAnalysisSettingsRead,
     TechnicalAnalysisSettingsWrite,
 )
+from app.settings.futures_research import Limits, read_limits, save_limits
 from app.settings.service import (
     get_technical_analysis_settings,
     update_technical_analysis_settings,
@@ -40,6 +41,16 @@ from app.research.observation_screening import TaiwanObservationSettings, read_s
 
 from app.us_market.observation_scoring import USObservationSettings
 from app.research import fixed_roster
+
+
+@router.get("/futures-research", response_model=Limits)
+def futures_settings(db: Session = Depends(get_db)):
+    return read_limits(db)
+
+
+@router.put("/futures-research", response_model=Limits)
+def update_futures_settings(value: Limits, db: Session = Depends(get_db)):
+    return save_limits(db, value)
 
 
 @router.get("/observation-screening/fixed-stocks")

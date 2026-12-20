@@ -203,6 +203,13 @@ def _quote_values(result: dict[str, Any]) -> dict[str, Any]:
 def _validate_yahoo_symbol(meta: dict[str, Any], instrument: ResourceInstrument) -> None:
     returned_symbol = str(meta.get("symbol") or "").upper()
     expected_symbol = instrument.provider_symbol.upper()
+    # Yahoo canonicalizes this one explicit pair to a shortened symbol.
+    # Require the returned pair direction and quote currency independently.
+    if (instrument.symbol == "USD-KRW" and instrument.exchange == "FX"
+            and expected_symbol == "USDKRW=X" and returned_symbol == "KRW=X"
+            and meta.get("instrumentType") == "CURRENCY" and meta.get("currency") == "KRW"
+            and meta.get("shortName") == meta.get("longName") == "USD/KRW"):
+        return
     if returned_symbol and returned_symbol != expected_symbol:
         raise ResourceMarketDataFetchError(
             f"Yahoo chart symbol mismatch. requested={expected_symbol} returned={returned_symbol}."

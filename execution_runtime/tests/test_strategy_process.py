@@ -1,12 +1,13 @@
 """Crash uncertainty and durable quantity reservations across actual processes."""
 
 import json
-import os
 from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+
+from scripts.validation.workspace import windows_test_env
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -14,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 class StrategyProcessTests(unittest.TestCase):
     def worker(self, directory, mode, stage="none"):
-        env = {key: os.environ[key] for key in ("SYSTEMROOT", "WINDIR", "TEMP", "TMP") if key in os.environ}
+        env = windows_test_env()
         return subprocess.run([sys.executable, "-B", "-m", "execution_runtime.tests.strategy_process_worker",
                                str(directory), mode, stage], cwd=ROOT, env=env, capture_output=True,
                               text=True, encoding="utf-8", timeout=25)
@@ -34,7 +35,7 @@ class StrategyProcessTests(unittest.TestCase):
                  ("after_cancel_effect", 1, 60),
                  ("after_claim", 1, 60), ("after_effect", 2, 60), ("after_binding", 2, 60))
         for stage, attempts, reserved in cases:
-            with self.subTest(stage=stage), TemporaryDirectory(dir=ROOT / "execution_runtime/tests") as directory:
+            with self.subTest(stage=stage), TemporaryDirectory() as directory:
                 original = self.success(directory, "prepare")["result"]
                 crashed = self.worker(directory, "exit", stage)
                 self.assertEqual(crashed.returncode, 73, crashed.stderr)

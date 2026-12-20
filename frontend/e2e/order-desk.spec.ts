@@ -58,7 +58,7 @@ test("60/100 → stop cancel40 exit60 → latefill15 exit15，ACK 不提前 CLOS
   await expect(page.getByTestId("exit-filled")).toHaveText("75");
   await expect(page.getByTestId("reserved-exit")).toHaveText("0");
   await expect(page.getByRole("region", { name: "事件時間軸" })).toContainText("CANCEL_ACK_ONLY");
-  await page.screenshot({ path: "../.tmp/order-desk-phase4/desktop.png", fullPage: true });
+  await page.screenshot({ path: test.info().outputPath("desktop.png"), fullPage: true });
 });
 
 test("partial/unavailable 與立即撤單，行動版無水平溢出，鍵盤可用", async ({ page }) => {
@@ -77,7 +77,7 @@ test("partial/unavailable 與立即撤單，行動版無水平溢出，鍵盤可
   await expect(page.getByRole("main").getByRole("alert")).toContainText("UNAVAILABLE");
   await expect(page.getByRole("article", { name: "Entry O0001" })).toBeVisible();
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-  await page.screenshot({ path: "../.tmp/order-desk-phase4/mobile.png", fullPage: true });
+  await page.screenshot({ path: test.info().outputPath("mobile.png"), fullPage: true });
 });
 
 test("canonical transport exact selectors、duplicate cancel、read-only GET 與 typed projection", async ({ request }) => {

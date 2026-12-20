@@ -1,5 +1,34 @@
 # 台美股執行與持倉監控
 
+## 盤後現股估值與成本補登
+
+Native 的 `last_verified_quantity` 與 `last_verified_at` 描述逐筆持倉證據。股數不變時仍可更新觀察時間。
+若只有歷史分配事件，`last_verified_source=allocation_history`，時間可能早於最近一次券商查詢。
+Portfolio 可用同帳戶、同類型、同股數的較新台股券商持倉交叉確認，保留整批完整性標記。
+缺列不能推定為零。這些歷史數字不提供下單資格。
+
+網站透過交易計畫清單讀取 `position.close_valuation`。收盤日、股數確認時間、成本時間分開呈現。
+以已完成且可用的原幣未調整收盤價乘以確認股數得到市值。成本依序採用券商均價、
+Native 可核對的開倉成交均價（不含交易費用）、持有人手動確認均價。委託限價不能當作成交價。
+未取得成本仍可呈現市值，損益留空。未取得收盤價則市值和損益都留空。
+
+`POST /api/portfolio/position-cost` 只寫入 Portfolio 的 `position_cost` 收據。
+伺服器重讀 Native 確認帳戶與持倉，核對市場、代號、股數、持倉活動識別與補登版本。
+相同請求識別及內容可重讀原結果。清除使用空值並保留版本，禁止覆寫可核對的自動成本。
+新持倉或已觀察的交易活動改變後，先前的補登值不再適用。
+此流程不新增券商回報、不變更交易計畫、保護、授權、可賣數量或 Journal 成交資料。
+
+## Trade Plan 第一段成交後保護
+
+台美股 Native catalog 的 `after_tp1_supported=true` 表示可在新進場計畫草稿選填
+`after_tp1_stop`。既有計畫省略欄位，保留原 digest。多方須原停損低於進場限價，
+保護價高於進場限價且低於 TP1，後續目標遞增。空方反向。第一段數量須小於總數量。
+授權後不可增刪或替換該保護價與第一段。觸價、已送出、部分成交均不啟用。
+
+Native 依同一 Journal 的 `TP:0` 累積確認成交重建 `effective_stop_loss`，
+全數成交才切換預先授權的固定結構價。沿用原報價資格、庫存分配、撤單確認與剩餘數量規則。
+研究頁候選價不會自動寫進計畫。此功能不會隨新 K 棒自動上移，不保證實際出場價格或淨利。
+
 **產品目標（非驗收聲明）：** 台美股全部實際持倉（含手動成交）納入即時成交監控。只有已授權出場可由原 Runtime 自動執行 SL／TP、續掛與恢復；未授權部位只監控。以正式 Runtime、行情資格、實際券商回報及策略恢復驗收，不新增重複授權。見 [Product Vision](../product/ProductVision.md) 與 [Current Implementation State](CurrentImplementationState.md)。
 
 ## 行情需求與交易授權

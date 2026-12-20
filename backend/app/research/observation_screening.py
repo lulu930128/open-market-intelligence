@@ -426,6 +426,11 @@ def _evaluate_screening(db, *, stock_id, basis, cutoff, parameters, policy, inpu
             technical_input_fingerprint(bars, technical), journal_inputs, map_input, extended_history])}
     if vegas is not None:
         result["vegas"] = vegas
+        if not missing and not inputs_only:
+            from app.research.swing_board import range_events
+            result["range_events"] = range_events(points)
+            from app.research.swing_context import observation_features
+            result["swing_features"] = observation_features(points)
     if not missing and families and all(v["status"] in {"data_blocked", "disabled"} for v in families.values()) and any(v["status"] == "data_blocked" for v in families.values()):
         result.update(decision_usable=False, missing=sorted({r for v in families.values() for r in v["reasons"]}))
     if hint_changed:

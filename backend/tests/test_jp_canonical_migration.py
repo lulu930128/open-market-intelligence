@@ -1,17 +1,18 @@
 """Isolated migration proof; never opens the configured application database."""
 
-from alembic import command
-from pathlib import Path
 from uuid import uuid4
+
+from alembic import command
 from sqlalchemy import create_engine, inspect, text
 
 from app.db.migrations import create_alembic_config
+from scripts.validation.workspace import run_output
 
 
 def test_jp_evidence_migration_preserves_legacy_and_is_reversible():
     # Avoid pytest's Windows mode-0700 temporary directory ACL behavior.
     # These small isolated fixtures remain under the ignored validation root.
-    tmp_path = Path(__file__).resolve().parents[2] / ".tmp" / "jp-migration-tests" / uuid4().hex
+    tmp_path = run_output("jp-migration-tests") / uuid4().hex
     tmp_path.mkdir(parents=True)
     url = f"sqlite:///{(tmp_path / 'jp-migration.db').as_posix()}"
     config = create_alembic_config(url)

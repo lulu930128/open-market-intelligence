@@ -51,6 +51,7 @@ from app.us_market.sec_reports import (
     refresh_us_sec_companyfacts,
 )
 from app.us_market.sources import parse_sec_companyfacts
+from scripts.validation.workspace import run_output
 
 
 FIXTURE_PATH = (
@@ -930,9 +931,7 @@ class USSecSubmissionsFreshnessTests(unittest.TestCase):
             fetched_at=datetime(2026, 5, 1, 21, 0, tzinfo=timezone.utc),
         )
         cache_path = (
-            FIXTURE_PATH.parents[4]
-            / ".tmp"
-            / f"us_sec_submissions_test_{os.getpid()}.json"
+            run_output(f"us_sec_submissions_test_{os.getpid()}.json")
         )
         try:
             writer = SecSubmissionsCache()

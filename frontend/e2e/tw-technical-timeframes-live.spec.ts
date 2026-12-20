@@ -49,10 +49,16 @@ test.describe("Taiwan technical timeframe live adoption", () => {
         expect(state).toBeTruthy();
         await expect(page.getByTestId("tw-technical-current-state")).toContainText((state.headline as { label: string }).label);
         if (timeframe === "today") {
+          await expect(page.getByTestId("tw-price-map-horizons")).toHaveCount(0);
           expect(state.basis).toBe("current_session_observation");
           await expect(page.getByTestId("tw-stock-price-map")).toContainText("日線結構 / 今日成交觀測");
           await expect(page.getByTestId("today-intraday-surface")).toBeVisible();
         } else {
+          const comparison = page.getByTestId("tw-price-map-horizons");
+          expect(map.horizon_comparison?.default_horizon).toBe("swing");
+          expect(map.horizon_comparison?.reference_date).toBe(map.reference.trade_date);
+          await expect(comparison.locator("tbody tr")).toHaveCount(3);
+          await expect(comparison.locator('[data-horizon="swing"]')).toContainText("中期波段");
           const indicator = (report.data.indicator ?? report.data.daily_indicator) as Record<string, unknown>;
           ma20.push((indicator.ma as Record<string, unknown>).ma20);
           maps.push(map);

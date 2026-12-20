@@ -147,7 +147,17 @@ def test_reopen_only_reachable_horizon_exits_once(harness, monkeypatch):
         assert state["horizon_recoveries"][0]["previous_closed_at"] == DAY.isoformat()
 
 
-def test_scan_preserves_all_obligations_after_quota_and_reopening(harness):
+@pytest.fixture(params=[2, 3], ids=["two-slots", "three-slots"])
+def repair_slots(request, monkeypatch):
+    # A SQLite fixture may run on a host configured for the PG worker pool.
+    # Keep both limits explicit and independent of the running installation.
+    capacity = request.param
+    monkeypatch.setattr(scheduler, "MARKET_BACKGROUND_MAX_IN_FLIGHT", capacity)
+    monkeypatch.setattr(scheduler, "available_background_slots", lambda: capacity)
+    return capacity
+
+
+def test_scan_preserves_all_obligations_after_quota_and_reopening(harness, repair_slots):
     h = harness
     for i in range(70):
         h.add(str(2000 + i))
@@ -156,11 +166,14 @@ def test_scan_preserves_all_obligations_after_quota_and_reopening(harness):
     assert result["coverage_scan_complete"]
     assert result["pending_repair_count"] == 68 and result["active_repair_count"] == 2
     assert not result["repair_complete"] and len(h.calls) == 2
-    h.run(DAY + timedelta(minutes=10))
-    assert len(h.calls) == 2
+    # A new quota window cannot exceed the still occupied background capacity.
+    next_window = h.run(DAY + timedelta(minutes=10))
+    assert len(h.calls) == len({call["stock_id"] for call in h.calls}) == repair_slots
+    assert next_window["active_repair_count"] == repair_slots
+    assert next_window["pending_repair_count"] == 70 - repair_slots
     with h.factory() as db:
         assert db.query(Item).count() == 70
-        assert db.query(JobRun).count() == 2  # No checkpoint jobs.
+        assert db.query(JobRun).count() == repair_slots  # No checkpoint jobs.
 
 
 def test_next_day_preopen_retries_interrupted_exact_date(harness):
@@ -281,6 +294,52 @@ def test_empty_receipts_require_prior_day_and_unchanged_reread(harness, same_day
             coverage["snapshot_revision"] = "local-data-changed"
         item.coverage_json = json.dumps(coverage)
         assert not repair._empty_repair_backoff(db, item, job, now)
+
+
+@pytest.mark.parametrize("age,minutes,previous,hold", [
+    (7, 61, (1, 2, 3, 4), False),                 # unaffected recent week
+    (8, 239, (1, 3, 5, 7), True),
+    (8, 240, (1, 3, 5, 7), False),                # fixed deadline, no sliding
+    (9, 61, (1, 2, 3), False),                    # only four receipts
+    (9, 61, (1, 3, 5, 12), False),                # break longer than six hours
+    (9, 239, (6, 12, 18, 24), False),             # first receipt older than a day
+    (9, 100, (1, 3, 2, 4), False),                # out-of-order episode
+    (9, 10, (5.95,), False),                      # prior tier still checks six hours
+])
+def test_old_empty_history_requires_five_receipts_and_releases_on_time(harness, age, minutes, previous, hold):
+    _, coverage = _empty_receipts(harness, 1 + len(previous))
+    now = DAY + timedelta(days=age)
+    with harness.factory() as db:
+        item = db.get(Item, (DAY.date(), "2344"))
+        item.coverage_json = json.dumps(coverage)
+        jobs = db.query(JobRun).order_by(JobRun.id.desc()).all()
+        for row, offset in zip(jobs, (0, *previous)):
+            row.ended_at = (now - timedelta(minutes=minutes, hours=offset)).astimezone(timezone.utc)
+        assert repair._empty_repair_backoff(db, item, jobs[0], now) is hold
+        coverage.update(reread_ready=True, coverage_status="ready", current_session_bar_count=265)
+        item.coverage_json = json.dumps(coverage)
+        assert not repair._empty_repair_backoff(db, item, jobs[0], now)
+
+
+@pytest.mark.parametrize("change", [
+    lambda job, data: data.update(provider_failure_count=1),
+    lambda job, data: data.update(last_raw_result_ids=[5]),
+    lambda job, data: data.update(coverage_status="partial"),
+    lambda job, data: data.update(bars_written_count=1),
+    lambda job, data: data.update(snapshot_revision="new"),
+    lambda job, data: setattr(job, "status", "success"),
+    lambda job, data: setattr(job, "request_json", job.request_json.replace("completed_session_repair", "current")),
+])
+def test_old_empty_history_does_not_defer_changed_or_unverified_receipts(harness, change):
+    _, coverage = _empty_receipts(harness, 5, change=change)
+    now = DAY + timedelta(days=10)
+    with harness.factory() as db:
+        item = db.get(Item, (DAY.date(), "2344"))
+        item.coverage_json = json.dumps(coverage)
+        jobs = db.query(JobRun).order_by(JobRun.id.desc()).all()
+        for i, row in enumerate(jobs):
+            row.ended_at = (now - timedelta(hours=i + 1)).astimezone(timezone.utc)
+        assert not repair._empty_repair_backoff(db, item, jobs[0], now)
 
 
 def test_same_window_restart_uses_remaining_budget(harness):
@@ -574,18 +633,21 @@ def test_canonical_reads_do_not_hold_sqlite_writer_lock(tmp_path, monkeypatch):
     engine.dispose()
 
 
-def test_active_results_are_reconciled_before_unattempted_backlog(harness):
+def test_active_results_are_reconciled_before_unattempted_backlog(harness, repair_slots):
     h = harness
     for i in range(70):
         h.add(str(2000+i))
     h.run()
+    assert len(h.calls) == 2
     for call in h.calls:
         h.ready.add((call["trade_date"], call["stock_id"]))
     result = h.run(DAY + timedelta(minutes=10))
     assert result["completed_repair_count"] == 2
-    assert result["active_repair_count"] == 0
-    assert result["pending_repair_count"] == 68
-    assert len(h.calls) == 2
+    # The two queued episodes still own their slots until dispatch settles
+    # them. Only an additional slot may go to a previously unseen symbol.
+    assert result["active_repair_count"] == repair_slots - 2
+    assert result["pending_repair_count"] == 70 - repair_slots
+    assert len(h.calls) == len({call["stock_id"] for call in h.calls}) == repair_slots
 
 
 def test_live_episode_is_not_terminalized_at_horizon_boundary(harness, monkeypatch):

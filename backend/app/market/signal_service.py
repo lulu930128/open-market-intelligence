@@ -1,10 +1,12 @@
+from datetime import datetime
+
 from sqlalchemy.orm import Session
 
 from app.market.technical_indicator_gateway import (
     active_engine_contract,
     calculate_active_daily_indicators,
 )
-from app.market.technical_parameters import get_technical_analysis_parameters
+from app.market.technical_parameters import TechnicalAnalysisParameters, get_technical_analysis_parameters
 from app.market.technical_structure import build_price_moving_average_signals
 
 
@@ -161,6 +163,9 @@ def calculate_latest_stock_signals(
     volume_ma_windows: str | None = None,
     limit: int = 100,
     volume_ratio_threshold: float | None = None,
+    *,
+    parameters: TechnicalAnalysisParameters | None = None,
+    requested_at: datetime | None = None,
 ) -> dict:
     """
     Calculate latest rule-based signals for a stock.
@@ -168,7 +173,7 @@ def calculate_latest_stock_signals(
     This is intentionally rule-based and explainable.
     It does not make buy/sell decisions; it only emits observable conditions.
     """
-    technical_parameters = get_technical_analysis_parameters(
+    technical_parameters = parameters or get_technical_analysis_parameters(
         ma_windows=ma_windows,
         volume_ma_windows=volume_ma_windows,
         volume_ratio_threshold=volume_ratio_threshold,
@@ -179,9 +184,11 @@ def calculate_latest_stock_signals(
         stock_id=stock_id,
         limit=limit,
         parameters=technical_parameters,
+        requested_at=requested_at,
+        signal_tail=True,
     )
 
-    normalized_points = [_to_dict(point) for point in points]
+    normalized_points = [_to_dict(point) for point in points[-2:]]
 
     if not normalized_points:
         return {

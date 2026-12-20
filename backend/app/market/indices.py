@@ -5154,9 +5154,12 @@ def get_market_index_summary(
         logger.warning(
             "Deprecated force_refresh on GET market index summary was ignored; use the explicit POST refresh route."
         )
-    return _shared_current_market_summary(db, requested_at=requested_at,
-                                          allow_universe_fallback=allow_universe_fallback, indices_only=indices_only,
-                                          include_trade_value=include_trade_value)
+    from app.market.exchange_calendar_cache import exchange_calendar_read_scope
+    from app.market.tw_current_market_repository import summary_read_scope
+    with exchange_calendar_read_scope(), summary_read_scope():
+        return _shared_current_market_summary(db, requested_at=requested_at,
+                                              allow_universe_fallback=allow_universe_fallback, indices_only=indices_only,
+                                              include_trade_value=include_trade_value)
 
 
 def refresh_market_index_summary(

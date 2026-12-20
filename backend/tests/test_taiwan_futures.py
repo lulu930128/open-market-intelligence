@@ -550,21 +550,9 @@ class TaiwanFuturesPersistenceTests(unittest.TestCase):
         self.assertEqual(payload["freshness"]["expected_session"], "after_hours")
         self.assertIn("預期夜盤", payload["freshness"]["message"])
 
-    def test_kgi_provider_slot_reports_clear_error_before_adapter_is_wired(self) -> None:
-        from app.market import tw_futures
-
-        original_configured_settings = tw_futures._configured_kgi_settings
-        try:
-            tw_futures._configured_kgi_settings = lambda: []
-            with self.assertRaises(TaiwanFuturesFetchError) as context:
-                fetch_taiwan_futures_quotes(
-                    symbols=["TXF"],
-                    provider="kgi",
-                )
-        finally:
-            tw_futures._configured_kgi_settings = original_configured_settings
-
-        self.assertIn("KGI Taiwan futures provider is selected", str(context.exception))
+    def test_kgi_provider_requires_independent_futures_feed(self) -> None:
+        with self.assertRaisesRegex(TaiwanFuturesFetchError, "FUTURES_LEASE_REQUIRED"):
+            fetch_taiwan_futures_quotes(symbols=["TXF"], provider="kgi")
 
     def test_refresh_upserts_quote_and_one_minute_bar(self) -> None:
         engine = create_engine("sqlite:///:memory:")

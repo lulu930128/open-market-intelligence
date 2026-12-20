@@ -111,7 +111,7 @@ class Desk:
         assert 200 <= response.status_code < 300, result
         return result
 
-    def arm(self, *, pump=True, targets=True, quantity=20):
+    def arm(self, *, pump=True, targets=True, quantity=20, after_tp1_stop=None):
         catalog = self.api("GET")
         assert (catalog["market"], catalog["contract"]) == ("US", "omi.trade-plans.v1")
         plan = dict(
@@ -134,6 +134,8 @@ class Desk:
         )
         if not targets:
             plan["targets"] = []
+        if after_tp1_stop:
+            plan["after_tp1_stop"] = after_tp1_stop
         draft = self.api("POST", payload=plan)
         assert draft["plan"]["market"] == "US" and not self.broker.attempts
         result = self.api(
@@ -432,6 +434,20 @@ def test_reserved_shares_not_retired_on_inconsistent_reads(desk, issue):
     assert pos["broker_reported_quantity"] is None and pos["executable_quantity"] is None
     assert pos["last_verified_quantity"] == 20 and not any(pos["retired"].values())
     assert len(d.broker.attempts) == 3
+
+
+def test_us_tp1_full_fill_moves_protection(desk):
+    desk.arm(after_tp1_stop="104")
+    desk.report(0, 20, 20)
+    desk.pump()
+    desk.report(1, 5, 15)
+    assert desk.api("GET", "/same-id")["effective_stop_loss"] == "95"
+    desk.report(1, 10, 10)
+    assert desk.api("GET", "/same-id")["effective_stop_loss"] == "104"
+    desk.tick("108", 100)
+    desk.tick("103", 101)
+    desk.pump()
+    assert desk.api("GET", "/same-id")["stop_triggered"]
 
 
 def test_http_to_partial_protection_and_stop(desk):

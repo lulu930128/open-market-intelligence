@@ -16,6 +16,7 @@ from app.ai.market_context.taiwan_projection import (
 )
 from app.ai.market_payload_contract import bounded_int_param, has_payload_value, payload_level, slot_envelope
 from app.market.market_chips import market_chip_daily_to_dict
+from app.market.tw_futures_months import read_contract_months
 from app.market.tw_futures import (
     has_taiwan_futures_daily_ohlc,
     normalize_taiwan_futures_symbols,
@@ -135,6 +136,7 @@ def _compact_derivatives_summary(derivatives: dict[str, Any] | None) -> dict[str
     term_structure = derivatives.get("term_structure") if isinstance(derivatives.get("term_structure"), dict) else {}
     return {
         "status": derivatives.get("status"),
+        "contract_months": derivatives.get("contract_months"),
         "as_of": derivatives.get("as_of"),
         "expected_trade_date": derivatives.get("expected_trade_date"),
         "is_stale": derivatives.get("is_stale"),
@@ -920,6 +922,14 @@ def read_tw_futures_context(
             ]
         )
 
+    months = read_contract_months(db, normalized_symbol, end_date=datetime.fromisoformat(expected_daily_date).date())
+    derivatives = {**(derivatives or {}), "contract_months": months}
+    if normalized_symbol != "TXF":
+        derivatives.update(status="missing" if not months["rows"] else "partial",
+                           as_of=months["trade_date"], expected_trade_date=months["expected_date"],
+                           is_stale=months["status"] == "stale")
+    if months["status"] != "current" or months["quality"] != "complete":
+        warnings.append(f"TAIFEX_CONTRACT_MONTHS {months['status']} {months['quality']}")
     bars = daily_research_bars(market_data_params, default=bars)
     required_dates = tuple(map(str, taiwan_futures_daily_dates(datetime.fromisoformat(expected_daily_date).date(), bars)))
     daily_rows = dependencies.list_taiwan_futures_daily_bars(

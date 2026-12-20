@@ -39,7 +39,7 @@ from app.market.tw_corporate_events import (
 from app.market.tw_company_profile import read_taiwan_company_profile
 from app.market.technical_report import build_stock_technical_report
 from app.market.technical_evidence import build_tw_stock_technical_evidence
-from app.market.stock_price_map import build_tw_stock_price_map
+from app.market.price_map_horizons import read_horizon_map as build_tw_stock_price_map
 from app.market.tw_bar_service import (
     TaiwanBarService,
     read_taiwan_index_intraday_bars,

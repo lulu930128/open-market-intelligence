@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
 from app.db.session import get_db
+from app.research.cross_asset_watch import Watch, read_watch
 from app.resource_market.schemas import (
     ResourceInstrumentRead,
     ResourceOhlcvBarRead,
@@ -31,6 +32,11 @@ router = APIRouter()
 
 def _bad_request(exc: Exception) -> HTTPException:
     return HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
+
+@router.get("/observation", response_model=Watch)
+def get_cross_asset_watch(db: Session = Depends(get_db)):
+    return read_watch(db)
 
 
 @router.get("/provider-contract", response_model=ResourceProviderContractRead)

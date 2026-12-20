@@ -96,6 +96,7 @@ def get_us_watchlist_ranking(
     use_intraday: bool = False,
     intraday_limit: int = 30,
     intraday_session_scope: str = "regular",
+    evaluated_at: datetime | None = None,
 ) -> dict:
     if rank_by not in {"none", "change_pct", "volume", "close"}:
         raise ValueError("rank_by must be one of: none, change_pct, volume, close.")
@@ -147,7 +148,7 @@ def get_us_watchlist_ranking(
     } if symbols else {}
     rows: list[dict] = []
     overlay_requested = use_current_quote or use_intraday
-    evaluated_at = datetime.now(timezone.utc)
+    evaluated_at = evaluated_at or datetime.now(timezone.utc)
     resolved_daily_by_symbol = dependencies.resolved_daily_batch_loader(
         db=db,
         symbols=symbols,

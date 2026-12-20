@@ -227,6 +227,15 @@ def completed_daily_bars(query, *, limit: int, now: datetime, coverage: dict | N
     An invalid range never qualifies as OHLC. FX close-only consumers apply
     their own price qualification to the original observation.
     """
+    return _completed_daily_window(query, limit=limit, now=now, coverage=coverage, fx_close=False)
+
+
+def completed_fx_closes(query, *, limit: int, now: datetime, coverage: dict | None = None):
+    rows = _completed_daily_window(query, limit=limit, now=now, coverage=coverage, fx_close=True)
+    return [(daily_bar_data_date(row), float(row.close_price)) for row in rows]
+
+
+def _completed_daily_window(query, *, limit, now, coverage, fx_close):
     now = _as_utc(now)
     query = query.populate_existing().filter(
         ResourceOhlcvBar.bar_time <= now, ResourceOhlcvBar.fetched_at <= now,
@@ -247,7 +256,9 @@ def completed_daily_bars(query, *, limit: int, now: datetime, coverage: dict | N
         if not released_daily_date(row):
             provisional.add(key)
             continue
-        if not daily_price_valid(row):
+        valid = (row.exchange == "FX" and row.close_price is not None
+                 and math.isfinite(row.close_price) and row.close_price > 0) if fx_close else daily_price_valid(row)
+        if not valid:
             invalid.add(key)
             continue
         prior = chosen.get(key)
@@ -262,6 +273,9 @@ def completed_daily_bars(query, *, limit: int, now: datetime, coverage: dict | N
             invalid_ohlc_count=len(invalid), provisional_count=len(provisional),
             coverage_status="complete" if len(rows) == limit and not invalid else "partial",
         )
+        if fx_close:
+            coverage.update(price_basis="close_only", invalid_close_count=len(invalid),
+                            invalid_ohlc_count=len(invalid) + sum(not daily_price_valid(r) for r in rows))
         if rows:
             latest = daily_bar_data_date(rows[0])
             expected = expected_daily_date(rows[0].exchange, now)

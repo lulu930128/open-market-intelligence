@@ -280,9 +280,10 @@ test("Taiwan secondary surfaces stay cache-only until demanded", () => {
   );
   expect(panel).toContain("taiwanReferencePrice(selectedQuoteDepth,");
   expect(panel).not.toContain("todayPreviousClose ??");
-  expect(panel).toContain(
-    "isIndexProduct ? selectedIndexSnapshot?.previous_close ?? null : null"
-  );
+  const reference = section(panel, "const resolvedTodayPreviousClose =", "const resolvedTodayPriceDiagnostics =");
+  expect(reference).toContain('isIndexProduct && (effectiveTimeframe !== "today" ||');
+  expect(reference).toContain("todayPresentationDate && normalizeIsoDate(selectedIndexSnapshot?.time) === todayPresentationDate");
+  expect(reference).toContain("? selectedIndexSnapshot?.previous_close ?? null : null");
   expect(overnight).toContain("{ refresh: false }");
   expect(overnight).not.toContain("requestBackfillJob");
   expect(overnight).not.toContain('method: "POST"');
@@ -401,7 +402,11 @@ test("US detail chart, intraday, and supplemental resources have separate owners
   expect(contents).not.toContain("finalIntradayRefreshDate");
   expect(contents).toContain('setTodayRequest({ key: requestKey, state: "error" })');
   expect(contents).toContain("canonicalIndicatorAuthority=\"backend\"");
-  expect(contents).toContain("indicatorData={technicalIndicatorSeries}");
+  const series = section(contents, "const chartIndicatorSeries =", "const technicalStructure =");
+  expect(series).toContain("chartMatchesSelection && chart");
+  expect(series).toContain("projectUSVisibleChartIndicatorPoints(chart, technicalIndicatorSeries) : []");
+  expect(contents).toContain("indicatorData={chartIndicatorSeries}");
+  expect(contents).not.toContain("indicatorData={technicalIndicatorSeries}");
   expect(contents).toContain("indicatorData={professionalIndicatorData}");
   expect(contents).toContain("interval={todayInterval}");
   expect(contents).toContain("onIntervalChange={setTodayInterval}");

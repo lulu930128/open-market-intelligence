@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import date, datetime, timezone
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Response, status
 from sqlalchemy.orm import Session
 
 from app.db.market_history import historical_request
@@ -23,6 +23,7 @@ from app.jobs.schemas import JobRunRead
 from app.routers.market_family_helpers import (
     enqueue_serialized_job,
     fetch_error,
+    timed_terminal_read,
     watchlist_group_error,
     watchlist_group_target,
     watchlist_item_error,
@@ -668,9 +669,15 @@ def get_us_watchlist_radar_api(
     use_intraday: bool = False,
     intraday_limit: int = Query(default=30, ge=1, le=100),
     db: Session = Depends(get_db),
+    terminal_view: bool = False,
 ):
     try:
-        return get_us_watchlist_technical_radar(
+        reader = get_us_watchlist_technical_radar
+        if terminal_view:
+            from app.jobs.terminal_watchlist import read_terminal_us_radar
+
+            reader = read_terminal_us_radar
+        return reader(
             db=db,
             group_id=group_id,
             include_children=include_children,
@@ -1228,24 +1235,39 @@ def get_us_sector_distribution_api(db: Session = Depends(get_db)):
 @router.get("/indices", response_model=USMarketIndicesSnapshot)
 def get_us_market_indices_api(
     db: Session = Depends(get_db),
+    terminal_view: bool = False,
+    response: Response = None,
 ):
     """Read the canonical six-index US market aggregate without provider IO."""
 
-    return read_us_market_indices(
-        db,
-        evaluated_at=datetime.now(timezone.utc),
-    )
+    evaluated_at = datetime.now(timezone.utc)
+    if terminal_view:
+        from app.jobs.terminal_market_readers import try_terminal_us_indices
+
+        def read_components():
+            return timed_terminal_read(response, lambda: try_terminal_us_indices(db, evaluated_at))
+
+        return read_us_market_indices(db, evaluated_at=evaluated_at, on_cache_miss=read_components)
+    return read_us_market_indices(db, evaluated_at=evaluated_at)
 
 
 @router.get("/truth/{symbol}", response_model=USMarketTruthSnapshot)
 def get_us_market_truth_api(
     symbol: str,
     db: Session = Depends(get_db),
+    terminal_view: bool = False,
+    response: Response = None,
 ):
     """Read one cache-only cross-capability US Market Truth snapshot."""
 
     evaluated_at = datetime.now(timezone.utc)
     try:
+        if terminal_view:
+            from app.jobs.terminal_market_readers import try_terminal_us_quote
+
+            projection = timed_terminal_read(response, lambda: try_terminal_us_quote(db, symbol, evaluated_at))
+            if projection is not None:
+                return projection
         return read_us_market_truth_snapshot(
             db,
             symbol=symbol,

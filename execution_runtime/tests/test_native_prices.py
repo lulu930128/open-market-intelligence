@@ -28,7 +28,7 @@ def tick(**changes):
 
 class NativePriceTests(unittest.TestCase):
     def test_subscription_replay_audits_owned_labels_and_late_removal(self):
-        with TemporaryDirectory(dir=Path(__file__).parent) as directory:
+        with TemporaryDirectory() as directory:
             sdk = FakeSession()
             labels, requests, reads = set(), [], []
             replay = [(0, "IDLE")]
@@ -218,7 +218,7 @@ class NativePriceTests(unittest.TestCase):
                 self.assertTrue(client._manual_disconnect)  # The bridge never clears the SDK latch.
 
     def test_reconnected_event_needs_new_lot_specific_advancing_trade(self):
-        with TemporaryDirectory(dir=Path(__file__).parent) as directory:
+        with TemporaryDirectory() as directory:
             sdk = FakeSession()
             callbacks = {}
             sdk.Quote = NS(set_cb_all=lambda cb: callbacks.update(tick=cb),
@@ -296,7 +296,7 @@ class NativePriceTests(unittest.TestCase):
 
     def test_normal_ticks_have_no_journal_io_and_real_trigger_is_once(self):
         for trigger in ("470", "560"):
-            with self.subTest(trigger=trigger), TemporaryDirectory(dir=Path(__file__).parent) as directory:
+            with self.subTest(trigger=trigger), TemporaryDirectory() as directory:
                 sdk = FakeSession()
                 subscriptions, callbacks = [], []
                 sdk.Quote = NS(set_cb_all=lambda cb: callbacks.append(cb),

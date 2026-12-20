@@ -2,13 +2,13 @@
 
 from dataclasses import asdict
 import json
-import os
 from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
 
+from scripts.validation.workspace import windows_test_env
 from execution_runtime.review import Draft
 from .fake_sdk import ACCOUNT, DAY, command
 
@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 class ReviewProcessTests(unittest.TestCase):
     def child(self, module, argv):
-        environment = {key: os.environ[key] for key in ("SYSTEMROOT", "WINDIR", "TEMP", "TMP") if key in os.environ}
+        environment = windows_test_env()
         return subprocess.run([sys.executable, "-B", "-m", module, *argv], cwd=ROOT, env=environment,
                               capture_output=True, text=True, encoding="utf-8", timeout=20)
 
@@ -30,7 +30,7 @@ class ReviewProcessTests(unittest.TestCase):
                 ("after_confirmation", 0, "CONFIRMED"), ("before_claim_commit", 0, "CONFIRMED"),
                 ("after_claim", 0, "EXECUTION"), ("after_effect", 1, "EXECUTION"),
                 ("after_binding", 1, "EXECUTION")):
-            with self.subTest(stage=stage), TemporaryDirectory(dir=ROOT / "execution_runtime/tests") as directory:
+            with self.subTest(stage=stage), TemporaryDirectory() as directory:
                 prepared = self.worker(directory, "prepare")
                 self.assertEqual(prepared.returncode, 0, prepared.stderr)
                 snapshot = json.loads(prepared.stdout)["result"]["snapshot"]
@@ -57,7 +57,7 @@ class ReviewProcessTests(unittest.TestCase):
                 self.assertEqual(json.loads(again.stdout)["attempts"], result["attempts"])
 
     def test_fake_cli_full_lifecycle_in_separate_processes(self):
-        with TemporaryDirectory(dir=ROOT / "execution_runtime/tests") as directory:
+        with TemporaryDirectory() as directory:
             def cli(*args, expected_code=0):
                 child = self.child("execution_runtime.tests.review_cli", ["--directory", directory, *args])
                 self.assertEqual(child.returncode, expected_code, child.stderr)
@@ -91,7 +91,7 @@ class ReviewProcessTests(unittest.TestCase):
             self.assertTrue(listed["journal_verified"])
 
     def test_fake_cli_rejects_unmarked_nonempty_directory_before_open(self):
-        with TemporaryDirectory(dir=ROOT / "execution_runtime/tests") as directory:
+        with TemporaryDirectory() as directory:
             sentinel = Path(directory) / "sentinel.txt"
             sentinel.write_bytes(b"preserve")
             child = self.child("execution_runtime.tests.review_cli", ["--directory", directory, "list"])
@@ -102,7 +102,7 @@ class ReviewProcessTests(unittest.TestCase):
 
     def test_fake_cli_has_no_raw_submit_or_incomplete_confirm_route(self):
         for args in (["submit"], ["confirm", "unknown", "--expected-revision", "1"]):
-            with self.subTest(args=args), TemporaryDirectory(dir=ROOT / "execution_runtime/tests") as directory:
+            with self.subTest(args=args), TemporaryDirectory() as directory:
                 child = self.child("execution_runtime.tests.review_cli", ["--directory", directory, *args])
                 self.assertEqual(child.returncode, 2)
                 self.assertFalse(any(Path(directory).iterdir()))

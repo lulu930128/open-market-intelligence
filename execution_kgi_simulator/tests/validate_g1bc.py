@@ -11,6 +11,8 @@ import unittest
 from unittest.mock import Mock, patch
 
 from execution_kgi_simulator.native import host_policy as policy, windows_host as host, readiness
+from scripts.validation.workspace import windows_test_env
+
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -52,7 +54,7 @@ class DependencyTests(unittest.TestCase):
 
     def test_canary_source_and_binary_pins(self):
         self.assertEqual(sha256((ROOT / 'execution_kgi_simulator/native/sandbox_probe.c').read_bytes()).hexdigest(), policy.CANARY_SOURCE_SHA256)
-        binary = ROOT / '.tmp/kgi-g1bc-build/sandbox_probe.exe'
+        binary = ROOT / 'execution_kgi_simulator/native/fixtures/sandbox_probe.exe'
         if binary.exists():
             data = binary.read_bytes()
             self.assertEqual(sha256(data).hexdigest(), policy.CANARY_IMAGE_SHA256)
@@ -201,7 +203,7 @@ class OwnershipTests(unittest.TestCase):
 
     def test_canary_unknown_or_unpinned_image_never_creates_process(self):
         api, workspace = Mock(), Mock()
-        workspace.root = ROOT / '.tmp/invented'
+        workspace.root = ROOT / 'synthetic'
         with patch.object(host, '_lock_path'), patch.object(host, '_locked_bytes', return_value=pe_fixture(b'evil.dll')):
             with self.assertRaisesRegex(host.HostDenied, 'DEPENDENCY_DRIFT'):
                 host._canary_run(api, Mock(), workspace, 1, 2, {})
@@ -269,7 +271,7 @@ class ArchitectureTests(unittest.TestCase):
     def test_cli_cannot_unlock_with_environment_or_extra_arguments(self):
         for args in (['sandbox-probe'], ['sandbox-probe', '--approved=true']):
             child = subprocess.run([sys.executable, '-I', '-S', '-B', str(ROOT / 'execution_kgi_simulator/native/parent.py'), *args],
-                env={'OMI_APPROVED_PROFILE': 'INVENTED', 'HTTPS_PROXY': 'INVENTED'}, capture_output=True, text=True, timeout=10)
+                env=windows_test_env() | {'OMI_APPROVED_PROFILE': 'INVENTED', 'HTTPS_PROXY': 'INVENTED'}, capture_output=True, text=True, timeout=10)
             self.assertEqual(child.returncode, 2)
             self.assertNotIn('INVENTED', child.stdout + child.stderr)
             self.assertEqual(json.loads(child.stdout)['status'], 'BLOCKED')

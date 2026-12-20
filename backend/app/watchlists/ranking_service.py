@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from datetime import date, datetime
 
 from sqlalchemy import func
@@ -103,6 +104,27 @@ def _get_rank_value(row: dict, rank_by: str):
         return None
 
     return value
+
+
+def _ordered_watchlist(rows: list[dict], field: str, direction: str) -> tuple[list[dict], list[dict]]:
+    """Stable ties in watchlist order, including the unranked tail."""
+    ranked, unavailable = [], []
+    for row in rows:
+        if row["status"] in {"error", "no_data"} or _get_rank_value(row, field) is None:
+            unavailable.append(row)
+        else:
+            ranked.append(row)
+    ranked.sort(key=lambda row: _get_rank_value(row, field), reverse=direction == "desc")
+    return ranked, unavailable
+
+
+def _display_orders(rows: list[dict]) -> dict[str, list[str]]:
+    orders = {}
+    for field in ("change_pct", "volume", "score"):
+        for direction in ("asc", "desc"):
+            ranked, unavailable = _ordered_watchlist(rows, field, direction)
+            orders[f"{field}.{direction}"] = [r["stock_id"] for r in ranked + unavailable]
+    return orders
 
 
 def _valid_number(value) -> bool:
@@ -830,19 +852,27 @@ def _build_watchlist_ranking_rows(
     use_intraday: bool,
     intraday_limit: int,
     intraday_overlay_cache: dict[str, dict | None] | None = None,
+    signal_reader: Callable | None = None,
 ) -> list[dict]:
     rows: list[dict] = []
     context_by_stock = _market_context_by_stock(
         db=db,
         stock_ids=[item["stock_id"] for item in items],
     )
+    prepared = signal_reader(
+        tuple(item["stock_id"] for item in items), limit=limit, ma_windows=ma_windows,
+        volume_ma_windows=volume_ma_windows, volume_ratio_threshold=volume_ratio_threshold,
+    ) if signal_reader is not None and not use_intraday else {}
 
     for item in items:
         stock_id = item["stock_id"]
         stock_name = item.get("stock_name")
 
         try:
-            signal_result = calculate_latest_stock_signals(
+            signal_result = prepared.get(stock_id)
+            if isinstance(signal_result, Exception):
+                raise signal_result
+            signal_result = signal_result or calculate_latest_stock_signals(
                 db=db,
                 stock_id=stock_id,
                 ma_windows=ma_windows,
@@ -1076,6 +1106,9 @@ def get_watchlist_group_latest_ranking(
     use_intraday: bool = False,
     intraday_limit: int = 30,
     intraday_overlay_cache: dict[str, dict | None] | None = None,
+    *,
+    terminal_view: bool = False,
+    signal_reader: Callable | None = None,
 ) -> dict:
     rank_by = rank_by.lower()
     sort_order = sort_order.lower()
@@ -1116,6 +1149,7 @@ def get_watchlist_group_latest_ranking(
             use_intraday=use_intraday,
             intraday_limit=intraday_limit,
             intraday_overlay_cache=intraday_overlay_cache,
+            signal_reader=signal_reader if terminal_view else None,
         )
     )
 
@@ -1156,22 +1190,7 @@ def get_watchlist_group_latest_ranking(
         sortable_rows = rows
         ranked_results = rows
     else:
-        sortable_rows: list[dict] = []
-        unsortable_rows: list[dict] = []
-
-        for row in rows:
-            rank_value = _get_rank_value(row, rank_by)
-
-            if row["status"] in {"error", "no_data"} or rank_value is None:
-                unsortable_rows.append(row)
-            else:
-                sortable_rows.append(row)
-
-        sortable_rows.sort(
-            key=lambda row: _get_rank_value(row, rank_by),
-            reverse=sort_order == "desc",
-        )
-
+        sortable_rows, unsortable_rows = _ordered_watchlist(rows, rank_by, sort_order)
         ranked_results = sortable_rows + unsortable_rows
 
     for index, row in enumerate(ranked_results, start=1):
@@ -1252,6 +1271,8 @@ def get_watchlist_group_latest_ranking(
             if is_live
             else "latest_completed_daily_rows"
         ),
+        **({"display_orders": _display_orders(rows)}
+           if terminal_view and not use_intraday and rank_by in {"change_pct", "volume", "score"} else {}),
         "results": ranked_results,
     }
 

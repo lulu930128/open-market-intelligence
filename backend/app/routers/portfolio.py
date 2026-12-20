@@ -1,11 +1,16 @@
 from __future__ import annotations
 
+from typing import Literal
+
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
 from app.db.session import get_db
 from app.portfolio import service
 from app.portfolio import kgi_sync
+from app.portfolio.position_cost import PositionCostInput, save_position_cost
+from app.portfolio.verified_close import verified_close_valuation
+from .exit_plans import invoke
 from app.portfolio.schemas import (
     KgiPortfolioSyncRead,
     KgiPortfolioSyncRequest,
@@ -18,6 +23,18 @@ from app.portfolio.schemas import (
 
 
 router = APIRouter()
+
+
+@router.get("/holdings/risk")
+def holdings_risk(
+    market: Literal["tw", "us"],
+    budget: float | None = Query(None, gt=0, le=1e16),
+    sector_limit: float | None = Query(None, gt=0, le=100),
+    symbol_limit: float | None = Query(None, gt=0, le=100),
+    db: Session = Depends(get_db),
+):
+    from app.portfolio.risk import read_risk
+    return read_risk(db, market, budget=budget, sector_limit=sector_limit, symbol_limit=symbol_limit)
 
 
 def _handle_portfolio_error(exc: Exception) -> HTTPException:
@@ -67,6 +84,15 @@ def holdings_summary(
 ):
     try:
         return service.holdings_summary(db, market=market, account_ref=account_ref, position_type=position_type)
+    except service.PortfolioError as exc:
+        raise _handle_portfolio_error(exc) from exc
+
+
+@router.post("/position-cost")
+def set_position_cost(payload: PositionCostInput, db: Session = Depends(get_db)):
+    catalog = invoke(None, "trade_status", market=payload.market)
+    try:
+        return save_position_cost(db, payload, catalog, verified_close_valuation)
     except service.PortfolioError as exc:
         raise _handle_portfolio_error(exc) from exc
 

@@ -83,9 +83,8 @@ function New-KgiPythonStartInfo([string]$Python, [string]$WorkingDirectory) {
     catch [ArgumentException] { $childEnvironment = $info.get_Environment() }
     $childEnvironment.Clear()
     # No PATH, PYTHON*, TEMP, KGI* or credentials; fixed absolute executable.
-    $windows = [Environment]::GetFolderPath([Environment+SpecialFolder]::Windows)
-    $childEnvironment['SystemRoot'] = $windows
-    $childEnvironment['WINDIR'] = $windows
+    . (Join-Path $PSScriptRoot 'validation/test-workspace.ps1')
+    Set-OmiWindowsTestEnvironment -Variables $childEnvironment
     return $info
 }
 

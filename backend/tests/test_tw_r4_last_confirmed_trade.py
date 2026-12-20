@@ -109,7 +109,13 @@ def test_fugle_late_receipt_preserves_actual_microsecond_event_and_quantity(db, 
     assert quote.lineage.received_at == now
     assert quote.last_trade_price == Decimal("1210")
     assert quote.last_trade_quantity.value == Decimal("2000")
-    assert quote.cumulative_quantity.value == Decimal("10000")
+    # A confirmed lastTrade survives a trial snapshot, but its total does not.
+    if trial:
+        assert quote.cumulative_quantity is None
+        assert quote.cumulative_event_at is None
+    else:
+        assert quote.cumulative_quantity.value == Decimal("10000")
+        assert quote.cumulative_event_at == now
     assert quote.state is (ObservationState.INDICATIVE if trial else ObservationState.AVAILABLE)
     TaiwanPublicQuoteTransaction(db).persist_quote_acquisition(_requirement(now), acquisition)
     result = read_taiwan_public_last_trade_quote(db, stock_id="2330", requested_at=now)
@@ -233,7 +239,12 @@ def test_fugle_missing_last_trade_never_promotes_trial_lastprice_or_previous_clo
     quote = fugle_quote_acquisition(buffer.latest("aggregates", "2330"), _requirement(START)).observations[0]
     assert quote.last_trade_price is None
     assert quote.last_trade_quantity is None
-    assert quote.cumulative_quantity.value == 10000
+    if trial:
+        assert quote.cumulative_quantity is None
+        assert quote.cumulative_event_at is None
+    else:
+        assert quote.cumulative_quantity.value == 10000
+        assert quote.cumulative_event_at == START
     assert quote.trade_state is not TradeObservationState.TRADE_OBSERVED
 
 

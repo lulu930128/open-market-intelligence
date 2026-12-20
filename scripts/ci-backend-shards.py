@@ -59,29 +59,32 @@ def main() -> int:
     parser.add_argument("--shard", type=int)
     parser.add_argument("--shards", type=int, default=8)
     parser.add_argument("--plan-only", action="store_true")
-    parser.add_argument("--output", type=Path, default=ROOT / "ci-results")
+    parser.add_argument("--output", type=Path, default=Path("ci-results"))
     parser.add_argument("--collect", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--module", help=argparse.SUPPRESS)
     parser.add_argument("--expected", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
     # Match `python -m pytest` import semantics, including backend.tests helpers.
     sys.path.insert(0, str(ROOT))
+    from scripts.validation.workspace import run_output
+
     if args.collect:
         import pytest
 
-        return int(pytest.main(["--collect-only", "-q", "-p", "no:cacheprovider", "backend/tests"],
-                              plugins=[CollectionReceipt(output=args.collect)]))
+        return int(pytest.main(["--collect-only", "-q", "-p", "no:cacheprovider",
+                                "-p", "scripts.validation.pytest_workspace", "backend/tests"],
+                              plugins=[CollectionReceipt(output=run_output(args.collect))]))
     if args.module:
         import pytest
 
-        expected = json.loads(args.expected.read_text(encoding="utf-8"))
-        return int(pytest.main(["-q", "-ra", "-p", "no:cacheprovider", "--durations=5",
+        expected = json.loads(run_output(args.expected).read_text(encoding="utf-8"))
+        return int(pytest.main(["-q", "-ra", "-p", "no:cacheprovider", "-p", "scripts.validation.pytest_workspace", "--durations=5",
                                "-o", "faulthandler_timeout=120", args.module],
                               plugins=[CollectionReceipt(expected=expected)]))
     if args.shards < 1 or (not args.plan_only and
                           (args.shard is None or not 0 <= args.shard < args.shards)):
         parser.error("--shard must be in [0, --shards)")
-    output = args.output.resolve()
+    output = run_output(args.output)
     output.mkdir(parents=True, exist_ok=True)
     collection = output / "collection.json"
     with (output / "collection.log").open("w", encoding="utf-8") as log:

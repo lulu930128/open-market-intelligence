@@ -20,7 +20,6 @@ from execution_runtime.strategy import SourceSnapshot, StrategyRules
 from .fake_sdk import ACCOUNT, DAY, NOW, FakeSession, command
 
 
-ROOT = Path(__file__).resolve().parents[2]
 RULES = StrategyRules("480", "550", "480")
 
 
@@ -47,7 +46,7 @@ def idle(runtime):
 
 class StrategyTests(unittest.TestCase):
     def setUp(self):
-        self.directory = TemporaryDirectory(dir=ROOT / "execution_runtime/tests")
+        self.directory = TemporaryDirectory()
         self.path = Path(self.directory.name) / "strategy.sqlite"
         self.sdk = FakeSession()
         self.sdk.cancel_ack_only = True

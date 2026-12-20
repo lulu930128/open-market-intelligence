@@ -382,7 +382,7 @@ def _project_hot_groups_for_dashboard(
     return output
 
 
-def _list_watchlist_groups(db: Session) -> list[dict[str, Any]]:
+def _list_watchlist_groups(groups: list[WatchlistGroup]) -> list[dict[str, Any]]:
     return [
         {
             "group_id": int(group.id),
@@ -390,34 +390,24 @@ def _list_watchlist_groups(db: Session) -> list[dict[str, Any]]:
             "parent_id": int(group.parent_id) if group.parent_id is not None else None,
             "sort_order": int(group.sort_order),
         }
-        for group in list_groups(db=db, is_active=True)
+        for group in groups if group.is_active
     ]
 
 
 def _resolve_watchlist_group(
-    db: Session,
+    groups: list[WatchlistGroup],
     group_id: int | None,
 ) -> tuple[WatchlistGroup | None, str]:
     if group_id is not None:
-        group = (
-            db.query(WatchlistGroup)
-            .filter(WatchlistGroup.id == group_id)
-            .filter(WatchlistGroup.is_active.is_(True))
-            .first()
-        )
+        group = next((g for g in groups if g.is_active and g.id == group_id), None)
         if group is None:
             raise TaiwanDashboardWatchlistGroupNotFoundError(
                 f"Active watchlist group id={group_id} was not found."
             )
         return group, "explicit_group_id"
 
-    group = (
-        db.query(WatchlistGroup)
-        .filter(WatchlistGroup.is_active.is_(True))
-        .filter(WatchlistGroup.parent_id.is_(None))
-        .order_by(WatchlistGroup.sort_order.asc(), WatchlistGroup.id.asc())
-        .first()
-    )
+    # list_groups already orders roots by sort_order, then id.
+    group = next((g for g in groups if g.is_active and g.parent_id is None), None)
     return group, "first_active_root_by_sort_order"
 
 
@@ -429,8 +419,9 @@ def _build_watchlist(
     include_children: bool,
     limit: int,
 ) -> dict[str, Any]:
-    groups = _list_watchlist_groups(db)
-    group, selection_policy = _resolve_watchlist_group(db, group_id)
+    all_groups = list_groups(db=db, is_active=None if include_children else True)
+    groups = _list_watchlist_groups(all_groups)
+    group, selection_policy = _resolve_watchlist_group(all_groups, group_id)
     selection = {
         "group_id": group.id if group is not None else None,
         "group_name": group.group_name if group is not None else None,
@@ -453,12 +444,14 @@ def _build_watchlist(
     if include_children:
         # Preserve legacy descendant selection (including inactive children),
         # without one metadata query per watchlist item.
-        all_groups = db.query(WatchlistGroup.id, WatchlistGroup.parent_id).all()
+        children = {}
+        for child in all_groups:
+            children.setdefault(child.parent_id, []).append(child.id)
         pending = [group.id]
         while pending:
             parent = pending.pop()
-            for child_id, parent_id in all_groups:
-                if parent_id == parent and child_id not in selected_groups:
+            for child_id in children.get(parent, ()):
+                if child_id not in selected_groups:
                     selected_groups.add(child_id)
                     pending.append(child_id)
     raw_items = [

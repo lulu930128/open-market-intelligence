@@ -5,11 +5,11 @@ Runs OMI validation steps with bounded timeouts and log capture.
 .DESCRIPTION
 This script is meant for local agent/developer validation on Windows. It avoids
 open-ended command chains by running each step as a child process with a timeout,
-capturing stdout/stderr under .tmp/validation/<timestamp>, and warning when common
+capturing stdout/stderr under PROJECT_TEST_TEMP/validation, and warning when common
 OMI ports already have listeners.
 
 Profiles:
-  quick    architecture guard + backend compileall + frontend tsc
+  quick    architecture guards + backend compileall + frontend workspace tests and tsc
   backend  architecture guard + backend compileall
   frontend frontend lint + tsc, optional build/e2e
   full     architecture guard + backend compileall + frontend lint + tsc + build
@@ -71,10 +71,15 @@ $repoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "..")).Path
 $frontendDir = Join-Path $repoRoot "frontend"
 $backendDir = Join-Path $repoRoot "backend"
 $python = Join-Path $repoRoot ".venv\Scripts\python.exe"
-$runStamp = Get-Date -Format "yyyyMMdd-HHmmss"
-$runLogDir = Join-Path (Join-Path $repoRoot ".tmp\validation") $runStamp
-$pycacheDir = Join-Path ([System.IO.Path]::GetTempPath()) "omi_pycache_safe_validation"
-$pytestBaseTemp = Join-Path (Join-Path $repoRoot ".tmp") "pytest-safe-validation-$runStamp"
+. (Join-Path $PSScriptRoot 'validation/test-workspace.ps1')
+if (!$env:PROJECT_TEST_TEMP) {
+    Invoke-OmiTestEntry -ProjectRoot $repoRoot -Entry $PSCommandPath -Options $PSBoundParameters
+    return
+}
+$run = Get-OmiTestRun -ProjectRoot $repoRoot
+$runLogDir = Join-Path $run ('validation/' + [Guid]::NewGuid().ToString('N'))
+$pycacheDir = Join-Path $run 'pycache'
+$pytestBaseTemp = Join-Path $runLogDir 'pytest-backend'
 
 New-Item -ItemType Directory -Force -Path $runLogDir | Out-Null
 
@@ -422,6 +427,12 @@ $pythonEnv = @{
 
 $frontendEnv = @{
     NEXT_TELEMETRY_DISABLED = "1"
+    PWTEST_CACHE_DIR = (Join-Path $run 'pw-cache')
+    # Local acceptance settings belong to an explicit, separate Playwright run.
+    PLAYWRIGHT_API_PROXY_TARGET = "http://127.0.0.1:9"
+    PLAYWRIGHT_REUSE_EXISTING_SERVER = "0"
+    OMI_LIVE_BROWSER_ACCEPTANCE = "0"
+    OMI_PREFERENCE_LIVE = "0"
 }
 
 Write-Host "Safe validation profile: $Profile"
@@ -433,7 +444,16 @@ if ($StopPortOwners) {
     Stop-KnownPortOwners -Ports $validationPorts
 }
 
-$steps = @()
+$steps = @(
+    @{
+        Name = "test output guard"
+        WorkingDirectory = $repoRoot
+        FilePath = $python
+        Arguments = @("-B", "scripts\check-test-output.py")
+        TimeoutSeconds = $ArchitectureTimeoutSeconds
+        Environment = $pythonEnv
+    }
+)
 
 if ($Profile -in @("quick", "backend", "full")) {
     $steps += @{
@@ -441,6 +461,16 @@ if ($Profile -in @("quick", "backend", "full")) {
         WorkingDirectory = $repoRoot
         FilePath = $python
         Arguments = @("scripts\check-architecture.py")
+        TimeoutSeconds = $ArchitectureTimeoutSeconds
+        Environment = $pythonEnv
+    }
+
+    $steps += @{
+        Name = "execution runtime architecture"
+        WorkingDirectory = $repoRoot
+        FilePath = $python
+        Arguments = @("scripts\check-architecture.py", "--constraints", "architecture/execution-runtime-constraints.toml",
+            "--debt", "architecture/execution-runtime-debt.toml")
         TimeoutSeconds = $ArchitectureTimeoutSeconds
         Environment = $pythonEnv
     }
@@ -454,7 +484,8 @@ if ($Profile -in @("quick", "backend", "full")) {
                 "-m",
                 "pytest",
                 "-p",
-                "no:cacheprovider",
+                "no:cacheprovider", "-p", "scripts.validation.pytest_workspace",
+                "--basetemp", (Join-Path $runLogDir 'pytest-architecture'),
                 "backend\tests\architecture"
             )
             TimeoutSeconds = $ArchitectureTimeoutSeconds
@@ -481,7 +512,7 @@ if (($Profile -in @("backend", "full")) -and $BackendPytestArgs.Count -gt 0) {
             "-m",
             "pytest",
             "-p",
-            "no:cacheprovider",
+            "no:cacheprovider", "-p", "scripts.validation.pytest_workspace",
             "--basetemp",
             $pytestBaseTemp
         ) + $BackendPytestArgs
@@ -491,6 +522,15 @@ if (($Profile -in @("backend", "full")) -and $BackendPytestArgs.Count -gt 0) {
 }
 
 if ($Profile -in @("quick", "frontend", "full")) {
+    $node = Resolve-Tool -Candidates @("node.exe", "node")
+    $steps += @{
+        Name = "frontend workspace tests"
+        WorkingDirectory = $frontendDir
+        FilePath = $node
+        Arguments = @("--test", "scripts/test-workspace.test.cjs")
+        TimeoutSeconds = $FrontendTimeoutSeconds
+        Environment = $frontendEnv
+    }
     if (-not $SkipLint -and $Profile -ne "quick") {
         $steps += @{
             Name = "frontend lint"
@@ -516,20 +556,39 @@ if ($Profile -in @("quick", "frontend", "full")) {
         $steps += @{
             Name = "frontend build"
             WorkingDirectory = $frontendDir
-            FilePath = $npm
-            Arguments = @("run", "build")
+            FilePath = $node
+            Arguments = @("scripts/test-frontend.mjs", "build")
             TimeoutSeconds = $BuildTimeoutSeconds
             Environment = $frontendEnv
         }
     }
 
+    if ($IncludeE2E -and -not $SkipBuild) {
+        $steps += @{
+            Name = "isolated order desk build"
+            WorkingDirectory = $frontendDir
+            FilePath = $node
+            Arguments = @("scripts/test-frontend.mjs", "order-desk")
+            TimeoutSeconds = $BuildTimeoutSeconds
+            Environment = $frontendEnv
+        }
+        $steps += @{
+            Name = "isolated order desk tests"
+            WorkingDirectory = $frontendDir
+            FilePath = $node
+            Arguments = @("node_modules/@playwright/test/cli.js", "test", "--config", "playwright.order-desk.config.ts")
+            TimeoutSeconds = $E2ETimeoutSeconds
+            Environment = $frontendEnv
+        }
+    }
     if ($IncludeE2E) {
+        if ($SkipBuild) { Write-Warning "SkipBuild omits the Order Desk suite. It needs a private standalone build." }
         $playwrightPort = Get-FreeTcpPort
-        $e2eEnv = @{
-            NEXT_TELEMETRY_DISABLED = "1"
+        $e2eEnv = $frontendEnv + @{
             PLAYWRIGHT_HOST = "127.0.0.1"
             PLAYWRIGHT_PORT = [string]$playwrightPort
         }
+        $e2eEnv.PLAYWRIGHT_SERVER_MODE = if ($shouldBuild -and -not $SkipBuild) { "production" } else { "development" }
         $steps += @{
             Name = "frontend e2e"
             WorkingDirectory = $frontendDir

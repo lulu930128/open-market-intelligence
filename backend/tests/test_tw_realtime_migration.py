@@ -9,11 +9,12 @@ from alembic import command
 from sqlalchemy import create_engine, inspect
 
 from app.db.migrations import create_alembic_config
+from scripts.validation.workspace import run_output
 
 
 @contextmanager
 def _migration_directory():
-    root = Path(__file__).resolve().parents[2] / ".tmp" / "test_tw_realtime_migration"
+    root = run_output("test_tw_realtime_migration")
     root.mkdir(parents=True, exist_ok=True)
     directory = root / uuid.uuid4().hex
     directory.mkdir()
@@ -31,7 +32,7 @@ def test_depth_auction_migration_is_additive_typed_and_scoped_on_downgrade() -> 
     with _migration_directory() as directory:
         database_url = _sqlite_url(directory / "realtime.db")
         config = create_alembic_config(database_url)
-        command.upgrade(config, "head")
+        command.upgrade(config, "20260826_0069")
         engine = create_engine(database_url)
         try:
             inspector = inspect(engine)

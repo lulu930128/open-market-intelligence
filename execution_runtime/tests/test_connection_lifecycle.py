@@ -55,7 +55,7 @@ class Factory:
 
 class ConnectionLifecycleTests(unittest.TestCase):
     def setUp(self):
-        self.temp = TemporaryDirectory(dir=Path(__file__).parent)
+        self.temp = TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.factory = Factory()

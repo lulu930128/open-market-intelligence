@@ -32,7 +32,7 @@ class UsExecutionTests(unittest.TestCase):
         self.addCleanup(self.stack.close)
         for name in ("socket.socket", "socket.create_connection", "urllib.request.urlopen"):
             self.stack.enter_context(patch(name, side_effect=AssertionError("external IO forbidden")))
-        self.root = Path(self.stack.enter_context(TemporaryDirectory(dir=Path(__file__).parent)))
+        self.root = Path(self.stack.enter_context(TemporaryDirectory()))
         self.factory = DualFactory()
         self.runtime = ExecutionRuntime(self.root / "tw.sqlite", account_id=ACCOUNT, trade_date=DAY,
             session_factory=self.factory, clock=lambda: NOW, strategy_effects=False)
@@ -324,7 +324,7 @@ class UsNativeSelectionTests(unittest.TestCase):
             {"account_flag": "複委託", "account": US_ACCOUNT}], "", market="US"), US_ACCOUNT)
 
     def test_shared_native_login_and_us_failure_preserves_tw(self):
-        with TemporaryDirectory(dir=Path(__file__).parent) as directory:
+        with TemporaryDirectory() as directory:
             lease = OwnerLease(Path(directory) / "native")
             lease.acquire()
             try:

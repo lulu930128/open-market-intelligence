@@ -29,6 +29,8 @@ NOW = datetime(2026, 8, 26, 8, 45, tzinfo=TAIWAN_TZ)
 def preopen_clock(monkeypatch):
     # Both the requested word "today" and the observed quotes use this session.
     monkeypatch.setattr(tools, "_now", lambda: NOW)
+    # Quote eligibility also consults the exchange calendar, independently of tools._now.
+    monkeypatch.setattr(tools, "build_taiwan_calendar_status", partial(tools.build_taiwan_calendar_status, now=NOW))
     monkeypatch.setattr(query_plan, "requested_tw_session_date", partial(query_plan.requested_tw_session_date, now=NOW))
 
 
@@ -57,7 +59,6 @@ def test_public_ask_reads_real_canonical_auction(db, monkeypatch, preopen_clock,
     raw["msgArray"][0]["ch"] = f"tse_{symbol}.tw"
     calls = []
     acquire_bundle = quote_depth.acquire_taiwan_quote_evidence_bundle
-    read_projection = quote_depth.read_taiwan_quote_evidence_projection
     requested = []
 
     def acquire(**kwargs):
@@ -68,7 +69,6 @@ def test_public_ask_reads_real_canonical_auction(db, monkeypatch, preopen_clock,
         return quote_depth.project_taiwan_quote_evidence_bundle(db=db, stock_id=symbol, bundle=bundle)
 
     monkeypatch.setattr(tools, "acquire_taiwan_quote_evidence_projection", acquire)
-    monkeypatch.setattr(tools, "read_taiwan_quote_evidence_projection", lambda **kw: read_projection(**kw, requested_at=NOW))
     statements = []
     if kind == "cache_only":
         acquire(db=db, stock_id=symbol, requested_capabilities=("quote.auction",))
@@ -84,6 +84,7 @@ def test_public_ask_reads_real_canonical_auction(db, monkeypatch, preopen_clock,
     ))
     auction = response["evidence"]["data"]["quote.auction"]
     assert response["execution"]["query_plan"]["reader_profile"] == "capability_graph"
+    assert auction["indicative_match_available"] is True
     assert auction["indicative_match_price"] == 1178
     assert auction["provider"] == "twse_mis"
     assert auction["change_reference"]["auction_change"] == 8
@@ -101,6 +102,20 @@ def test_public_ask_reads_real_canonical_auction(db, monkeypatch, preopen_clock,
         technical = response["evidence"]["data"]["technical.structure"]
         assert technical["latest_price"] == 179.0
         assert response["evidence"]["data"]["daily.ohlcv"]
+
+
+def test_preopen_clock_alone_cannot_supply_an_indicative_price(db, monkeypatch, preopen_clock):
+    monkeypatch.setattr(settings, "omi_atlas_shadow_enabled", False)
+    db.execute(text("PRAGMA query_only=ON"))
+    response = ask.ask(db=db, payload=AiAskRequest(
+        contract_version="omi.decision.v4", question="2330 今天早上試搓多少？",
+        target={"type": "tw_stock", "id": "2330"}, mode="data_only", output="decision_with_evidence",
+        realtime_policy="cache_only", selection={"required": ["quote.auction"]},
+    ))
+    auction = response["evidence"]["data"]["quote.auction"]
+    assert auction["session_phase"] == "preopen"
+    assert auction["indicative_match_available"] is False
+    assert auction["indicative_match_price"] is None
 
 
 def auction_states(db, now=NOW):

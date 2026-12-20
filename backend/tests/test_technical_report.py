@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -39,7 +39,21 @@ from app.sources.defaults import TWSE_DAILY_TRADING_SOURCE_NAME
 
 @pytest.fixture(autouse=True)
 def isolated_market_caches(monkeypatch, tmp_path):
-    from app.market import tw_corporate_events, tw_disposition
+    from app.market import technical_indicator_gateway, technical_report, tw_corporate_events, tw_disposition
+
+    class ReportClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return technical_report._now().astimezone(tz)
+
+    # The gateway and the report must observe the same simulated trading session.
+    monkeypatch.setattr(technical_report, "_now", lambda: datetime(2026, 3, 20, 19, tzinfo=TAIPEI_TZ))
+    monkeypatch.setattr(technical_indicator_gateway, "datetime", ReportClock)
+    monkeypatch.setattr(ai_tools, "_now", lambda: technical_report._now())
+    monkeypatch.setattr(tw_corporate_events, "taiwan_analysis_event_history", lambda **kw: {
+        "coverage_evidence_status": "current", "coverage_start": kw["start"],
+        "coverage_end": kw["anchor"], "result_complete": True, "results": [],
+    })
     monkeypatch.setattr(tw_corporate_events, "_resolved_path", lambda path: path or tmp_path / "events.json")
     monkeypatch.setattr(tw_disposition, "_resolved_path", lambda path: path or tmp_path / "disposition.json")
 
@@ -92,9 +106,26 @@ def add_stock(db: Session, stock_id: str = "2330") -> None:
     db.commit()
 
 
+def official_daily_row(db, source_id, raw_result_id, trade_date, *, price_change, **values):
+    from test_tw_daily_candidate_repository import _materialized_daily_row
+    from app.market.taiwan_rules import taiwan_daily_price_release_at
+
+    # SQLite drops the timezone when persisting the UTC receipt timestamp.
+    fetched_at = taiwan_daily_price_release_at(trade_date).astimezone(timezone.utc)
+    row = _materialized_daily_row(
+        source=db.get(SourceRegistry, source_id),
+        raw=SimpleNamespace(id=raw_result_id, fetched_at=fetched_at),
+        trade_date=trade_date,
+        **values,
+    )
+    row.stock_name = "TSMC"
+    row.price_change = price_change
+    return row
+
+
 def add_daily_history(db: Session, stock_id: str = "2330", count: int = 80) -> None:
-    source_id, raw_result_id = add_raw_source(db, "market_daily_price")
     from app.market.trading_calendar import is_taiwan_trading_day
+    source_id, raw_result_id = add_raw_source(db, "market_daily_price")
     days = []
     cursor = date(2026, 3, 20)
     while len(days) < count:
@@ -105,21 +136,16 @@ def add_daily_history(db: Session, stock_id: str = "2330", count: int = 80) -> N
 
     for index, trade_date in enumerate(days):
         close = 100.0 + index
-        db.add(
-            MarketDailyPrice(
-                source_id=source_id,
-                raw_result_id=raw_result_id,
-                trade_date=trade_date,
-                stock_id=stock_id,
-                stock_name="TSMC",
-                trade_volume=1_000_000 + index * 1000,
-                open_price=close - 1,
-                high_price=close + 2,
-                low_price=close - 2,
-                close_price=close,
-                price_change=1.0,
-            )
+        row = official_daily_row(
+            db, source_id, raw_result_id, trade_date, price_change=1.0,
+            stock_id=stock_id,
+            trade_volume=1_000_000 + index * 1000,
+            open_price=close - 1,
+            high_price=close + 2,
+            low_price=close - 2,
+            close_price=close,
         )
+        db.add(row)
 
     db.commit()
 
@@ -151,6 +177,31 @@ def add_chip_rows(db: Session, stock_id: str = "2330") -> None:
         )
     )
     db.commit()
+
+
+@pytest.mark.parametrize("timeframe,field", [
+    ("today", "daily_background"), ("daily", "daily_indicator"),
+    ("weekly", "indicator"), ("monthly", "indicator"),
+])
+def test_terminal_report_only_omits_repeated_day_evidence(timeframe, field):
+    from app.routers import market
+
+    quality = {
+        "day_states": [{"state": "missing"}], "day_state_blockers": [{"reason": "missing"}],
+        "decision_usable": False, "warnings": ["pending"],
+    }
+    indicator = {"price_basis": "analysis", "ma": {"20": None}, "input_quality": quality}
+    data = {"input_quality": quality, field: indicator, "decision_state": None}
+    original = {"timeframe": timeframe, "data": data, "decision_usable": False, "warnings": ["pending"]}
+    with patch.object(market, "build_stock_technical_report", return_value=original) as build:
+        args = dict(stock_id="2330", timeframe=timeframe, db=object())
+        assert market.get_stock_technical_report(**args) is original
+        terminal = market.get_stock_technical_report(**args, terminal_view=True)
+        assert build.call_args_list[0] == build.call_args_list[1]
+    projected = {**quality, "day_states": []}
+    assert terminal == {**original, "data": {**data, "input_quality": projected,
+                                             field: {**indicator, "input_quality": projected}}}
+    assert quality["day_states"] == [{"state": "missing"}]
 
 
 class TechnicalReportTests(unittest.TestCase):
@@ -475,7 +526,7 @@ class TechnicalReportTests(unittest.TestCase):
         with (
             patch(
                 "app.market.technical_report._now",
-                return_value=datetime(2026, 8, 27, 14, 0, tzinfo=TAIPEI_TZ),
+                return_value=datetime(2026, 3, 23, 14, 0, tzinfo=TAIPEI_TZ),
             ),
             patch(
                 "app.market.technical_report._canonical_intraday_payload",
@@ -484,7 +535,7 @@ class TechnicalReportTests(unittest.TestCase):
                     "previous_close": 592.0,
                     "points": [
                         {
-                            "time": "2026-08-27T11:49:55+08:00",
+                            "time": "2026-03-23T11:49:55+08:00",
                             "price": 601.0,
                             "volume": 8_000_000,
                         }
@@ -519,12 +570,12 @@ class TechnicalReportTests(unittest.TestCase):
         self.assertIsNotNone(lineage)
         self.db.add_all(
             [
-                MarketDailyPrice(
+                official_daily_row(
+                    self.db,
                     source_id=lineage.source_id,
                     raw_result_id=lineage.raw_result_id,
                     trade_date=date(2026, 8, 26),
                     stock_id="2330",
-                    stock_name="TSMC",
                     trade_volume=10_500_000,
                     open_price=590.0,
                     high_price=595.0,
@@ -532,18 +583,18 @@ class TechnicalReportTests(unittest.TestCase):
                     close_price=592.0,
                     price_change=2.0,
                 ),
-                MarketDailyPrice(
-                source_id=lineage.source_id,
-                raw_result_id=lineage.raw_result_id,
-                trade_date=date(2026, 8, 27),
-                stock_id="2330",
-                stock_name="TSMC",
-                trade_volume=11_106_000,
-                open_price=608.0,
-                high_price=608.0,
-                low_price=593.0,
-                close_price=605.0,
-                price_change=13.0,
+                official_daily_row(
+                    self.db,
+                    source_id=lineage.source_id,
+                    raw_result_id=lineage.raw_result_id,
+                    trade_date=date(2026, 8, 27),
+                    stock_id="2330",
+                    trade_volume=11_106_000,
+                    open_price=608.0,
+                    high_price=608.0,
+                    low_price=593.0,
+                    close_price=605.0,
+                    price_change=13.0,
                 ),
             ]
         )
@@ -552,7 +603,7 @@ class TechnicalReportTests(unittest.TestCase):
         with (
             patch(
                 "app.market.technical_report._now",
-                return_value=datetime(2026, 8, 27, 14, 0, tzinfo=TAIPEI_TZ),
+                return_value=datetime(2026, 8, 27, 16, 0, tzinfo=TAIPEI_TZ),
             ),
             patch(
                 "app.market.technical_report._canonical_intraday_payload",
@@ -779,6 +830,19 @@ class TechnicalReportTests(unittest.TestCase):
             )
         )
 
+    def test_daily_report_with_missing_event_coverage_withholds_decision(self) -> None:
+        with patch(
+            "app.market.tw_corporate_events.taiwan_analysis_event_history",
+            return_value={"coverage_evidence_status": "missing", "result_complete": False, "results": []},
+        ):
+            report = build_stock_technical_report(
+                db=self.db, stock_id="2330", timeframe="daily", include_intraday=False,
+            )
+        self.assertEqual(report["data"]["daily_indicator"]["close"], 179.0)
+        self.assertFalse(report["decision_usable"])
+        self.assertIsNone(report["data"]["decision_state"])
+        self.assertIsNone(report["score"])
+
     def test_short_weekly_and_monthly_history_returns_unscored_observations(self) -> None:
         weekly = build_stock_technical_report(
             db=self.db,
@@ -970,9 +1034,9 @@ class TechnicalReportTests(unittest.TestCase):
         self.assertIn("chips", compact["freshness_by_domain"])
         self.assertIn("fundamentals", compact["freshness_by_domain"])
         self.assertEqual(compact["payload_level"], "compact")
-        self.assertEqual(compact["slots"]["quote"]["payload_ref"], "quote")
-        self.assertEqual(compact["slots"]["intraday"]["status"], "not_requested")
-        self.assertEqual(compact["slots"]["intraday"]["payload_ref"], "intraday_bars")
+        # The daily fallback is still readable, but cannot advertise live capabilities.
+        self.assertNotIn("quote", compact["slots"])
+        self.assertNotIn("intraday", compact["slots"])
         self.assertIn(compact["slots"]["cross_market"]["status"], {"ready", "partial", "missing"})
         self.assertEqual(compact["slots"]["cross_market"]["payload_ref"], "cross_market")
 
@@ -981,7 +1045,7 @@ class TechnicalReportTests(unittest.TestCase):
             db=self.db,
             stock_id="2330",
             analysis_horizon="swing",
-            include_intraday=False,
+            include_intraday=True,
         )
 
         compact = context["data"]["compact"]
@@ -1233,6 +1297,8 @@ class TechnicalReportTests(unittest.TestCase):
         )
         self.assertEqual(compact["freshness_by_domain"]["quote"]["status"], "live")
         self.assertEqual(compact["slots"]["quote"]["status"], "ready")
+        self.assertEqual(compact["slots"]["quote"]["payload_ref"], "quote")
+        self.assertEqual(compact["slots"]["intraday"]["payload_ref"], "intraday_bars")
         self.assertEqual(compact["slots"]["intraday"]["status"], "ready")
         self.assertEqual(compact["slots"]["intraday"]["payload_level"], "compact")
         self.assertTrue(
@@ -1510,7 +1576,7 @@ class TechnicalReportTests(unittest.TestCase):
         with (
             patch(
                 "app.market.technical_report._now",
-                return_value=datetime(2026, 6, 14, 10, 0, tzinfo=TAIPEI_TZ),
+                return_value=datetime(2026, 3, 22, 10, 0, tzinfo=TAIPEI_TZ),
             ),
             patch("app.market.technical_report._canonical_intraday_payload") as intraday,
         ):
@@ -1657,7 +1723,7 @@ class TechnicalReportTests(unittest.TestCase):
         with (
             patch(
                 "app.market.technical_report._now",
-                return_value=datetime(2026, 3, 24, 8, 30, tzinfo=TAIPEI_TZ),
+                return_value=datetime(2026, 3, 23, 8, 30, tzinfo=TAIPEI_TZ),
             ),
             patch(
                 "app.market.technical_report._canonical_intraday_payload",
@@ -1669,7 +1735,7 @@ class TechnicalReportTests(unittest.TestCase):
                     "point_count": 1,
                     "points": [
                         {
-                            "time": "2026-03-23T13:30:00+08:00",
+                            "time": "2026-03-20T13:30:00+08:00",
                             "price": 183.0,
                             "volume": 3_000,
                             "open": 182.0,

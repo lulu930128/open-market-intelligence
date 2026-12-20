@@ -3,8 +3,13 @@
 from datetime import date
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
+
+from app.db.session import get_db
+from app.portfolio.verified_close import verified_close_valuation
 
 from .exit_plans import ExitConsent, StrictInput, invoke
 
@@ -33,6 +38,7 @@ class TradeSpec(StrictInput):
     entry_limit: Price | None = None
     position_id: Identity | None = None
     stop_loss: Price | None = None
+    after_tp1_stop: Price | None = Field(default=None, exclude_if=lambda v: v is None)
     targets: list[Target] = Field(default_factory=list)
     research_id: str | None = None
 
@@ -111,6 +117,23 @@ class TradePlan(ReadModel):
     requests: list[Receipt]
 
 
+class CloseValuation(BaseModel):
+    currency: Literal["TWD", "USD"]
+    close: str | None
+    close_date: str | None
+    market_value: str | None
+    average_cost: str | None
+    total_cost: str | None
+    unrealized_pnl: str | None
+    quantity_as_of: str | None
+    cost_as_of: str | None
+    cost_source: Literal["broker", "fills", "manual"] | None
+    cost_revision: int
+    cost_activity_id: str | None
+    quantity_source: Literal["native", "portfolio"]
+    portfolio_batch_status: Literal["partial", "complete"] | None = None
+
+
 class Position(ReadModel):
     position_id: str
     account_ref: str | None
@@ -124,6 +147,7 @@ class Position(ReadModel):
     disputed_quantity: int | None
     last_verified_quantity: int | None
     last_verified_at: str | None = None
+    close_valuation: CloseValuation | None = None
     unmanaged_quantity: int | None
     open_order_reserved_quantity: int | None
     executable_quantity: int | None
@@ -143,8 +167,22 @@ class Catalog(ReadModel):
 
 
 @router.get("")
-def catalog(market: Market = "TW") -> Catalog:
-    return invoke(None, "trade_status", market=market)
+def catalog(db: Annotated[Session, Depends(get_db)], market: Market = "TW") -> Catalog:
+    book = Catalog.model_validate(invoke(None, "trade_status", market=market))
+    for position in book.positions:
+        position.close_valuation = None
+    for position in book.positions:
+        if not book.account_ref or book.market != market or position.account_ref != book.account_ref:
+            continue
+        try:
+            mark = verified_close_valuation(db, market, position.model_dump())
+            if mark is not None:
+                position.close_valuation = CloseValuation.model_validate(mark)
+        except SQLAlchemyError:
+            # The optional display mark must never suppress the Native position or plans.
+            # Leave cleanup to get_db and do not query a failed session again.
+            break
+    return book
 
 
 @router.get("/{plan_id}")

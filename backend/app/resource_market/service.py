@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import math
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from threading import RLock
 from typing import Any
 
@@ -442,6 +442,21 @@ def list_resource_ohlcv_bars(
         .limit(limit)
         .all()
     )
+
+
+def list_fx_daily_closes(
+    db: Session, *, symbol: str, limit: int = 21, coverage: dict | None = None,
+) -> list[tuple[date, float]]:
+    """Released FX closes only, newest first. Never use these as OHLC candles."""
+    from .source_health import completed_fx_closes
+    instrument = _supported_instrument_for_symbol(symbol)
+    if not instrument or instrument.exchange != "FX" or not 1 <= limit <= 5000:
+        raise ValueError("A registered FX pair and window of 1-5000 sessions are required.")
+    query = db.query(ResourceOhlcvBar).filter_by(
+        symbol=instrument.symbol, exchange="FX", interval="1d",
+    )
+    query = _apply_supported_instrument_scope(query, ResourceOhlcvBar, [instrument.symbol])
+    return completed_fx_closes(query, limit=limit, now=utc_now(), coverage=coverage)
 
 
 def _daily_range(limit: int) -> str:

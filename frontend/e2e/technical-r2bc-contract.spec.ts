@@ -90,7 +90,7 @@ test("ordinary SVG chart emits channel and direction paths and excludes mismatch
     for (const line of await page.locator('[data-indicator="supertrend"] path').all()) {
       expect((await line.boundingBox())?.width).toBeGreaterThan(0);
     }
-    await page.screenshot({ path: `../docs/exec-plans/active/technical-mcp-integration-20261112/evidence/r2bc-20261112/continuation/svg-${viewport.width}.png`, fullPage: true });
+    await page.screenshot({ path: test.info().outputPath(`svg-${viewport.width}.png`), fullPage: true });
   }
 });
 

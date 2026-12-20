@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from pathlib import Path
 import shutil
 import uuid
 
@@ -10,11 +9,12 @@ from alembic import command
 from sqlalchemy import create_engine, inspect, text
 
 from app.db.migrations import create_alembic_config
+from scripts.validation.workspace import run_output
 
 
 @contextmanager
 def _migration_directory():
-    root = Path(__file__).resolve().parents[2] / ".tmp" / "test_tw_unified_bar_migration"
+    root = run_output("test_tw_unified_bar_migration")
     root.mkdir(parents=True, exist_ok=True)
     directory = root / uuid.uuid4().hex
     directory.mkdir()
@@ -58,7 +58,9 @@ def test_unified_bar_identity_migration_preserves_legacy_market_semantics() -> N
         finally:
             engine.dispose()
 
-        command.upgrade(config, "head")
+        # The ORM bootstrap also supplies the later contribution index. Cross
+        # its owning revision so 0080 drops the index before 0076 drops venue.
+        command.upgrade(config, "20260904_0080")
 
         engine = create_engine(database_url)
         try:

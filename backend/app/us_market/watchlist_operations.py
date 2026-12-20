@@ -1,6 +1,7 @@
 """Bind US watchlist workflows to the catalog, resolved prices and explicit refresh operations."""
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import datetime, timezone
 
 from app.db.models import USStockMaster, USWatchlistItem
@@ -74,8 +75,20 @@ def _read_us_watchlist_resolved_daily_batch(
     symbols: list[str],
     bars: int,
     now: datetime | None = None,
+    radar_volume_dates: dict | None = None,
 ) -> dict[str, dict]:
     now = now or datetime.now(timezone.utc)
+    if radar_volume_dates is not None:
+        # Resolve the complete requested window first. Older candidates may
+        # affect eligibility and source selection even beyond the MA window.
+        def radar_projection(daily):
+            symbol = daily.identity.instrument.symbol
+            return _radar_projection(daily.projection, radar_volume_dates[symbol])
+
+        return USDailyOhlcvPlatform(db).read_many(
+            symbols=tuple(symbols), bars=bars, now=now,
+            to_date=expected_us_daily_price_date(now=now), project=radar_projection,
+        )
     return read_resolved_us_daily_bars_for_symbols(
         db=db,
         symbols=symbols,
@@ -83,6 +96,28 @@ def _read_us_watchlist_resolved_daily_batch(
         expected_trade_date=expected_us_daily_price_date(now=now),
         now=now,
     )
+
+
+def _radar_projection(projection: dict, volume_date) -> dict:
+    """Release unused history per symbol before the rest of the batch loads.
+
+    ResolvedBarSeries is strictly ordered. The shared lite radar uses at most
+    MA60 for price and the 20 bars before the volume reference for volume.
+    Keep the original window when a gap in valid OHLC rows or a lagged volume
+    reference might require older observations. Never fill or shift a date.
+    """
+    bars = projection.get("bars") or []
+    if len(bars) <= 60:
+        return {"bars": bars}
+    tail = bars[-60:]
+    for bar in tail:
+        if (not isinstance(bar, dict) or _parse_us_row_trade_date(bar.get("start_at")) is None
+                or any(watchlist_workflows._finite_float(bar.get(field)) is None
+                       for field in ("open_price", "high_price", "low_price", "close_price"))):
+            return {"bars": bars}
+    if volume_date is not None and _parse_us_row_trade_date(tail[19]["start_at"]) >= volume_date:
+        return {"bars": bars}
+    return {"bars": tail}
 
 
 def _refresh_us_watchlist_daily_through_platform(
@@ -194,6 +229,7 @@ def get_us_watchlist_ranking(
     use_intraday: bool = False,
     intraday_limit: int = 30,
     intraday_session_scope: str = "regular",
+    evaluated_at: datetime | None = None,
 ) -> dict:
     return watchlist_workflows.get_us_watchlist_ranking(
         db,
@@ -207,6 +243,7 @@ def get_us_watchlist_ranking(
         use_intraday=use_intraday,
         intraday_limit=intraday_limit,
         intraday_session_scope=intraday_session_scope,
+        evaluated_at=evaluated_at,
     )
 
 
@@ -221,6 +258,8 @@ def get_us_watchlist_technical_radar(
     calculation_limit: int = 100,
     use_intraday: bool = False,
     intraday_limit: int = 30,
+    history_reader: Callable | None = None,
+    evaluated_at: datetime | None = None,
 ) -> dict:
     ranking = get_us_watchlist_ranking(
         db=db,
@@ -231,18 +270,22 @@ def get_us_watchlist_technical_radar(
         sort_order="asc",
         use_intraday=use_intraday,
         intraday_limit=intraday_limit,
+        **({"evaluated_at": evaluated_at} if evaluated_at is not None else {}),
     )
-    symbols = [
-        normalize_us_symbol(row.get("symbol"))
+    volume_dates = {
+        symbol: _parse_us_row_trade_date(row.get("volume_trade_date"))
         for row in ranking.get("results", [])
-        if normalize_us_symbol(row.get("symbol"))
-    ]
+        if (symbol := normalize_us_symbol(row.get("symbol")))
+    }
+    symbols = list(volume_dates)
     histories: dict[str, list[TechnicalRadarBar]] = {}
-    dependencies = _us_watchlist_workflow_dependencies()
-    resolved_daily_by_symbol = dependencies.resolved_daily_batch_loader(
+    reader = history_reader or _us_watchlist_workflow_dependencies().resolved_daily_batch_loader
+    resolved_daily_by_symbol = reader(
         db=db,
         symbols=symbols,
         bars=calculation_limit,
+        radar_volume_dates=volume_dates,
+        **({"now": evaluated_at} if evaluated_at is not None else {}),
     )
 
     for symbol in symbols:

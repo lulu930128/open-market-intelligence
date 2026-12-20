@@ -13,6 +13,7 @@ from sqlalchemy.orm import sessionmaker
 
 from app.db.migrations import create_alembic_config
 from app.market.cross_market.relation_store import build_relation_registry_read
+from scripts.validation.workspace import run_output
 
 
 def sqlite_url(path: Path) -> str:
@@ -21,7 +22,7 @@ def sqlite_url(path: Path) -> str:
 
 @contextmanager
 def migration_directory():
-    root = Path(__file__).resolve().parents[2] / ".tmp" / "cross_market_migration"
+    root = run_output("cross_market_migration")
     root.mkdir(parents=True, exist_ok=True)
     directory = root / uuid.uuid4().hex
     directory.mkdir()

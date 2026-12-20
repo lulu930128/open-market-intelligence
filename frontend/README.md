@@ -137,12 +137,10 @@ API rewrite：
 
 ## 常用指令
 
+在 `frontend/` 內啟動日常開發伺服器，正式建置由既有發布流程執行。測試與預覽請用下方的隔離入口。
+
 ```powershell
 npm run dev
-npm run lint
-npx tsc --noEmit
-npm run build
-npm run test:e2e
 ```
 
 ## 主要元件責任
@@ -170,18 +168,28 @@ npm run test:e2e
 
 ## 驗證
 
-前端變更推送前建議執行：
+從 OMI 專案根目錄選用下列命令。預覽建置只複製指定的前端原始檔、設定與已安裝依賴，不複製 `.env` 或使用中網站的 `.next`。每次執行需要足夠的本機空間。
 
 ```powershell
-cd "C:\Open Market Intelligence\frontend"
-npm run lint
-npx tsc --noEmit
-npm run test:e2e
+.\scripts\run-safe-validation.ps1 -Profile frontend
+.\scripts\run-safe-validation.ps1 -Profile frontend -IncludeBuild
 ```
 
-正式版建置檢查：
+瀏覽器測試請用[共用入口](../docs/guides/development.md#isolated-test-runs)。下例執行圖表測試，每輪在專案 `temp/` 取得獨立目錄。
 
 ```powershell
-cd "C:\Open Market Intelligence\frontend"
-npm run build
+& C:/work/engineering/_shared/project-test-temp/ProjectTestTemp.ps1 -ProjectRoot $PWD.Path -Test {
+    Push-Location frontend
+    try {
+        node --test scripts/test-workspace.test.cjs
+        if ($LASTEXITCODE) { throw 'Workspace checks failed' }
+        .\node_modules\.bin\playwright.cmd test -c playwright.technical-r2bc.config.ts
+    } finally { Pop-Location }
+}
 ```
+
+一般網站可在同一區塊內改跑 `npm run test:e2e`。預覽版在建置及啟動時都將一般 API 導向本機隔離位置。需要正式服務驗收時，另行核對授權與 `PLAYWRIGHT_API_PROXY_TARGET`。獨立契約測試使用 `playwright.contract.config.ts`，需要 `/research` 的設定頁測試由一般網站套件執行。
+
+交易桌的測試需要專用的模擬服務，已獨立分組。先執行 `node scripts/test-frontend.mjs order-desk`，成功後在同一輪執行 `.\node_modules\.bin\playwright.cmd test -c playwright.order-desk.config.ts`。每輪只建置同一個預覽一次。
+
+新設定從 `scripts/test-workspace.cjs` 取得各套件的專屬目錄。建置放在 `preview/<suite>/frontend/`，測試證據放在 `playwright/<suite>/results/`。有啟用的 JSON 或 HTML 報表分別存放於同一套件的 `report.json` 與 `html/`。不要覆寫 `--output` 指向網站或文件目錄。

@@ -44,9 +44,17 @@ from app.market.tw_futures import (
     resolve_taiwan_futures_daily_refresh_window,
 )
 from app.market.tw_futures_jobs import record_taiwan_futures_quote_refresh_issue
+from app.market.tw_futures_months import ContractMonths, read_contract_months
 
 
 router = APIRouter()
+
+
+@router.get("/tw-futures/{symbol}/contract-months", response_model=ContractMonths)
+def contract_months(symbol: str, db: Session = Depends(get_db)):
+    if symbol not in ("TXF", "MXF", "TMF"):
+        raise HTTPException(status_code=422, detail="Unsupported futures product")
+    return read_contract_months(db, symbol)
 
 
 @router.get(

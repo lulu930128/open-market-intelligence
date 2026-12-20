@@ -20,7 +20,8 @@ from app.db.models import StockMaster
 @pytest.mark.parametrize("budget,capabilities,expected,mode,realtime", [
     ({}, ["technical.relative_strength", "technical.price_map"], 45, "data_only", "cache_only"),
     ({"max_total_seconds": 12}, ["technical.relative_strength", "technical.price_map"], 12, "data_only", "cache_only"),
-    ({}, ["technical.price_map"], 25, "data_only", "cache_only"),
+    ({}, ["technical.price_map"], 45, "data_only", "cache_only"),
+    ({"max_total_seconds": 12}, ["technical.price_map"], 12, "data_only", "cache_only"),
     ({}, ["fundamentals.financials", "technical.structure", "quote.snapshot"], 45, "full", "cache_only"),
     ({"max_total_seconds": 12}, ["fundamentals.financials", "technical.structure", "quote.snapshot"], 12, "full", "cache_only"),
     ({}, ["fundamentals.financials", "technical.structure", "quote.snapshot"], 45, "full", "prefer_live"),

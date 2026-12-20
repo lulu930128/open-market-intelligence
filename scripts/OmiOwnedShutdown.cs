@@ -26,6 +26,22 @@ namespace Omi.OwnedShutdown {
     }
 
     internal static class Wire {
+        // Only the disposable launcher and its child use this path. Never accept a
+        // caller-defined directory, another checkout or a link as a fixture root.
+        internal static string FixtureParent(string repo) {
+            var value = Environment.GetEnvironmentVariable("PROJECT_TEST_TEMP");
+            if (String.IsNullOrEmpty(value) || !Path.IsPathRooted(value)) throw new IOException("TEST_RUN_REQUIRED");
+            var run = new DirectoryInfo(value);
+            Guid id;
+            if (!run.Exists || run.Parent == null ||
+                !String.Equals(run.Parent.FullName, Path.Combine(Path.GetFullPath(repo), "temp"), StringComparison.OrdinalIgnoreCase) ||
+                !run.Name.StartsWith("run-", StringComparison.Ordinal) || !Guid.TryParseExact(run.Name.Substring(4), "N", out id))
+                throw new IOException("TEST_RUN_REQUIRED");
+            for (var dir = run; dir != null; dir = dir.Parent)
+                if ((dir.Attributes & FileAttributes.ReparsePoint) != 0) throw new IOException("LINKED_TEST_RUN");
+            return Path.Combine(run.FullName, "owned-shutdown") + Path.DirectorySeparatorChar;
+        }
+
         // .NET Framework creates redirected stdin writers from Console.InputEncoding.
         // UTF-8 console hosts otherwise prepend a BOM to the first JSON frame.
         static Wire() { Console.InputEncoding = new UTF8Encoding(false); }
@@ -870,7 +886,7 @@ namespace Omi.OwnedShutdown {
         }
         LauncherSession(string repo, string output, string python, string scenario) {
             root = Path.GetFullPath(output);
-            var allowed = Path.Combine(Path.GetFullPath(repo), ".tmp", "owned-shutdown") + Path.DirectorySeparatorChar;
+            var allowed = Wire.FixtureParent(repo);
             if (!root.StartsWith(allowed, StringComparison.OrdinalIgnoreCase) || Directory.Exists(root)) throw new IOException("FRESH_DISPOSABLE_ROOT_REQUIRED");
             Wire.PrivateDirectory(root, true);
             bool created;
@@ -973,7 +989,7 @@ namespace Omi.OwnedShutdown {
                 if (boot["launcher_pid"] != launcherPid.ToString() || boot["launcher_created"] != Wire.Created(owner) ||
                     boot["runner_pid"] != self.Id.ToString() || boot["runner_created"] != Wire.Created(self)) throw new IOException("OWNER_MISMATCH");
                 var root = Path.GetFullPath(boot["journal"]);
-                if (!root.StartsWith(Path.Combine(Path.GetFullPath(repo), ".tmp", "owned-shutdown") + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) throw new IOException("DISPOSABLE_ROOT_REQUIRED");
+                if (!root.StartsWith(Wire.FixtureParent(repo), StringComparison.OrdinalIgnoreCase)) throw new IOException("DISPOSABLE_ROOT_REQUIRED");
                 Wire.PrivateDirectory(root, false);
                 // Fixed entry, direct base interpreter, no cmd.exe or arbitrary argv.
                 using (var child = Wire.Start(python, "-I -S -B " + Wire.Quote(Path.Combine(repo, "backend", "tests", "fixtures", "owned_shutdown_child.py")), repo)) {

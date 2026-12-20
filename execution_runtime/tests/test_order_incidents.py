@@ -12,7 +12,7 @@ from .fake_sdk import ACCOUNT, DAY, NOW, FakeSession, command
 
 class OrderIncidentTests(unittest.TestCase):
     def setUp(self):
-        self.temp = TemporaryDirectory(dir=Path(__file__).resolve().parent)
+        self.temp = TemporaryDirectory()
         self.sdk = FakeSession()
         self.runtime = ExecutionRuntime(Path(self.temp.name) / "journal.sqlite", account_id=ACCOUNT,
             trade_date=DAY, session_factory=self.sdk.binding, clock=lambda: NOW)

@@ -24,6 +24,7 @@ from app.db.models import (
 )
 from app.http_client import new_session
 from app.market.providers import taifex
+from app.market.providers.kgi_futures import KgiFuturesFeed
 from app.observability.provider_health import list_provider_events, record_provider_event
 from app.observability.provider_http import provider_http_failure, translate_provider_http_errors
 from app.market.trading_calendar import (
@@ -1234,15 +1235,29 @@ def parse_taifex_mis_intraday_payload(
     return bars
 
 
-def _configured_kgi_settings() -> list[str]:
-    fields = {
-        "KGI_API_KEY": settings.kgi_api_key,
-        "KGI_API_SECRET": settings.kgi_api_secret,
-        "KGI_ACCOUNT": settings.kgi_account,
-        "KGI_CERT_PATH": settings.kgi_cert_path,
-        "KGI_API_BASE_URL": settings.kgi_api_base_url,
-    }
-    return [name for name, value in fields.items() if str(value or "").strip()]
+def _kgi_snapshot(symbols, session, feed, now):
+    requested = normalize_taiwan_futures_symbols(symbols)
+    session = normalize_taiwan_futures_session(session)
+    state, tick = feed.snapshot() if feed is not None else ("FUTURES_LEASE_REQUIRED", None)
+    if requested != ["TXF"]:
+        return "TXF_ONLY", None, None
+    if tick is None:
+        return state, None, None
+    age = (now - tick.timestamp).total_seconds()
+    if age < 0 or age > TAIWAN_FUTURES_LIVE_QUOTE_MAX_AGE_SECONDS:
+        return "FUTURE_TICK" if age < 0 else "STALE_TICK", None, None
+    window = build_taiwan_futures_market_status(now=tick.timestamp)
+    observed = window["current_session"]
+    if not observed or session not in {"auto", observed}:
+        return "SESSION_MISMATCH", None, None
+    return "READY", tick, window
+
+
+def kgi_futures_readiness(*, symbols="TXF", session="auto", feed: KgiFuturesFeed | None = None):
+    state, tick, _ = _kgi_snapshot(symbols, session, feed, taiwan_now())
+    return dict(provider=KGI_PROVIDER, interface="FutQuote.Tick_Future_v0",
+                supported_symbols=["TXF"], state=state, ready=tick is not None,
+                quote_time=tick.timestamp if tick else None, trading_enabled=False)
 
 
 def fetch_kgi_taiwan_futures_quotes(
@@ -1250,21 +1265,28 @@ def fetch_kgi_taiwan_futures_quotes(
     symbols: Iterable[str] | str | None = None,
     session: str = "auto",
     active_only: bool = True,
+    feed: KgiFuturesFeed | None = None,
 ) -> list[dict[str, Any]]:
-    normalize_taiwan_futures_symbols(symbols)
-    normalize_taiwan_futures_session(session)
-
-    configured_settings = _configured_kgi_settings()
-    if not configured_settings:
+    now = taiwan_now()
+    state, tick, window = _kgi_snapshot(symbols, session, feed, now)
+    if not tick:
         raise TaiwanFuturesFetchError(
-            "KGI Taiwan futures provider is selected but no KGI settings are configured. "
-            "Set KGI_API_KEY/KGI_API_SECRET/KGI_ACCOUNT or use TAIWAN_FUTURES_QUOTE_PROVIDER=taifex_mis."
+            f"KGI Taiwan futures provider is selected but unavailable: {state}."
         )
-
-    raise TaiwanFuturesFetchError(
-        "KGI Taiwan futures provider slot is configured but the API adapter is not implemented yet. "
-        "Wire the KGI SDK/API response mapping in fetch_kgi_taiwan_futures_quotes()."
-    )
+    if not active_only:
+        raise TaiwanFuturesFetchError("KGI TXF does not provide a complete contract chain.")
+    product = TAIWAN_FUTURES_PRODUCTS["TXF"]
+    return [dict(provider=KGI_PROVIDER, market="TAIFEX", symbol=product.symbol,
+                 product_code=product.product_code, product_name=product.product_name,
+                 contract_symbol=tick.contract, contract_month=tick.month,
+                 session=window["current_session"], trade_date=window["current_session_start_at"].date(),
+                 quote_time=tick.timestamp, fetched_at=now, open_price=tick.open,
+                 high_price=tick.high, low_price=tick.low, last_price=tick.close,
+                 total_volume=tick.total_volume, reference_price=None, settlement_price=None,
+                 change=None, change_pct=None, amplitude_pct=None, open_interest=None,
+                 bid_price=None, bid_size=None, ask_price=None, ask_size=None,
+                 source="KGI SuperPy FutQuote Tick_Future_v0", source_url=None,
+                 raw_payload_json=json.dumps(vars(tick), default=str))]
 
 
 def fetch_taiwan_futures_quotes(
@@ -1273,6 +1295,7 @@ def fetch_taiwan_futures_quotes(
     session: str = "auto",
     active_only: bool = True,
     provider: str | None = None,
+    kgi_feed: KgiFuturesFeed | None = None,
 ) -> list[dict[str, Any]]:
     normalized_symbols = normalize_taiwan_futures_symbols(symbols)
     resolved_session = resolve_taiwan_futures_session(session)
@@ -1282,6 +1305,7 @@ def fetch_taiwan_futures_quotes(
             symbols=normalized_symbols,
             session=resolved_session,
             active_only=active_only,
+            feed=kgi_feed,
         )
 
     fetched_at = datetime.now(TAIWAN_TZ)

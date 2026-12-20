@@ -11,8 +11,10 @@ import uuid
 
 import pytest
 
+from scripts.validation.workspace import run_output
+
 ROOT = Path(__file__).resolve().parents[2]
-OUT = ROOT / '.tmp/us-r1-b4-disposable'
+OUT = run_output('us-r1-b4-disposable')
 
 
 @pytest.fixture(autouse=True)

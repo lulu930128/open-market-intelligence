@@ -83,7 +83,7 @@ class ServiceTests(unittest.TestCase):
 
     @contextmanager
     def managed_pipe(self, now, startup_hook=None):
-        with TemporaryDirectory(dir=Path(__file__).parent) as directory:
+        with TemporaryDirectory() as directory:
             path = Path(directory)
             factory = Factory()
             runtime = ExecutionRuntime(path / "journal.sqlite", account_id=None, trade_date=DAY,
@@ -232,7 +232,7 @@ class ServiceTests(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "nt", "Windows pipe acceptance")
     def test_same_user_pipe_status_query_reconnect_stop_and_informational_source_hash(self):
-        with TemporaryDirectory(dir=Path(__file__).parent) as directory:
+        with TemporaryDirectory() as directory:
             path = Path(directory)
             sdk = FakeSession()
             with ExecutionRuntime(path / "journal.sqlite", account_id=ACCOUNT, trade_date=DAY,
@@ -277,7 +277,7 @@ class ServiceTests(unittest.TestCase):
                     self.assertEqual(sdk.broker.attempts, [])
 
     def test_source_change_never_blocks_exact_cancel_or_strategy_manual_exit(self):
-        with TemporaryDirectory(dir=Path(__file__).parent) as directory:
+        with TemporaryDirectory() as directory:
             sdk = FakeSession()
             with ExecutionRuntime(Path(directory) / "journal.sqlite", account_id=ACCOUNT, trade_date=DAY,
                 session_factory=sdk.binding, clock=lambda: NOW) as runtime:

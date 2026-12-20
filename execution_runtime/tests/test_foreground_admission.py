@@ -18,7 +18,7 @@ from .test_connection_lifecycle import eventually
 
 class ForegroundAdmissionTests(unittest.TestCase):
     def setUp(self):
-        self.temp = TemporaryDirectory(dir=Path(__file__).parent)
+        self.temp = TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.sdk = FakeSession()
         self.runtime = ExecutionRuntime(Path(self.temp.name) / "native.sqlite", account_id=ACCOUNT,

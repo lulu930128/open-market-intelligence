@@ -19,7 +19,7 @@ from .test_native import SETTINGS, sdk_fixture
 
 class HeadlessTests(unittest.TestCase):
     def setUp(self):
-        self.directory = TemporaryDirectory(dir=Path(__file__).resolve().parent)
+        self.directory = TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         self.sdk = FakeSession(callback_before_return=True)
         self.lease = OwnerLease(Path(self.directory.name) / "native-session")

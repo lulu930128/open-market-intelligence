@@ -13,6 +13,7 @@ from app.jobs import history_archive as roll
 from app.dispatch.report_archive import archive_reports
 from app.raw_results.archive import _read
 from app.db.market_history_files import atomic_json, file_hash
+from app.db.market_history_staging import history_staging
 from app.db.market_history_publish import publish
 from app.db.market_history_capture import range_filter
 from app.db.market_history import _tw_snapshot
@@ -90,6 +91,19 @@ def test_snapshot_reader_join_and_fail_closed(tmp_path, monkeypatch, caplog, own
     else:
         roll._capture_snapshot(*args)
         assert calls == [("direct", (roll.PROJECT_ROOT, *args))]
+
+
+def test_history_staging_is_private_and_separate_from_test_retention(tmp_path):
+    with pytest.raises(ValueError, match="prefix"):
+        history_staging(tmp_path, prefix="../out-")
+    assert not (tmp_path / "data").exists()
+    with history_staging(tmp_path, prefix="cold-index-") as first, history_staging(tmp_path, prefix="rolling-") as second:
+        paths = Path(first), Path(second)
+        assert paths[0] != paths[1]
+        assert all(path.parent == tmp_path / "data" / "market-history-staging" for path in paths)
+        (paths[0] / "synthetic.csv").write_text("a,b", encoding="utf-8")
+        assert not (tmp_path / "tmp").exists()
+    assert not any(path.exists() for path in paths)
 
 
 def test_revision_queue_rejects_unexpected_parent(tmp_path, monkeypatch):

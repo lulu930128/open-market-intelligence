@@ -8,7 +8,9 @@
 }
 ```
 
-[取樣程式](quote_quality_tw_status.py) 先透過 Launcher 的 ExecutionStatus 核對程序，再沿本機 Native 控制管道讀取 61 次 TW status，每次讀完等一秒。程式不啟動服務、不登入、不訂閱、不重新連線、不讀取 Journal、不派送交易指令。結束後再次核對 Launcher、來源及身分，將固定的 JSONL 交給[既有離線分析器](quote_quality.md)。
+[診斷入口](quote_quality_tw_status.py) 先透過 Launcher 的 ExecutionStatus 核對程序，將預期的閘道 PID 交給一次性的 [Runtime 觀測程式](../../execution_runtime/diagnostics/tw_quote_status.py)。只有觀測程式會透過本機控制管道讀取 TW status，總共 61 次，間隔一秒。它只接受 `--expected-pid`，每次讀取上限五秒，輸出篩選過的報價 JSONL。成功時另回傳 `omi.tw.quote-status.v1` 收據。
+
+程式不啟動服務、不登入、不訂閱、不重新連線、不讀取 Journal、不派送交易指令。身分改變或中途失敗會保留部分資料並停止。完整取樣後再核對 Launcher、來源及身分，將固定的 JSONL 交給[既有離線分析器](quote_quality.md)。
 
 每輪使用 `PROJECT_TEST_TEMP` 下的 `tw-status-<request_id>/`。原始行情快照 `snapshots.jsonl` 及報表 `report.json` 僅留本機。只有完整通過核對才寫入 `receipt.json`。未完成時保留已取得的快照，無自動重試。此工具由操作人員按需啟動，沒有常駐工作或 Native 載入步驟。
 
@@ -17,5 +19,9 @@
 下列隔離測試不連正式環境。
 
 ```powershell
-python -I -B -m unittest discover -s scripts/diagnostics -p 'test_quote_quality*.py'
+& C:/work/engineering/_shared/project-test-temp/ProjectTestTemp.ps1 -ProjectRoot $PWD.Path -Test {
+    .\.venv\Scripts\python.exe -I -B -m unittest discover -s scripts/diagnostics -p 'test_quote_quality*.py'
+    if ($LASTEXITCODE) { throw 'Offline diagnostic failed' }
+    .\.venv\Scripts\python.exe -B -m unittest execution_runtime.tests.test_tw_quote_status execution_runtime.tests.test_boundaries
+}
 ```

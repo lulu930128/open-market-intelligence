@@ -5,6 +5,7 @@ import { formatPct, formatPrice } from "@/components/stock-detail/stockDetailFor
 import type { LoadState } from "@/components/stock-detail/stockDetailTypes";
 import type { StockPriceMapRead, StockPriceMapZoneRead } from "@/types/market";
 import { useMemo, useState } from "react";
+import { PriceMapHorizons } from "./PriceMapHorizons";
 
 type PositionedZone = {
   actualTop: number;
@@ -321,6 +322,7 @@ export default function StockPriceMap({
             </div>
           ) : null}
           {!map && loadState !== "error" ? <PriceMapSkeleton /> : null}
+          {map?.horizon_comparison && <PriceMapHorizons comparison={map.horizon_comparison} />}
 
           {map && axisReady ? (
             <div className="px-4 pb-3 pt-4">

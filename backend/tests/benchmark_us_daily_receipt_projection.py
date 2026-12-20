@@ -131,10 +131,8 @@ def run(samples):
               "stage_note": "inclusive spans overlap; Query includes execute/fetch/ORM; resolver span below excludes repository",
               "source_sha256": sha256(Path(daily_price_repository.__file__).read_bytes()).hexdigest(),
               "cases": {}}
-    fixture_root = Path(".tmp/g3-receipt-benchmark")
-    fixture_root.mkdir(parents=True, exist_ok=True)
     for shared in (True, False):
-        with tempfile.TemporaryDirectory(dir=fixture_root) as directory:
+        with tempfile.TemporaryDirectory(prefix="g3-receipt-") as directory:
             engine = create_engine(f"sqlite:///{Path(directory) / 'fixture.db'}")
             try:
                 Base.metadata.create_all(engine)

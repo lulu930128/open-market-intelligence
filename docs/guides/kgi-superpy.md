@@ -4,6 +4,28 @@ KGI SuperPy is an optional integration for selected Taiwan stock live quotes and
 
 ## What the integration does
 
+### Taiwan futures · offline adapter
+
+The [KGI Futures platform](https://www.kgif.com.tw/zh-tw/individual-trading-platform-api) lists SuperPy for domestic futures.
+Its [tick contract](https://superpy.kgieworld.com.tw/kgipythonapi/guide/fut/quoteSubscribeTick)
+documents TXF only. OMI accepts the dedicated [FutQuote callback](https://superpy.kgieworld.com.tw/kgipythonapi/guide/fut/quoteSetCB)
+for a single monthly TXF symbol. The expiry letter and year digit follow the
+[TAIFEX contract coding scheme](https://www.taifex.com.tw/file/taifex/CHINESE/11/TechDocs/4/%E6%9C%9F%E4%BA%A4%E6%89%80TCPIP_TMP_v2.18.4.pdf#page=165).
+The installed kgisuperpy 2.1.0 Python wrapper exposes FutQuote separately from Quote.
+
+The adapter is inactive by default. Automatic selection still uses TAIFEX MIS.
+Calling `kgi_futures_readiness()` without a feed returns `FUTURES_LEASE_REQUIRED`.
+It does not inspect credentials, contact KGI or reuse an equity connection.
+An authorized futures session owner must supply a dedicated SDK instance and verify entitlement before
+binding a fresh `KgiFuturesFeed`. That owner controls subscription, disconnect and cleanup,
+including calling `feed.close()` at disconnect and discarding the lease. No runtime owner is enabled yet.
+Only the explicit read path `fetch_taiwan_futures_quotes(provider="kgi", symbols="TXF", kgi_feed=feed)`
+consumes a recent tick. The snapshot cannot provide a full chain, order book or order routing.
+The night session uses the start date for grouping while retaining the exchange event timestamp.
+SDK connection, permission, live contract rollover, timing and callback acceptance remain unverified.
+
+### Taiwan equities
+
 For the Taiwan stock currently open in the interface, OMI can request:
 
 - live trades;

@@ -127,6 +127,7 @@ def test_selected_watchlist_sql_budget_does_not_grow_per_symbol(db):
             statements.clear()
             result = build_tw_workspace_watchlist(db, watchlist_limit=limit, now=at(14))
             assert len(result["items"]) == limit
+            assert sum("FROM watchlist_group" in statement for statement in statements) == 1
             counts.append(len(statements))
         assert max(counts) <= counts[0] + 2, counts
         assert max(counts) <= 30, counts
@@ -135,6 +136,102 @@ def test_selected_watchlist_sql_budget_does_not_grow_per_symbol(db):
         print(f"watchlist SQL statements (1/20/100 symbols): {counts}")
     finally:
         event.remove(db.bind, "before_cursor_execute", record)
+
+
+def test_summary_reuses_only_same_cutoff_rows_and_never_leaks_to_next_read(db):
+    from app.market.tw_current_market_repository import summary_read_scope
+    from app.market.tw_current_market_platform import read_taiwan_current_index
+    queries = []
+    def record(_conn, _cursor, statement, _parameters, _context, _many):
+        if "FROM taiwan_current_index_snapshot" in statement:
+            queries.append(statement)
+    event.listen(db.bind, "before_cursor_execute", record)
+    try:
+        def read(clock, amount=False):
+            return read_taiwan_current_index(db, index_id="TAIEX", requested_at=clock, require_trade_value=amount)
+        with summary_read_scope():
+            read(at(10))
+            initial = len(queries)
+            assert initial > 0
+            read(at(10), True)
+            assert len(queries) == initial
+            read(at(11))
+            assert len(queries) == initial * 2
+        with summary_read_scope():
+            read(at(10))
+            assert len(queries) == initial * 3
+    finally:
+        event.remove(db.bind, "before_cursor_execute", record)
+
+
+def test_quote_bundle_reuses_candidates_only_for_identical_storage_requests(db):
+    from app.market.public_quote_repository import quote_depth_read_scope
+    from app.market_data.contracts import MarketSession
+
+    seed(db, count=2)
+    instrument = resolve_taiwan_instrument(db, "2000")
+    other = resolve_taiwan_instrument(db, "2001")
+    queries = []
+
+    def record(_conn, _cursor, statement, *_args):
+        if "FROM taiwan_stock_quote_snapshot" in statement:
+            queries.append(statement)
+
+    def read(target=instrument, **kwargs):
+        params = {"requested_at": at(11), "max_candidates": 2, **kwargs}
+        return TaiwanPublicQuoteRepository(db).load_quote_candidates(target, **params)
+
+    event.listen(db.bind, "before_cursor_execute", record)
+    try:
+        with quote_depth_read_scope():
+            before = read()
+            initial = len(queries)
+            assert initial
+            assert read() == before
+            assert len(queries) == initial
+            for change in ({"target": other}, {"requested_at": at(10)}, {"max_candidates": 1},
+                           {"trade_date": DAY}, {"prefer_price_limits": True},
+                           {"allowed_sessions": (MarketSession.CONTINUOUS,)}):
+                start = len(queries)
+                read(**change)
+                assert len(queries) > start
+        start = len(queries)
+        with quote_depth_read_scope():
+            assert read() == before
+            assert len(queries) > start
+    finally:
+        event.remove(db.bind, "before_cursor_execute", record)
+
+
+def test_quote_scope_releases_instrument_and_schema_after_failure(db):
+    from app.market.public_quote_repository import quote_depth_read_scope
+    from app.market.tw_current_market_repository import current_market_schema
+
+    seed(db, count=2)
+    with pytest.raises(RuntimeError, match="read failed"):
+        with quote_depth_read_scope():
+            instrument = resolve_taiwan_instrument(db, "2001")
+            schema = current_market_schema(db)
+            assert resolve_taiwan_instrument(db, " 2001 ") is instrument
+            assert resolve_taiwan_instrument(db, "2000") != instrument
+            assert current_market_schema(db) is schema
+            with Session(db.bind) as other:
+                assert resolve_taiwan_instrument(other, "2001") is not instrument
+                assert current_market_schema(other) is not schema
+            raise RuntimeError("read failed")
+    db.query(StockMaster).filter_by(stock_id="2001").update({"market": "TPEX"})
+    assert resolve_taiwan_instrument(db, "2001").venue == "TPEX"
+    assert current_market_schema(db) is not schema
+
+
+def test_index_avoids_loading_equity_event_history():
+    from types import SimpleNamespace
+    from app.market import tw_corporate_events as events
+    with patch.object(events, "read_taiwan_corporate_event_cache") as cache:
+        result = events.read_taiwan_instrument_event_evidence(
+            instrument=SimpleNamespace(instrument_type="index", venue="TWSE", symbol="TAIEX"), available_at=at(15))
+        assert not result["events"] and not result["required_families"]
+        cache.assert_not_called()
 
 
 def test_released_watchlist_only_loads_quotes_for_unresolved_symbols(db):

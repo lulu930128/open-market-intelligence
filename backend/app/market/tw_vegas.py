@@ -100,10 +100,16 @@ def vegas_series(series, basis: date) -> VegasSeries:
         points=tunnel_points(days[::-1], closes[::-1], lows[::-1], factors))
 
 
-def read_vegas(db, symbol, *, basis=None, cutoff=None):
+def read_tunnel_bars(db, symbol, *, basis, cutoff):
     cutoff = cutoff or datetime.now(TAIWAN_TZ)
     basis = basis or expected_daily_research_date(now=cutoff)
     series = TaiwanBarService(db).read_bars(instrument_id=symbol, interval="1d",
         to_time=datetime.combine(basis, time.max, TAIWAN_TZ), requested_at=cutoff,
         include_partial=False, limit=VEGAS_HISTORY, price_view="analysis", analysis_anchor=basis)
-    return vegas_series(series, basis)
+    return series
+
+
+def read_vegas(db, symbol, *, basis=None, cutoff=None):
+    cutoff = cutoff or datetime.now(TAIWAN_TZ)
+    basis = basis or expected_daily_research_date(now=cutoff)
+    return vegas_series(read_tunnel_bars(db, symbol, basis=basis, cutoff=cutoff), basis)

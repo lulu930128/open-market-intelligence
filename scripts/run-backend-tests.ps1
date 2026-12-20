@@ -7,7 +7,16 @@ $ErrorActionPreference = "Stop"
 $repoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "..")).Path
 $backendDir = Join-Path $repoRoot "backend"
 $python = Join-Path $repoRoot ".venv\Scripts\python.exe"
-$pycacheDir = Join-Path ([System.IO.Path]::GetTempPath()) "omi_pycache_pytest"
+. (Join-Path $PSScriptRoot 'validation/test-workspace.ps1')
+if (!$env:PROJECT_TEST_TEMP) {
+    Invoke-OmiTestEntry -ProjectRoot $repoRoot -Entry $PSCommandPath -Options $PSBoundParameters
+    return
+}
+$run = Get-OmiTestRun -ProjectRoot $repoRoot
+$pycacheDir = Join-Path $run 'pycache'
+if (!($PytestArgs -match '^--basetemp(=|$)')) {
+    $PytestArgs += @('--basetemp', (Join-Path $run ('pytest-' + [Guid]::NewGuid().ToString('N'))))
+}
 
 if (-not (Test-Path -LiteralPath $backendDir)) {
     throw "Missing backend directory: $backendDir"
@@ -29,7 +38,7 @@ $env:PYTHONPYCACHEPREFIX = $pycacheDir
 
 Push-Location -LiteralPath $repoRoot
 try {
-    & $python -m pytest -p no:cacheprovider @PytestArgs
+    & $python -m pytest -p scripts.validation.pytest_workspace -p no:cacheprovider @PytestArgs
     exit $LASTEXITCODE
 }
 finally {

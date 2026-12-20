@@ -21,14 +21,14 @@
 
 [隔離驗收程式](quote_quality_acceptance.py) 逐案啟動兩個獨立 Python 程序，檢查報表內容完全一致，另實際中斷一個讀完首段的子程序。只有成功才產生 `acceptance.json`。保留錄製分段、各案原報表與 `*.repeat.json`。中斷後由首段完整重讀，沒有持久游標或自動接續尾端。輸入需固定不變，重跑後核對每段雜湊。輸出檔已存在時會拒絕覆蓋。
 
-如果本機保留歷史收據，可加 `--saved`。下列完整比較另用先前的五份報表與原始分析器。缺少其中一項時，省略相應選項即可跑其他驗收。舊程式固定從 `tmp/quote-quality/phase1-baseline/quote_quality.py` 讀入，只有符合本次基線 SHA-256 才會執行。
+如果本機保留歷史收據，可加 `--saved`。下列完整比較另用先前的五份報表與原始分析器。缺少其中一項時，省略相應選項即可跑其他驗收。舊程式固定從 `data/verification/quote-quality/phase1-baseline/quote_quality.py` 讀入，只有符合本次基線 SHA-256 才會執行。
 
 ```powershell
 & C:/work/engineering/_shared/project-test-temp/ProjectTestTemp.ps1 -ProjectRoot $PWD.Path -Test {
     $tool = 'scripts/diagnostics/quote_quality.py'
     $run = 'scripts/diagnostics/quote_quality_acceptance.py'
     $out = Join-Path $env:PROJECT_TEST_TEMP 'quote-quality'
-    python -I -B $run --saved --baseline-dir tmp/quote-quality/replay --compare-phase1 --output-dir $out
+    python -I -B $run --saved --baseline-dir data/verification/quote-quality/replay --compare-phase1 --output-dir $out
 
     $saved = 'docs/exec-plans/active'
     python -I -B $tool "$saved/native-market-processes-20261211/adoption/18c-tw-quote.json" --kind saved
@@ -77,7 +77,7 @@
 
 ### 2026-12-14 隔離驗收
 
-Windows、Python 3.13.9，27 項單元及 CLI 測試通過。完整驗收各跑兩次，11 案報表逐位元相同。結果摘要與原報表在本機 `tmp/quote-quality/phase234-03/`。重跑時請用新目錄。
+Windows、Python 3.13.9，27 項單元及 CLI 測試通過。完整驗收各跑兩次，11 案報表逐位元相同。結果摘要與原報表在本機 `data/verification/quote-quality/phase234-03/`。重跑時請用新目錄。
 
 - 歷史 5 案。美股 PRE、PRE_LATE、REGULAR 分別 1、1、121 筆。台股 2 張快照，其中一張巢狀收據含兩組證據，`"10098.0"` 識別為有效量。四份舊歷史報表與原合成檔的既有欄位均一致。無歷史佇列深度或丟棄量可供比較。
 - 合成 6 案。原 5 列分成 Common 和 Odd 兩組，Common 最小差 −125,000 µs、重複 ID 一次、溢位 2 次。另測 2 筆相隔 60 秒、5 筆不同精度、32 次佇列投遞、10,000 筆前段及 100,000 筆全檔。佇列使用容量 8 的 Python Queue，暫停消費，8 筆依序取出、24 筆明確丟棄。這是受控壓力情境。

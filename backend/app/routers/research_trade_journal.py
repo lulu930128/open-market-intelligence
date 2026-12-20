@@ -16,6 +16,9 @@ from sqlalchemy.orm import Session
 
 from app.db.session import get_db
 from app.research import trade_journal_http_service as service
+from app.research import futures_study
+from app.market.tw_stock_futures import refresh_contracts
+from app.market.providers.taifex_index_margin import fetch_margins
 from app.research.stock_nomination import StockNomination, create_nominations, ProposalDiscovery, discover_proposals_command
 from app.research.proposal_monitor import read_proposal_monitor
 from app.research.screening_contract import ResearchCategory, ScreeningFamily, ScreeningSubtype
@@ -143,6 +146,53 @@ def get_vegas_history_chart(symbol: str, market: Literal["TW", "US"], basis: dat
     if result is None:
         raise HTTPException(404, detail="VEGAS_HISTORY_UNAVAILABLE")
     return result
+
+
+@router.get("/futures-study")
+def futures_instruments(symbol: str = Query(pattern=r"^(TMF|TXF|MXF|[0-9]{4,6})$"),
+                        db: Session = Depends(get_db)):
+    return futures_study.instruments(db, symbol)
+
+
+@router.post("/futures-study")
+def futures_preview(payload: futures_study.Scenario, db: Session = Depends(get_db)):
+    try:
+        return futures_study.evaluate(db, payload)
+    except ValueError as error:
+        raise HTTPException(422, detail=str(error)) from error
+
+
+@router.post("/futures-study/stock-refresh")
+def refresh_stock_contracts():
+    result = refresh_contracts()
+    return {k: result[k] for k in ("status", "as_of", "refresh_error")}
+
+
+@router.post("/futures-study/index-margin")
+def index_margin_reference():
+    return fetch_margins()
+
+
+@router.get("/swing-board")
+def swing_board(market: Literal["TW", "US"], limit: int = Query(30, ge=1, le=500),
+                offset: int = Query(0, ge=0, le=100000),
+                stage: Literal["all", "early", "review"] = "all", db: Session = Depends(get_db)):
+    from app.jobs.scheduler import read_swing_board
+    return read_swing_board(db, market, limit, stage, offset)
+
+
+@router.get("/swing-board/{symbol}")
+def swing_detail(symbol: str, market: Literal["TW", "US"], wait: int = Query(5, ge=1, le=20),
+                 db: Session = Depends(get_db)):
+    from app.db.models import utc_now
+    from app.market.price_map_horizons import read_horizon_map
+    from app.us_market.structure_map import read_map
+    if not re.fullmatch(r"[0-9]{4,6}" if market == "TW" else r"[A-Z0-9][A-Z0-9.-]{0,15}", symbol):
+        raise HTTPException(422, detail="INVALID_MARKET_SYMBOL")
+    data = read_horizon_map(db=db, stock_id=symbol, wait=wait) if market == "TW" else read_map(
+        db, symbol, utc_now(), wait=wait)
+    return {key: data.get(key) for key in ("market", "stock_id", "status", "reference", "missing",
+                                         "warnings", "limitations", "horizon_comparison")}
 
 
 @router.get("/vegas")

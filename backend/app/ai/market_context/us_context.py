@@ -1649,6 +1649,15 @@ def read_us_stock_context(
     if company_profile is not None:
         envelope["data"]["compact"]["company_profile"] = company_profile
     envelope["data"]["compact"]["fundamentals"] = financials
+    if "technical.price_map" in requested_capability_set and not is_index:
+        from app.us_market.structure_map import read_map
+        price_map = read_map(db, normalized_symbol, context_now, requested=requested_trade_date_value,
+                             parameters=((market_data_params or {}).get("capability_parameters") or {}).get("technical.price_map"))
+        envelope["data"]["price_map"] = price_map
+        envelope["data"]["compact"]["price_map"] = price_map
+        envelope["data"]["compact"].setdefault("freshness_by_capability", {})["technical.price_map"] = {
+            "status": price_map["status"], "trade_date": price_map["reference"]["trade_date"],
+            "decision_usable": False, "missing": price_map["missing"]}
     if resolved_research.get("technical_advanced"):
         envelope["data"]["technical_advanced"] = resolved_research["technical_advanced"]
         envelope["data"]["compact"]["technical_advanced"] = resolved_research["technical_advanced"]

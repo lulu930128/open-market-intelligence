@@ -130,7 +130,7 @@ def test_current_source_diagnostic_stays_memory_only_without_application_import(
     function = next(node for node in tree.body
                     if isinstance(node, ast.FunctionDef) and node.name == 'database_binding_metadata')
     engine = SimpleNamespace(url='synthetic-url')
-    namespace = dict(engine=engine, _binding_engine=engine, _binding_url=engine.url,
+    namespace = dict(engine=engine, _binding_engine=engine, _binding_url=engine.url, _last_postgres_binding=None,
                      _binding_target={'kind': 'fixture'}, _binding_captured_at='fixture',
                      settings=SimpleNamespace(database_url=engine.url), make_url=lambda value: value,
                      ArgumentError=ValueError, os=SimpleNamespace(getpid=lambda: 42))
@@ -140,6 +140,12 @@ def test_current_source_diagnostic_stays_memory_only_without_application_import(
     assert result['database_handle_binding'] == 'UNVERIFIED'
     assert result['loaded_release_identity'] == 'UNATTESTED'
     assert result['source_hash_basis'] is None
+    namespace['_last_postgres_binding'] = {'kind': 'synthetic-postgres'}
+    connected = namespace['database_binding_metadata']()
+    assert connected['database_handle_binding'] == 'VERIFIED_AT_CONNECTION_OPEN'
+    assert connected['loaded_release_identity'] == 'UNATTESTED'
+    namespace['engine'] = SimpleNamespace(url='replaced')
+    assert namespace['database_binding_metadata']()['database_handle_binding'] == 'UNVERIFIED'
 
 
 def test_fixture_has_no_production_import_or_arbitrary_target_interface():

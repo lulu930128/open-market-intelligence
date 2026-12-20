@@ -4,20 +4,23 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 from queue import Queue
 from threading import Thread
 
-
 ROOT = Path(__file__).resolve().parents[2]
+if __name__ == "__main__" and not __package__:
+    sys.path.insert(0, str(ROOT))
+from scripts.validation.workspace import windows_test_env  # noqa: E402
+
 PS = Path(os.environ['SystemRoot']) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
 SCRIPT = ROOT / 'scripts/test-kgi-official-simulator.ps1'
 
 
 def main():
     # Deliberately invented sentinels; inherit only operating-system variables.
-    base = {key: value for key, value in os.environ.items()
-            if key.upper() in {'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'TEMP', 'TMP'}}
+    base = windows_test_env()
     checks = []
     for case, names in (
         ('ordinary_credentials_are_not_substituted', ('KGI_SUPERPY_PERSON_ID', 'KGI_SUPERPY_PASSWORD')),
@@ -47,7 +50,7 @@ try {
   [Console]::In.ReadLine() | Out-Null
 } finally { if ($owned) { $m.ReleaseMutex() }; $m.Dispose() }
 """
-    with TemporaryDirectory(prefix='ps-mutex-', dir=ROOT / '.tmp/kgi-official-simulator') as temp:
+    with TemporaryDirectory(prefix='ps-mutex-') as temp:
         helper = Path(temp) / 'hold.ps1'
         helper.write_text(script, encoding='utf-8')
         holder = subprocess.Popen([str(PS), '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(helper)],

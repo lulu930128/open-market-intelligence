@@ -47,10 +47,10 @@ def run():
     parser = argparse.ArgumentParser(description='SYNTHETIC ONLY manual loopback; no real SDK')
     parser.add_argument('--symbols', default=','.join(DEFAULT_SYMBOLS))
     args = parser.parse_args()
-    # Child-local factory temp root; no environment or credential lookup.
-    temp_root = Path(__file__).resolve().parents[1] / '.tmp'
-    temp_root.mkdir(exist_ok=True)
-    tempfile.tempdir = str(temp_root)
+    # Temp storage is run-scoped. Source identity always refers to the checkout.
+    from scripts.validation.workspace import project_run
+    source_root = Path(__file__).resolve().parents[1]
+    tempfile.tempdir = str(project_run())
     clock = lambda: datetime.now(timezone.utc)
     with temporary_sandbox() as sandbox, worker_lock(sandbox):
         application = SimulationApplication(sandbox)
@@ -76,13 +76,13 @@ def run():
             # Only the spawning PowerShell receives this private pipe. Never log it.
             print(json.dumps({'port': listener.getsockname()[1], 'session': credentials.session,
                 'csrf': credentials.csrf, 'origin': ORIGIN, 'simulated': True,
-                'runtime': {'pid': os.getpid(), 'root': str(temp_root.parent),
+                'runtime': {'pid': os.getpid(), 'root': str(source_root),
                     'interpreter': sys.executable, 'python': sys.version.split()[0],
                     'host': '127.0.0.1', 'storage': 'factory-temporary-schema-v1',
                     'code_sha256': hashlib.sha256(b''.join(
-                        str(path.relative_to(temp_root.parent)).encode() + b'\0' + path.read_bytes()
+                        str(path.relative_to(source_root)).encode() + b'\0' + path.read_bytes()
                         for name in ('execution', 'execution_simulation', 'execution_simulation_gateway', 'execution_manual_mock')
-                        for path in sorted((temp_root.parent / name).glob('*.py')))).hexdigest()}}), flush=True)
+                        for path in sorted((source_root / name).glob('*.py')))).hexdigest()}}), flush=True)
             stop = Thread(target=sys.stdin.readline, daemon=True)
             stop.start()
             try:

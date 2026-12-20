@@ -18,6 +18,8 @@ import threading
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from scripts.validation.workspace import run_output  # noqa: E402
 sys.path.insert(0, str(ROOT / "backend"))
 
 
@@ -27,7 +29,7 @@ def main() -> None:
     parser.add_argument("--atlas-db", type=Path, required=True)
     parser.add_argument("--omi-db", type=Path, required=True)
     args = parser.parse_args()
-    run = ROOT / ".tmp" / "atlas-stock-news" / time.strftime("%Y%m%d-%H%M%S")
+    run = run_output("atlas-stock-news", time.strftime("%Y%m%d-%H%M%S"))
     run.mkdir(parents=True, exist_ok=False)
     atlas_copy = run / "atlas.sqlite"
     with sqlite3.connect(args.atlas_db.resolve().as_uri() + "?mode=ro", uri=True) as source:

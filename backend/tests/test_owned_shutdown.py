@@ -8,6 +8,8 @@ import uuid
 import pytest
 from test_b4_lifespan import ChildHandle
 
+from scripts.validation.workspace import run_output
+
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -19,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[2]
     ('shutdown-error', ''), ('cancel-worker', ''), ('lifespan-alive', ''),
 ])
 def test_owned_shutdown(scenario, fault):
-    directory = ROOT / '.tmp/owned-shutdown' / (scenario + '-' + uuid.uuid4().hex)
+    directory = run_output('owned-shutdown') / (scenario + '-' + uuid.uuid4().hex)
     command = ['powershell.exe', '-NoProfile', '-File', str(ROOT / 'scripts/tests/test-owned-shutdown.ps1'),
                '-OutputRoot', str(directory), '-Scenario', scenario]
     if fault: command += ['-Fault', fault]
@@ -90,7 +92,7 @@ def test_production_scope_cannot_use_fixture_or_boolean_authority():
 
 
 def test_actual_startup_failure_never_attests_ready_or_respawns():
-    directory = ROOT / '.tmp/owned-shutdown' / uuid.uuid4().hex
+    directory = run_output('owned-shutdown') / uuid.uuid4().hex
     process = subprocess.Popen(['powershell.exe', '-NoProfile', '-File',
         str(ROOT / 'scripts/tests/test-owned-shutdown.ps1'), '-OutputRoot', str(directory),
         '-Scenario', 'startup-error'], stdout=subprocess.PIPE, stderr=subprocess.PIPE)

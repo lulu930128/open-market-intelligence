@@ -1,11 +1,49 @@
 from app.us_market import watchlist_operations as us_watchlist_operations
-from datetime import date
+from datetime import date, timedelta
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 
 from app.ai.data_quality_contract import _unit_summary
+
+
+@pytest.mark.parametrize("lag,invalid,retained", [
+    (0, False, 60), (39, False, 60), (40, False, 500),
+    (100, False, 500), (0, True, 500),
+])
+def test_full_radar_resolution_precedes_history_projection(lag, invalid, retained):
+    start = date(2024, 1, 2)
+    days = [start + timedelta(days=i) for i in range(800) if (start + timedelta(days=i)).weekday() < 5][:500]
+    history = [
+        dict(start_at=str(day), open_price=i + 10, high_price=i + 14, low_price=i + 9,
+             close_price=i + 11, volume=100 + i, volume_unit="share", source="daily")
+        for i, day in enumerate(days)
+    ]
+    if invalid:
+        history[-3]["close_price"] = None
+    ranking = {"results": [dict(symbol="ABC", trade_date=days[-1], volume=800, volume_unit="share",
+                                volume_trade_date=days[-1-lag], volume_source="ranking.daily")]}
+    deps = SimpleNamespace(resolved_daily_batch_loader=lambda **_: {"ABC": {"bars": history}})
+    args = dict(db=None, group_id=9, mode="all", calculation_limit=500)
+    sizes = []
+
+    def read_many(*, symbols, bars, project, **kwargs):
+        assert symbols == ("ABC",) and bars == 500
+        daily = SimpleNamespace(identity=SimpleNamespace(instrument=SimpleNamespace(symbol="ABC")),
+                                projection={"bars": history})
+        result = project(daily)
+        sizes.append(len(result["bars"]))
+        return {"ABC": result}
+
+    with patch.object(us_watchlist_operations, "get_us_watchlist_ranking", return_value=ranking):
+        with patch.object(us_watchlist_operations, "_us_watchlist_workflow_dependencies", return_value=deps):
+            expected = us_watchlist_operations.get_us_watchlist_technical_radar(**args)
+        with patch.object(us_watchlist_operations.USDailyOhlcvPlatform, "read_many", side_effect=read_many):
+            actual = us_watchlist_operations.get_us_watchlist_technical_radar(**args)
+    assert sizes == [retained]
+    assert expected == actual
+    assert len(history) == 500
 
 
 def radar_row(*, rank_volume, rank_unit, history_unit="share", history_count=2, volume_day=1):

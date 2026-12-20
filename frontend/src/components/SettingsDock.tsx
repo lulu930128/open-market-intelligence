@@ -8,6 +8,7 @@ import {
   useI18n,
   useT,
 } from "@/i18n";
+import FuturesLimits from "@/components/settings/FuturesLimits";
 import DispatchSettingsDialog from "@/components/settings/DispatchSettingsDialog";
 import MarketCalendarDialog from "@/components/settings/MarketCalendarDialog";
 import { fetchJson, requestJson } from "@/lib/api";
@@ -1880,6 +1881,7 @@ export default function SettingsDock({ placement = "fixed" }: SettingsDockProps)
     }
   }
 
+  const [limitsOpen, setLimitsOpen] = useState(false);
   const inline = placement === "inline";
   const rootClassName = inline
     ? "relative z-[2147483645]"
@@ -1924,6 +1926,10 @@ export default function SettingsDock({ placement = "fixed" }: SettingsDockProps)
                 ]}
                 onChange={handleColorChange}
               />
+              <details onToggle={e=>setLimitsOpen(e.currentTarget.open)}>
+                <summary className="cursor-pointer px-3 py-2 text-sm font-semibold text-omi-text">期貨研究上限</summary>
+                {limitsOpen && <FuturesLimits />}
+              </details>
               <PreferenceSwitch
                 label={t("settings.highContrast")}
                 checked={highContrast}

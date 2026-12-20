@@ -298,6 +298,8 @@ class QueryBatch:
     diagnostics: tuple[ReportDiagnostic, ...] = ()
     sources: tuple[SourceRead, ...] = ()
     us_order_totals: tuple[dict, ...] = ()
+    # Kept separate from order reconciliation, one optional cell per total.
+    us_display_averages: tuple[str | None, ...] = ()
 
 
 def parse_stamp(day_value: str, value: object) -> str:

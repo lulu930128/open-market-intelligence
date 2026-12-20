@@ -117,21 +117,19 @@ def test_one_timeout_then_success_retains_partial_and_reserved_call():
 
 
 def test_cli_live_fails_closed_without_cross_process_guard(tmp_path, monkeypatch):
-    monkeypatch.setattr(probe, "ROOT", tmp_path)
     monkeypatch.setattr(probe, "taiwan_market_session_phase", lambda _: "regular")
-    output = tmp_path / ".tmp/probe"
+    output = tmp_path / "probe"
     assert probe.main(["--live", "--output", str(output)]) == 2
     report = json.loads(next(output.glob("*.json")).read_text(encoding="utf-8"))
     assert report["external_requests"] == 0
     assert report["stop_reason"] == "SHARED_RUNTIME_GUARD_AND_LOAD_ADMISSION_UNAVAILABLE"
 
 
-def test_default_is_offline_and_output_cannot_escape_tmp(tmp_path, monkeypatch):
-    monkeypatch.setattr(probe, "ROOT", tmp_path)
-    output = tmp_path / ".tmp/probe"
+def test_default_is_offline_and_output_cannot_escape_tmp(tmp_path):
+    output = tmp_path / "probe"
     assert probe.main(["--output", str(output)]) == 0
     report = json.loads(next(output.glob("*.json")).read_text(encoding="utf-8"))
     assert report["external_requests"] == 0
     assert report["simulated_requests"] == 3
     with pytest.raises(SystemExit):
-        probe.main(["--output", str(tmp_path / "outside")])
+        probe.main(["--output", str(probe.ROOT / "outside")])

@@ -300,8 +300,8 @@ Source 並不是判定 **確定發生公司行動**，而是查到前一交易�
 
 ## 7. 相關工程紀錄
 
-- [`TW_INTEGRATION_ISSUES_2026-10-16.md`](../../../TW_INTEGRATION_ISSUES_2026-10-16.md)：前一輪 MIS z 缺價、Batch Timeout、Consumer 覆蓋的歷史事故紀錄。
-- [`TW_INTEGRATION_G8_REPAIR_PLAN_2026-10-16.md`](../../../TW_INTEGRATION_G8_REPAIR_PLAN_2026-10-16.md)：方案 A 與 G8 Gate，屬計畫／歷史進度，不自動表示今日已完成。
+- [`TW_INTEGRATION_ISSUES_2026-10-16.md`](TW_INTEGRATION_ISSUES_2026-10-16.md)：前一輪 MIS z 缺價、Batch Timeout、Consumer 覆蓋的歷史事故紀錄。
+- [`TW_INTEGRATION_G8_REPAIR_PLAN_2026-10-16.md`](TW_INTEGRATION_G8_REPAIR_PLAN_2026-10-16.md)：方案 A 與 G8 Gate，屬計畫／歷史進度，不自動表示今日已完成。
 - [`TW-20261011-post-restart-coverage.md`](TW-20261011-post-restart-coverage.md)：10/11 Job／Completed Audit 的另一份歷史觀察，不能直接當本事件根因。
 - [`MarketTemporalContract.md`](../../architecture/MarketTemporalContract.md)：Market Phase、Event Time、Received Time、Finalization／Release 區分。
 - [`RuntimeControl.md`](../../architecture/RuntimeControl.md)：安全停止、Restart、Pause／Resume、Source Identity 的 Owner Contract。

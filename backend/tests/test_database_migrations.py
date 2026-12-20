@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import logging
 from pathlib import Path
 import shutil
 import unittest
@@ -17,6 +18,7 @@ from app.db.migrations import (
     run_database_migrations,
 )
 from app.db.models import Base, StockMaster
+from scripts.validation.workspace import run_output
 
 
 def sqlite_url(path: Path) -> str:
@@ -25,7 +27,7 @@ def sqlite_url(path: Path) -> str:
 
 @contextmanager
 def migration_test_directory():
-    root = Path(__file__).resolve().parents[2] / ".tmp" / "test_database_migrations"
+    root = run_output("test_database_migrations")
     root.mkdir(parents=True, exist_ok=True)
     directory = root / uuid.uuid4().hex
     directory.mkdir()
@@ -40,7 +42,10 @@ class DatabaseMigrationTests(unittest.TestCase):
         with migration_test_directory() as directory:
             database_url = sqlite_url(directory / "empty.db")
 
+            job_logger = logging.getLogger("app.jobs.scheduler")
+            prior = (job_logger.disabled, tuple(logging.getLogger().handlers))
             run_database_migrations(database_url)
+            self.assertEqual((job_logger.disabled, tuple(logging.getLogger().handlers)), prior)
 
             engine = create_engine(database_url)
             try:
@@ -281,7 +286,13 @@ class DatabaseMigrationTests(unittest.TestCase):
             engine = create_engine(database_url)
 
             try:
-                Base.metadata.create_all(bind=engine)
+                # Match the unversioned baseline. 0033/0063, 0096 and 0110 own the
+                # later portfolio and revision tables, which never existed in this fixture.
+                later = {"portfolio_holding", "portfolio_receipt", "market_daily_price_revision"}
+                Base.metadata.create_all(
+                    bind=engine,
+                    tables=[table for table in Base.metadata.tables.values() if table.name not in later],
+                )
                 with Session(engine) as db:
                     db.add(
                         StockMaster(
@@ -312,7 +323,7 @@ class DatabaseMigrationTests(unittest.TestCase):
         with migration_test_directory() as directory:
             database_url = sqlite_url(directory / "market_index_lineage.db")
             config = create_alembic_config(database_url)
-            command.upgrade(config, "head")
+            command.upgrade(config, "20260825_0067")
             command.downgrade(config, "20260822_0066")
             engine = create_engine(database_url)
             try:
@@ -327,7 +338,7 @@ class DatabaseMigrationTests(unittest.TestCase):
                             "'2026-08-25 00:00:00')"
                         )
                     )
-                command.upgrade(config, "head")
+                command.upgrade(config, "20260825_0067")
                 columns = {
                     column["name"]
                     for column in inspect(engine).get_columns(
@@ -372,7 +383,7 @@ class DatabaseMigrationTests(unittest.TestCase):
         with migration_test_directory() as directory:
             database_url = sqlite_url(directory / "public_quote_lineage.db")
             config = create_alembic_config(database_url)
-            command.upgrade(config, "head")
+            command.upgrade(config, "20260825_0068")
             command.downgrade(config, "20260825_0067")
             engine = create_engine(database_url)
             try:
@@ -388,7 +399,7 @@ class DatabaseMigrationTests(unittest.TestCase):
                             "'2026-08-25 05:30:01','2026-08-25 05:30:01')"
                         )
                     )
-                command.upgrade(config, "head")
+                command.upgrade(config, "20260825_0068")
                 columns = {
                     column["name"]
                     for column in inspect(engine).get_columns(
@@ -444,7 +455,7 @@ class DatabaseMigrationTests(unittest.TestCase):
         with migration_test_directory() as directory:
             database_url = sqlite_url(directory / "financial_dates.db")
             config = create_alembic_config(database_url)
-            command.upgrade(config, "head")
+            command.upgrade(config, "20260719_0037")
             command.downgrade(config, "20260718_0036")
 
             engine = create_engine(database_url)

@@ -8,11 +8,13 @@ selection, commit, or rollback.
 from __future__ import annotations
 
 from calendar import monthrange
+from collections import OrderedDict
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 import hashlib
+from threading import Lock
 from urllib.parse import urlencode
 from decimal import Decimal, InvalidOperation
 import json
@@ -320,6 +322,53 @@ def verified_daily_receipt_content(raw: RawFetchResult) -> bool:
     return bool(raw.raw_text and raw.content_hash and any(
         hashlib.sha256((raw.raw_text + suffix).encode()).hexdigest() == raw.content_hash
         for suffix in ("", "\n", "\r\n")))
+
+
+_activity_lock = Lock()
+_unpriced_by_report: OrderedDict[
+    tuple[str, date, str | None, str], dict[str, tuple[int, int, int]]
+] = OrderedDict()
+
+
+def _unpriced_activity_in_verified_report(raw, resource: str, day: date, symbol: str):
+    """Index only immutable counts. Receipt selection, validation and lineage stay per read."""
+    from app.market.providers.tw_official_daily import (
+        TWSE_RWD_DAILY_RESOURCE_ID, parse_tpex_dated_daily_payload, parse_twse_rwd_official_daily_payload,
+    )
+
+    key = (resource, day, raw.parser_version, raw.content_hash)
+    with _activity_lock:
+        cached = _unpriced_by_report.get(key)
+        if cached is not None:
+            _unpriced_by_report.move_to_end(key)
+            return cached.get(symbol)
+
+    # Don't hold a global lock while parsing a full exchange day.
+    if resource == TWSE_RWD_DAILY_RESOURCE_ID:
+        report = parse_twse_rwd_official_daily_payload(raw.raw_text)
+        if not report.records or any(item.trading_scope for item in report.records):
+            return None
+    else:
+        report = parse_tpex_dated_daily_payload(raw.raw_text, expected_date=day)
+    ineligible = {item.symbol for item in report.records}
+    counts = {}
+    for item in report.rejected_rows:
+        if item.trade_date != day:
+            continue
+        # A priced record, an ambiguous duplicate or a rejection without
+        # counts cannot establish unpriced activity, in any order.
+        if item.symbol not in ineligible and item.activity is not None:
+            counts[item.symbol] = item.activity
+        else:
+            counts.pop(item.symbol, None)
+        ineligible.add(item.symbol)
+    if len(counts) <= 2048:
+        with _activity_lock:
+            _unpriced_by_report[key] = counts
+            _unpriced_by_report.move_to_end(key)
+            if len(_unpriced_by_report) > 32:
+                _unpriced_by_report.popitem(last=False)
+    return counts.get(symbol)
 
 
 def _daily_report_url(resource: str, trade_date: date) -> str:
@@ -1289,7 +1338,7 @@ class TaiwanOfficialDailyBarRepository:
         """Replay unpriced activity from the exact official full-share report."""
         from app.market.providers.tw_official_daily import (
             FULL_SHARE_ACTIVITY_DESCRIPTORS, TPEX_DATED_DAILY_RESOURCE_ID, TWSE_RWD_DAILY_RESOURCE_ID,
-            parse_tpex_dated_daily_payload, parse_twse_rwd_official_daily_payload, source_name_for_resource,
+            source_name_for_resource,
         )
         from app.market.tw_daily_day_state import TaiwanDailyEvidence
 
@@ -1300,20 +1349,12 @@ class TaiwanOfficialDailyBarRepository:
         if raw is None or not self.verifies_report(raw, resource, day):
             return ()
         try:
-            if instrument.venue == "TWSE":
-                report = parse_twse_rwd_official_daily_payload(raw.raw_text)
-                if not report.records or any(item.trading_scope for item in report.records):
-                    return ()
-            else:
-                report = parse_tpex_dated_daily_payload(raw.raw_text, expected_date=day)
+            activity = _unpriced_activity_in_verified_report(raw, resource, day, instrument.symbol)
         except (TypeError, ValueError):
             return ()
-        if any(item.symbol == instrument.symbol for item in report.records):
+        if activity is None:
             return ()
-        rejected = [item for item in report.rejected_rows if item.symbol == instrument.symbol and item.trade_date == day]
-        if len(rejected) != 1 or rejected[0].activity is None:
-            return ()
-        volume, value, count = rejected[0].activity
+        volume, value, count = activity
         descriptor = FULL_SHARE_ACTIVITY_DESCRIPTORS[resource]
         return (TaiwanDailyEvidence(trade_date=day, all_prices_missing=True, volume=volume, trade_value=value,
             transaction_count=count, lineage=SourceLineage(provider=descriptor.provider_key,
@@ -1353,7 +1394,7 @@ class TaiwanOfficialDailyBarRepository:
         from app.market.trading_calendar import has_taiwan_calendar_year, is_taiwan_trading_day
         from app.market.tw_corporate_events import (
             read_taiwan_instrument_event_evidence, resolve_taiwan_historical_status,
-            resolve_taiwan_price_basis, taiwan_historical_status_inputs,
+            daily_price_basis_reader, taiwan_historical_status_inputs,
         )
         from app.market.tw_daily_day_state import resolve_taiwan_daily_day_state
         available = (_as_aware_utc(self._available_at) if self._available_at else datetime.now(timezone.utc))
@@ -1393,6 +1434,10 @@ class TaiwanOfficialDailyBarRepository:
                 "status_missing_inputs": deepcopy(state.status_missing_inputs),
                 "price_basis": state.price_basis.model_copy(update={"missing_inputs": deepcopy(state.price_basis.missing_inputs)}),
             })
+        from functools import cache as memoize
+        trading_day = memoize(is_taiwan_trading_day)
+        known_calendar = memoize(has_taiwan_calendar_year)
+        price_basis = daily_price_basis_reader(events)
         day = start_date
         while day <= end_date:
             day_prices = tuple(prices.get(day, ()))
@@ -1405,10 +1450,10 @@ class TaiwanOfficialDailyBarRepository:
                 day += timedelta(days=1)
                 continue
             prior = day - timedelta(days=1)
-            while prior > day - timedelta(days=14) and not is_taiwan_trading_day(prior):
+            while prior > day - timedelta(days=14) and not trading_day(prior):
                 prior -= timedelta(days=1)
-            basis = resolve_taiwan_price_basis(events, prior_date=prior, trade_date=day)
-            market_open = is_taiwan_trading_day(day) if has_taiwan_calendar_year(day.year) else None
+            basis = price_basis(prior_date=prior, trade_date=day)
+            market_open = trading_day(day) if known_calendar(day.year) else None
             if (market_open and not day_prices and not day_activity
                     and (basis.status == "changed" or replay_missing_activity)):
                 day_activity = self.replay_unpriced_day_activity(instrument, day, available)

@@ -166,7 +166,9 @@ def run(case='success'):
     if case not in {'success', 'creator_redirect', 'memory', 'retained_connection'}:
         raise ValueError('Unknown fixture case')
     # Fixed task-private parent; no production target/port/PID input surface.
-    parent = Path(__file__).absolute().parents[3] / '.tmp/us-g0-b1-20261011'
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+    from scripts.validation.workspace import run_output
+    parent = run_output("sqlite-identity")
     for component in [*reversed(parent.parents), parent]:
         if not component.exists():
             component.mkdir()

@@ -1,5 +1,9 @@
 # KGI simulator qualification only
 
+從專案根目錄依[隔離測試指引](../docs/guides/development.md#isolated-test-runs)執行本頁的離線測試。把同一次測試的命令放進 `ProjectTestTemp.ps1` 的 `-Test` 區塊，讓腳本和子程序共用本輪目錄。單獨執行 `-Mode ContractTest` 時，入口可自行開啟一輪。
+
+G1-B/C 的測試工作檔在本輪 `PROJECT_TEST_TEMP`。固定 canary 輸入位於 `execution_kgi_simulator/native/fixtures/sandbox_probe.exe`，由本機維護，不納入版本控制。原始碼、執行檔、匯入項目仍依 `native/host_policy.py` 核對。缺檔或摘要不符時保留封鎖狀態，不自行下載、編譯或改寫核准值。
+
 ## G1-B/C host sandbox（預設停用）
 
 一般 PowerShell 可執行 `scripts/test-kgi-g1bc.ps1`（預設 Preflight）、`-Mode Stage`、
@@ -66,7 +70,7 @@ REAL_SIM 仍 BLOCKED、正式環境與 session reuse 仍 FORBIDDEN。
 2. 對已確認的可信本機候選，用 `-I -S -B` 檢查版本、位元與 base identity，不 import SDK。
    新版本支援範圍不代表舊環境可混用；目前 site-packages 有 cp312 extensions，
    不得只把 `pyvenv.cfg` 指向 3.13。缺少可用 3.12 時停止；本 checker 不安裝任何東西。
-3. 若有相容基底且獲授權修 metadata，先在 repo ignored `.tmp/` 的新專屬目錄，以
+3. 若有相容基底且獲授權修 metadata，先在既有 `.cache/venv-backups/` 建立本次修復專屬目錄，以
    `[IO.FileMode]::CreateNew` 非覆寫方式保存 pyvenv.cfg 與其 SHA-256，保存套件檔案
    hash。只更新 `home`、`executable`、`command` 的定位；保留 version 供 patch drift
    比對，不建立 venv、不重裝或刪除 site-packages。原地重新執行 checker。

@@ -33,39 +33,69 @@ class ResearchReaders:
         self.lock = Lock()
         self.pool = None
         self.closed = False
+        self._running = self._idle = 0
 
     def read(self, operation, *args):
+        return self._read(operation, args, idle_only=False)
+
+    def try_idle_read(self, operation, *args):
+        """No cold pool or queued screen load. A busy reader is a local read."""
+        return self._read(operation, args, idle_only=True)
+
+    def _read(self, operation, args, *, idle_only):
         from app.config import settings
 
         release = admitted_release()
         if release is None:
             return None
-        pool = None
+        pool = future = None
+        completed = False
         try:
-            with self.lock:
+            if not self.lock.acquire(blocking=not idle_only):
+                return None
+            try:
                 if self.closed:
+                    return None
+                # Only successful reads make capacity available. Keep the
+                # last two slots for the original research callers.
+                if idle_only and (self.pool is None or not self._idle or self._running >= 6):
                     return None
                 if self.pool is None:
                     self.pool = reader_pool(release, 8)
                 pool = self.pool
                 future = pool.submit(operation, settings.postgres_publication_id, *args)
-            return future.result()
+                self._running += 1
+                self._idle = max(0, self._idle - 1)
+            finally:
+                self.lock.release()
+            result = future.result()
+            completed = True
+            return result
         except Exception as exc:
             if isinstance(exc, BrokenProcessPool) and pool is not None:
                 with self.lock:
                     if self.pool is pool:
                         self.pool = None
+                        self._running = self._idle = 0
                         pool.shutdown(wait=True, cancel_futures=True)
             # Discard failed speculative reads. The owner can repeat its
             # original local read, never a claim, publication or acquisition.
             logging.getLogger(__name__).warning("Research reader unavailable operation=%s error=%s",
                                                 operation.__name__, type(exc).__name__)
             return None
+        finally:
+            if future is not None:
+                with self.lock:
+                    if pool is self.pool:
+                        self._running -= 1
+                        if completed:
+                            self._idle = max(0, min(8 - self._running, self._idle + 1))
 
     def shutdown(self):
         with self.lock:
             self.closed = True
             pool, self.pool = self.pool, None
+            self._running = self._idle = 0
         if pool is not None:
             pool.shutdown(wait=True)
 

@@ -36,6 +36,8 @@ def normalize(value):
     for key in ("entry_limit", "position_id", "stop_loss", "research_id", "valid_until"):
         p.setdefault(key, None)
     p.setdefault("targets", [])
+    if p.get("after_tp1_stop") is None:
+        p.pop("after_tp1_stop", None)  # Preserve legacy spec digests.
     p.setdefault("until_cancelled", False)
     require(
         type(p["until_cancelled"]) is bool and bool(p["entry_limit"]) != bool(p["position_id"]),
@@ -49,7 +51,7 @@ def normalize(value):
             p["valid_until"] = (start + timedelta(days=6)).isoformat()
         require(day(p["valid_until"]) >= p["valid_from"], "INVALID_PLAN_DATES")
     require(
-        set(p)
+        set(p) - {"after_tp1_stop"}
         == ({"market", "settlement_mode"} if us else set()) | set(
             "plan_id account_ref symbol venue position_type lot quantity valid_from valid_until until_cancelled entry_limit position_id stop_loss targets research_id".split()
         ),
@@ -63,6 +65,15 @@ def normalize(value):
     for price in [p["entry_limit"], p["stop_loss"], *(t["limit_price"] for t in p["targets"])]:
         require(price is None or type(price) is str and decimal(price) > 0, "INVALID_PLAN_PRICE")
     require(not p["position_id"] or p["targets"] or p["stop_loss"], "POSITION_RULE_REQUIRED")
+    if "after_tp1_stop" in p:
+        require(p["entry_limit"] and p["stop_loss"] and p["targets"] and
+                p["targets"][0]["quantity"] < p["quantity"] and type(p["after_tp1_stop"]) is str,
+                "TP1_PROTECTION_NEEDS_ENTRY_AND_RESIDUAL")
+        sign = 1 if p["position_type"] == "cash" else -1
+        prices = [p["stop_loss"], p["entry_limit"], p["after_tp1_stop"],
+                  *(t["limit_price"] for t in p["targets"])]
+        require(all(sign * (decimal(b) - decimal(a)) > 0 and decimal(b) > 0
+                    for a, b in zip(prices, prices[1:])), "INVALID_TP1_PROTECTION_SEQUENCE")
     return p
 
 
@@ -196,6 +207,10 @@ def replay(records, *, initial=None):
                 spec = normalize(event["plan"])
                 require(spec["plan_id"] == pid and event["reason"].strip(), "INVALID_REVISION")
                 if t.authorized:
+                    if "after_tp1_stop" in spec or "after_tp1_stop" in t.spec:
+                        require(spec.get("after_tp1_stop") == t.spec.get("after_tp1_stop")
+                                and spec["targets"][0] == t.spec["targets"][0],
+                                "TP1_PROTECTION_REQUIRES_NEW_PLAN")
                     mutable = {"stop_loss", "targets", "valid_until", "until_cancelled"}
                     if (
                         t.spec["entry_limit"]

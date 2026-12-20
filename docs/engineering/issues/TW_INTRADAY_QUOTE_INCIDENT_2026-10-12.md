@@ -207,4 +207,4 @@
 
 Evidence 改為 bounded redacted fixture：三檔 quote＋兩個 latest breadth receipt，最多 32 raw IDs、單筆 1.8 MB／總 raw 4 MB／輸出 1.5 MB、唯讀 SQLite 與 15 秒 deadline。實際輸出 902,920 bytes；歷史兩份大 evidence 已縮為 103,029／80,995 bytes。沒有 production DB 寫入或使用者資料刪除。KGI WIP 11 檔 SHA-256 未變，本文原始 bytes prefix 保留。
 
-完整 Gate、失敗收據、source patch／manifest 與剩餘 blocker：[`docs/exec-plans/active/tw-intraday-20261012/Progress.md`](docs/exec-plans/active/tw-intraday-20261012/Progress.md)。此 task 目錄受既有 git ignore 規則涵蓋，證據已留在本機，未 force-add。任務仍標為 active／partial。
+完整 Gate、失敗收據、source patch／manifest 與剩餘 blocker：[`docs/exec-plans/active/tw-intraday-20261012/Progress.md`](../../exec-plans/active/tw-intraday-20261012/Progress.md)。此 task 目錄受既有 git ignore 規則涵蓋，證據已留在本機，未 force-add。任務仍標為 active／partial。

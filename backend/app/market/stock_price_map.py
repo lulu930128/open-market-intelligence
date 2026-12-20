@@ -1031,7 +1031,7 @@ def reconstruct_tw_price_map(db, stock_id, basis, cutoff, parameters, *, timefra
                if usable else "partial")
 
 
-def read_tw_stock_price_map(*, db, stock_id, timeframe, candidate_close=None):
+def read_tw_stock_price_map(*, db, stock_id, timeframe, candidate_close=None, now=None):
     """Selected HTTP read. Never publish or refresh as a side effect of viewing a map."""
     import json
     from app.market import price_map_snapshot_repository as snapshots
@@ -1043,7 +1043,7 @@ def read_tw_stock_price_map(*, db, stock_id, timeframe, candidate_close=None):
     with exchange_calendar_read_scope(), taiwan_bar_read_scope():
         if candidate_close is None and timeframe != "today" and snapshots.snapshot_storage_available(db):
             row = snapshots.read_price_map_snapshots(db, [stock_id], timeframe).get(stock_id)
-            cutoff = taiwan_now(None)
+            cutoff = taiwan_now(now)
             params = get_technical_analysis_parameters()
             if row and row.payload_json and row.basis_date == expected_daily_research_date(now=cutoff):
                 try:
@@ -1059,7 +1059,8 @@ def read_tw_stock_price_map(*, db, stock_id, timeframe, candidate_close=None):
                             parameter_revision=params.revision, parameters=params, cutoff=cutoff,
                             corporate_revision=snapshots.read_price_map_external_revision(), basis_date=row.basis_date)):
                     return payload
-        return build_tw_stock_price_map(db=db, stock_id=stock_id, candidate_close=candidate_close, timeframe=timeframe)
+        return build_tw_stock_price_map(db=db, stock_id=stock_id, candidate_close=candidate_close,
+                                        timeframe=timeframe, **({"now": now} if now is not None else {}))
 
 
 def build_tw_stock_price_map(
@@ -1116,7 +1117,10 @@ def build_tw_stock_price_map(
                if structure_timeframe != "daily" and next_plan.get("as_of_trade_date")
                else {"to_date": as_of_date} if as_of_date is not None else {}),
             requested_at=local_now,
-            **({"period_input_scope": "research"} if structure_timeframe != "daily" else {}),
+            # Only the report's display copy is redundant. The separate map
+            # evidence owner retains every receipt for the basis revision.
+            **({"period_input_scope": "research", "include_period_day_state_details": False}
+               if structure_timeframe != "daily" else {}),
         )
         evidence = {}
         evidence_error = None

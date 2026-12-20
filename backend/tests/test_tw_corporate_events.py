@@ -39,9 +39,10 @@ from app.market.tw_corporate_events import (
     refresh_taiwan_corporate_events,
 )
 from app.routers import market as market_router
+from scripts.validation.workspace import run_output
 
 
-TEST_TMP_ROOT = Path(__file__).resolve().parents[2] / ".tmp" / "corporate-event-tests"
+TEST_TMP_ROOT = run_output("corporate-event-tests")
 TEST_TMP_ROOT.mkdir(parents=True, exist_ok=True)
 
 

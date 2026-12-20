@@ -1,17 +1,15 @@
 """Bounded read-only sampling of the existing TW Native status on the production host."""
 from collections import Counter
-from datetime import datetime, timezone
 from hashlib import sha256
 import json
-import os
 from pathlib import Path
 import subprocess
 import sys
-from time import monotonic, sleep
 from uuid import uuid4
 
 
 ROOT = Path(__file__).resolve().parents[2]
+OBSERVER = ROOT / "execution_runtime/diagnostics/tw_quote_status.py"
 TOOL = Path(__file__).with_name("quote_quality.py")
 
 
@@ -29,62 +27,49 @@ def launcher():
     result = json.loads(process.stdout)
     require(result["schema"] == "omi.launcher.execution.v1" and result["request_id"] == request_id
             and result["lineage_attested"] is True and result["state"] == "RUNNING"
-            and result["startup_status"] == "READY" and result["native_pid"], "LAUNCHER_NOT_READY")
+            and result["startup_status"] == "READY" and type(result["native_pid"]) is int
+            and result["native_pid"] > 0, "LAUNCHER_NOT_READY")
     return {k: result[k] for k in ("owner_id", "request_id", "native_pid", "supervisor_pid", "observed_at")}
 
 
-def snapshot(request, gateway, digest):
-    reply = request({"market": "TW", "operation": "status"}, expected_pid=gateway, timeout=5)
-    require(reply.get("ok") is True, "STATUS_UNAVAILABLE")
-    s = reply["result"]
-    require(s["market"] == "TW" and s["environment"] == "PRODUCTION"
-            and Path(s["project_root"]) == ROOT and s["gateway_pid"] == gateway
-            and s["source_matches"] is True and s["loaded_source"] == digest == s["gateway_loaded_source"],
-            "OWNER_MISMATCH")
-    require(s["session_date_matches"] is True and s["broker_session"] == "CONNECTED"
-            and s["connection"]["actual"] == "ONLINE", "TW_NOT_ONLINE")
-    q = s["price_source"]
-    # Exclude account, strategy, inventory and order data. Preserve the snapshot envelope.
-    return {"kind": "saved", "market": "TW", "at": s["observed_at"], "trade_date": s["trade_date"],
-            "pid": s["pid"], "session_generation": s["connection"]["session_generation"],
-            "price_source": {k: q.get(k) for k in ("source", "status", "native_qualified", "quote_transport",
-                                                  "rejections", "qualified_trade", "last_rejected_time")}}
+def collect(gateway, raw):
+    require(type(gateway) is int and gateway > 0, "INVALID_GATEWAY_PID")
+    # Pin a single bounded observer. Keep partial JSONL if it fails or times out.
+    with raw.open("xb") as stream:
+        result = subprocess.run(
+            [sys.executable, "-I", "-B", str(OBSERVER), "--expected-pid", str(gateway)],
+            stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.PIPE, check=True, timeout=400)
+    receipt = json.loads(result.stderr)
+    digest = receipt.get("loaded_source")
+    require(receipt.get("schema") == "omi.tw.quote-status.v1" and receipt.get("gateway_pid") == gateway
+            and receipt.get("snapshot_count") == 61 and isinstance(digest, str) and len(digest) == 64
+            and all(c in "0123456789abcdef" for c in digest), "OBSERVER_MISMATCH")
+    with raw.open(encoding="utf-8") as stream:
+        rows = [json.loads(line) for line in stream]
+    require(len(rows) == 61 and all(row.get("kind") == "saved" and row.get("market") == "TW"
+            for row in rows), "INCOMPLETE_SERIES")
+    require(len({(r["pid"], r["session_generation"], r["trade_date"]) for r in rows}) == 1,
+            "SESSION_CHANGED")
+    return digest, rows
 
 
 def main():
-    run = Path(os.environ.get("PROJECT_TEST_TEMP", "")).resolve()
-    require(run.parent == ROOT / "temp" and run.is_dir(), "PROJECT_TEST_TEMP_REQUIRED")
     sys.path.insert(0, str(ROOT))
-    from execution_runtime.control import request_control
-    from execution_runtime.service import source_identity
+    from scripts.validation.workspace import project_run, run_output
 
+    project_run()
     before = launcher()
-    digest = source_identity()
-    hashes = {p.name: sha256(p.read_bytes()).hexdigest() for p in (Path(__file__), TOOL)}
-    folder = run / ("tw-status-" + before["request_id"])
-    folder.mkdir(parents=True)
+    tools = (Path(__file__), OBSERVER, TOOL)
+    hashes = {p.name: sha256(p.read_bytes()).hexdigest() for p in tools}
+    folder = run_output("tw-status-" + before["request_id"])
+    folder.mkdir()
     print(folder, flush=True)
     raw, report = folder / "snapshots.jsonl", folder / "report.json"
-    rows = []
-    with raw.open("x", encoding="utf-8", newline="\n") as stream:
-        for _ in range(61):
-            if rows:
-                sleep(1)
-            start = monotonic()
-            row = snapshot(request_control, before["native_pid"], digest)
-            row["status_read_ms"] = round((monotonic() - start) * 1000, 3)
-            row["read_at"] = datetime.now(timezone.utc).isoformat()
-            if rows:
-                require(all(row[k] == rows[0][k] for k in ("pid", "session_generation", "trade_date")),
-                        "SESSION_CHANGED")
-            rows.append(row)
-            stream.write(json.dumps(row, allow_nan=False) + "\n")
-            stream.flush()
+    digest, rows = collect(before["native_pid"], raw)
     after = launcher()
     require(all(before[k] == after[k] for k in ("owner_id", "native_pid", "supervisor_pid")),
             "LAUNCHER_CHANGED")
-    require(source_identity() == digest and all(sha256(p.read_bytes()).hexdigest() == hashes[p.name]
-            for p in (Path(__file__), TOOL)), "SOURCE_CHANGED")
+    require(all(sha256(p.read_bytes()).hexdigest() == hashes[p.name] for p in tools), "SOURCE_CHANGED")
     result = subprocess.run([sys.executable, "-I", "-B", str(TOOL), str(raw), "--kind", "saved",
                              "--output", str(report)], capture_output=True, check=True, timeout=30)
     analysis = json.loads(report.read_bytes())

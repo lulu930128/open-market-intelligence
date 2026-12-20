@@ -7,6 +7,9 @@ It performs no provider selection, acquisition, or persistence.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
+
 from sqlalchemy.orm import Session
 
 from app.db.models import StockMaster
@@ -27,6 +30,21 @@ _MASTER_INSTRUMENT_TYPES = {
 
 class TaiwanInstrumentResolutionError(ValueError):
     """Raised when a Taiwan id cannot be mapped to canonical identity."""
+
+
+_instrument_reads: ContextVar[dict[tuple[Session, str], InstrumentKey] | None] = ContextVar(
+    "taiwan_instrument_reads", default=None
+)
+
+
+@contextmanager
+def taiwan_instrument_read_scope():
+    """Share only frozen identities during a single read-only evidence bundle."""
+    token = _instrument_reads.set({})
+    try:
+        yield
+    finally:
+        _instrument_reads.reset(token)
 
 
 def normalize_taiwan_instrument_id(instrument_id: str) -> str:
@@ -58,12 +76,18 @@ def resolve_taiwan_instrument(
             venue=venue,
         )
 
+    reads = _instrument_reads.get()
+    if reads is not None and (db, normalized) in reads:
+        return reads[db, normalized]
     stock = (
         db.query(StockMaster)
         .filter(StockMaster.stock_id == normalized)
         .one_or_none()
     )
-    return project_taiwan_instrument(normalized, stock)
+    instrument = project_taiwan_instrument(normalized, stock)
+    if reads is not None:
+        reads[db, normalized] = instrument
+    return instrument
 
 
 def project_taiwan_instrument(normalized: str, stock: StockMaster | None) -> InstrumentKey:
@@ -102,4 +126,5 @@ __all__ = [
     "TaiwanInstrumentResolutionError",
     "normalize_taiwan_instrument_id",
     "resolve_taiwan_instrument",
+    "taiwan_instrument_read_scope",
 ]

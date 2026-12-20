@@ -12,6 +12,7 @@ import unittest
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
+from scripts.validation.workspace import windows_test_env
 from execution_runtime.launch import supervise, request_supervisor_stop, read_receipt, optional_receipt
 from execution_runtime import launch
 from execution_runtime.service import record_startup
@@ -73,7 +74,7 @@ def supervise_stop_fixture():
 
 class StartupReceiptTests(unittest.TestCase):
     def test_waiting_window_is_terminal_without_poll_sleep_or_relaunch(self):
-        with TemporaryDirectory(dir=Path(__file__).parent) as directory:
+        with TemporaryDirectory() as directory:
             root, identity = Path(directory), uuid4().hex
             expected = {"status": "WAITING_WINDOW", "service_ready": True, "broker_ready": False,
                         "code": "WAITING_FOR_TRADING_WINDOW"}
@@ -87,7 +88,7 @@ class StartupReceiptTests(unittest.TestCase):
             process.terminate.assert_not_called()
 
     def test_waiting_window_still_requires_this_startup_identity(self):
-        with TemporaryDirectory(dir=Path(__file__).parent) as directory:
+        with TemporaryDirectory() as directory:
             root, identity = Path(directory), uuid4().hex
             (root / ("startup-" + identity + ".json")).write_text(json.dumps({
                 "status": "WAITING_WINDOW", "startup_id": uuid4().hex}), encoding="utf-8")
@@ -128,7 +129,7 @@ class SupervisorReconciliationTests(unittest.TestCase):
                 args = [sys.executable, "-B", "-c", "from execution_runtime.tests.test_launch_supervision "
                         "import supervise_stop_fixture; supervise_stop_fixture()", str(root), address, scenario,
                         startup, str(owner.pid), created]
-                env = {k: v for k, v in os.environ.items() if not k.startswith("KGI_SUPERPY_")}
+                env = windows_test_env()
                 path = root / f"startup-{startup}.json"
                 try:
                     with subprocess.Popen(args, cwd=launch.ROOT, env=env) as supervisor:
@@ -264,7 +265,7 @@ class SupervisorReconciliationTests(unittest.TestCase):
 @unittest.skipUnless(os.name == "nt", "Windows process/pipe")
 class SupervisionTests(unittest.TestCase):
     def test_same_child_waiting_ready_blocked_receipts_are_forwarded_without_new_owner(self):
-        with TemporaryDirectory(dir=Path(__file__).parent) as directory:
+        with TemporaryDirectory() as directory:
             root, identity, records = Path(directory), uuid4().hex, []
             def record(path, startup_id, value):
                 if startup_id == identity:
@@ -299,7 +300,7 @@ class SupervisionTests(unittest.TestCase):
             called.assert_called_once()
 
     def scenario(self, mode):
-        with TemporaryDirectory(dir=Path(__file__).parent) as directory:
+        with TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             (root / "SYNTHETIC_ONLY").touch()
             startup = uuid4().hex
@@ -351,7 +352,7 @@ class SupervisionTests(unittest.TestCase):
         self.scenario("stop_then_crash")
 
     def test_unknown_native_owner_and_duplicate_supervisor_never_spawn(self):
-        with TemporaryDirectory(dir=Path(__file__).parent) as directory:
+        with TemporaryDirectory() as directory:
             root = Path(directory)
             spawn = Mock(side_effect=AssertionError("must not spawn"))
             for name in ("native-session", "launch-supervisor"):
@@ -368,7 +369,7 @@ class SupervisionTests(unittest.TestCase):
             spawn.assert_not_called()
 
     def test_stop_arriving_between_receipt_read_and_exit_check_wins(self):
-        with TemporaryDirectory(dir=Path(__file__).parent) as directory:
+        with TemporaryDirectory() as directory:
             root = Path(directory)
             def spawn(command, **kwargs):
                 identity = command[-1]
@@ -383,7 +384,7 @@ class SupervisionTests(unittest.TestCase):
             self.assertEqual(called.call_count, 1)
 
     def test_launch_stop_in_backoff_persists_offline_without_native_pipe(self):
-        with TemporaryDirectory(dir=Path(__file__).parent) as directory:
+        with TemporaryDirectory() as directory:
             root = Path(directory)
             def spawn(command, **kwargs):
                 record_startup(root, command[-1], {"status": "READY", "pid": 123})
@@ -404,7 +405,7 @@ class SupervisionTests(unittest.TestCase):
             self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["status"], "STOPPED")
 
     def test_stale_supervisor_receipt_does_not_acknowledge_stop(self):
-        with TemporaryDirectory(dir=Path(__file__).parent) as directory:
+        with TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "supervisor-status.json").write_text(json.dumps({"startup_id": uuid4().hex, "status": "READY"}), encoding="utf-8")
             result = request_supervisor_stop(root, timeout=0)

@@ -397,7 +397,7 @@ work 均未建立 ownership proof；不新增 SQLAlchemy 全域攔截來偽造�
 
 `scripts/run-service-logged.ps1` 保持 service process 的唯一 runner owner。
 `-GracefulStopFixture` 預設關閉，只接受 `r1e-fixture`、零 launcher PID、
-repo `.tmp` 下全新且無 reparse ancestor 的 protected DACL 目錄，以及固定的
+本輪 `PROJECT_TEST_TEMP` 下全新且無 reparse ancestor 的 protected DACL 目錄，以及固定的
 stdlib disposable child。Launcher 與 `RuntimeCoordinator` 未接此開關；
 `omi-graceful-stop-fixture.ps1` 只是 runner 內部 helper，不是另一個 service manager。
 

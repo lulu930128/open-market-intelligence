@@ -36,6 +36,10 @@ class BoundaryTests(unittest.TestCase):
                             yield name
         self.assertLessEqual(set(imports("execution_runtime/kgi_quote.py", "importlib")),
                              {"importlib.metadata.version"})
+        self.assertFalse(set(imports("scripts/diagnostics/quote_quality_tw_status.py", "execution_runtime")))
+        self.assertEqual(set(imports("execution_runtime/diagnostics/tw_quote_status.py", "execution_runtime")), {
+            "execution_runtime.control.request_control", "execution_runtime.ipc.ROOT",
+            "execution_runtime.service.source_identity"})
         self.assertLessEqual(set(imports("scripts/observe_us_quote.py", "execution_runtime")), {
             "execution_runtime.control.request_control", "execution_runtime.ipc.ROOT",
             "execution_runtime.runtime.ExecutionRuntime", "execution_runtime.runtime.replay",
@@ -84,7 +88,7 @@ class BoundaryTests(unittest.TestCase):
                                ("execution_runtime/storage.py", "reduce_order(x)"),
                                ("backend/app/bad.py", "from execution_runtime.runtime import ExecutionRuntime"),
                                ("execution/bad.py", "import execution_runtime")):
-            with self.subTest(target=target, source=source), TemporaryDirectory(dir=ROOT / "execution_runtime/tests") as directory:
+            with self.subTest(target=target, source=source), TemporaryDirectory() as directory:
                 root = Path(directory)
                 for rule in tomllib.loads(CONSTRAINTS.read_text(encoding="utf-8"))["rules"]:
                     for relative in rule["roots"]:
@@ -111,7 +115,7 @@ class BoundaryTests(unittest.TestCase):
                     self.assertEqual(path.name, "kgi.py")
 
     def test_fake_vertical_slice_has_zero_network_or_native_sdk_import(self):
-        with TemporaryDirectory(dir=ROOT / "execution_runtime/tests") as directory, ExitStack() as stack:
+        with TemporaryDirectory() as directory, ExitStack() as stack:
             for target in ("socket.socket", "socket.create_connection", "urllib.request.urlopen"):
                 stack.enter_context(patch(target, side_effect=AssertionError("external IO forbidden")))
             sdk = FakeSession()

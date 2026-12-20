@@ -4,6 +4,7 @@
 
 ## Current Product / Architecture Truth
 
+- [專案分工與驗證產物](ProjectOrganization.md)提供新增功能、唯讀診斷與測試的目錄選擇和驗收方式。
 - [Product Vision](../product/ProductVision.md)：產品定位、市場角色與非目標。
 - [Operating Model](../product/OperatingModel.md)：各 plane 的責任與互動方式。
 - [Quality Bar](../product/QualityBar.md)：資料、架構、AI、UX 與驗證品質門檻。
@@ -17,6 +18,8 @@
 - [Financial Date Semantics](FinancialDateSemantics.md)：財務期間與日期語意。
 - [Market Temporal Contract](MarketTemporalContract.md)：Market Session、item finalization、authority、release、reconciliation 與 freshness 的正交 axes。
 - [Taiwan Technical Research](TaiwanTechnicalResearch.md)：技術參數、Price Map 結構、背景 snapshot 與唯讀 Scanner 的責任與驗收。
+- [Swing Research V2](SwingResearch.md)
+- [台美股研究收尾與跨資產能力盤點](CrossAssetResearchStatus.md)
 - [Mid-Swing Research](MidSwingResearch.md)：中線日／週／月證據、風險股數、進場／持有期、bounded discovery 與 research-only 邊界。
 - [Multi-Strategy Screening](MultiStrategyScreening.md)：台股七向研究分類、異常爆量／蓄勢放量特殊事件、同股歷史比較、可調參數與事件關聯；舊台股 selector 退役與精確清除，獨立 Mid-Swing／美股及共用能力保留。
 - [US Watchlist Research](USWatchlistResearch.md)：既有分類自選股掃描、獨立固定研究名單、Journal、批次取得與公司行動語意。

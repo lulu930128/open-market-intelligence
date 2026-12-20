@@ -1,26 +1,29 @@
 import { defineConfig, devices } from "@playwright/test";
+import { configureTestApi, playwrightPaths } from "./scripts/test-workspace.cjs";
 
+const paths = playwrightPaths("smoke");
 const port = Number(process.env.PLAYWRIGHT_PORT ?? 3100);
 const host = process.env.PLAYWRIGHT_HOST ?? "127.0.0.1";
 const baseURL = `http://${host}:${port}`;
-const productionServer =
-  process.env.CI || process.env.PLAYWRIGHT_SERVER_MODE === "production";
+const serverMode = process.env.PLAYWRIGHT_SERVER_MODE || (process.env.CI ? "production" : "development");
 const reuseExistingServer = process.env.PLAYWRIGHT_REUSE_EXISTING_SERVER === "1";
-const serverCommand = productionServer
+const serverCommand = serverMode === "production"
   ? `npm run start:e2e-production -- --hostname ${host} --port ${port}`
-  : `npm run dev -- --hostname ${host} --port ${port}`;
-process.env.API_PROXY_TARGET =
-  process.env.PLAYWRIGHT_API_PROXY_TARGET ?? "http://127.0.0.1:9";
+  : `node scripts/test-frontend.mjs dev --hostname ${host} --port ${port}`;
+configureTestApi("smoke");
 
 export default defineConfig({
   testDir: "./e2e",
+  // The desk requires a dedicated fake execution service and a second server.
+  testIgnore: "**/order-desk*.spec.ts",
+  outputDir: paths.outputDir,
   fullyParallel: false,
   forbidOnly: Boolean(process.env.CI),
   retries: process.env.CI ? 2 : 0,
   reporter: process.env.CI
     ? [
         ["github"],
-        ["html", { open: "never", outputFolder: "playwright-report" }],
+        ["html", { open: "never", outputFolder: paths.reportDir }],
       ]
     : "list",
   timeout: 45_000,
@@ -34,6 +37,7 @@ export default defineConfig({
   },
   webServer: {
     command: serverCommand,
+    cwd: __dirname,
     url: baseURL,
     reuseExistingServer,
     timeout: 120_000,

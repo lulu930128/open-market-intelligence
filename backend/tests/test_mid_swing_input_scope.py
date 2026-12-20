@@ -20,7 +20,12 @@ from test_tw_price_map_periods import period_series
 @pytest.mark.parametrize("timeframe", ["weekly", "monthly"])
 @pytest.mark.parametrize("missing_inside_window", [False, True])
 def test_research_score_matches_structure_window_and_preserves_basis_failure(timeframe, missing_inside_window):
+    from app.market.tw_daily_day_state import TaiwanDailyDayState, TaiwanDailyState
+
     series = period_series(timeframe)
+    state = TaiwanDailyDayState(instrument=series.instrument, trade_date=series.bars[-1].start_at.date(),
+                               state=TaiwanDailyState.TRADED_WITH_PRICE, market_open=True, expected_session=True)
+    series = series.model_copy(update={"day_states": (state,)})
     calls = []
     def read(**kwargs):
         calls.append(kwargs)
@@ -46,6 +51,11 @@ def test_research_score_matches_structure_window_and_preserves_basis_failure(tim
         evidence = build_tw_stock_period_price_map_evidence(**kwargs, corporate_event_history=history)
         indicator, chart = report_owner._aggregated_indicator(**kwargs, period_input_scope="research")
         legacy, _ = report_owner._aggregated_indicator(**kwargs)
+        compact, _ = report_owner._aggregated_indicator(**kwargs, period_input_scope="research",
+                                                         include_day_state_details=False)
+    assert indicator["input_quality"]["day_states"] == [state.model_dump(mode="json")]
+    assert compact == {**indicator, "input_quality": {**indicator["input_quality"], "day_states": []}}
+    assert evidence["indicators"]["input_quality"]["day_states"] == [state.model_dump(mode="json")]
     assert calls[0] == calls[1]
     assert calls[0]["to_time"].date() == basis
     assert calls[0]["requested_at"] == cutoff
@@ -88,6 +98,7 @@ def test_period_map_cannot_publish_ready_without_usable_direction(score, quality
     assert result["structure_input_usable"] is True
     assert report_call.call_args.kwargs["to_date"] == date(2026, 11, 10)
     assert report_call.call_args.kwargs["period_input_scope"] == "research"
+    assert report_call.call_args.kwargs["include_period_day_state_details"] is False
     assert StockPriceMapRead.model_validate(result).technical.period_input_scope == "research"
 
 

@@ -58,7 +58,7 @@ class ReportParsingTests(unittest.TestCase):
 
 class ReportBatchTests(unittest.TestCase):
     def setUp(self):
-        self.temp = TemporaryDirectory(dir=Path(__file__).parent)
+        self.temp = TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.path = Path(self.temp.name) / "journal.sqlite"
         self.sdk = FakeSession()

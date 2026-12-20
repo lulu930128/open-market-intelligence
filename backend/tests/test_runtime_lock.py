@@ -1,21 +1,16 @@
 from __future__ import annotations
 
-from pathlib import Path
 import shutil
 import unittest
 import uuid
 
 from app.runtime_lock import ProcessFileLock
+from scripts.validation.workspace import run_output
 
 
 class ProcessFileLockTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.directory = (
-            Path(__file__).resolve().parents[2]
-            / ".tmp"
-            / "test_runtime_lock"
-            / uuid.uuid4().hex
-        )
+        self.directory = run_output("test_runtime_lock", uuid.uuid4().hex)
         self.directory.mkdir(parents=True)
 
     def tearDown(self) -> None:

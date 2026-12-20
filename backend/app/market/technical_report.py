@@ -309,6 +309,7 @@ def _aggregated_indicator(
     to_date: date | None = None,
     period_input_scope: Literal["report", "research"] = "report",
     requested_at: datetime | None = None,
+    include_day_state_details: bool = True,
 ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
     technical_parameters = parameters or get_technical_analysis_parameters()
     if period_input_scope not in {"report", "research"}:
@@ -334,6 +335,7 @@ def _aggregated_indicator(
     technical = TaiwanTechnicalService().calculate(
         series,
         parameters=technical_parameters,
+        include_day_state_details=include_day_state_details,
         **({"method_ids": PERIOD_REPORT_METHOD_IDS} if period_input_scope == "research" else {}),
     )
     points = [
@@ -2451,6 +2453,7 @@ def _build_aggregated_report(
     to_date: date | None = None,
     period_input_scope: Literal["report", "research"] = "report",
     requested_at: datetime | None = None,
+    include_day_state_details: bool = True,
 ) -> dict[str, Any]:
     technical_parameters = parameters or get_technical_analysis_parameters()
     indicator, chart = _aggregated_indicator(
@@ -2460,6 +2463,7 @@ def _build_aggregated_report(
         parameters=technical_parameters,
         to_date=to_date,
         period_input_scope=period_input_scope,
+        include_day_state_details=include_day_state_details,
         **({"requested_at": requested_at} if requested_at is not None else {}),
     )
     report = _build_indicator_report(
@@ -2490,6 +2494,25 @@ def _build_aggregated_report(
     return report
 
 
+def project_terminal_technical_report(report: dict[str, Any]) -> dict[str, Any]:
+    """Omit repeated daily receipts only after the full report and evidence checks."""
+    data = report.get("data")
+    if not isinstance(data, dict):
+        return report
+
+    def compact(value):
+        quality = value.get("input_quality")
+        if not isinstance(quality, dict) or "day_states" not in quality:
+            return value
+        return {**value, "input_quality": {**quality, "day_states": []}}
+
+    projected = dict(compact(data))
+    for name in ("daily_indicator", "daily_background", "indicator", "current_partial_indicator"):
+        if isinstance(data.get(name), dict):
+            projected[name] = compact(data[name])
+    return {**report, "data": projected}
+
+
 def build_stock_technical_report(
     *,
     db: Session,
@@ -2502,6 +2525,7 @@ def build_stock_technical_report(
     parameters: TechnicalAnalysisParameters | None = None,
     requested_at: datetime | None = None,
     period_input_scope: Literal["report", "research"] = "report",
+    include_period_day_state_details: bool = True,
 ) -> dict[str, Any]:
     normalized_timeframe = timeframe.strip().lower()
     normalized_stock_id = stock_id.strip()
@@ -2544,6 +2568,7 @@ def build_stock_technical_report(
                 parameters=technical_parameters,
                 to_date=to_date,
                 period_input_scope=period_input_scope,
+                include_day_state_details=include_period_day_state_details,
                 **({"requested_at": requested_at} if requested_at is not None else {}),
             )
         )

@@ -12,7 +12,7 @@ from .test_strategy import activate, idle, source
 
 def main():
     trace = []
-    with TemporaryDirectory(dir=Path(__file__).parent) as directory:
+    with TemporaryDirectory() as directory:
         sdk = FakeSession()
         sdk.cancel_ack_only = True
         with ExecutionRuntime(Path(directory) / "fixture.sqlite", account_id=ACCOUNT, trade_date=DAY,

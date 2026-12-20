@@ -150,10 +150,10 @@ Owner：既有 `twse_mis_current_breadth` / internal receipt、`taiwan_intraday_
 ## 6. 相關真相與交接
 
 - [事件紀錄](TW_INTEGRATION_ISSUES_2026-10-16.md)
-- [G6 Source 與驗收](docs/exec-plans/active/tw-intraday-g6-20261012/Engineering.md)
-- [G7 原始修復與已通過驗證](docs/exec-plans/active/tw-acquisition-g7-20261015/Engineering.md)
-- [Current Backend Architecture](docs/architecture/BackendArchitecture.md)
-- [Market Temporal Contract](docs/architecture/MarketTemporalContract.md)
-- [Canonical Registry / Dataset Catalog](backend/app/market/tw_dataset_catalog.py)
+- [G6 Source 與驗收](../../exec-plans/active/tw-intraday-g6-20261012/Engineering.md)
+- [G7 原始修復與已通過驗證](../../exec-plans/active/tw-acquisition-g7-20261015/Engineering.md)
+- [Current Backend Architecture](../../architecture/BackendArchitecture.md)
+- [Market Temporal Contract](../../architecture/MarketTemporalContract.md)
+- [Canonical Registry / Dataset Catalog](../../../backend/app/market/tw_dataset_catalog.py)
 
 下次開始時必須先檢查此計畫是否已核准、Git Diff 是否有新變更、現有 G5-G7 是否仍可繼承。不得因計畫已建立就自行執行 G8-1 至 G8-5。

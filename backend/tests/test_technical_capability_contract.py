@@ -32,6 +32,10 @@ class TechnicalCapabilityContractTests(unittest.TestCase):
                 self.assertEqual(spec.domain, "technical")
                 self.assertEqual(spec.slot, "technical")
                 if capability_id == "technical.indicators":
+                    self.assertEqual(spec.scopes, ("stock", "us_stock", "tw_index"))
+                    self.assertEqual(spec.markets, ("TW", "US"))
+                elif capability_id in {"technical.breakout", "technical.relative_strength",
+                                       "technical.anchored_vwap", "technical.price_map"}:
                     self.assertEqual(spec.scopes, ("stock", "us_stock"))
                     self.assertEqual(spec.markets, ("TW", "US"))
                 else:

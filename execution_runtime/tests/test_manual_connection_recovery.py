@@ -28,7 +28,7 @@ class RecordingFactory(Factory):
 
 class ManualConnectionRecoveryTests(unittest.TestCase):
     def setUp(self):
-        temp = TemporaryDirectory(dir=Path(__file__).parent)
+        temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.clock = Clock("2026-11-14T12:00:00+08:00")
         self.factory = RecordingFactory()

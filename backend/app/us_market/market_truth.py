@@ -455,25 +455,12 @@ def _intraday_close_evidence(
     freshness = _selected_freshness(bars)
     regular_buckets_by_date: dict[date, set[datetime]] = {}
     support_receipts: dict[date, list[datetime]] = {}
-    for candidate in bars.bars:
-        local_start = candidate.start_at.astimezone(US_MARKET_TIMEZONE)
-        if (
-            us_session_for_timestamp(candidate.start_at)
-            is MarketSession.CONTINUOUS
-            and candidate.interval == "1m"
-            and candidate.finalization in {BarFinalization.FINAL, BarFinalization.CORRECTED}
-            and candidate.end_at <= evaluated_at
-            and candidate.lineage.fetched_at <= evaluated_at
-            and (candidate.lineage.received_at is None or candidate.lineage.received_at <= evaluated_at)
-        ):
-            regular_buckets_by_date.setdefault(local_start.date(), set()).add(
-                local_start
-            )
-            support_receipts.setdefault(local_start.date(), []).append(max(
-                candidate.lineage.fetched_at, candidate.lineage.received_at or candidate.lineage.fetched_at))
+    # Classify each visible minute once. Keep only close candidates for the
+    # second pass, after continuity evidence for the whole date is known.
+    close_candidates = []
+    formal_closes = {}
     for bar in bars.bars:
         local_start = bar.start_at.astimezone(US_MARKET_TIMEZONE)
-        local_end = bar.end_at.astimezone(US_MARKET_TIMEZONE)
         trade_date = local_start.date()
         if trade_date not in target_dates:
             continue
@@ -481,16 +468,25 @@ def _intraday_close_evidence(
             or (bar.lineage.received_at is not None and bar.lineage.received_at > evaluated_at)):
             continue
         session = us_session_for_timestamp(bar.start_at)
-        formal_close = datetime.combine(
-            trade_date,
-            us_session_close_time(trade_date),
-            tzinfo=US_MARKET_TIMEZONE,
-        )
+        if trade_date not in formal_closes:
+            formal_closes[trade_date] = datetime.combine(
+                trade_date, us_session_close_time(trade_date), tzinfo=US_MARKET_TIMEZONE,
+            )
+        if session is MarketSession.CONTINUOUS:
+            if bar.interval == "1m" and bar.finalization in {BarFinalization.FINAL, BarFinalization.CORRECTED}:
+                regular_buckets_by_date.setdefault(trade_date, set()).add(local_start)
+                support_receipts.setdefault(trade_date, []).append(max(
+                    bar.lineage.fetched_at, bar.lineage.received_at or bar.lineage.fetched_at))
+        local_end = bar.end_at.astimezone(US_MARKET_TIMEZONE)
+        formal_close = formal_closes[trade_date]
         if (
             session is MarketSession.CONTINUOUS
             and local_end == formal_close
             and bar.finalization in {BarFinalization.FINAL, BarFinalization.CORRECTED}
-        ):
+        ) or session is MarketSession.CLOSING_AUCTION:
+            close_candidates.append((bar, trade_date, session, formal_close))
+    for bar, trade_date, session, formal_close in close_candidates:
+        if session is MarketSession.CONTINUOUS:
             kind = USCloseEvidenceKind.FINALIZED_REGULAR_INTERVAL_CLOSE
             session_open = datetime.combine(
                 trade_date,

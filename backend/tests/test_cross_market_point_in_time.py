@@ -27,6 +27,7 @@ from backend.tests.test_cross_market_context import (
     add_tw_daily,
     make_session,
 )
+from scripts.validation.workspace import run_output
 
 
 def sqlite_url(path: Path) -> str:
@@ -35,7 +36,7 @@ def sqlite_url(path: Path) -> str:
 
 @contextmanager
 def migration_directory():
-    root = Path(__file__).resolve().parents[2] / ".tmp" / "cross_market_point_in_time"
+    root = run_output("cross_market_point_in_time")
     directory = root / uuid.uuid4().hex
     directory.mkdir(parents=True, exist_ok=False)
     try:

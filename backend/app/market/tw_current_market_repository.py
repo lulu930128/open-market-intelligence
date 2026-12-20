@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
@@ -272,6 +274,30 @@ def read_qualified_index_opening(
         return None
 
 
+_summary_reads = ContextVar("tw_current_summary_reads", default=None)
+
+
+@contextmanager
+def summary_read_scope():
+    """One summary or quote bundle. Never reuse schema or rows across GETs."""
+    token = _summary_reads.set({})
+    try:
+        yield
+    finally:
+        _summary_reads.reset(token)
+
+
+def current_market_schema(db):
+    cache = _summary_reads.get()
+    connection = db.connection()
+    if cache is None:
+        return inspect(connection)
+    key = ("schema", connection)
+    if key not in cache:
+        cache[key] = inspect(connection)
+    return cache[key]
+
+
 class TaiwanCurrentMarketRepository:
     def __init__(self, db: Session) -> None:
         self._db = db
@@ -351,7 +377,7 @@ class TaiwanCurrentMarketRepository:
             dataset_id=TW_CURRENT_INDEX_DATASET_ID,
             capability_id=TW_CURRENT_INDEX_CAPABILITY_ID,
         )
-        if not inspect(self._db.get_bind()).has_table(
+        if not current_market_schema(self._db).has_table(
             TaiwanCurrentIndexSnapshot.__tablename__
         ):
             return MarketIndexCandidateBatch(
@@ -365,6 +391,13 @@ class TaiwanCurrentMarketRepository:
                 limitations=("TW_CURRENT_INDEX_SCHEMA_UNAVAILABLE",),
             )
         recent_cutoff = requirement.request.from_date - timedelta(days=7)
+        # Price and turnover have different requirements, but use the same
+        # persisted rows. Re-run validation and resolution for each capability.
+        cache = _summary_reads.get()
+        key = (self._db, target.scope_key, recent_cutoff, requirement.requested_at,
+               requirement.bounds.max_candidates)
+        if cache is not None and key in cache:
+            return self._index_batch_from_rows(requirement, cache[key])
         provider_query = self._db.query(TaiwanCurrentIndexSnapshot.provider, TaiwanCurrentIndexSnapshot.source).filter(
             TaiwanCurrentIndexSnapshot.index_id == target.scope_key
         )
@@ -425,6 +458,8 @@ class TaiwanCurrentMarketRepository:
                 ).first()
             if latest is not None:
                 rows.append(latest)
+        if cache is not None:
+            cache[key] = rows
         return self._index_batch_from_rows(requirement, rows)
 
     def _index_batch_from_rows(self, requirement, rows, *, exact_minute=False):
@@ -653,7 +688,7 @@ class TaiwanCurrentMarketRepository:
         if session is None:
             return None
         table = TaiwanCurrentBreadthSnapshot
-        if not inspect(self._db.connection()).has_table(table.__tablename__):
+        if not current_market_schema(self._db).has_table(table.__tablename__):
             return None
         day = trade_date or requested_at.astimezone(TAIWAN_TZ).date()
         visible_at = requested_at.astimezone(timezone.utc)
@@ -731,7 +766,7 @@ class TaiwanCurrentMarketRepository:
         """Latest saved observation per completed auction, within the requested day."""
         day = requested_at.astimezone(TAIWAN_TZ).date()
         table = TaiwanCurrentBreadthSnapshot
-        schema = inspect(self._db.connection())
+        schema = current_market_schema(self._db)
         if not schema.has_table(table.__tablename__) or "auction_observation_json" not in {c["name"] for c in schema.get_columns(table.__tablename__)}:
             return ()
         # Two bounded phase windows; do not scan regular-session snapshots.
@@ -785,7 +820,7 @@ class TaiwanCurrentMarketRepository:
             dataset_id=TW_CURRENT_BREADTH_DATASET_ID,
             capability_id=TW_CURRENT_BREADTH_CAPABILITY_ID,
         )
-        schema = inspect(self._db.get_bind())
+        schema = current_market_schema(self._db)
         table = TaiwanCurrentBreadthSnapshot.__tablename__
         if not schema.has_table(table) or not {
             "auction_observation_json", "acquisition_diagnostics_json",
@@ -824,28 +859,23 @@ class TaiwanCurrentMarketRepository:
             .filter(TaiwanCurrentBreadthSnapshot.fetched_at <= requirement.requested_at.astimezone(timezone.utc))
             .filter(RawFetchResult.fetched_at <= requirement.requested_at.astimezone(timezone.utc))
         )
-        rows = (
-            row_query.filter(
-                TaiwanCurrentBreadthSnapshot.trade_date >= recent_cutoff
-            )
-            .order_by(
-                TaiwanCurrentBreadthSnapshot.provider.asc(),
-                TaiwanCurrentBreadthSnapshot.event_at.desc(),
-                TaiwanCurrentBreadthSnapshot.id.desc(),
-            )
-            .limit(requirement.bounds.max_candidates * 4)
-            .all()
-        )
+        # Apply the existing candidate cap first, then select the first row
+        # per provider just as _breadth_batch_from_rows does before validation.
+        # Avoid decoding discarded full-universe JSON and diagnostic payloads.
+        def first_per_provider(visible):
+            b = TaiwanCurrentBreadthSnapshot
+            window = (visible.with_entities(b.provider, b.event_at, b.id)
+                      .order_by(b.provider, b.event_at.desc(), b.id.desc())
+                      .limit(requirement.bounds.max_candidates * 4).subquery())
+            ranked = self._db.query(window.c.id, func.row_number().over(
+                partition_by=window.c.provider, order_by=(window.c.event_at.desc(), window.c.id.desc())
+            ).label("ordinal")).subquery()
+            return row_query.join(ranked, b.id == ranked.c.id).filter(
+                ranked.c.ordinal == 1).order_by(b.provider).all()
+
+        rows = first_per_provider(row_query.filter(TaiwanCurrentBreadthSnapshot.trade_date >= recent_cutoff))
         if not rows:
-            rows = (
-                row_query.order_by(
-                    TaiwanCurrentBreadthSnapshot.provider.asc(),
-                    TaiwanCurrentBreadthSnapshot.event_at.desc(),
-                    TaiwanCurrentBreadthSnapshot.id.desc(),
-                )
-                .limit(requirement.bounds.max_candidates * 4)
-                .all()
-            )
+            rows = first_per_provider(row_query)
         return self._breadth_batch_from_rows(requirement, rows, stored_columns)
 
     def _breadth_batch_from_rows(self, requirement, rows, stored_columns, *, exact_minute=False):
@@ -1318,7 +1348,7 @@ def _retained_symbol_prices(db, *, venue, symbols, states, expected_date, reques
     from app.market.providers.tw_current_market import CurrentMarketProviderPayload, parse_current_breadth_observation
 
     model = TaiwanIntradayStockState
-    if not inspect(db.connection()).has_table(model.__tablename__):
+    if not current_market_schema(db).has_table(model.__tablename__):
         return
     pointers = {}
     for code, state in states.items():
@@ -1482,7 +1512,7 @@ def read_breadth_price_states(db: Session, *, venue: str, requested_at: datetime
         return {}
     visible_at = requested_at.astimezone(timezone.utc)
     table = TaiwanCurrentBreadthSnapshot.__tablename__
-    schema = inspect(db.connection())
+    schema = current_market_schema(db)
     if not schema.has_table(table) or "price_states_json" not in {c["name"] for c in schema.get_columns(table)}:
         return {}
     single_symbol = symbols[0] if symbols is not None and len(symbols) == 1 else None

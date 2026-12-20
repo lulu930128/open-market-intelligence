@@ -10,6 +10,8 @@ from queue import Queue
 from threading import Thread
 
 from execution_kgi_simulator.gates import SIM_NAMES
+from scripts.validation.workspace import windows_test_env
+
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -18,7 +20,7 @@ class LauncherRegression(unittest.TestCase):
     @unittest.skipUnless(sys.platform == 'win32', 'Windows launcher only')
     def test_owned_mutex_denial_is_distinct_from_qualification_report(self):
         ps = str(Path(os.environ['SystemRoot']) / 'System32/WindowsPowerShell/v1.0/powershell.exe')
-        env = {'SystemRoot': os.environ['SystemRoot']}
+        env = windows_test_env()
         script = r'''
 $m = [System.Threading.Mutex]::new($false, 'Local\OMI_KGI_OFFICIAL_SIM_QUALIFICATION_V1')
 $owned = $m.WaitOne(0)
@@ -67,7 +69,7 @@ try {
                     [ps, '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
                      str(ROOT / 'scripts/test-kgi-official-simulator.ps1'), '-Mode', mode,
                      '-TimeoutSeconds', '10'], cwd=ROOT, capture_output=True, text=True,
-                    timeout=20, env={'SystemRoot': os.environ['SystemRoot']} |
+                    timeout=20, env=windows_test_env() |
                     dict.fromkeys(names, 'INVENTED_SECRET_NEVER_COPY'))
                 self.assertEqual(child.returncode, 2, child.stderr)
                 self.assertNotIn('INVENTED_SECRET', child.stdout + child.stderr)

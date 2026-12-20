@@ -91,6 +91,11 @@ if ($args.Count -ne 0 -or $Mode -cnotin @('Preflight','ContractTest','Probe','Se
 }
 $waitMilliseconds = ([int]$TimeoutSeconds) * 1000
 $repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
+. (Join-Path $PSScriptRoot 'validation/test-workspace.ps1')
+if ($Mode -eq 'ContractTest' -and !$env:PROJECT_TEST_TEMP) {
+    Invoke-OmiTestEntry -ProjectRoot $repo -Entry $PSCommandPath -Options $PSBoundParameters
+    return
+}
 $python = Join-Path $repo '.venv\Scripts\python.exe'
 # Source qualification uses the ordinary stdlib worker, not the SDK interpreter.
 # Running it does not establish .venv-kgi/native ABI availability.
@@ -133,16 +138,11 @@ try {
         try { $childEnvironment = $info.get_Environment() }
         catch [System.ArgumentException] { $childEnvironment = $info.get_Environment() }
         $childEnvironment.Clear()
-        foreach ($name in @('SystemRoot','WINDIR','COMSPEC')) {
-            $value = [Environment]::GetEnvironmentVariable($name, 'Process')
-            if ($value) { $childEnvironment[$name] = $value }
-        }
-        $tempRoot = Join-Path $repo '.tmp\kgi-official-simulator'
+        Set-OmiWindowsTestEnvironment -Variables $childEnvironment
         if ($Mode -eq 'ContractTest') {
-            [System.IO.Directory]::CreateDirectory($tempRoot) | Out-Null
+            $run = Get-OmiTestRun -ProjectRoot $repo
+            foreach ($name in 'TEMP','TMP','TMPDIR','PROJECT_TEST_TEMP') { $childEnvironment[$name] = $run }
         }
-        $childEnvironment['TEMP'] = $tempRoot
-        $childEnvironment['TMP'] = $tempRoot
         $child = [System.Diagnostics.Process]::new()
         $child.StartInfo = $info
         $stage = 'PROCESS_START'

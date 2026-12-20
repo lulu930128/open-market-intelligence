@@ -10,7 +10,7 @@ from .fake_sdk import ACCOUNT, DAY, NOW, FakeBroker, FakeSession, command
 
 
 def main():
-    with TemporaryDirectory(dir=Path(__file__).resolve().parent) as directory:
+    with TemporaryDirectory() as directory:
         path = Path(directory) / "demo.sqlite"
         broker = FakeBroker()
         sdk = FakeSession(broker)

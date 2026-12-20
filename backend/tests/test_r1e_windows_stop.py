@@ -10,6 +10,8 @@ import uuid
 
 import pytest
 
+from scripts.validation.workspace import run_output
+
 
 ROOT = Path(__file__).resolve().parents[2]
 RUNNER = ROOT / 'scripts/run-service-logged.ps1'
@@ -80,7 +82,7 @@ def await_finite_child(directory, identity=None):
     ('forced-receipt', 'INCOMPLETE_OR_FORCED_DRAIN'),
 ])
 def test_real_windows_handshake(scenario, reason):
-    directory = ROOT / '.tmp' / ('r1e-test-' + uuid.uuid4().hex)
+    directory = run_output('r1e-test-' + uuid.uuid4().hex)
     code, output = execute(command(directory, scenario))
     assert (directory / 'verdict.json').exists(), output
     verdict = json.loads((directory / 'verdict.json').read_text(encoding='utf-8'))
@@ -115,7 +117,7 @@ def test_real_windows_handshake(scenario, reason):
 
 
 def test_runner_disappearance_latches_and_never_signals_or_rearms():
-    directory = ROOT / '.tmp' / ('r1e-crash-' + uuid.uuid4().hex)
+    directory = run_output('r1e-crash-' + uuid.uuid4().hex)
     code, output = execute(command(directory, 'runner-crash'))
     assert code == 77, output
     assert (directory / 'stop-intent.json').exists()
@@ -129,7 +131,7 @@ def test_runner_disappearance_latches_and_never_signals_or_rearms():
 
 
 def test_unknown_child_creation_time_refuses_signal():
-    directory = ROOT / '.tmp' / ('r1e-unknown-' + uuid.uuid4().hex)
+    directory = run_output('r1e-unknown-' + uuid.uuid4().hex)
     code, output = execute(command(directory, 'ready-wrong-start'))
     assert code == 79, output
     verdict = json.loads((directory / 'verdict.json').read_text())
@@ -141,7 +143,7 @@ def test_unknown_child_creation_time_refuses_signal():
 
 
 def test_production_service_name_refused_before_any_start():
-    directory = ROOT / '.tmp' / ('r1e-rejected-' + uuid.uuid4().hex)
+    directory = run_output('r1e-rejected-' + uuid.uuid4().hex)
     code, output = execute(command(directory, 'normal', service='backend'))
     assert code == 79 and 'Disposable fixture identity required' in output
     assert not directory.exists()

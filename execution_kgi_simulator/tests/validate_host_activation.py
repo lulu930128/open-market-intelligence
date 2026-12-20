@@ -3,7 +3,6 @@
 import ast
 from dataclasses import replace
 import json
-import os
 from pathlib import Path
 import stat
 import subprocess
@@ -15,6 +14,8 @@ from unittest.mock import Mock, patch
 
 from execution_kgi_simulator.native import host_policy as policy
 from execution_kgi_simulator.native import parent, readiness, windows_host as host
+from scripts.validation.workspace import windows_test_env
+
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -264,7 +265,7 @@ class AdmissionTests(unittest.TestCase):
             child = subprocess.run([sys.executable, '-I', '-S', '-B',
                 str(ROOT / 'execution_kgi_simulator/native/parent.py'), *arguments],
                 capture_output=True, text=True, timeout=10,
-                env={'NATIVE_HOST_VERIFIED': 'true', 'KGI_SUPERPY_ALLOW_INSECURE': 'true',
+                env=windows_test_env() | {'NATIVE_HOST_VERIFIED': 'true', 'KGI_SUPERPY_ALLOW_INSECURE': 'true',
                      'HTTPS_PROXY': 'http://evil.invalid', 'PYTHONPATH': 'INVENTED_SECRET'})
             self.assertEqual(child.returncode, 2, child.stderr)
             self.assertNotIn('INVENTED_SECRET', child.stdout + child.stderr)

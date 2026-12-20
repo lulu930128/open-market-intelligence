@@ -23,7 +23,7 @@ class UsProbeTests(unittest.TestCase):
     def setUp(self):
         self.stack = ExitStack()
         self.addCleanup(self.stack.close)
-        self.root = Path(self.stack.enter_context(TemporaryDirectory(dir=Path(__file__).parent)))
+        self.root = Path(self.stack.enter_context(TemporaryDirectory()))
         for name in ("socket.socket", "socket.create_connection", "urllib.request.urlopen"):
             self.stack.enter_context(patch(name, side_effect=AssertionError("external IO forbidden")))
         lease = OwnerLease(self.root / "native-session")

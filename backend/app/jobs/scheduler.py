@@ -3652,6 +3652,18 @@ def _probe_taiwan_swing_versions(state, basis, now, *, source_versions=None):
         state["version_sweep_policy"] = policy
 
 
+def read_swing_board(db, market, limit, stage="all", offset=0):
+    from app.jobs.swing_rotation import read_board
+    if market == "US":
+        from app.us_market.trading_calendar import expected_us_daily_price_date
+        from app.db.models import utc_now
+        basis = expected_us_daily_price_date(now=utc_now())
+    else:
+        from app.market.taiwan_rules import expected_daily_research_date
+        basis = expected_daily_research_date()
+    return read_board(db, market, basis, limit, stage, offset)
+
+
 def read_vegas_screen(signal):
     """Read the released session's rotation, including stocks with no Journal proposal."""
     from app.market.taiwan_rules import expected_daily_research_date

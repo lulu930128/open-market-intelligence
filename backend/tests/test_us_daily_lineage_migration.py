@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from pathlib import Path
 import shutil
 import uuid
 
@@ -9,11 +8,12 @@ from alembic import command
 from sqlalchemy import create_engine, inspect, text
 
 from app.db.migrations import create_alembic_config
+from scripts.validation.workspace import run_output
 
 
 @contextmanager
 def _migration_directory():
-    root = Path(__file__).resolve().parents[2] / ".tmp" / "test_us_daily_lineage_migration"
+    root = run_output("test_us_daily_lineage_migration")
     root.mkdir(parents=True, exist_ok=True)
     directory = root / uuid.uuid4().hex
     directory.mkdir()
@@ -43,7 +43,7 @@ def test_us_daily_lineage_migration_preserves_legacy_rows_and_is_reversible() ->
         finally:
             engine.dispose()
 
-        command.upgrade(config, "head")
+        command.upgrade(config, "20260829_0073")
         engine = create_engine(database_url)
         try:
             columns = {

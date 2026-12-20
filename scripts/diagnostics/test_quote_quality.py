@@ -178,9 +178,7 @@ class QuoteQualityTests(unittest.TestCase):
         timing = json.loads(run.stderr)
         self.assertGreater(timing["offline_analysis_ns"], 0)
         self.assertEqual(timing["sha256"], json.loads(run.stdout)["input"]["sha256"])
-        scratch = HERE.parents[1] / "tmp"
-        scratch.mkdir(exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=scratch) as folder:
+        with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "result.json"
             args.extend(["--output", str(path)])
             subprocess.run(args, check=True, capture_output=True)
@@ -312,9 +310,7 @@ class RecordedQualityTests(unittest.TestCase):
                     {"callbacks": [{"raw": {"kind": "saved"}, "normalized": {}}]}):
             with self.assertRaises(ValueError):
                 report(row)
-        scratch = HERE.parents[1] / "tmp"
-        scratch.mkdir(exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=scratch) as folder:
+        with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "tail.jsonl"
             output = path.with_suffix(".report")
             path.write_bytes(b'{"event_id":"ok"}\n{"event_id":')

@@ -43,7 +43,7 @@ The repository includes a validation wrapper with timeouts, centralized logs, an
 .\scripts\run-safe-validation.ps1 -Profile full
 ~~~
 
-The quick, backend, and full profiles run the architecture checker. Pytest is opt-in. Use explicit files or node IDs for affected backend tests, and add architecture pytest when the affected boundary calls for it. An explicit `backend/tests` target runs the full backend suite, including architecture tests.
+Every profile checks test output locations. The quick, backend, and full profiles check both the backend and Execution Runtime architecture rules. Pytest is opt-in. Use explicit files or node IDs for affected backend tests, and add architecture pytest when the affected boundary calls for it. An explicit `backend/tests` target runs the full backend suite, including architecture tests.
 
 ~~~powershell
 .\scripts\run-safe-validation.ps1 -Profile backend -BackendPytestArgs @("backend/tests/test_crypto_market.py")
@@ -51,7 +51,23 @@ The quick, backend, and full profiles run the architecture checker. Pytest is op
 .\scripts\run-safe-validation.ps1 -Profile backend -BackendPytestArgs backend/tests
 ~~~
 
-Choose the smallest profile that covers the changed area. The default profiles do not start a long-running runtime, run Playwright, or clear a port owner. Add <code>-IncludeE2E</code> only when actual browser evidence is required.
+Choose the smallest profile that covers the changed area. The default profiles do not start a long-running runtime, run Playwright, or clear a port owner. On frontend and full profiles, `-IncludeE2E` runs the Order Desk with its own offline Python fixture and private build, followed by the general browser suite. `-SkipBuild` omits the desk suite and uses an isolated development server for browser smoke tests. Safe validation turns off live browser flags and server reuse, and directs API requests to a disconnected local port during both build and startup. Use the dedicated Playwright configs for narrower validation or a separately authorized live check.
+
+### Isolated test runs
+
+On the registered Windows workspace, the two PowerShell runners open a fresh run through `ProjectTestTemp.ps1` unless the caller already holds one. For a standalone test or a group of related commands, run the following from the checkout root. Keep all child processes inside the block so the retention lock remains held.
+
+~~~powershell
+& C:/work/engineering/_shared/project-test-temp/ProjectTestTemp.ps1 -ProjectRoot $PWD.Path -Test {
+    .\.venv\Scripts\python.exe -B scripts/check-test-output.py
+    if ($LASTEXITCODE) { throw 'Validation output policy failed' }
+    .\scripts\run-backend-tests.ps1 -PytestArgs @('-q', 'backend/tests/architecture/test_validation_outputs.py')
+}
+~~~
+
+On an independent checkout, the runner needs an existing local `temp/run-<32 hex digits>` directory with no links or junctions. Set `PROJECT_TEST_TEMP`, `TEMP`, `TMP` and `TMPDIR` to its absolute path for the duration of the run. The ephemeral Windows CI jobs use [initialize-ci-run.ps1](../../scripts/validation/initialize-ci-run.ps1). They capture backend receipts under `ci-results/` and browser reports under `playwright/<suite>/` within that directory.
+
+Use [the Python workspace helpers](../../scripts/validation/workspace.py) for explicit output paths. The pytest plugin rejects existing base directories and removes only numbered pytest aliases after the session. Test data and failures remain available until retention applies. The local cleaner keeps active runs, reparse points and items modified or created in the last 14 days. Preserve selected evidence separately before that window expires. See [project ownership and retention](../architecture/ProjectOrganization.md) and the [frontend validation commands](../../frontend/README.md#驗證).
 
 ## README screenshots
 
@@ -87,14 +103,21 @@ Open Market Intelligence/
 │  ├─ src/lib/               API and projection helpers
 │  └─ e2e/                   Playwright smoke tests
 ├─ agents/omi_mcp_server/    thin repository MCP adapter
+├─ execution/                shared order contracts and validation
+├─ execution_runtime/        execution service, journal and bounded diagnostics
+├─ execution_manual_mock/    isolated local order fixtures
+├─ execution_kgi_simulator/  simulator qualification and source checks
 ├─ docs/
 │  ├─ architecture/          durable architecture contracts
 │  ├─ product/               product direction and quality bar
 │  ├─ guides/                user and developer guides
 │  └─ assets/readme/         maintained screenshots
 ├─ scripts/                  launcher, validation, and maintenance tools
+│  ├─ diagnostics/           bounded observers and offline analysis tools
+│  └─ validation/            per-run workspace and pytest helpers
 ├─ Installer/                Windows package builder
 ├─ data/                     local runtime data, ignored by Git
+├─ temp/                     per-run test outputs, ignored by Git
 └─ reports/                  generated reports, ignored by Git
 ~~~
 

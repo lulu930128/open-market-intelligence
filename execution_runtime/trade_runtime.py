@@ -7,6 +7,7 @@ import json
 from market_sessions.us import US_MARKET_TIMEZONE
 from execution.validation import identifier, require
 from .contracts import BrokerKey, command_from, command_payload, decimal, digest
+from .display_cost import project_costs
 from .position import allocate, exit_side, facts, scope, us_position_balance
 from .protection import needs_reconciliation, occupied, validate_market, in_window
 from .review import stamp
@@ -17,6 +18,19 @@ from .us_plan import sell_limit, session_evidence
 
 def pending(c, order):
     return max(0, occupied(c, order) - order["filled_shares"])
+
+
+def _position_observation(market, key, fact, receipt, epoch):
+    """Display-only receipt. Never infer cost from a plan, fill, quote or earlier balance."""
+    qty = fact["quantity"]
+    basis = fact.get("cost_basis")
+    allowed = {"cash": ("AVG_PRICE0", "Inventory.PRICE"), "margin": ("AVG_PRICE3",),
+               "short_selling": ("AVG_PRICE4",)}
+    cost = fact.get("average_cost") if (
+        market == "TW" and qty > 0 and basis in allowed.get(key[1], ())
+    ) else None
+    return dict(quantity=qty, at=receipt["received_at"], epoch=epoch,
+                snapshot_id=receipt["snapshot_id"], average_cost=cost, cost_basis=basis if cost else None)
 
 
 class TradeLifecycle:
@@ -47,10 +61,16 @@ class TradeLifecycle:
         # TW plan risk always follows the Common tape. Order sizing stays in Trade.terms.
         return symbol, False
 
-    @staticmethod
-    def _stop_rule(t):
+    def _effective_stop(self, con, t):
+        level = t.spec.get("after_tp1_stop")
+        if level and sum(self._confirmed_shares(con, c) for purpose, c in t.claims
+                         if purpose == "TP:0") >= t.spec["targets"][0]["quantity"]:
+            return level
+        return t.spec["stop_loss"]
+
+    def _stop_rule(self, t, con=None):
         if t.authorized and t.protection and not t.stopped and t.spec["stop_loss"]:
-            return t.key[1], decimal(t.spec["stop_loss"])
+            return t.key[1], decimal(self._effective_stop(con, t) if con is not None else t.spec["stop_loss"])
         return None
 
     @staticmethod
@@ -65,7 +85,7 @@ class TradeLifecycle:
         trades = self._trades(con)
         positions = None
         for pid, t in trades.items():
-            rule = self._stop_rule(t)
+            rule = self._stop_rule(t, con)
             if rule and self._plan_lineage(con, t):
                 if self.market == "TW":
                     if positions is None:
@@ -321,17 +341,25 @@ class TradeLifecycle:
             known = qty is not None
             observation_key = json.dumps(key)
             cached = observations.get(observation_key, {})
-            verified_at = prior.get("received_at")
-            if cached.get("quantity") == last and cached.get("at"):
-                verified_at = cached["at"]
+            witness = {}
+            source = None
+            if prior.get("received_at"):
+                witness = dict(at=prior["received_at"], snapshot_id=prior.get("snapshot_id"))
+                source = "allocation_history"
+            if (cached.get("quantity") == last and cached.get("epoch", epoch) == epoch
+                    and cached.get("at") and (not witness or stamp(cached["at"]) >= stamp(witness["at"]))):
+                # Legacy v1 observations carry time and quantity only. Never pair
+                # their timestamp with the older allocation's snapshot identity.
+                witness = cached
+                source = "broker_observation"
             if known:
-                verified_at = receipt["received_at"]
-                if record and verified_at and (
-                    not cached or stamp(verified_at) > stamp(cached["at"])
-                    or (verified_at == cached["at"] and qty != cached["quantity"])
-                ):
-                    observations[observation_key] = {"quantity": qty, "at": verified_at}
-                    changed = True
+                confirmation = _position_observation(self.market, key, fact, receipt, epoch)
+                if not witness or stamp(confirmation["at"]) >= stamp(witness["at"]):
+                    witness = confirmation
+                    source = "broker_observation"
+                    if record and cached != confirmation:
+                        observations[observation_key] = confirmation
+                        changed = True
             managed = sum(n for k, n in amounts.items() if owners[key][k][1]) if known else None
             free = qty - bounds["pool"] if known else None
             # Individually ambiguous shares cannot be sold as unmanaged stock.
@@ -346,7 +374,11 @@ class TradeLifecycle:
                 position_type=key[1],
                 broker_reported_quantity=qty,
                 last_verified_quantity=last,
-                last_verified_at=verified_at,
+                last_verified_at=witness.get("at"),
+                last_verified_source=source,
+                last_verified_average_cost=witness.get("average_cost"),
+                last_verified_cost_basis=witness.get("cost_basis"),
+                last_verified_cost_at=witness.get("at") if witness.get("average_cost") else None,
                 managed_quantity=managed,
                 unmanaged_quantity=free,
                 unmanaged_protection_enabled=False,
@@ -372,9 +404,7 @@ class TradeLifecycle:
                 else "OBSERVED"
                 if known
                 else "UNKNOWN",
-                last_verified_snapshot_id=receipt.get("snapshot_id")
-                if qty is not None
-                else prior.get("snapshot_id"),
+                last_verified_snapshot_id=witness.get("snapshot_id"),
                 snapshot_id=receipt.get("snapshot_id"),
                 source_as_of=receipt.get("source_as_of"),
                 received_at=receipt.get("received_at"),
@@ -680,6 +710,7 @@ class TradeLifecycle:
                            for o in orders]
         return dict(
             plan=t.spec,
+            effective_stop_loss=self._effective_stop(con, t),
             created_spec=t.submitted,
             revision=t.revision,
             digest=t.digest,
@@ -724,6 +755,7 @@ class TradeLifecycle:
             if plan_id is not None:
                 require(plan_id in trades, "TRADE_PLAN_NOT_FOUND")
                 return self._trade_view(con, plan_id, trades[plan_id], positions)
+            project_costs(con, positions, self.market, self.account_id)
             commands = self._exit_commands_by_scope(con)
             held_plans = self._exit_plans(con)
             for pos in positions.values():
@@ -735,6 +767,7 @@ class TradeLifecycle:
                 )
             return dict(
                 contract="omi.trade-plans.v1", market=self.market,
+                after_tp1_supported=True,
                 account_ref=self._account_ref(con),
                 positions=list(positions.values()),
                 plans=[self._trade_view(con, pid, t, positions) for pid, t in trades.items()],
@@ -852,7 +885,7 @@ class TradeLifecycle:
         positions = None
         price = decimal(tick["price"])
         for pid, t in trades.items():
-            rule = self._stop_rule(t)
+            rule = self._stop_rule(t, con)
             if t.key[0] != key[0] or not rule or not self._stop_crossed(rule, price):
                 continue
             if positions is None:
@@ -865,7 +898,7 @@ class TradeLifecycle:
             _, meta = self._tick_provenance[key]
             self._trade_event(con, pid, "stop", tick={
                 **tick, "quote_lot": "Shares" if self.market == "US" else "Common", "execution_lot": t.spec["lot"],
-                "stop_loss": t.spec["stop_loss"], "quote_epoch": meta["quote_epoch"],
+                "stop_loss": self._effective_stop(con, t), "quote_epoch": meta["quote_epoch"],
                 "tick_id": meta["tick_id"], "volume": meta["volume"], "delay_time": meta["delay_time"],
                 "session_generation": self.session.generation if generation is None else generation,
             })

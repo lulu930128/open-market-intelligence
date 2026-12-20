@@ -109,9 +109,15 @@ def test_newer_stream_does_not_hide_amount_or_satisfy_amount_requirement(monkeyp
 def test_existing_http_owner_accepts_only_supported_index_quotes(monkeypatch,symbol):
     from app.market.providers import fugle_http
     monkeypatch.setattr(fugle_http.settings,'fugle_api_key',None)
-    assert fugle_http.read_fugle_http('quote',symbol,5).error=='FUGLE_CREDENTIAL_MISSING'
-    with pytest.raises(ValueError):fugle_http.read_fugle_http('candles',symbol,5)
-    with pytest.raises(ValueError):fugle_http.read_fugle_http('quote','IX9999',5)
+    # tw_index_volume_history uses intraday candles for these same two indices.
+    for kind in ('quote', 'candles'):
+        assert fugle_http.read_fugle_http(kind, symbol, 5) == fugle_http.FugleHttpPayload(
+            error='FUGLE_CREDENTIAL_MISSING', external_calls=0,
+        )
+        with pytest.raises(ValueError, match='unsupported Fugle HTTP target'):
+            fugle_http.read_fugle_http(kind, 'IX9999', 5)
+    with pytest.raises(ValueError, match='unsupported Fugle HTTP target'):
+        fugle_http.read_fugle_http('historical_candles', symbol, 5)
 
 
 def test_current_refresh_accepts_its_receipt_but_historical_read_cannot(monkeypatch):

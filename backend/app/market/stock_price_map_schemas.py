@@ -183,7 +183,44 @@ class StockPriceMapMethodologyRead(BaseModel):
     price_basis: str
 
 
+class HorizonZone(BaseModel):
+    zone_id: str
+    lower_bound: float
+    upper_bound: float
+    distance_pct: float
+    strength: str
+    evidence_ids: list[str]
+    overlaps: list[str]
+
+
+class HorizonRow(BaseModel):
+    horizon: Literal["short", "swing", "long"]
+    timeframe: Literal["daily", "weekly", "monthly"]
+    window: str
+    status: Literal["ready", "partial", "blocked"]
+    basis_revision: str | None
+    support: HorizonZone | None
+    resistance: HorizonZone | None
+    supports: list[HorizonZone] = Field(default_factory=list)
+    resistances: list[HorizonZone] = Field(default_factory=list)
+    reasons: list[str]
+    warnings: list[str]
+
+
+class HorizonComparison(BaseModel):
+    version: Literal["tw.structure.horizons.v1"] = "tw.structure.horizons.v1"
+    default_horizon: Literal["swing"] = "swing"
+    research_only: Literal[True] = True
+    reference_date: date
+    reference_price: float
+    rows: list[HorizonRow]
+    opportunity: dict[str, Any] | None = None
+    vegas_context: dict[str, Any] | None
+    limitations: list[str]
+
+
 class StockPriceMapRead(BaseModel):
+    horizon_comparison: HorizonComparison | None = None
     kind: str
     version: str
     market: str

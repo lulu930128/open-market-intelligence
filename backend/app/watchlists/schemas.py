@@ -208,6 +208,7 @@ class WatchlistRankingItemRead(BaseModel):
     time: str | date | datetime | None = None
     close: float | None = None
     volume: int | None = None
+    volume_unit: str | None = Field(default=None, exclude_if=lambda v: v is None)
     change: float | None = None
     previous_close: float | None = None
     change_pct: float | None = None
@@ -266,6 +267,7 @@ class WatchlistGroupRankingRead(BaseModel):
     ranking_semantics: str = "latest_completed_daily_rows"
 
     results: list[WatchlistRankingItemRead]
+    display_orders: dict[str, list[str]] | None = Field(default=None, exclude_if=lambda v: v is None)
 
 
 class WatchlistGroupRankingBatchRead(BaseModel):

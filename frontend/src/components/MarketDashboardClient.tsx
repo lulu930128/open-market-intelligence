@@ -13,6 +13,7 @@ import {
   StateSurface,
 } from "@/components/LoadingPlaceholders";
 import OmiAskDock from "@/components/OmiAskDock";
+import CrossAssetWatch from "@/components/market-dashboard/CrossAssetWatch";
 import AtlasMarketEvidence from "@/components/market-dashboard/AtlasMarketEvidence";
 import PriceUpdatePulse from "@/components/PriceUpdatePulse";
 import ResourceMarketPanel from "@/components/ResourceMarketPanel";
@@ -1928,6 +1929,13 @@ export default function MarketDashboardClient({
           )}
 
           <section className="min-w-0 flex-1 overflow-y-auto p-4">
+            {activeMarket === "crypto" && <CrossAssetWatch key="crypto-watch" expanded onSelect={(symbol,key)=>{
+              setSelectionRefresh(null);
+              if (key) marketSelection.selectResourceInstrument(key);
+              else marketSelection.selectCryptoInstrument(symbol, null);
+            }}/>}
+            {((activeMarket === "tw" && !twChartFocusMode) || (activeMarket === "us" && !usChartFocusMode)) &&
+              <CrossAssetWatch key="equity-watch"/>}
             {(activeMarket === "tw" && !twChartFocusMode || activeMarket === "us" && !usChartFocusMode) &&
               <AtlasMarketEvidence key={activeMarket} country={activeMarket === "us" ? "US" : "TW"} />}
             {activeMarket === "tw" ? (

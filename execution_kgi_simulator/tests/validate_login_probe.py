@@ -20,6 +20,8 @@ from execution_kgi_simulator.login_probe import (
     credential_owner_reference, encode_private_frame, exercise_fixture, read_private_frame,
 )
 from execution_kgi_simulator.tests.login_fixture_worker import FakeSDK, FakeLoginPort
+from scripts.validation.workspace import windows_test_env
+
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKER = ROOT / 'execution_kgi_simulator/tests/login_fixture_worker.py'
@@ -37,7 +39,7 @@ def run_child(scenario, *, raw=None, cancel=False):
     credentials.clear()
     child = subprocess.Popen([sys.executable, '-I', '-S', '-B', str(WORKER), scenario, generation],
         cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        env={'SystemRoot': os.environ.get('SystemRoot', '')},
+        env=windows_test_env(),
         creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     killed = False
     try:
@@ -243,7 +245,7 @@ class IsolatedLoginProcess(unittest.TestCase):
 
     def test_hung_login_logout_timeout_and_explicit_cancellation_stop_only_owned_child(self):
         sentinel = subprocess.Popen([sys.executable, '-I', '-S', '-B', '-c', 'import time; time.sleep(20)'],
-            env={'SystemRoot': os.environ.get('SystemRoot', '')},
+            env=windows_test_env(),
             creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         try:
             for scenario, cancel in (('hang', False), ('logout_hang', False), ('hang', True)):
@@ -268,7 +270,7 @@ class IsolatedLoginProcess(unittest.TestCase):
             child = subprocess.run([sys.executable, '-I', '-S', '-B',
                 str(ROOT / 'execution_kgi_simulator/worker.py'), 'RealSimProbe', extra],
                 input=b'{}', capture_output=True, timeout=5,
-                env={'SystemRoot': os.environ.get('SystemRoot', '')})
+                env=windows_test_env())
             self.assertEqual(child.returncode, 2)
             self.assertEqual(child.stderr, b'')
             self.assertNotIn(b'INVENTED', child.stdout)
@@ -281,7 +283,7 @@ class IsolatedLoginProcess(unittest.TestCase):
                      ['-TimeoutSeconds', 'NaN'], ['-TimeoutSeconds', '181']):
             child = subprocess.run([ps, '-NoProfile', '-File',
                 str(ROOT / 'scripts/test-kgi-official-simulator.ps1'), *args],
-                capture_output=True, timeout=10, env={'SystemRoot': os.environ['SystemRoot']})
+                capture_output=True, timeout=10, env=windows_test_env())
             self.assertEqual(child.returncode, 2)
             self.assertNotIn(b'INVENTED', child.stdout + child.stderr)
             self.assertEqual(json.loads(child.stdout)['reasonCodes'], ['INVALID_LAUNCHER_ARGUMENTS'])

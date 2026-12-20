@@ -20,7 +20,7 @@ from .fake_sdk import ACCOUNT, DAY, NOW, FakeBroker, FakeSession, command
 
 class ReviewTests(unittest.TestCase):
     def setUp(self):
-        self.temp = TemporaryDirectory(dir=Path(__file__).resolve().parent)
+        self.temp = TemporaryDirectory()
         self.path = Path(self.temp.name) / "review.sqlite"
         self.broker = FakeBroker()
         self.open()

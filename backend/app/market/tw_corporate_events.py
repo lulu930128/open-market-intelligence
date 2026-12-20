@@ -1189,6 +1189,10 @@ def _ex_dividend_windows(provider, instrument, cutoff):
 def read_taiwan_instrument_event_evidence(*, instrument, available_at: datetime, path: Path | None = None):
     """Read validated official events/windows from the sole corporate-event cache."""
     from app.market_data.contracts import AuthorityClass, SourceLineage
+    # Stock and ETF corporate actions do not apply to the price index itself.
+    if instrument.instrument_type == "index":
+        return {"instrument": instrument, "required_families": (), "events": (),
+                "windows": (), "scoped_issues": (), "limitations": ()}
     cache = read_taiwan_corporate_event_cache(path=path)
     events, windows, issues = [], [], []
     cutoff = available_at.astimezone(timezone.utc)
@@ -1390,12 +1394,49 @@ def refresh_taiwan_annual_basis_report(*, venue, family, end, timeout_seconds, c
             "provider_failure": next((r for r in errors if r.get("http_status_code") is not None), None)}
 
 
+def daily_price_basis_reader(evidence):
+    """Reuse only constant, gap-free price bases inside one immutable PIT read.
+
+    Every complete window starts/ends a partition. Every event day is its own
+    partition. An interval crossing a boundary always goes through the full
+    resolver, including weekends and overlapping corrections.
+    """
+    from bisect import bisect_right
+
+    boundaries = set()
+    for window in evidence.get("windows", ()):
+        if window.get("complete") is True:
+            boundaries.update((window["start_date"].toordinal(), window["end_date"].toordinal() + 1))
+    for event in evidence.get("events", ()):
+        if (day := _parse_date(event.get("start_date"))) is not None:
+            boundaries.update((day.toordinal(), day.toordinal() + 1))
+    edges = sorted(boundaries)
+    stable = {}
+
+    def read(*, prior_date, trade_date):
+        start = prior_date.toordinal() + 1
+        partition = bisect_right(edges, start)
+        within = (not evidence.get("scoped_issues")
+                  and partition == bisect_right(edges, trade_date.toordinal()))
+        if within and partition in stable:
+            return stable[partition]
+        result = resolve_taiwan_price_basis(evidence, prior_date=prior_date, trade_date=trade_date)
+        if (within and result.status == "unchanged" and result.coverage == "complete"
+                and not result.missing_inputs):
+            stable[partition] = result
+        return result
+
+    return read
+
+
 def resolve_taiwan_price_basis(evidence, *, prior_date: date, trade_date: date):
     from app.market.tw_daily_day_state import TaiwanPriceBasis
     changed = _known_price_events(evidence, prior_date, trade_date)
-    coverage = _family_coverage(evidence, prior_date + timedelta(days=1), trade_date)
-    scoped = _event_issues(evidence, prior_date + timedelta(days=1), trade_date, {*coverage, *_PRICE_EVENTS})
     checked, windows = _price_basis_window_coverage(evidence, prior_date + timedelta(days=1), trade_date)
+    # Coverage for each family only depends on the same overlapping complete
+    # windows. Do not rescan years of out-of-range evidence once per family.
+    coverage = _family_coverage({**evidence, "windows": windows}, prior_date + timedelta(days=1), trade_date)
+    scoped = _event_issues(evidence, prior_date + timedelta(days=1), trade_date, {*coverage, *_PRICE_EVENTS})
     # Compatibility for callers passing the old pre-resolved evidence shape.
     required = set(coverage) if "required_families" in evidence else _PRICE_EVENTS
     complete = bool(required) and required <= checked and not scoped

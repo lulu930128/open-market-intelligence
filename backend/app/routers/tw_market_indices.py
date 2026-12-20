@@ -1,6 +1,6 @@
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Response, status
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
@@ -9,6 +9,7 @@ from app.db.write_coordination import is_sqlite_locked_error
 from app.jobs import backfill_tasks, service as job_service
 from app.jobs.schemas import JobRunRead
 from app.market.indices import (
+    TAIPEI_TZ,
     get_market_index_contributions,
     get_market_index_intraday,
     get_market_index_list,
@@ -49,6 +50,8 @@ def get_indices_summary(
     force_refresh: bool = Query(default=False, deprecated=True),
     db: Session = Depends(get_db),
     indices_only: bool = False,
+    terminal_view: bool = False,
+    response: Response = None,
 ):
     if force_refresh:
         raise HTTPException(
@@ -59,6 +62,15 @@ def get_indices_summary(
             ),
         )
     if indices_only:
+        if terminal_view:
+            from app.jobs.terminal_market_readers import try_terminal_tw_indices
+            from app.routers.market_family_helpers import timed_terminal_read
+
+            requested_at = datetime.now(TAIPEI_TZ)
+            projection = timed_terminal_read(response, lambda: try_terminal_tw_indices(db, requested_at))
+            if projection is not None:
+                return projection
+            return get_market_index_summary(db=db, requested_at=requested_at, indices_only=True)
         return get_market_index_summary(db=db, force_refresh=False, indices_only=True)
     return get_market_index_summary(db=db, force_refresh=False)
 

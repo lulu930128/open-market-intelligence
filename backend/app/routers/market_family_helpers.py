@@ -1,15 +1,25 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from typing import Any
+from time import perf_counter
+from typing import Any, TypeVar
 
-from fastapi import HTTPException, status
+from fastapi import HTTPException, Response, status
 from sqlalchemy.orm import Session
 
 from app.jobs import service as job_service
 
 
 ExceptionTypes = Sequence[type[Exception]]
+_Projection = TypeVar("_Projection")
+
+
+def timed_terminal_read(response: Response | None, read: Callable[[], _Projection]) -> _Projection:
+    start = perf_counter()
+    result = read()
+    if response is not None and result is not None:
+        response.headers["Server-Timing"] = f"reader;dur={(perf_counter() - start) * 1000:.2f}"
+    return result
 
 
 def fetch_error(exc: Exception) -> HTTPException:

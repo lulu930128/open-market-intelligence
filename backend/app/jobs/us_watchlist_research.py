@@ -223,6 +223,11 @@ def scan_slice(db, payload, progress, *, continuation=None):
                     else:
                         assessment = observation_research.evaluate_observation(db, symbol=symbol, basis=basis, cutoff=cutoff)
                     row.update(score=assessment["signed_score"], reason_codes=assessment["missing"])
+                    if assessment["decision_usable"] and assessment.get("evidence", {}).get("daily"):
+                        from app.research.swing_board import range_events
+                        row["range_events"] = range_events(assessment["evidence"]["daily"])
+                        from app.research.swing_context import observation_features
+                        row["swing_features"] = observation_features(assessment["evidence"]["daily"])
                     row["status"] = "data_blocked" if not assessment["decision_usable"] else "qualified" if assessment["qualified_directions"] else "technical_rejected"
                     if assessment["qualified_directions"]:
                         saved = run_with_sqlite_write_retry(db, lambda: observation_research.save_observation(

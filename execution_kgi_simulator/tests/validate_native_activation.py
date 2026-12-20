@@ -19,6 +19,7 @@ from unittest.mock import patch
 
 from execution_kgi_simulator.login_probe import Credentials, encode_private_frame
 from execution_kgi_simulator.native import adapter, credentials, readiness, worker
+from scripts.validation.workspace import windows_test_env
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -265,7 +266,7 @@ class NativeActivation(unittest.TestCase):
             child = subprocess.Popen([sys.executable, '-I', '-S', '-B',
                 str(ROOT / 'execution_kgi_simulator/native/worker.py'), *args],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                env={'SystemRoot': os.environ.get('SystemRoot', '')})
+                env=windows_test_env())
             try:
                 code = child.wait(timeout=5)  # stdin deliberately open; no secret read.
                 stdout, stderr = child.communicate(timeout=5)
@@ -281,7 +282,7 @@ class NativeActivation(unittest.TestCase):
             self.assertEqual(result['broker_calls'], 0)
 
     def test_actual_worker_hostile_env_stdin_and_monkeypatch_text_cannot_activate(self):
-        hostile = {'SystemRoot': os.environ.get('SystemRoot', ''),
+        hostile = windows_test_env() | {
                    'KGI_SUPERPY_PERSON_ID': PERSON, 'KGI_SUPERPY_PASSWORD': PASSWORD,
                    'KGI_SUPERPY_SIMULATION': 'false', 'ALL_VERIFIED': 'true',
                    'PYTHONPATH': 'INVENTED_UNTRUSTED_PATH', 'PYTHONSTARTUP': 'INVENTED_UNTRUSTED_STARTUP'}
@@ -318,7 +319,7 @@ assert 'app.config' not in sys.modules and 'kgisuperpy' not in sys.modules
 '''
         child = subprocess.run([sys.executable, '-I', '-S', '-B', '-c',
             'import sys; sys.path.insert(0, ' + repr(str(ROOT)) + ');\n' + script],
-            capture_output=True, text=True, env={'SystemRoot': os.environ.get('SystemRoot', '')}, timeout=5)
+            capture_output=True, text=True, env=windows_test_env(), timeout=5)
         self.assertEqual(child.returncode, 0, child.stderr)
 
     def test_scoped_architecture_guards_reject_orders_and_second_owner(self):
@@ -410,7 +411,7 @@ assert 'app.config' not in sys.modules and 'kgisuperpy' not in sys.modules
         script = ". './scripts/test-kgi-official-simulator.ps1'; $items = [Console]::In.ReadToEnd() | ConvertFrom-Json; foreach ($item in $items) { try { Assert-KgiQualificationResponse $item 2 'RealSimPreflight'; 'ACCEPT' } catch { 'REJECT' } }"
         child = subprocess.run([ps, '-NoProfile', '-Command', script], cwd=ROOT,
             input=json.dumps(cases), text=True, capture_output=True, timeout=20,
-            env={'SystemRoot': os.environ.get('SystemRoot', '')})
+            env=windows_test_env())
         self.assertEqual(child.returncode, 0, child.stderr)
         self.assertEqual(child.stdout.splitlines(), ['ACCEPT'] + ['REJECT'] * (len(cases)-1))
 
@@ -419,7 +420,7 @@ assert 'app.config' not in sys.modules and 'kgisuperpy' not in sys.modules
         ps = str(Path(os.environ.get('SystemRoot', 'C:/Windows')) / 'System32/WindowsPowerShell/v1.0/powershell.exe')
         child = subprocess.run([ps, '-NoProfile', '-File', 'scripts/test-kgi-native-containment.ps1', PASSWORD],
             cwd=ROOT, text=True, capture_output=True, timeout=10,
-            env={'SystemRoot': os.environ.get('SystemRoot', '')})
+            env=windows_test_env())
         self.assertEqual(child.returncode, 2)
         self.assertNotIn(PASSWORD, child.stdout + child.stderr)
         self.assertEqual(json.loads(child.stdout)['reasonCodes'], ['UNEXPECTED_ARGUMENTS'])

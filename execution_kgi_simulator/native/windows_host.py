@@ -576,7 +576,8 @@ class _SandboxWorkspace:
     """
     def __init__(self, api, user_sid, app_sid, name):
         self.api, self.user_sid, self.app_sid = api, user_sid, app_sid
-        self.root = ROOT / '.tmp' / name
+        from scripts.validation.workspace import run_output
+        self.root = run_output(name)
         self.created = []
         self.locks = _OwnedHandles(api)
 
@@ -803,13 +804,14 @@ def sandbox_probe(*, stage_only=False) -> dict:
         app_sid = _sid_text(api, sid)
         report['sid_mode'] = 'STAGING_ONLY_NO_CHILD' if stage_only else 'APPROVED_PREEXISTING_NO_NETWORK_CAPABILITIES'
         report['instance'] = name
-        _lock_path(api, owned, ROOT / '.tmp', True)
+        from scripts.validation.workspace import project_run
+        _lock_path(api, owned, project_run(), True)
         workspace = _SandboxWorkspace(api, user_sid, app_sid, name)
         workspace.create('', 'FRFX')
         report['staging'] = _stage_reviewed_sdk(api, owned, workspace)
         if stage_only: return report
         source = _locked_bytes(api, _lock_path(api, owned, ROOT / 'execution_kgi_simulator/native/sandbox_probe.c'))
-        image = _locked_bytes(api, _lock_path(api, owned, ROOT / '.tmp/kgi-g1bc-build/sandbox_probe.exe'))
+        image = _locked_bytes(api, _lock_path(api, owned, ROOT / 'execution_kgi_simulator/native/fixtures/sandbox_probe.exe'))
         if sha256(source).hexdigest() != CANARY_SOURCE_SHA256: raise HostDenied('CANARY_SOURCE_SHA256_DRIFT')
         if sha256(image).hexdigest() != CANARY_IMAGE_SHA256 or frozenset(pe_imports(image)) != CANARY_IMPORTS:
             raise HostDenied('CANARY_BUILD_SHA256_OR_IMPORTS_DRIFT')

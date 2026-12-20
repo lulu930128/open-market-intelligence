@@ -44,22 +44,37 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
+      - name: Allocate isolated test workspace
+        working-directory: .
+        run: ./scripts/validation/initialize-ci-run.ps1
+
       - name: Set up Python
         uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
 
       - name: Install architecture test dependencies
-        run: python -m pip install pydantic==2.13.4 pytest==9.1.0
+        run: python -m pip install pydantic==2.13.4 pytest==9.1.0 tzdata==2026.2
 
       - name: Run architecture checker
-        run: python scripts\check-architecture.py
+        run: |
+          python scripts\check-architecture.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python scripts\check-architecture.py --constraints architecture/execution-runtime-constraints.toml --debt architecture/execution-runtime-debt.toml
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python scripts\check-test-output.py
 
       - name: Run architecture tests
         env:
           PYTHONPATH: backend
           PYTHONDONTWRITEBYTECODE: "1"
-        run: python -m pytest -p no:cacheprovider backend\tests\architecture
+        run: python -m pytest -p no:cacheprovider -p scripts.validation.pytest_workspace backend\tests\architecture
+
+      - name: Check the offline quote diagnostic boundary
+        run: |
+          python -I -B -m unittest discover -s scripts/diagnostics -p 'test_quote_quality*.py'
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -B -m unittest execution_runtime.tests.test_tw_quote_status execution_runtime.tests.test_boundaries
 
   backend:
     name: Backend (Python ${{ matrix.python-version }}, shard ${{ matrix.shard }})
@@ -74,6 +89,10 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+
+      - name: Allocate isolated test workspace
+        working-directory: .
+        run: ./scripts/validation/initialize-ci-run.ps1
 
       - name: Set up Python
         uses: actions/setup-python@v7
@@ -106,7 +125,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: backend-${{ matrix.python-version }}-shard-${{ matrix.shard }}
-          path: ci-results/
+          path: ${{ env.OMI_TEST_RELATIVE }}/ci-results/
           if-no-files-found: error
           retention-days: 7
 
@@ -123,6 +142,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
+      - name: Allocate isolated test workspace
+        working-directory: .
+        run: ./scripts/validation/initialize-ci-run.ps1
+
       - name: Set up Node.js
         uses: actions/setup-node@v7
         with:
@@ -132,6 +155,9 @@ jobs:
 
       - name: Install frontend dependencies
         run: npm ci
+
+      - name: Check frontend test workspace
+        run: node --test scripts/test-workspace.test.cjs
 
       - name: Audit production dependencies
         run: npm audit --omit=dev --audit-level=high
@@ -143,10 +169,24 @@ jobs:
         run: npm exec tsc -- --noEmit --incremental false --pretty false
 
       - name: Build frontend
-        run: npm run build
+        run: node scripts/test-frontend.mjs build
 
       - name: Install Playwright browser
         run: npm exec playwright install chromium
+
+      - name: Set up Python for the offline Order Desk
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Install Windows market time zones for the fake session
+        run: python -m pip install tzdata==2026.2
+
+      - name: Test the isolated Order Desk
+        run: |
+          node scripts/test-frontend.mjs order-desk
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          .\node_modules\.bin\playwright.cmd test --config playwright.order-desk.config.ts
 
       - name: Run frontend smoke tests
         run: npm run test:e2e
@@ -157,7 +197,8 @@ jobs:
         with:
           name: playwright-diagnostics-${{ github.run_attempt }}
           path: |
-            frontend/playwright-report/
-            frontend/test-results/
+            ${{ env.OMI_TEST_RELATIVE }}/playwright/smoke/html/
+            ${{ env.OMI_TEST_RELATIVE }}/playwright/smoke/results/
+            ${{ env.OMI_TEST_RELATIVE }}/playwright/order-desk/results/
           if-no-files-found: ignore
           retention-days: 7

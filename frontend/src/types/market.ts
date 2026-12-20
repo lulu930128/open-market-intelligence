@@ -3168,7 +3168,58 @@ export type StockPriceMapNearestZoneRead = Pick<
   | "distance_pct"
 >;
 
+export type HorizonZone = {
+  zone_id: string;
+  lower_bound: number;
+  upper_bound: number;
+  strength: string;
+  distance_pct: number;
+  evidence_ids: string[];
+  overlaps: ("daily" | "weekly" | "monthly")[];
+};
+
+export type HorizonComparison = {
+  version: "tw.structure.horizons.v1" | "us.structure.horizons.v1";
+  opportunity?: {
+    sessions: number;
+    evaluated_windows: number[];
+    lifecycle?: {
+      direction: string; tp1: number; retest: number; remaining_units: number;
+      events: {day: string; action: string; reference: number; units: number; stop: number}[];
+    }[];
+    ranges: {sessions: number; lower: number; upper: number; state: string; alternating_tests: number}[];
+    scenarios: {
+      direction: string; mode: string; status: string; reasons: string[];
+      entry: number | null; invalidation: number | null; wait_sessions: number;
+      distance_atr?: number; after_tp1_stop: number | null;
+      history?: {windows: number; touched: number; touch_pct: number | null};
+      similar?: {windows: number; touched: number; held: number; held_per_window_pct: number | null};
+      targets: {price: number; source: string; gross_rr: number}[];
+    }[];
+  } | null;
+  default_horizon: "swing";
+  research_only: true;
+  reference_date: string;
+  reference_price: number;
+  rows: {
+    horizon: "short" | "swing" | "long";
+    timeframe: "daily" | "weekly" | "monthly";
+    window: string;
+    status: "ready" | "partial" | "blocked";
+    basis_revision: string | null;
+    support: HorizonZone | null;
+    resistance: HorizonZone | null;
+    supports?: HorizonZone[];
+    resistances?: HorizonZone[];
+    reasons: string[];
+    warnings: string[];
+  }[];
+  vegas_context: { ema144: number; ema169: number; ema576: number | null; ema676: number | null } | null;
+  limitations: string[];
+};
+
 export type StockPriceMapRead = {
+  horizon_comparison?: HorizonComparison | null;
   kind: "tw_stock_price_map" | string;
   version: "tw.stock.price_map.v4" | string;
   requested_timeframe: "today" | "daily" | "weekly" | "monthly";

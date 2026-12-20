@@ -3,15 +3,17 @@ import json
 import io
 import logging
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 
 
 def main():
     root = Path(__file__).resolve().parents[2]
-    temp = root / '.tmp'
-    temp.mkdir(exist_ok=True)
-    tempfile.tempdir = str(temp)
+    if not __package__:
+        sys.path.insert(0, str(root))
+    from scripts.validation.workspace import project_run
+    tempfile.tempdir = str(project_run())
     logging.getLogger('asyncio').setLevel(logging.ERROR)
     results = []
     for name in ('execution', 'execution_simulation', 'execution_simulation_gateway',

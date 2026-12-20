@@ -6,7 +6,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from threading import RLock
 import time
-from typing import Literal
+from typing import Callable, Literal
 
 from pydantic import Field, field_validator, model_validator
 from sqlalchemy.orm import Session
@@ -383,11 +383,29 @@ def compose_us_market_indices(
     )
 
 
+def read_us_index_components(
+    db: Session,
+    *,
+    evaluated_at: datetime,
+    latest_completed_session: bool = False,
+) -> tuple[USMarketTruthSnapshot, ...]:
+    return tuple(
+        read_us_market_truth_snapshot(
+            db,
+            symbol=symbol,
+            evaluated_at=evaluated_at,
+            **({"latest_completed_session": True} if latest_completed_session else {}),
+        )
+        for symbol in US_MARKET_INDEX_SYMBOLS
+    )
+
+
 def read_us_market_indices(
     db: Session,
     *,
     evaluated_at: datetime,
     latest_completed_session: bool = False,
+    on_cache_miss: Callable[[], tuple[USMarketTruthSnapshot, ...] | None] | None = None,
 ) -> USMarketIndicesSnapshot:
     """Read six canonical Market Truth snapshots without provider IO or writes."""
 
@@ -412,15 +430,13 @@ def read_us_market_indices(
                 return cached_snapshot
             _US_MARKET_INDICES_CACHE.pop(cache_key, None)
 
-        snapshots = tuple(
-            read_us_market_truth_snapshot(
-                db,
-                symbol=symbol,
-                evaluated_at=evaluated_at,
-                **({"latest_completed_session": True} if latest_completed_session else {}),
+        # Only the component read can move to a spare reader. All callers
+        # share this cache, lock, clock and composition in the application.
+        snapshots = on_cache_miss() if on_cache_miss is not None and not latest_completed_session else None
+        if snapshots is None:
+            snapshots = read_us_index_components(
+                db, evaluated_at=evaluated_at, latest_completed_session=latest_completed_session,
             )
-            for symbol in US_MARKET_INDEX_SYMBOLS
-        )
         result = compose_us_market_indices(
             snapshots=snapshots,
             evaluated_at=evaluated_at,
@@ -436,5 +452,6 @@ __all__ = [
     "USMarketIndexItem",
     "USMarketIndicesSnapshot",
     "compose_us_market_indices",
+    "read_us_index_components",
     "read_us_market_indices",
 ]

@@ -19,9 +19,10 @@ from app.market.tw_disposition import (
     refresh_taiwan_dispositions,
 )
 from app.routers import market as market_router
+from scripts.validation.workspace import run_output
 
 
-TEST_TMP_ROOT = Path(__file__).resolve().parents[2] / ".tmp" / "disposition-tests"
+TEST_TMP_ROOT = run_output("disposition-tests")
 TEST_TMP_ROOT.mkdir(parents=True, exist_ok=True)
 
 

@@ -559,9 +559,15 @@ def get_watchlist_group_latest_ranking(
     use_intraday: bool = False,
     intraday_limit: int = Query(default=30, ge=1, le=100),
     db: Session = Depends(get_db),
+    terminal_view: bool = False,
 ):
     try:
-        return ranking_service.get_watchlist_group_latest_ranking(
+        reader = ranking_service.get_watchlist_group_latest_ranking
+        if terminal_view:
+            from app.jobs.terminal_watchlist import read_terminal_ranking
+
+            reader = read_terminal_ranking
+        return reader(
             db=db,
             group_id=group_id,
             include_children=include_children,

@@ -20,7 +20,8 @@ from app.db.models import (
 )
 from app.market.trading_calendar import TAIWAN_TZ, TAIWAN_SESSION_CLOSE_TIME, TAIWAN_CLOSE_RESOLUTION_TIME
 from app.market.trading_calendar import taiwan_market_session, taiwan_presentation_session
-from app.market.tw_current_market_repository import read_breadth_price_states
+from app.market.tw_current_market_repository import current_market_schema, read_breadth_price_states, summary_read_scope
+from app.market.tw_instrument import taiwan_instrument_read_scope
 from app.market.tw_realtime_capabilities import (
     TW_QUOTE_SNAPSHOT_CAPABILITY_ID,
     TW_REALTIME_SOURCE_BINDINGS,
@@ -723,6 +724,15 @@ class TaiwanPublicQuoteRepository:
             raise ValueError("public quote max_candidates must be between 1 and 8")
         if self._session_close_batch is not None:
             return self._session_close_batch.get(instrument.symbol, ())[:max_candidates]
+        # Price and cumulative turnover are resolved separately from the same
+        # persisted candidates. Share those immutable reads only within one
+        # quote bundle, never across different cutoffs, sessions, or roles.
+        cache = _quote_depth_reads.get() if requested_at is not None and self._quote_rows_batch is None else None
+        if cache is not None:
+            candidate_key = ("candidates", self._db, instrument, requested_at, trade_date,
+                             allowed_sessions, max_candidates, prefer_price_limits)
+            if candidate_key in cache:
+                return cache[candidate_key]
         if self._quote_rows_batch is not None:
             rows, latest_rows = self._select_preloaded_quote_rows(
                 self._quote_rows_batch.get(instrument.symbol, []), max_candidates,
@@ -766,37 +776,42 @@ class TaiwanPublicQuoteRepository:
             )
             rows_by_id: dict[int, TaiwanStockQuoteSnapshot] = {}
             latest_rows: dict[tuple[str, str], TaiwanStockQuoteSnapshot] = {}
-            for binding in quote_bindings:
-                row = (
-                    base_query.filter(
-                        TaiwanStockQuoteSnapshot.provider
-                        == binding.descriptor.provider_key
-                    )
-                    .filter(TaiwanStockQuoteSnapshot.source == binding.source)
-                    .order_by(
-                        TaiwanStockQuoteSnapshot.quote_time.desc(),
-                        TaiwanStockQuoteSnapshot.id.desc(),
-                    )
-                    .limit(1)
-                    .first()
+            # Keep the indexed top-1 lookup per registered feed, but issue
+            # them together. Ranking and the no-trade fallback stay below.
+            latest_ids = [
+                base_query.with_entities(TaiwanStockQuoteSnapshot.id).filter(
+                    TaiwanStockQuoteSnapshot.provider
+                    == binding.descriptor.provider_key
                 )
-                if row is not None:
-                    latest_rows[(row.provider, row.source)] = row
-                    # A no-trade message is an observation, not a deletion of the
-                    # last actual trade. Query by role before applying the bound.
-                    if row.last_price is None:
-                        actual = base_query.filter(
-                            TaiwanStockQuoteSnapshot.provider == row.provider,
-                            TaiwanStockQuoteSnapshot.source == row.source,
-                            TaiwanStockQuoteSnapshot.trade_date == row.trade_date,
-                            TaiwanStockQuoteSnapshot.trade_state == TradeObservationState.TRADE_OBSERVED.value,
-                            TaiwanStockQuoteSnapshot.last_price.isnot(None),
-                        ).order_by(TaiwanStockQuoteSnapshot.quote_time.desc(), TaiwanStockQuoteSnapshot.id.desc()).first()
-                        if actual is not None:
-                            row = actual
-                    rows_by_id[row.id] = row
-                    # Inspect at most one role-qualified row per registered source.
-                    # The outward candidate bound applies after semantic ranking.
+                .filter(TaiwanStockQuoteSnapshot.source == binding.source)
+                .order_by(
+                    TaiwanStockQuoteSnapshot.quote_time.desc(),
+                    TaiwanStockQuoteSnapshot.id.desc(),
+                )
+                .limit(1)
+                .correlate(None).scalar_subquery()
+                for binding in quote_bindings
+            ]
+            latest = self._db.query(TaiwanStockQuoteSnapshot).filter(
+                or_(*(TaiwanStockQuoteSnapshot.id == key for key in latest_ids))
+            ).all() if latest_ids else []
+            for row in latest:
+                latest_rows[(row.provider, row.source)] = row
+                # A no-trade message is an observation, not a deletion of the
+                # last actual trade. Query by role before applying the bound.
+                if row.last_price is None:
+                    actual = base_query.filter(
+                        TaiwanStockQuoteSnapshot.provider == row.provider,
+                        TaiwanStockQuoteSnapshot.source == row.source,
+                        TaiwanStockQuoteSnapshot.trade_date == row.trade_date,
+                        TaiwanStockQuoteSnapshot.trade_state == TradeObservationState.TRADE_OBSERVED.value,
+                        TaiwanStockQuoteSnapshot.last_price.isnot(None),
+                    ).order_by(TaiwanStockQuoteSnapshot.quote_time.desc(), TaiwanStockQuoteSnapshot.id.desc()).first()
+                    if actual is not None:
+                        row = actual
+                rows_by_id[row.id] = row
+                # Inspect at most one role-qualified row per registered source.
+                # The outward candidate bound applies after semantic ranking.
             if len(rows_by_id) < max_candidates:
                 fallback_rows = (
                     base_query.order_by(
@@ -823,6 +838,25 @@ class TaiwanPublicQuoteRepository:
                     limitations=("PUBLIC_QUOTE_CANDIDATE_MISSING",),
                 ),
             )
+        # Restrict the batch to the selected receipt keys. A source mismatch
+        # must still yield the same broken-lineage result as a single lookup.
+        lineage = None
+        if self._quote_rows_batch is None:
+            raw_ids = {r.raw_result_id for r in (*rows, *latest_rows.values()) if r.raw_result_id is not None}
+            if len(raw_ids) > 1:
+                lineage = {(raw.id, source.id): (raw, source) for raw, source in (
+                    self._db.query(RawFetchResult, SourceRegistry)
+                    .join(SourceRegistry, SourceRegistry.id == RawFetchResult.source_id)
+                    .filter(RawFetchResult.id.in_(raw_ids))
+                )}
+
+        def decode(row):
+            if lineage is None:
+                return self._decode_row(instrument, row)
+            return self._decode_row(instrument, row,
+                                    joined_lineage=lineage.get((row.raw_result_id, row.source_id)),
+                                    lineage_preloaded=True)
+
         reads: list[PersistedPublicQuoteRead] = []
         seen_sources: set[tuple[str, str]] = set()
         for row in rows:
@@ -830,10 +864,10 @@ class TaiwanPublicQuoteRepository:
             if identity in seen_sources:
                 continue
             seen_sources.add(identity)
-            read = self._decode_row(instrument, row)
+            read = decode(row)
             latest_row = latest_rows.get(identity)
             if read.observation is not None and latest_row is not None and latest_row.id != row.id:
-                latest_read = self._decode_row(instrument, latest_row)
+                latest_read = decode(latest_row)
                 if latest_read.observation is not None:
                     original_volume = read.observation.cumulative_quantity
                     latest_volume = latest_read.observation.cumulative_quantity
@@ -877,9 +911,12 @@ class TaiwanPublicQuoteRepository:
                     -(event.timestamp() if event is not None else 0),
                     item.provider_priority, item.source or "")
         reads.sort(key=candidate_rank)
-        return tuple(reads[:max_candidates]) or (PersistedPublicQuoteRead(
+        result = tuple(reads[:max_candidates]) or (PersistedPublicQuoteRead(
             limitations=("PUBLIC_QUOTE_CANDIDATE_MISSING",),
         ),)
+        if cache is not None:
+            cache[candidate_key] = result
+        return result
 
     def load_latest_quote(
         self,
@@ -890,21 +927,22 @@ class TaiwanPublicQuoteRepository:
         return self.load_quote_candidates(instrument, max_candidates=1)[0]
 
 
-_price_state_reads = ContextVar("quote_depth_price_states", default=None)
+_quote_depth_reads = ContextVar("quote_depth_reads", default=None)
 
 
 @contextmanager
 def quote_depth_read_scope():
-    token = _price_state_reads.set({})
+    token = _quote_depth_reads.set({})
     try:
-        yield
+        with summary_read_scope(), taiwan_instrument_read_scope():
+            yield
     finally:
-        _price_state_reads.reset(token)
+        _quote_depth_reads.reset(token)
 
 
 def read_current_stock_price_states(db, *, venue, requested_at, symbols=None, trade_date=None):
-    reads = _price_state_reads.get()
-    key = (id(db), venue, requested_at, tuple(symbols) if symbols is not None else None, trade_date)
+    reads = _quote_depth_reads.get()
+    key = ("price_states", db, venue, requested_at, tuple(symbols) if symbols is not None else None, trade_date)
     if reads is not None and key in reads:
         return reads[key]
     value = _load_current_stock_price_states(db, venue=venue, requested_at=requested_at,
@@ -932,7 +970,7 @@ def _load_current_stock_price_states(
         symbols=symbols, trade_date=expected_date)
     if symbols is not None:
         states = {code: value for code, value in states.items() if code in symbols}
-    if not inspect(db.connection()).has_table(TaiwanStockQuoteSnapshot.__tablename__):
+    if not current_market_schema(db).has_table(TaiwanStockQuoteSnapshot.__tablename__):
         return states
     query = db.query(TaiwanStockQuoteSnapshot.stock_id, func.max(TaiwanStockQuoteSnapshot.quote_time).label("event_at")).filter(
         TaiwanStockQuoteSnapshot.market == venue,

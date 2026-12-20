@@ -55,6 +55,8 @@ class Lifecycle(unittest.TestCase):
                 SALEQTY9=self.qty,
                 AORDQTY9=self.qty,
             )
+            if getattr(self, "cost", None) is not None:
+                row["AVG_PRICE0"] = self.cost
             return Frame([row], row)
 
         self.sdk.Account.InventorySum = inventory
@@ -103,6 +105,85 @@ class Lifecycle(unittest.TestCase):
         self.assertIsNone(cached["broker_reported_quantity"])
         self.assertIsNone(cached["executable_quantity"])
         self.assertIsNone(cached["managed_quantity"])
+
+    def test_last_verified_cost_is_display_only_and_bound_to_one_confirmation(self):
+        def position():
+            return next(p for p in self.r.trade_status()["positions"]
+                        if p["symbol"] == self.symbol and p["position_type"] == "cash")
+
+        self.qty, self.cost = 2000, "21.25"
+        self.r.refresh_inventory()
+        first = position()
+        self.assertRegex(first["cost_activity_id"], "^[0-9a-f]{64}$")
+        self.assertEqual(first["last_verified_average_cost"], self.cost)
+        self.now += timedelta(minutes=7)
+        self.cost = "21.50"
+        self.r.refresh_inventory()
+        repeat = position()
+        self.assertEqual(first["cost_activity_id"], repeat["cost_activity_id"])
+        self.assertNotEqual(first["last_verified_snapshot_id"], repeat["last_verified_snapshot_id"])
+        self.assertNotEqual(first["last_verified_at"], repeat["last_verified_at"])
+        self.r.close()
+        self.qty, self.cost = None, None
+        self.now += timedelta(days=1)
+        self.open()
+        self.r.refresh_inventory()
+        cached = position()
+        self.assertEqual(cached["cost_activity_id"], repeat["cost_activity_id"])
+        self.assertEqual(cached["last_verified_source"], "broker_observation")
+        self.assertEqual(cached["last_verified_average_cost"], "21.50")
+        self.assertEqual(cached["last_verified_cost_basis"], "AVG_PRICE0")
+        self.assertEqual(cached["last_verified_cost_at"], repeat["last_verified_at"])
+        self.assertEqual(cached["last_verified_snapshot_id"], repeat["last_verified_snapshot_id"])
+        for field in ("broker_reported_quantity", "average_cost", "cost_basis", "executable_quantity"):
+            self.assertIsNone(cached[field])
+        # Missing cost on a new confirmed balance, even an equal one, invalidates the old cost.
+        self.qty = 2000
+        self.r.refresh_inventory()
+        self.assertIsNone(position()["last_verified_average_cost"])
+        self.cost = "23.15"
+        self.r.refresh_inventory()
+        self.assertEqual(position()["last_verified_average_cost"], self.cost)
+        self.qty = 0
+        self.r.refresh_inventory()
+        self.assertIsNone(position()["last_verified_cost_at"])
+        self.assertIsNone(position()["cost_activity_id"])
+        self.qty, self.cost = 2000, None
+        self.r.refresh_inventory()
+        self.assertIsNone(position()["last_verified_average_cost"])
+        self.assertIsNone(position()["last_verified_cost_basis"])
+        self.assertNotEqual(first["cost_activity_id"], position()["cost_activity_id"])
+
+    def test_display_fill_cost_only_after_exact_opening(self):
+        self.r.query()
+        self.create()
+        self.change("arm")
+        self.publish()
+        self.pump()
+        self.now += timedelta(seconds=3)
+        self.qty = 600
+        self.broker.fill("O0001", 600, price="89", stamp="100001")
+        self.broker.deal_rows[-1]["MarketNo"] = "mktA"
+        self.r.query()
+
+        def cash():
+            return next(p for p in self.r.trade_status()["positions"]
+                        if p["symbol"] == self.symbol and p["position_type"] == "cash")
+
+        first = cash()
+        self.assertIsNone(first["last_verified_average_cost"])
+        self.assertEqual(first["display_fill_cost"]["average_cost"], "89")
+        self.assertEqual(first["display_fill_cost"]["fill_count"], 1)
+        with patch("execution_runtime.display_cost._project", side_effect=RuntimeError):
+            self.assertIsNone(cash()["display_fill_cost"])
+        self.qty = 599
+        self.r.refresh_inventory()
+        self.assertIsNone(cash()["display_fill_cost"])
+        self.assertNotEqual(first["cost_activity_id"], cash()["cost_activity_id"])
+        self.qty = 600
+        self.r.refresh_inventory()
+        self.assertIsNone(cash()["display_fill_cost"])
+        self.assertNotEqual(first["cost_activity_id"], cash()["cost_activity_id"])
 
     def create(self, **changes):
         spec = dict(
@@ -566,6 +647,26 @@ class Lifecycle(unittest.TestCase):
             [("ENTRY", 600), ("TP:0", 200), ("TP:0", 100)],
         )
         self.assertTrue(self.r.verify())
+
+    def test_structural_protection_waits_for_full_tp1_and_survives_restart(self):
+        self.create(after_tp1_stop="95", targets=[dict(limit_price="110", quantity=200)])
+        self.change("arm")
+        self.publish()
+        self.pump()
+        self.fill("O0001", 600, 600)
+        self.pump()
+        self.fill("O0002", 100, 500)
+        self.assertEqual(self.pump()["effective_stop_loss"], "80")
+        self.tick("94")
+        self.assertFalse(self.pump()["stop_triggered"])
+        self.fill("O0002", 100, 400)
+        self.assertEqual(self.pump()["effective_stop_loss"], "95")
+        self.r.close()
+        self.open()
+        self.publish()
+        self.assertEqual(self.pump()["effective_stop_loss"], "95")
+        self.tick("93")
+        self.assertEqual(self.pump()["trigger"]["stop_loss"], "95")
 
     def test_stop_waits_for_tp_terminal_and_never_reenters(self):
         self.create()

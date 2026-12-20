@@ -16,6 +16,7 @@ import unittest
 
 from execution_kgi_simulator.real_sim import qualify
 from execution_kgi_simulator.tests.test_real_sim import NOW
+from scripts.validation.workspace import windows_test_env
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -37,7 +38,7 @@ class NativeRuntimeContracts(unittest.TestCase):
              "$ErrorActionPreference='Stop'; " + code],
             input=json.dumps(payload) if payload is not None else '',
             text=True, capture_output=True, timeout=timeout, cwd=ROOT,
-            env={'SystemRoot': os.environ['SystemRoot']} | (extra_env or {}))
+            env=windows_test_env() | (extra_env or {}))
 
     def test_observation_positive_and_negative_contracts(self):
         good = {
@@ -98,7 +99,9 @@ foreach ($case in $cases) {
         code = f'. {quoted(CHECKER)}; ' + r'''
 $before = $env:PATH
 $info = New-KgiPythonStartInfo 'C:\fixture\python.exe' 'C:\fixture'
-if ($info.Environment.Count -ne 2 -or -not $info.Environment.ContainsKey('SystemRoot') -or
+if ($info.Environment.Count -ne 4 -or -not $info.Environment.ContainsKey('SystemRoot') -or
+    $info.Environment['SystemDrive'] -notmatch '^[a-z]:$' -or
+    $info.Environment['ProgramData'] -notmatch '^[a-z]:\\[^%]+$' -or
     -not $info.Environment.ContainsKey('WINDIR') -or $info.Arguments -cne '-I -S -B -' -or
     $info.UseShellExecute -or -not $info.CreateNoWindow -or $env:PATH -cne $before) { throw 'ENV_FAILURE' }
 [Console]::WriteLine('ENV_OK')
@@ -106,7 +109,7 @@ if ($info.Environment.Count -ne 2 -or -not $info.Environment.ContainsKey('System
         child = self.shell(code, extra_env={
             'PATH': 'INVENTED_POISON_PATH', 'PYTHONHOME': 'INVENTED_SECRET',
             'PYTHONPATH': 'INVENTED_SECRET', 'KGI_SIM_PASSWORD': 'INVENTED_SECRET',
-            'KGI_SUPERPY_PASSWORD': 'INVENTED_SECRET', 'TEMP': 'INVENTED_SECRET'})
+            'KGI_SUPERPY_PASSWORD': 'INVENTED_SECRET', 'TEMP': str(Path(tempfile.gettempdir()) / 'INVENTED_SECRET')})
         self.assertEqual(child.returncode, 0, child.stderr)
         self.assertEqual(child.stdout.strip(), 'ENV_OK')
         self.assertNotIn('INVENTED', child.stdout + child.stderr)
@@ -118,7 +121,7 @@ if ($info.Environment.Count -ne 2 -or -not $info.Environment.ContainsKey('System
         self.assertEqual(source.returncode, 0, source.stderr)
         child = subprocess.run([sys.executable, '-I', '-S', '-B', '-'],
             input=source.stdout, text=True, capture_output=True, timeout=10,
-            env={'SystemRoot': os.environ['SystemRoot'], 'PATH': 'INVENTED_POISON',
+            env=windows_test_env() | {'PATH': 'INVENTED_POISON',
                  'PYTHONHOME': 'INVENTED_SECRET', 'PYTHONPATH': 'INVENTED_SECRET',
                  'KGI_SIM_PASSWORD': 'INVENTED_SECRET'})
         self.assertEqual(child.returncode, 0, child.stderr)
@@ -130,7 +133,7 @@ if ($info.Environment.Count -ne 2 -or -not $info.Environment.ContainsKey('System
         self.assertNotIn('INVENTED', child.stdout + child.stderr)
 
     def test_config_validation_and_read_only_missing_base(self):
-        with tempfile.TemporaryDirectory(dir=ROOT / '.tmp/kgi-official-simulator') as tmp:
+        with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             env = root / '.venv-kgi'
             env.mkdir()
@@ -159,7 +162,7 @@ if ($info.Environment.Count -ne 2 -or -not $info.Environment.ContainsKey('System
                                      ['.venv-kgi', '.venv-kgi/pyvenv.cfg'])
 
     def test_image_wrong_version_arch_and_invalid_header(self):
-        with tempfile.TemporaryDirectory(dir=ROOT / '.tmp/kgi-official-simulator') as tmp:
+        with tempfile.TemporaryDirectory() as tmp:
             image = Path(tmp) / 'python.exe'
             # Minimal PE bytes are read as data only, never executed.
             for machine, expected in ((0x14c, 'PYTHON_ARCH_MISMATCH'),
@@ -203,7 +206,7 @@ exit $r.exit_code
         paths = [ROOT / '.venv-kgi/pyvenv.cfg', ROOT / '.venv-kgi/Scripts/python.exe']
         before = {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in paths}
         child = subprocess.run([PS, '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(CHECKER)],
-            cwd=ROOT, env={'SystemRoot': os.environ['SystemRoot'], 'PATH': 'INVENTED_POISON',
+            cwd=ROOT, env=windows_test_env() | {'PATH': 'INVENTED_POISON',
                           'KGI_SIM_PASSWORD': 'INVENTED_SECRET'}, text=True, capture_output=True, timeout=20)
         report = json.loads(child.stdout)
         self.assertEqual(report['schema'], 'omi.kgi-native-runtime-readiness.v1')
@@ -276,9 +279,11 @@ foreach ($case in $cases) {
             # Last-key parser semantics are safe only after re-serialization.
             ('{"status":"PASS",' + raw_good[1:], 2, True),
         ]
-        with tempfile.TemporaryDirectory(dir=ROOT / '.tmp/kgi-official-simulator') as tmp:
+        with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            (root / 'scripts').mkdir()
+            (root / 'scripts/validation').mkdir(parents=True)
+            helper = Path('scripts/validation/test-workspace.ps1')
+            (root / helper).write_bytes((ROOT / helper).read_bytes())
             (root / 'execution_kgi_simulator').mkdir()
             launcher = root / 'scripts/test-kgi-official-simulator.ps1'
             source = LAUNCHER.read_text(encoding='utf-8')
@@ -290,7 +295,7 @@ foreach ($case in $cases) {
                 worker.write_text(f'print({raw!r})\nraise SystemExit({exit_code})\n', encoding='utf-8')
                 child = subprocess.run([PS, '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
                     str(launcher), '-Mode', 'RealSimProbe', '-TimeoutSeconds', '5'],
-                    cwd=root, env={'SystemRoot': os.environ['SystemRoot']},
+                    cwd=root, env=windows_test_env(),
                     text=True, capture_output=True, timeout=15)
                 self.assertEqual(child.returncode, 2, child.stderr)
                 def unique(pairs):

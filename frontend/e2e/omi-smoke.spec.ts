@@ -2991,18 +2991,18 @@ test("US Today session metrics preserve shares, estimates, scope and interval", 
   await panel.getByRole("button", { name: "K 線", exact: true }).click();
   await expect(page.getByTestId("intraday-trend-chart")).toHaveAttribute("data-chart-mode", "candles");
   await expect(page.getByTestId("intraday-bar-readout")).toContainText("433.33");
-  await page.getByTestId("intraday-trend-chart").screenshot({ path: ".tmp/us-session-summary-desktop.png" });
+  await page.getByTestId("intraday-trend-chart").screenshot({ path: test.info().outputPath("us-session-summary-desktop.png") });
   await page.setViewportSize({ width: 390, height: 844 });
   await page.getByTestId("intraday-session-summary").scrollIntoViewIfNeeded();
   expect(await page.getByTestId("intraday-session-summary").evaluate((node) => node.scrollWidth <= node.clientWidth)).toBe(true);
-  await page.getByTestId("intraday-session-summary").screenshot({ path: ".tmp/us-session-summary-mobile-metrics.png" });
+  await page.getByTestId("intraday-session-summary").screenshot({ path: test.info().outputPath("us-session-summary-mobile-metrics.png") });
   await panel.getByText("數據口徑與來源", { exact: true }).click();
   await expect(panel).toContainText("成交量以股計");
   const details = page.getByTestId("intraday-data-details").locator("div").first();
   const bounds = await details.boundingBox();
   expect(bounds!.x).toBeGreaterThanOrEqual(0);
   expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(390);
-  await page.screenshot({ path: ".tmp/us-session-summary-mobile.png", fullPage: true });
+  await page.screenshot({ path: test.info().outputPath("us-session-summary-mobile.png"), fullPage: true });
   await panel.getByText("數據口徑與來源", { exact: true }).click();
   await panel.getByRole("button", { name: "盤前/盤後", exact: true }).click();
   await expect(page.getByTestId("session-metric-open")).toContainText("區間首筆開盤");
@@ -4091,6 +4091,14 @@ async function mockOmiApi(page: Page, options: MockOmiApiOptions = {}) {
         route,
         emptyUsSecInstitutionalHoldings(decodeURIComponent(usSecInstitutionalMatch[1]))
       );
+      return;
+    }
+
+    const vegas = path.match(/\/market\/bars\/([^/]+)\/vegas$/);
+    if (vegas && route.request().method() === "GET") {
+      const symbol = decodeURIComponent(vegas[1]);
+      const basis = stockOhlcResponse(symbol).points.at(-1)!.time;
+      await fulfillJson(route, { symbol, basis, sessions: 1, points: [] });
       return;
     }
 
@@ -5704,10 +5712,10 @@ test.describe("OMI dashboard smoke", () => {
       await expect(panel.getByText("202", { exact: true })).toBeVisible();
       expect(reads).toBeGreaterThan(before);
       if (timeframe === "weekly") {
-        await panel.screenshot({ path: ".tmp/us-forming-weekly.png" });
+        await panel.screenshot({ path: test.info().outputPath("us-forming-weekly.png") });
         await page.setViewportSize({ width: 390, height: 844 });
         await expect(marker).toBeVisible();
-        await panel.screenshot({ path: ".tmp/us-forming-weekly-mobile.png" });
+        await panel.screenshot({ path: test.info().outputPath("us-forming-weekly-mobile.png") });
         await page.setViewportSize({ width: 1440, height: 1000 });
       }
       await panel.getByRole("button", { name: "放大", exact: true }).click();
@@ -5719,7 +5727,7 @@ test.describe("OMI dashboard smoke", () => {
       await expect(focusMarker).toContainText("62/390");
       await expect(page.getByTestId("lightweight-kline-chart")).toHaveAttribute("data-chart-point-count", timeframe === "daily" ? "2" : "1");
       if (timeframe === "weekly") {
-        await page.screenshot({ path: ".tmp/us-forming-weekly-focus.png", fullPage: true });
+        await page.screenshot({ path: test.info().outputPath("us-forming-weekly-focus.png"), fullPage: true });
       }
       finalized = true;
       await page.evaluate(() => window.dispatchEvent(new Event("focus")));

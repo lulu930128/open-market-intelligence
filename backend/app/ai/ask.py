@@ -379,11 +379,11 @@ def ask(
                 if isinstance(intervals, (list, tuple)) and len(intervals) > 1:
                     technical_read_seconds = int(TW_STOCK_READ_NODES["technical_evidence"].timeout_seconds)
                     break
-        # Relative strength reads the canonical sector history. Combining it
-        # with the independent price-map node needs the existing graph budget.
+        # Selected maps now compare three completed periods within the existing
+        # technical graph budget. Explicit caller deadlines still win.
         if (execution_plan.realtime_policy == "cache_only"
-                and {"technical.relative_strength", "technical.price_map"}.issubset(execution_plan.selected_capabilities)):
-            technical_read_seconds = int(TW_STOCK_READ_NODES["technical_evidence"].timeout_seconds)
+                and "technical.price_map" in execution_plan.selected_capabilities):
+            technical_read_seconds = int(TW_STOCK_READ_NODES["price_map"].timeout_seconds)
         if technical_read_seconds is not None:
             policy["tool_budget"] = {**policy["tool_budget"], "max_total_seconds": technical_read_seconds}
     original_market_data_params = (

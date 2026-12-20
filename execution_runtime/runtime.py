@@ -31,6 +31,7 @@ from .trade_runtime import TradeLifecycle, pending
 from .trade_plan import replay as replay_trade_plans
 from .read_projection import deal_echo_key
 from .position import scope, exit_side, us_order_balance
+from .display_cost import capture_us_cost
 from .inventory import us_monitor_receipt
 from .candidate import validate_binding
 from .strategy import (CONSENT_POLICY, STRATEGY_VERSION, SourceSnapshot, StrategyRules, price_trigger, managed_trigger, exit_unit, holding_status,
@@ -1020,7 +1021,7 @@ class ExecutionRuntime(TradeLifecycle):
 
     def _save(self, con, execution_id, state):
         previous = state_from(json.loads(self._row(con, execution_id)["state"]))
-        if self.market == "TW" and previous.cumulative_filled != state.cumulative_filled:
+        if previous.cumulative_filled != state.cumulative_filled:
             self._stop_rule_changes.add(con)
         require(state.events[:len(previous.events)] == previous.events, "NON_APPEND_REDUCTION")
         con.execute("UPDATE orders SET state=? WHERE execution_id=?", (state_payload(state), execution_id))
@@ -3484,6 +3485,8 @@ class ExecutionRuntime(TradeLifecycle):
         if self.session.cash_inventory_required and not urgent:
             self._refresh_cash_inventory(credit_subtotal=True)
         with self._transaction() as con:
+            if self.market == "US":
+                capture_us_cost(con, batch, self.account_id, self._now())
             self._append(con, "QUERY_COMPLETED", None,
                          {"observations": len(batch.observations), "invalid_trade_count": batch.invalid_trade_count,
                           "invalid_report_count": len(batch.diagnostics),

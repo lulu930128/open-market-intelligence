@@ -81,7 +81,7 @@ class ConnectionWindowTests(unittest.TestCase):
 
 class WindowLifecycleTests(unittest.TestCase):
     def setUp(self):
-        self.temp = TemporaryDirectory(dir=Path(__file__).parent)
+        self.temp = TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.clock = Clock("2026-11-10T08:24:00+08:00")

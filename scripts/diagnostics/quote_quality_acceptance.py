@@ -3,7 +3,6 @@ from argparse import ArgumentParser
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
-import os
 from pathlib import Path
 import platform
 from queue import Full, Queue
@@ -90,7 +89,7 @@ def compatible(old, new):
 
 def compare_phase1(folder, parts, current):
     """Optional local preimage comparison. The original CLI accepts only one file."""
-    old = ROOT / "tmp/quote-quality/phase1-baseline/quote_quality.py"
+    old = ROOT / "data/verification/quote-quality/phase1-baseline/quote_quality.py"
     require(sha(old) == PHASE1_SHA, "unexpected Phase 1 analyzer")
     merged = folder / "merged.jsonl"
     with merged.open("xb") as stream:
@@ -162,10 +161,12 @@ def main():
     for path in (args.output_dir, args.baseline_dir):
         if path and str(path).startswith(("\\", "//")):
             parser.error("local files only")
-    folder = args.output_dir.resolve()
-    test_root = Path(os.environ.get("PROJECT_TEST_TEMP", "")).resolve()
-    if test_root.parent != ROOT / "temp" or test_root not in folder.parents or not test_root.is_dir():
-        parser.error("choose a new directory below this project's PROJECT_TEST_TEMP")
+    sys.path.insert(0, str(ROOT))
+    from scripts.validation.workspace import run_output
+    try:
+        folder = run_output(args.output_dir)
+    except (ValueError, RuntimeError) as exc:
+        parser.error(str(exc))
     folder.mkdir(parents=True, exist_ok=False)
     results = {"schema": "omi.offline-quote-acceptance.v1", "python": platform.python_version(),
                "os": platform.system(), "tool_sha256": sha(TOOL), "runner_sha256": sha(Path(__file__)),

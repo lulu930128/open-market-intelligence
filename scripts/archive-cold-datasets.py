@@ -8,11 +8,10 @@ import json
 from pathlib import Path
 import shutil
 import sys
-import tempfile
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import text
-from market_history_files import atomic_json, publication_lock
+from market_history_files import atomic_json, history_staging, publication_lock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
 from app.config import settings
@@ -141,9 +140,7 @@ def archive(name, day, publication):
             < 32 * 1024**3
         ):
             raise RuntimeError("Insufficient workspace")
-        scratch = ROOT / "tmp"
-        scratch.mkdir(exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=scratch, prefix="cold-") as tmp:
+        with history_staging(ROOT, prefix="cold-") as tmp:
             csv = Path(tmp) / "source.csv"
             meta = capture(name, day, publication, csv)
             print(name, "captured", meta["rows"], meta["source_bytes"], flush=True)

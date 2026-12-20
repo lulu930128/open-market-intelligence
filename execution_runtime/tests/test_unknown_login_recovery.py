@@ -24,7 +24,7 @@ from .test_native import sdk_fixture
 
 class UnknownLoginRecoveryTests(unittest.TestCase):
     def setUp(self):
-        temp = TemporaryDirectory(dir=Path(__file__).parent)
+        temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         for name in ("socket.create_connection", "urllib.request.urlopen"):

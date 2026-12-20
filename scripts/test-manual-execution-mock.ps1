@@ -12,6 +12,12 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
+. (Join-Path $PSScriptRoot 'validation/test-workspace.ps1')
+if (!$env:PROJECT_TEST_TEMP) {
+    Invoke-OmiTestEntry -ProjectRoot $repo -Entry $PSCommandPath -Options $PSBoundParameters
+    return
+}
+$run = Get-OmiTestRun -ProjectRoot $repo
 $python = Join-Path $repo '.venv\Scripts\python.exe'
 if (-not (Test-Path -LiteralPath $python)) { throw 'Repository Python is required; no install attempted.' }
 $process = New-Object System.Diagnostics.Process
@@ -25,9 +31,10 @@ $info.CreateNoWindow = $true
 $info.RedirectStandardInput = $true
 $info.RedirectStandardOutput = $true
 $info.RedirectStandardError = $true
-# Child-local TEMP only. Never modifies production or the user's environment.
-$tempRoot = Join-Path $repo '.tmp'
-[void][IO.Directory]::CreateDirectory($tempRoot)
+# No inherited account/provider configuration is needed for LOCAL MOCK.
+$info.EnvironmentVariables.Clear()
+Set-OmiWindowsTestEnvironment -Variables $info.EnvironmentVariables
+foreach ($key in 'TMP','TEMP','TMPDIR','PROJECT_TEST_TEMP') { $info.EnvironmentVariables[$key] = $run }
 $process.StartInfo = $info
 $script:checks = 0
 $started = $false

@@ -46,14 +46,16 @@ function Invoke-OmiGracefulStopFixture {
     param([string]$OutputRoot, [string]$Python, [string]$Scenario, [switch]$Uvicorn)
     if ([Environment]::OSVersion.Platform -ne 'Win32NT') { throw 'Windows transport unavailable' }
     $repository = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
-    $allowed = [IO.Path]::GetFullPath((Join-Path $repository '.tmp')) + [IO.Path]::DirectorySeparatorChar
+    . (Join-Path $PSScriptRoot 'validation/test-workspace.ps1')
+    $allowed = (Get-OmiTestRun -ProjectRoot $repository) + [IO.Path]::DirectorySeparatorChar
     $directory = [IO.Path]::GetFullPath($OutputRoot)
     if ($Uvicorn -and -not $directory.StartsWith(
         (Join-Path $allowed 'us-r1-b4-disposable') + [IO.Path]::DirectorySeparatorChar,
         [StringComparison]::OrdinalIgnoreCase)) { throw 'B4 task-private fixture root required' }
-    if (-not $directory.StartsWith($allowed, [StringComparison]::OrdinalIgnoreCase) -or (Test-Path -LiteralPath $directory)) {
-        throw 'Fresh disposable directory under repository .tmp required; recovery/rearm refused'
+    if (-not $directory.StartsWith($allowed, [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Fresh disposable directory under PROJECT_TEST_TEMP required'
     }
+    if (Test-Path -LiteralPath $directory) { throw 'recovery/rearm refused' }
     $ancestor = [IO.DirectoryInfo]::new([IO.Path]::GetDirectoryName($directory))
     while ($null -ne $ancestor) {
         if ($ancestor.Exists -and ($ancestor.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Linked ancestor rejected' }

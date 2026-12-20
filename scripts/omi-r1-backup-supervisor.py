@@ -27,7 +27,10 @@ import time
 import uuid
 
 ROOT = Path(__file__).absolute().parents[1]
-BASE = ROOT / ".tmp/us-r0-r5-20261009"
+sys.path.insert(0, str(ROOT))
+from scripts.validation.workspace import run_output  # noqa: E402
+
+BASE = run_output("backup-rehearsal")
 BACKUP = ROOT / "scripts/backup-omi-sqlite.py"
 PYTHON = sys._base_executable  # Avoid the Windows venv redirector's extra children.
 REVISION = "r1c_disposable_v1"
@@ -97,6 +100,8 @@ def fingerprint(source: Path) -> list:
 
 def install_guard(directory: Path) -> None:
     def audit(event, args):
+        if event == "import" and args[0].split(".", 1)[0] in {"app", "pydantic_settings", "dotenv"}:
+            raise Closed("SETTINGS_IMPORT_DENIED")
         if event == "subprocess.Popen" and "--worker" not in args[1]:
             raise Closed("UNEXPECTED_SUBPROCESS_DENIED")
         if event == "sqlite3.connect":
@@ -115,10 +120,9 @@ def install_guard(directory: Path) -> None:
             if "/data/" in low or "g5a-preflight-20261009" in low:
                 raise Closed("PRODUCTION_IO_DENIED")
     sys.addaudithook(audit)
-    sys.path.insert(0, str(ROOT / ".venv/Lib/site-packages"))
     sys.path.insert(0, str(ROOT / "backend/tests"))
     import g3_offline_guard
-    g3_offline_guard.install()
+    g3_offline_guard.install_io_guard()
 
 
 def kernel():

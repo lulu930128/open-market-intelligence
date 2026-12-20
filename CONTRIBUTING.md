@@ -26,6 +26,8 @@
 
 pytest 按需執行，透過 `-BackendPytestArgs` 指定受影響的檔案或 node ID。架構測試與明示全套用法見[安全驗證指南](docs/guides/development.md#safe-validation)。只有需要真實 browser/runtime 證據時才執行 E2E 或啟動長駐服務。
 
+新增模組或測試入口前，請先查[專案分工與驗證產物](docs/architecture/ProjectOrganization.md)。測試讀取原有 fixture，將新資料、報告和畫面證據寫到本輪 `PROJECT_TEST_TEMP`。
+
 ## Pull request
 
 - 維持小而明確的 diff，不做無關 dependency upgrade 或格式化。

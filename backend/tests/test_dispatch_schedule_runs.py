@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
-from pathlib import Path
 from threading import Barrier
 from uuid import uuid4
 
@@ -12,6 +11,7 @@ from sqlalchemy.orm import Session
 from app.db.models import Base, DispatchSchedule, DispatchScheduleRun
 from app.dispatch import schedule_runs, service
 from app.dispatch.schemas import DispatchRecipientGroupCreate, DispatchScheduleCreate
+from scripts.validation.workspace import run_output
 
 
 UTC = timezone.utc
@@ -41,7 +41,7 @@ def _create_schedule(db: Session, **overrides):
 
 
 def test_concurrent_claim_creates_only_one_run_for_a_slot() -> None:
-    database_path = Path.cwd() / ".tmp" / f"dispatch-claim-{uuid4().hex}.db"
+    database_path = run_output(f"dispatch-claim-{uuid4().hex}.db")
     try:
         engine = create_engine(
             f"sqlite:///{database_path.as_posix()}",

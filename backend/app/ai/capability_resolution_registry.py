@@ -190,6 +190,7 @@ DERIVED_DEPENDENCIES: dict[str, tuple[str, ...]] = {
 # it must not expand a US daily technical fill into quote/intraday acquisition.
 SCOPED_DERIVED_DEPENDENCIES: dict[tuple[str, str], tuple[str, ...]] = {
     ("us_stock", "technical.structure"): ("daily.ohlcv",),
+    ("us_stock", "technical.price_map"): ("daily.ohlcv", "corporate.actions"),
     ("us_stock", "technical.breakout"): ("daily.ohlcv", "corporate.actions"),
     ("us_stock", "technical.relative_strength"): ("daily.ohlcv", "corporate.actions"),
     ("us_stock", "technical.anchored_vwap"): ("daily.ohlcv", "corporate.actions"),
@@ -274,7 +275,7 @@ TW_STOCK_READ_NODES = {
         # Three-period reads on the release database exceeded 25s under scheduler
         # load. Share the existing stock graph deadline; a caller can shorten it.
         CapabilityReadNode("technical_evidence", ("corporate_history", "calendar"), 45.0),
-        CapabilityReadNode("price_map", ("identity",), 15.0),
+        CapabilityReadNode("price_map", ("identity",), 45.0),
     )
 }
 

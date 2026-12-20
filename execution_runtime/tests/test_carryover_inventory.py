@@ -54,7 +54,7 @@ def inventory_session(sdk, state, *, day=DAY, guarded=True):
 
 class CarryoverInventoryTests(unittest.TestCase):
     def setUp(self):
-        self.temp = TemporaryDirectory(dir=ROOT / "execution_runtime/tests")
+        self.temp = TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.path = Path(self.temp.name) / "journal.sqlite"
         self.now = NOW

@@ -407,3 +407,38 @@ def test_formal_unknown_target_never_fetches_or_writes(db):
         ask(db, symbol="UNKNOWN")
     fetch.assert_not_called()
     commit.assert_not_called()
+
+
+def test_fx_alias_requires_direction_and_identity(db):
+    from app.resource_market.sources import ResourceMarketDataFetchError
+    instrument = list_resource_instruments(symbol="USD-KRW")[0]
+    payload = chart()
+    meta = payload["chart"]["result"][0]["meta"]
+    meta.update(symbol="KRW=X", shortName="USD/KRW", longName="USD/KRW",
+                currency="KRW", instrumentType="CURRENCY")
+    quote = parse_yahoo_quote_record(payload, instrument=instrument, source_url="fixture")
+    assert quote.symbol == "USD-KRW" and quote.provider_symbol == "USDKRW=X"
+    for field, value in (("currency", "USD"), ("shortName", "KRW/USD"), ("symbol", "JPY=X"),
+                         ("instrumentType", "FUTURE"), ("longName", None)):
+        with patch.dict(meta, {field: value}), pytest.raises(ResourceMarketDataFetchError):
+            parse_yahoo_quote_record(payload, instrument=instrument, source_url="fixture")
+
+
+def test_fx_close_only_retains_released_close_without_qualifying_ohlc(db):
+    payload = chart()
+    data = payload["chart"]["result"][0]
+    data["meta"].update(symbol="USDTWD=X", exchangeTimezoneName="Europe/London")
+    data["timestamp"] = [int(NOW.replace(day=day, hour=4).timestamp()) for day in (21, 22, 23, 26)]
+    data["indicators"]["quote"][0] = dict(close=[31, -1, 33, 34], low=[30, 31, 34, 33],
+                                          high=[32, 33, 33, 35], open=[31, 32, 33, 34])
+    with patch.object(service, "fetch_yahoo_chart_payload_for_interval", return_value=(payload, "fixture")):
+        service.refresh_resource_ohlcv(db, symbols="USD-TWD", interval="1d", limit=4)
+    coverage = {}
+    rows = service.list_fx_daily_closes(db, symbol="USD-TWD", limit=4, coverage=coverage)
+    assert [(day.day, price) for day, price in rows] == [(23, 33), (21, 31)]
+    assert coverage["invalid_close_count"] == 1 and coverage["invalid_ohlc_count"] == 2
+    assert coverage["provisional_count"] == 1
+    bars = service.list_resource_ohlcv_bars(db, symbols="USD-TWD", interval="1d", limit=4)
+    assert [bar.close_price for bar in bars] == [31]
+    with pytest.raises(ValueError):
+        service.list_fx_daily_closes(db, symbol="GC")

@@ -3,7 +3,6 @@ from __future__ import annotations
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 import json
-from pathlib import Path
 import shutil
 import uuid
 from zoneinfo import ZoneInfo
@@ -19,6 +18,7 @@ from app.market.tw_intraday_state import (
     attach_current_market_lineage_to_stock_rows,
     persist_taiwan_intraday_stock_states,
 )
+from scripts.validation.workspace import run_output
 
 
 TAIPEI = ZoneInfo("Asia/Taipei")
@@ -35,7 +35,7 @@ LINEAGE_COLUMNS = {
 
 @contextmanager
 def _migration_directory():
-    root = Path(__file__).resolve().parents[2] / ".tmp" / "test_tw_derived_lineage"
+    root = run_output("test_tw_derived_lineage")
     root.mkdir(parents=True, exist_ok=True)
     directory = root / uuid.uuid4().hex
     directory.mkdir()
@@ -55,7 +55,7 @@ def test_derived_state_lineage_migration_is_additive_and_scoped() -> None:
     with _migration_directory() as directory:
         database_url = f"sqlite:///{(directory / 'derived.db').as_posix()}"
         config = create_alembic_config(database_url)
-        command.upgrade(config, "head")
+        command.upgrade(config, "20260826_0072")
         engine = create_engine(database_url)
         try:
             inspector = inspect(engine)

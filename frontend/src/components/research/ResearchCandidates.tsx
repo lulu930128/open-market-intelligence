@@ -15,6 +15,8 @@ import ProgramAnalysis from "./ProgramAnalysis";
 import FixedPostclose from "./FixedPostclose";
 import USObservationScan from "./USObservationScan";
 import VegasScreen from "./VegasScreen";
+import CrossAssetWatch from "@/components/market-dashboard/CrossAssetWatch";
+import SwingBoard from "./SwingBoard";
 import { buildDashboardHref } from "@/components/market-dashboard/selection/dashboardRoutes";
 import styles from "./ResearchCandidates.module.css";
 import { candidateStrategyFilter, strategyEventGroups, type CandidateDirection, type StrategyEventValue } from "./candidateStrategyFilter";
@@ -274,9 +276,11 @@ export default function ResearchCandidates({ initialMarket, initialSelected, ini
         </p>)}<details><summary>本次資料覆蓋</summary><pre>{JSON.stringify(result.coverage, null, 2)}</pre></details></div>}
       </details>
     </section>
-    <ObservationSettings key={market} market={market} />
+    <ObservationSettings key={`settings-${market}`} market={market} />
     {market === "US" && <USObservationScan onCompleted={reloadList} />}
-    <VegasScreen key={market} market={market} />
+    <CrossAssetWatch />
+    <SwingBoard key={`swing-${market}`} market={market} />
+    <VegasScreen key={`vegas-${market}`} market={market} />
     <div className={styles.workspace} data-selected={!!selectedId}>
       <section className={styles.panel} aria-labelledby="list-title"><h2 id="list-title">研究候選</h2>
         <div className={styles.candidateFilters}><label>市場<select disabled={busy} value={market} onChange={e => { setMarket(e.target.value as ResearchMarket); setHorizon(e.target.value === "TW" ? 20 : 10); resetCandidateList(); setResult(null); setSubmitError(""); }}>

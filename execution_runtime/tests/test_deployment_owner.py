@@ -104,7 +104,7 @@ class DeploymentOwnerTests(unittest.TestCase):
         return value if value['state'] == 'RUNNING' else None
 
     def test_closed_window_retains_native_without_broker_login(self):
-        with TemporaryDirectory(dir=ROOT / '.tmp') as directory:
+        with TemporaryDirectory() as directory:
             root = Path(directory)
             process, owner = self.owner(root)
             try:
@@ -122,7 +122,7 @@ class DeploymentOwnerTests(unittest.TestCase):
                 self.close(process)
 
     def test_client_exit_idempotent_stop_persist_restart_and_normal_owner_exit(self):
-        with TemporaryDirectory(dir=ROOT / '.tmp') as directory:
+        with TemporaryDirectory() as directory:
             root = Path(directory)
             process, owner = self.owner(root)
             try:
@@ -206,7 +206,7 @@ class DeploymentOwnerTests(unittest.TestCase):
 
     def test_backoff_stop_and_owner_loss_do_not_respawn(self):
         for scenario in ('backoff', 'normal'):
-            with self.subTest(scenario=scenario), TemporaryDirectory(dir=ROOT / '.tmp') as directory:
+            with self.subTest(scenario=scenario), TemporaryDirectory() as directory:
                 root = Path(directory)
                 process, owner = self.owner(root, scenario)
                 try:
@@ -231,7 +231,7 @@ class DeploymentOwnerTests(unittest.TestCase):
                     self.close(process)
 
     def test_orphaned_native_clean_stop_unlocks_original_launcher(self):
-        with TemporaryDirectory(dir=ROOT / '.tmp') as directory:
+        with TemporaryDirectory() as directory:
             root = Path(directory)
             state = root / 'state'
             process, owner = self.owner(root, 'orphan')
@@ -275,7 +275,7 @@ class DeploymentOwnerTests(unittest.TestCase):
 
     def test_bad_preference_can_exit_and_missing_interpreter_has_fixed_error(self):
         for scenario in ('bad-preference', 'missing'):
-            with self.subTest(scenario=scenario), TemporaryDirectory(dir=ROOT / '.tmp') as directory:
+            with self.subTest(scenario=scenario), TemporaryDirectory() as directory:
                 process, owner = self.owner(Path(directory), scenario)
                 try:
                     response = self.request(owner, 'Start')

@@ -9,7 +9,9 @@ from app.db.admission import attach_sqlite_admission
 
 config = context.config
 
-if config.config_file_name is not None:
+# The Alembic CLI owns its process. In-process migrations must leave the
+# application's handlers and existing job loggers intact.
+if config.config_file_name is not None and config.cmd_opts is not None:
     fileConfig(config.config_file_name)
 
 database_url = config.attributes.get("database_url")

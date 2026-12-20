@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import date, datetime
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy.orm import Session
 
 from app.db.session import get_db
@@ -162,13 +162,27 @@ def get_taiwan_chart_bundle(
     volume_ma_windows: str | None = None,
     session_scope: TaiwanChartSessionScope = TaiwanChartSessionScope.HISTORY,
     db: Session = Depends(get_db),
+    terminal_view: bool = False,
+    response: Response = None,
 ):
     try:
         parameters = get_technical_analysis_parameters(
             ma_windows=ma_windows,
             volume_ma_windows=volume_ma_windows,
         )
+        if (terminal_view and session_scope is TaiwanChartSessionScope.HISTORY
+                and from_time is None and to_time is None):
+            from app.jobs.terminal_market_readers import try_terminal_chart
+            from app.routers.market_family_helpers import timed_terminal_read
+
+            projection = timed_terminal_read(response, lambda: try_terminal_chart(
+                db, instrument_id=instrument_id, interval=interval, limit=limit,
+                include_partial=include_partial, parameters=parameters,
+            ))
+            if projection is not None:
+                return projection
         return TaiwanChartService(db).read(
+            terminal_view=terminal_view,
             instrument_id=instrument_id,
             interval=interval,
             from_time=from_time,

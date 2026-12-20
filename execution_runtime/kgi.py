@@ -730,7 +730,7 @@ class KgiSessionOwner:
     def us_query(self, *, partial=False):
         with self._lock:
             b = self._us_active()
-            observations, diagnostics, sources, totals = [], [], [], []
+            observations, diagnostics, sources, totals, averages = [], [], [], [], []
             for source, method, required in (
                 ("SubAccount.OrderReport", b.api.SubAccount.OrderReport,
                  {"customer_id", "market", "orderno", "orig_seqnum", "trade_date"}),
@@ -749,6 +749,8 @@ class KgiSessionOwner:
                         require(source == "SubAccount.OrderReport", "US_FILL_ID_UNQUALIFIED")
                         total = kgi_us.order_total(row, b.us)
                         totals.append(total)
+                        averages.append(str(row.get("exe_avg_price") or "") if isinstance(
+                            row.get("exe_avg_price"), (str, int, float)) else None)
                         observations.append(kgi_us.report_observation(row, b.us, total=total))
                     except ValueError as exc:
                         reason = exc.code if isinstance(exc, ExecutionRejected) else "US_REPORT_TIME_INVALID"
@@ -756,7 +758,8 @@ class KgiSessionOwner:
                 sources.append(SourceRead(source, "PARTIAL" if any(d.source == source for d in diagnostics)
                                           else "AVAILABLE", len(rows)))
             return QueryBatch(tuple(observations), frozenset(), 0, diagnostics=tuple(diagnostics),
-                              sources=tuple(sources), us_order_totals=tuple(totals))
+                              sources=tuple(sources), us_order_totals=tuple(totals),
+                              us_display_averages=tuple(averages))
 
     def us_position_cross_check(self):
         with self._lock:

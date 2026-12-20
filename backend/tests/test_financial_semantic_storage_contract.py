@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 import shutil
 import unittest
 import uuid
@@ -25,6 +24,7 @@ from app.db.models import (
     TaiwanFinancialParseRunReview,
     TaiwanFinancialStatementFact,
 )
+from scripts.validation.workspace import run_output
 
 
 class FinancialSemanticStorageContractTests(unittest.TestCase):
@@ -237,7 +237,7 @@ class FinancialSemanticStorageContractTests(unittest.TestCase):
         self.assertEqual(action.adjustment_purpose, "per_share_financials")
 
     def test_migration_0045_creates_and_downgrades_only_semantic_tables(self) -> None:
-        root = Path(__file__).resolve().parents[2] / ".tmp" / "financial_semantic_migration"
+        root = run_output("financial_semantic_migration")
         root.mkdir(parents=True, exist_ok=True)
         directory = root / uuid.uuid4().hex
         directory.mkdir()
@@ -285,11 +285,7 @@ class FinancialSemanticStorageContractTests(unittest.TestCase):
     def test_migration_0047_adopts_legacy_facts_into_approved_parse_run(
         self,
     ) -> None:
-        root = (
-            Path(__file__).resolve().parents[2]
-            / ".tmp"
-            / "financial_parse_run_migration"
-        )
+        root = run_output("financial_parse_run_migration")
         root.mkdir(parents=True, exist_ok=True)
         directory = root / uuid.uuid4().hex
         directory.mkdir()
@@ -500,11 +496,7 @@ class FinancialSemanticStorageContractTests(unittest.TestCase):
     def test_migration_0049_adopts_review_snapshots_as_immutable_events(
         self,
     ) -> None:
-        root = (
-            Path(__file__).resolve().parents[2]
-            / ".tmp"
-            / "financial_parse_review_migration"
-        )
+        root = run_output("financial_parse_review_migration")
         root.mkdir(parents=True, exist_ok=True)
         directory = root / uuid.uuid4().hex
         directory.mkdir()

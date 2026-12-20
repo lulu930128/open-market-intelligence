@@ -2,7 +2,6 @@
 
 from datetime import date
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from zoneinfo import ZoneInfo
 import json
 import os
@@ -18,6 +17,7 @@ from app.db.cold_tables import (
     valid_files,
 )
 from app.db.market_history_files import atomic_json, file_hash, publication_lock
+from app.db.market_history_staging import history_staging
 from app.db.session import SessionLocal
 
 CONTRACT = "omi.cold-index.v1"
@@ -254,7 +254,7 @@ def advance(name, day, *, refresh=False):
         folder.mkdir(exist_ok=True)
         if folder.resolve(strict=True) != folder:
             raise ValueError("Redirected versions")
-        with TemporaryDirectory(dir=PROJECT_ROOT / "tmp", prefix="cold-index-") as tmp:
+        with history_staging(PROJECT_ROOT, prefix="cold-index-") as tmp:
             work = Path(tmp)
             with duckdb.connect(
                 config={

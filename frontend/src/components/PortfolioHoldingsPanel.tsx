@@ -106,6 +106,81 @@ function isPortfolioHolding(value: unknown): value is PortfolioHoldingRead {
   );
 }
 
+type Weight = { label: string | null; weight: number | null; above_limit: boolean | null };
+type Risk = {
+  currency: string; positions: number; included: number; gross: number | null; net: number | null;
+  budget_utilization: number | null; sectors: Weight[]; symbols: Weight[];
+  last_observation_complete: boolean | null; last_observation_as_of: string | null;
+  excluded: { symbol: string; reason: string }[];
+  valuations: Record<string, { as_of: string | null; resolved_status: string; limitations: string[] }>;
+};
+
+function Exposure({ market }: { market: PortfolioMarket }) {
+  const [result, setResult] = useState<Risk | null>(null);
+  const [state, setState] = useState("");
+  async function inspect(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const params = Object.fromEntries(Array.from(new FormData(event.currentTarget))
+      .filter(([, value]) => value !== "").map(([name, value]) => [name, Number(value)]));
+    setResult(null);
+    setState("讀取中…");
+    try {
+      const snapshot = await fetchJson<Risk>("/api/portfolio/holdings/risk", { market, ...params });
+      setResult(snapshot);
+      setState("");
+    } catch {
+      setState("無法取得風險資料，請再試一次。");
+    }
+  }
+  const reasons: Record<string, string> = {
+    unconfirmed: "未確認", currency: "幣別不符", scope_over_100: "超過 100 檔", valuation_or_side: "缺估值或方向",
+  };
+  return (
+    <details className="pl-6 pr-2 text-xs leading-5 text-omi-text-muted">
+      <summary className="cursor-pointer font-semibold">資金與產業曝險</summary>
+      <form className="my-2 grid gap-1" onSubmit={inspect} onChange={() => setResult(null)}>
+        <fieldset disabled={state === "讀取中…"} className="grid min-w-0 gap-1">
+          <label>本市場預算（{market === "tw" ? "TWD" : "USD"}）
+            <input name="budget" type="number" min="0.01" step="any" placeholder="選填" className={inputClass() + " w-full"} />
+          </label>
+          <div className="grid grid-cols-2 gap-1">
+            {["symbol_limit", "sector_limit"].map(name => (
+              <label key={name}>{name === "symbol_limit" ? "個股" : "產業"}上限 %
+                <input name={name} type="number" min="0.01" max="100" step="any" placeholder="選填" className={inputClass() + " w-full"} />
+              </label>
+            ))}
+          </div>
+          <button className={buttonClass("primary")}>檢查曝險</button>
+        </fieldset>
+      </form>
+      <div role="status">{state}</div>
+      {result && <>
+        <p>持股估值 {result.included} / {result.positions} 筆，僅計入可估值且已確認的部位。未含現金及掛單。</p>
+        <p>最近庫存回報{result.last_observation_complete ? "完整" : "完整性未確認"} · {result.last_observation_as_of ?? "時間未知"}</p>
+        {result.excluded.map((e, i) => <p key={i}>排除 {e.symbol} · {reasons[e.reason] ?? e.reason}</p>)}
+        {result.gross != null && <>
+          <p className="mt-2 font-semibold">{result.currency} 總曝險 {formatNumber(result.gross)} · 淨額 {formatNumber(result.net)}</p>
+          {result.budget_utilization != null && <p className={result.budget_utilization > 100 ? "text-omi-danger" : ""}>
+            預算使用 {formatNumber(result.budget_utilization)}% {result.budget_utilization > 100 && "超出預算"}
+          </p>}
+          {([["產業", result.sectors], ["個股", result.symbols]] as const).map(([title, rows]) => (
+            <div key={title} className="mt-2 border-t border-omi-border">
+              <p>{title}占已估總曝險</p>
+              {rows.map(row => <div key={row.label ?? ""} className="flex justify-between gap-1">
+                <span className="min-w-0 break-words">{row.label ?? "產業未分類"}</span>
+                <span className={row.above_limit ? "text-omi-danger" : ""}>{formatNumber(row.weight)}% {row.above_limit && "超限"}</span>
+              </div>)}
+            </div>
+          ))}
+        </>}
+        <details><summary>估值時間與限制</summary>
+          {Object.entries(result.valuations).map(([s, q]) => <p key={s} className="break-all">{s} · {q.as_of ?? "未知"} · {q.resolved_status} {q.limitations.join(" · ")}</p>)}
+        </details>
+      </>}
+    </details>
+  );
+}
+
 export default function PortfolioHoldingsPanel({
   market,
   selectedSymbol,
@@ -385,6 +460,7 @@ export default function PortfolioHoldingsPanel({
 
       {expanded ? (
         <div className="space-y-2">
+          {!loading && (market === "tw" || market === "us") && <Exposure key={market} market={market} />}
           <div>
             {holdings.map((holding) => {
               const selected = holding.symbol === selectedSymbolKey;

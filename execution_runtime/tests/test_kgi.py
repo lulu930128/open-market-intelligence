@@ -26,7 +26,7 @@ class MappingTests(unittest.TestCase):
                  ("SHORT_SELLING", "Sell", "Common", 1000, 1000),
                  ("SHORT_SELLING", "Buy", "Common", 1000, 2000))
         for condition, action, lot, unit, quantity in cases:
-            with self.subTest(condition=condition), TemporaryDirectory(dir=Path(__file__).resolve().parent) as directory:
+            with self.subTest(condition=condition), TemporaryDirectory() as directory:
                 sdk = FakeSession()
                 with ExecutionRuntime(Path(directory) / "journal.sqlite", account_id=ACCOUNT, trade_date=DAY,
                                       session_factory=sdk.binding, clock=lambda: NOW) as runtime:

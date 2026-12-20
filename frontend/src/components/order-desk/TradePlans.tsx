@@ -19,6 +19,7 @@ type Spec = {
   entry_limit: string | null;
   position_id: string | null;
   stop_loss: string | null;
+  after_tp1_stop?: string | null;
   valid_from: string;
   valid_until: string | null;
   until_cancelled: boolean;
@@ -35,6 +36,7 @@ type Receipt = {
   reason?: string;
 };
 type Plan = {
+  effective_stop_loss?: string | null;
   plan: Spec;
   created_spec: Spec;
   managed_quantity_upper: number | null;
@@ -97,6 +99,7 @@ type Position = Pick<Spec, "symbol" | "position_type"> & {
   unmanaged_state: string | null;
 };
 type Catalog = {
+  after_tp1_supported?: boolean;
   contract: string;
   market?: "TW" | "US";
   account_ref: string | null;
@@ -144,6 +147,7 @@ function sameSpec(a: Spec, b: Spec) {
     "entry_limit",
     "position_id",
     "stop_loss",
+    "after_tp1_stop",
     "valid_from",
     "valid_until",
     "until_cancelled",
@@ -171,6 +175,7 @@ function terms(p: Spec) {
       " 至 " +
       (p.until_cancelled ? "取消為止" : (p.valid_until ?? "含首日七天")),
     "停損 " + (p.stop_loss ?? "未設定"),
+    ...(p.after_tp1_stop ? ["TP1 全數成交後保護價 " + p.after_tp1_stop] : []),
     "停利 " +
       (p.targets.map((t) => t.quantity + " 股 × " + t.limit_price).join("、") ||
         "未設定"),
@@ -469,6 +474,7 @@ function MarketPlans({ market }: { market: "TW" | "US" }) {
                     </p>
                     <p>
                       保護規則{p.protection_enabled ? "開啟" : "關閉"}
+                      {p.plan.after_tp1_stop && <span> · 目前觸發價 {p.effective_stop_loss ?? "待確認"} · TP1 全數成交後 {p.plan.after_tp1_stop}</span>}
                       {p.protection_enabled && p.managed_quantity === 0 && "（目前未管理任何股數）"}
                       {" · "}已掛停利 {num(p.tp_working_quantity)} 股{" · "}
                       <strong>{p.stop_triggered ? "停損已觸發" : !p.plan.stop_loss ? "未設定停損" :
@@ -712,10 +718,15 @@ function MarketPlans({ market }: { market: "TW" | "US" }) {
                 />
               </label>
             </div>
+            {!draft.position_id && data?.after_tp1_supported && <label>TP1 全數成交後的結構保護價（選填）
+              <input value={draft.after_tp1_stop ?? ""} disabled={!!editing && editing.state !== "DRAFT"}
+                onChange={e => setDraft({ ...draft, after_tp1_stop: e.target.value || null })} />
+              需介於進場限價與 TP1 之間，且 TP1 後仍有剩餘股數。授權後固定，未設定則沿用原停損。
+            </label>}
             {draft.targets.map((t, i) => (
               <div key={i} className={styles.actions}>
                 <label>
-                  停利股數
+                  TP{i+1} 停利股數
                   <input
                     required
                     type="number"

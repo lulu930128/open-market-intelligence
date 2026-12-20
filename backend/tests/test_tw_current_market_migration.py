@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from pathlib import Path
 import shutil
 import uuid
 
@@ -9,11 +8,12 @@ from alembic import command
 from sqlalchemy import create_engine, inspect
 
 from app.db.migrations import create_alembic_config
+from scripts.validation.workspace import run_output
 
 
 @contextmanager
 def _migration_directory():
-    root = Path(__file__).resolve().parents[2] / ".tmp" / "test_tw_current_market_migration"
+    root = run_output("test_tw_current_market_migration")
     root.mkdir(parents=True, exist_ok=True)
     directory = root / uuid.uuid4().hex
     directory.mkdir()
@@ -27,7 +27,7 @@ def test_current_market_migration_is_additive_and_scoped_on_downgrade() -> None:
     with _migration_directory() as directory:
         database_url = f"sqlite:///{(directory / 'current-market.db').as_posix()}"
         config = create_alembic_config(database_url)
-        command.upgrade(config, "head")
+        command.upgrade(config, "20260826_0071")
 
         engine = create_engine(database_url)
         try:

@@ -4,7 +4,6 @@ import ast
 from datetime import datetime, timezone
 import io
 import json
-import os
 from pathlib import Path
 import subprocess
 import sys
@@ -14,6 +13,7 @@ from unittest.mock import patch
 from execution_kgi_simulator.gates import SIM_NAMES
 from execution_kgi_simulator.real_sim import qualify
 from execution_kgi_simulator.worker import read_presence
+from scripts.validation.workspace import windows_test_env
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -94,14 +94,15 @@ sys.audit('open', 'invented-read-only', 'r', 0)
 '''
         child = subprocess.run([sys.executable, '-B', '-S', '-c', script], cwd=ROOT,
                                capture_output=True, text=True, timeout=10,
-                               env={'SystemRoot': os.environ.get('SystemRoot', '')})
+                               env=windows_test_env())
         self.assertEqual(child.returncode, 0, child.stderr)
 
     def test_launcher_scrubs_environment_and_noncontract_path_does_not_create_temp(self):
         source = (ROOT / 'scripts/test-kgi-official-simulator.ps1').read_text()
         self.assertIn('$childEnvironment.Clear()', source)
         self.assertNotIn("Test-Path -LiteralPath ('Env:' + $name)", source)
-        self.assertIn("if ($Mode -eq 'ContractTest') {\n            [System.IO.Directory]::CreateDirectory", source)
+        self.assertIn("if ($Mode -eq 'ContractTest') {\n            $run = Get-OmiTestRun", source)
+        self.assertNotIn("[System.IO.Directory]::CreateDirectory", source)
         self.assertNotIn('WaitForExit()', source)
         self.assertNotIn('KGI_SUPERPY_', source)
 
@@ -132,7 +133,7 @@ class IsolatedWorkerRegression(unittest.TestCase):
         return subprocess.run(
             [sys.executable, '-I', '-S', '-B', str(ROOT / 'execution_kgi_simulator/worker.py'), mode],
             cwd=ROOT, input=raw, capture_output=True, text=True, timeout=10,
-            env={'SystemRoot': os.environ.get('SystemRoot', '')})
+            env=windows_test_env())
 
     def test_actual_probe_all_presence_combinations_remain_blocked(self):
         for bits in range(8):

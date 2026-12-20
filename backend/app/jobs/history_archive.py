@@ -5,13 +5,13 @@ import json
 import logging
 from pathlib import Path
 import shutil
-from tempfile import TemporaryDirectory
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from app.config import PROJECT_ROOT, settings
 from app.db.market_history import _catalog, history_reader_preparation
 from app.db.market_history_files import atomic_json, file_hash, publication_lock
+from app.db.market_history_staging import history_staging
 
 ZONES = {"TW": "Asia/Taipei", "US": "America/New_York"}
 CONTRACT = "omi.history-roll.v1"
@@ -165,9 +165,7 @@ def run_once(root, now):
         run_id = f"roll-{market}-{day}-{uuid4().hex}"
         state["pending"] = dict(scope, run_id=run_id)
         atomic_json(path, state)
-        scratch = PROJECT_ROOT / "tmp"
-        scratch.mkdir(exist_ok=True)
-        with TemporaryDirectory(dir=scratch, prefix="rolling-") as parent:
+        with history_staging(PROJECT_ROOT, prefix="rolling-") as parent:
             run = Path(parent) / run_id
             _capture_snapshot(run, state["publication"], market, day)
             publish(root, run, expected_parent=digest)

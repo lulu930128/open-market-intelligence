@@ -95,6 +95,75 @@ async function mockResearch(page: Page, items = [proposal(), proposal("3481", "�
   return writes;
 }
 
+test("cross-asset reads preserve a failed snapshot and retry only on demand", async ({ page }) => {
+  const writes = await mockResearch(page, []);
+  let reads = 0;
+  await page.route("**/resource-market/observation", async route => {
+    expect(route.request().method()).toBe("GET");
+    reads++;
+    if (reads === 2) return route.fulfill({ status: 503, json: { detail: "offline fixture" } });
+    return route.fulfill({ json: { generated_at: asOf, items: [{
+      symbol: "GC", name: "黃金", group: "metals", status: "current", invalid_ohlc: 0,
+      as_of: "2026-11-05", close: 1900 + reads, closes: [1890, 1900 + reads], unit: "USD",
+    }] } });
+  });
+  await page.goto("/research");
+  const watch = page.getByTestId("cross-asset-watch");
+  const toggle = watch.locator("summary").first();
+  const reload = watch.getByRole("button", { name: "重讀快取" });
+  await expect(toggle).toBeVisible();
+  expect(reads).toBe(0);
+  await toggle.click();
+  await expect(watch.locator("tbody")).toContainText("1,901");
+  await reload.click();
+  await expect(watch.getByRole("alert")).toContainText("前次快照");
+  await expect(watch.locator("tbody")).toContainText("1,901");
+  await expect(watch.getByRole("button", { name: /更新本組日線/ })).toBeDisabled();
+  await reload.click();
+  await expect(watch.locator("tbody")).toContainText("1,903");
+  await expect(watch.getByRole("alert")).toHaveCount(0);
+  await toggle.click();
+  await expect(watch.locator("tbody")).not.toBeVisible();
+  await toggle.click();
+  await expect(watch.locator("tbody")).toContainText("1,904");
+  expect(reads).toBe(4);
+  expect(writes).toEqual([]);
+});
+
+test("swing reads hide the previous filter and reject mismatched markets", async ({ page }) => {
+  const writes = await mockResearch(page, []);
+  const requests: string[] = [];
+  let release!: () => void;
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  await page.route("**/trade-proposals/swing-board?*", async route => {
+    expect(route.request().method()).toBe("GET");
+    const query = new URL(route.request().url()).searchParams;
+    const stage = query.get("stage")!;
+    requests.push(stage);
+    const index = requests.length;
+    if (index === 2) await blocked;
+    return route.fulfill({ json: {
+      market: index === 2 ? "US" : "TW", basis: index === 1 ? "2026-11-04" : "2026-11-05",
+      reviewed: 1, universe: 1, candidates: 0, range_evaluated: 0, quality: "complete",
+      regime: { sample: 1, label: "觀察", sectors: [], breadth: null }, dropped: [], items: [],
+    } });
+  });
+  await page.goto("/research");
+  const board = page.getByTestId("swing-board");
+  await board.locator("summary").first().click();
+  await expect(board).toContainText("2026-11-04");
+  await board.locator("select").first().selectOption("early");
+  try {
+    await expect(board).toContainText("讀取掃描結果");
+    await expect(board).not.toContainText("2026-11-04");
+  } finally { release(); }
+  await expect(board).toContainText("排名讀取失敗");
+  await board.getByRole("button", { name: "重讀排名" }).click();
+  await expect(board).toContainText("2026-11-05");
+  expect(requests).toEqual(["all", "early", "early"]);
+  expect(writes).toEqual([]);
+});
+
 for (const width of [1440, 390]) test(`one stock card keeps independently selectable scenarios at ${width}px`, async ({ page }, testInfo) => {
   await page.setViewportSize({ width, height: 900 });
   const name = "長名稱".repeat(35);

@@ -36,6 +36,7 @@ logger = logging.getLogger(__name__)
 AUDIT_PREFIX = "tw-coverage-audit:"
 _WAITING_EVIDENCE = "WAITING_FOR_NEW_MINUTE_EVIDENCE"
 _EMPTY_REPAIR_MINUTES = (15, 30, 60)
+_OLD_EMPTY_REPAIR_MINUTES = 240
 SLICE_SIZE = 32
 AUDIT_HISTORY_PAGE = 16
 FREEZE_SLICE_SIZE = 128
@@ -748,8 +749,14 @@ def _empty_repair_backoff(db, item, job, now):
     Rechecking local coverage stays on its normal clock. Do not infer no trade
     from missing minutes, or use attempted admissions as proof of empty data.
     """
-    if (job.status != "error" or job.ended_at is None or item.trade_date >= now.astimezone(TAIWAN_TZ).date()
-            or not now - timedelta(minutes=_EMPTY_REPAIR_MINUTES[-1]) < _aware(job.ended_at) <= now):
+    age = (now.astimezone(TAIWAN_TZ).date() - item.trade_date).days
+    # Keep the latest week on the original schedule. Older, unchanged gaps
+    # need five independent empty receipts before a longer provider pause.
+    steps = _EMPTY_REPAIR_MINUTES
+    if age > 7:
+        steps = (*steps, _OLD_EMPTY_REPAIR_MINUTES)
+    if (job.status != "error" or job.ended_at is None or age < 1
+            or not now - timedelta(minutes=steps[-1]) < _aware(job.ended_at) <= now):
         return False
     coverage = json.loads(item.coverage_json)
     revision = coverage.get("snapshot_revision")
@@ -773,7 +780,7 @@ def _empty_repair_backoff(db, item, job, now):
                 or request.get("mode") != "completed_session_repair" or request.get("repair_days")
                 or request["trade_date"] != item.trade_date.isoformat() or request["stock_id"] != item.stock_id
                 or row.status != "error" or row.ended_at is None
-                or not now - timedelta(hours=6) <= _aware(row.ended_at) <= _aware(job.ended_at)):
+                or not now - timedelta(hours=24) <= _aware(row.ended_at) <= _aware(job.ended_at)):
             return False
         try:
             data = json.loads(row.result_json or "{}")
@@ -796,11 +803,20 @@ def _empty_repair_backoff(db, item, job, now):
     # Exact indexed range, including intervening successes or other consumers.
     with db.no_autoflush:
         previous = db.query(JobRun).filter_by(job_type=JOB_TYPE, target=job.target).filter(
-            JobRun.id < job.id).order_by(JobRun.id.desc()).limit(len(_EMPTY_REPAIR_MINUTES)).all()
-    for prior, minutes in zip(previous, _EMPTY_REPAIR_MINUTES):
+            JobRun.id < job.id).order_by(JobRun.id.desc()).limit(len(steps)).all()
+    latest = _aware(job.ended_at)
+    end = latest
+    for prior, minutes in zip(previous, steps):
         if not empty_receipt(prior):
             break
-        if now < _aware(job.ended_at) + timedelta(minutes=minutes):
+        previous_end = _aware(prior.ended_at)
+        if not end - timedelta(hours=6) <= previous_end <= end:
+            break
+        end = previous_end
+        # The first three tiers still require the entire chain within 6h.
+        if minutes != _OLD_EMPTY_REPAIR_MINUTES and end < now - timedelta(hours=6):
+            continue
+        if now < latest + timedelta(minutes=minutes):
             return True
     return False
 

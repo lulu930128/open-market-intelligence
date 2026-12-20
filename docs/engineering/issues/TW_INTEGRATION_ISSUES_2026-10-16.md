@@ -137,8 +137,8 @@ G7 只修了本地 timeout 原因識別、worker/caller deadline 混淆與已完
 ## 7. 既有相關文件
 
 - [2026-10-12 台股盤中行情缺漏事件](TW_INTRADAY_QUOTE_INCIDENT_2026-10-12.md)
-- [G6 Engineering](docs/exec-plans/active/tw-intraday-g6-20261012/Engineering.md)；[G6 Progress](docs/exec-plans/active/tw-intraday-g6-20261012/Progress.md)
-- [G7 Engineering](docs/exec-plans/active/tw-acquisition-g7-20261015/Engineering.md)；[G7 Validation](docs/exec-plans/active/tw-acquisition-g7-20261015/Validation.md)；[G7 Progress](docs/exec-plans/active/tw-acquisition-g7-20261015/Progress.md)
-- [現行架構](docs/architecture/index.md)；[市場時間契約](docs/architecture/MarketTemporalContract.md)
+- [G6 Engineering](../../exec-plans/active/tw-intraday-g6-20261012/Engineering.md)；[G6 Progress](../../exec-plans/active/tw-intraday-g6-20261012/Progress.md)
+- [G7 Engineering](../../exec-plans/active/tw-acquisition-g7-20261015/Engineering.md)；[G7 Validation](../../exec-plans/active/tw-acquisition-g7-20261015/Validation.md)；[G7 Progress](../../exec-plans/active/tw-acquisition-g7-20261015/Progress.md)
+- [現行架構](../../architecture/index.md)；[市場時間契約](../../architecture/MarketTemporalContract.md)
 
 **本文件是 2026-10-16 的時間點快照。下一輪應以新的正式 Runtime／Live 收據更新，不得將歷史截圖或固定分母當作即時現況。**

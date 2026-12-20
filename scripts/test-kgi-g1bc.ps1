@@ -10,6 +10,7 @@ if ($args.Count -ne 0 -or $Mode -notin @('Preflight', 'Stage', 'Probe')) {
     exit 2
 }
 $repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
+. (Join-Path $PSScriptRoot 'validation/test-workspace.ps1')
 $operation = @{ Preflight = 'sandbox-preflight'; Stage = 'sandbox-stage'; Probe = 'sandbox-probe' }[$Mode]
 $start = New-Object System.Diagnostics.ProcessStartInfo
 $start.FileName = Join-Path $repo '.venv\Scripts\python.exe'
@@ -21,6 +22,10 @@ $start.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden
 $start.RedirectStandardOutput = $true
 $start.RedirectStandardError = $true
 $start.EnvironmentVariables.Clear()
+Set-OmiWindowsTestEnvironment -Variables $start.EnvironmentVariables
+if ($Mode -ne 'Preflight') {
+    $start.EnvironmentVariables['PROJECT_TEST_TEMP'] = Get-OmiTestRun -ProjectRoot $repo
+}
 $process = New-Object System.Diagnostics.Process
 $process.StartInfo = $start
 $resultExit = 2

@@ -58,6 +58,7 @@ class TaiwanChartService:
         expected_series_revision: str | None = None,
         requested_at: datetime | None = None,
         session_scope: TaiwanBarSessionScope = TaiwanBarSessionScope.HISTORY,
+        terminal_view: bool = False,
     ) -> TaiwanChartBundleRead:
         presentation_trade_date: date | None = None
         bar_service = TaiwanBarService(self._db)
@@ -87,9 +88,13 @@ class TaiwanChartService:
                 include_partial=include_partial,
                 requested_at=effective_now,
             )
+        # Resolve and hash the full canonical series first. The terminal consumes
+        # the aligned bar states, not the repeated daily evidence graphs.
+        compact = terminal_view and interval in {"1d", "1w", "1mo"}
         technical = TaiwanTechnicalService().calculate(
             bars,
             parameters=parameters,
+            include_day_state_details=not compact,
             expected_series_revision=(
                 expected_series_revision or bars.identity.series_revision
             ),
@@ -202,7 +207,7 @@ class TaiwanChartService:
                     "updated_at": quote_time,
                 }
         return TaiwanChartBundleRead(
-            bars=bars,
+            bars=bars.model_copy(update={"day_states": ()}) if compact else bars,
             technical=technical,
             series_fingerprint=bars.identity.series_fingerprint,
             lineage_digest=bars.identity.lineage_digest,

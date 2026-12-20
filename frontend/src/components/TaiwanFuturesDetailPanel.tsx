@@ -7,6 +7,8 @@ import IntradayTrendChart, {
   type IntradaySessionConfig,
 } from "@/components/IntradayTrendChart";
 import PriceUpdatePulse from "@/components/PriceUpdatePulse";
+import { FuturesContractMonths } from "./FuturesContractMonths";
+import { FuturesStudy } from "./research/FuturesStudy";
 import ProfessionalChartPanel, {
   type ProfessionalChartStyle,
 } from "@/components/ProfessionalChartPanel";
@@ -1583,6 +1585,8 @@ export default function TaiwanFuturesDetailPanel({
 
       {!chartExpanded ? (
         <aside className="flex min-w-0 flex-col gap-4 self-start">
+          <FuturesContractMonths key={normalizedSymbol} symbol={normalizedSymbol} />
+          <FuturesStudy key={"study-" + normalizedSymbol} symbol={normalizedSymbol} />
           <section className="border border-omi-border-subtle bg-omi-surface">
             <div className="flex items-center justify-between border-b border-omi-border-subtle px-5 py-4">
               <div>
