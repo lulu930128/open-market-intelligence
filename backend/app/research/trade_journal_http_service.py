@@ -37,6 +37,7 @@ from app.research.trade_journal_http_schemas import (
     ProposalSummaryRead, ProposalSummaryListRead,
 )
 from app.research.trade_proposal import PaperBar, ProposalVersion, content_hash, utc_text
+from app.research.left_shortlist import LeftShortlistRead, read_left_shortlist
 
 
 class JournalHttpError(Exception):
@@ -459,7 +460,13 @@ def _fixed_stock_grouped_list(db, at, limit, offset, *, pinned, market, **filter
 
 
 def read_list(db: Session, limit: int = 20, offset: int = 0, *, market=None, origin=None, direction=None, ai_scope=False,
-              view: str = "full", screening_family=None, research_category=None, event_subtype=None, latest_events=False, as_of: datetime | None = None) -> ProposalListRead | ProposalSummaryListRead:
+              view: str = "full", screening_family=None, research_category=None, event_subtype=None, latest_events=False, as_of: datetime | None = None) -> ProposalListRead | ProposalSummaryListRead | LeftShortlistRead:
+    if view == "left_shortlist":
+        if (market not in (None, "TW") or direction not in (None, "long") or offset or as_of
+                or origin not in (None, "OMI_SCREEN") or screening_family not in (None, "reversal")
+                or research_category not in (None, "LEFT_LONG") or event_subtype):
+            raise JournalHttpError(422, "LEFT_SHORTLIST_SCOPE", "Use TW OMI_SCREEN LEFT_LONG with offset zero.")
+        return read_left_shortlist(db, now=utc_now(), limit=limit)
     now = utc_now()
     now = _known_time(as_of or now, now)
     versions = trade_journal.list_proposal_heads(db, as_of=now, limit=limit + 1, offset=offset,

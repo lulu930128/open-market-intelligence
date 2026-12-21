@@ -439,6 +439,10 @@ def test_status_redacts_and_pins_cache_only_resume(env, monkeypatch):
         job = db.get(JobRun, job_id)
         request = json.loads(job.request_json)
         request.update(api_key="SECRET", provider_set=["PRIVATE"])
+        receipt = json.loads(job.result_json)
+        receipt.update(target_expected_bucket_count=33, target_covered_bucket_count=33,
+                       verified_no_trade_bucket_count=3, missing_ranges=[])
+        job.result_json = json.dumps(receipt)
         job.request_json = json.dumps(request)
         job.error_message = "INTERNAL"
         db.commit()
@@ -449,6 +453,13 @@ def test_status_redacts_and_pins_cache_only_resume(env, monkeypatch):
         assert result["target"] == {"type": "tw_stock", "id": "2330"}
         assert result["operation"] == "tw.refresh_intraday_bars"
         assert result["result_summary"]["current_session_bar_count"] == 30
+        assert result["result_summary"]["target_covered_bucket_count"] == 33
+        assert result["result_summary"]["verified_no_trade_bucket_count"] == 3
+        assert result["result_summary"]["missing_range_count"] == 0
+        gap = dict(start_at="2026-09-16T09:04:00+08:00", end_at="2026-09-16T09:06:00+08:00", bucket_count=2)
+        assert refresh_status._demand_coverage({"missing_ranges": [{**gap, "key": "SECRET"}],
+            "target_covered_bucket_count": True, "target_coverage_end_at": "SECRET"}) == {
+                "first_missing_range": gap, "missing_range_count": 1}
         assert result["date_range"] == {"from": "2026-09-16", "to": "2026-09-16"}
         serialized = json.dumps(result, default=str)
         assert all(secret not in serialized for secret in ("SECRET", "PRIVATE", "INTERNAL", "tw-demand:"))

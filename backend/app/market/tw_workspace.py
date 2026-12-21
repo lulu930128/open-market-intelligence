@@ -6,7 +6,6 @@ from typing import Any
 from sqlalchemy import case, func
 from sqlalchemy.orm import Session
 
-from app.config import settings
 from app.db.models import TaiwanIntradayStockState
 from app.market.trading_calendar import (
     TAIWAN_TZ, TAIWAN_SESSION_CLOSE_TIME, taiwan_market_session_phase, taiwan_presentation_session,
@@ -14,7 +13,7 @@ from app.market.trading_calendar import (
 from app.market.tw_intraday_state import INTRADAY_STATE_VERSION, build_tw_hot_groups_snapshot
 from app.market.tw_market_dashboard import (
     SUPPORTED_MARKETS, _aware_taipei, _build_resolved_indices, _build_watchlist,
-    _freshness_status, _project_hot_groups_for_dashboard,
+    _freshness_status, _project_hot_groups_for_dashboard, _stock_state_cadence_seconds,
 )
 
 
@@ -69,7 +68,7 @@ def build_tw_workspace_header(db: Session, *, now: datetime | None = None) -> di
             "basis": "completed_session_date" if freshness == "latest_completed_session" else "producer_cadence",
             "cache_only": True, "oldest_as_of": oldest, "newest_as_of": newest,
             "max_age_seconds": age, "source": "taiwan_intraday_stock_state",
-            "producer_cadence_seconds": int(settings.scheduler_taiwan_intraday_bar_interval_seconds),
+            "producer_cadence_seconds": _stock_state_cadence_seconds(),
         },
         "warnings": list(dict.fromkeys(warnings)),
         "limitations": [

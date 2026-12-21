@@ -99,10 +99,14 @@ class TaiwanTradingCalendarTests(unittest.TestCase):
         timezone = ZoneInfo("Asia/Taipei")
         self.assertTrue(is_taiwan_trading_day(date(2026, 10, 22)))
         self.assertFalse(is_taiwan_trading_day(date(2026, 10, 23)))
-        self.assertEqual(
-            taiwan_market_holiday_name(date(2026, 10, 26)),
-            "Taiwan Retrocession Day compensatory holiday",
-        )
+        self.assertFalse(is_taiwan_trading_day(date(2026, 10, 26)))
+        # An installed exchange calendar can supply its own localized name.
+        with patch("app.market.trading_calendar.cached_market_holiday",
+                   return_value=SimpleNamespace(covered=False, name=None)):
+            self.assertEqual(
+                taiwan_market_holiday_name(date(2026, 10, 26)),
+                "Taiwan Retrocession Day compensatory holiday",
+            )
         self.assertEqual(next_taiwan_trading_day(date(2026, 10, 22)), date(2026, 10, 27))
         closure = TAIWAN_EMERGENCY_MARKET_CLOSURES[date(2026, 10, 23)]
         self.assertEqual(closure.reason_code, "TW_TYPHOON_EMERGENCY_CLOSURE")

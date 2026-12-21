@@ -551,8 +551,8 @@ def _inline_single_use_quality(value: dict[str, Any]) -> dict[str, Any]:
         result["shared_evidence"] = rewritten
 
 
-def project_tw_workspace_research(full: dict[str, Any]) -> dict[str, Any]:
-    report = full["technical"]
+def project_dashboard_technical_report(report: dict[str, Any]) -> dict[str, Any]:
+    """Group repeated receipts only after the full technical calculation."""
     data = dict(report.get("data") or {})
     # The producer intentionally shares quality objects across report views.
     # Memoize only within this projection; no persistent cache or new owner.
@@ -573,12 +573,18 @@ def project_tw_workspace_research(full: dict[str, Any]) -> dict[str, Any]:
         indicator = data.get(key)
         if isinstance(indicator, dict) and isinstance(indicator.get("input_quality"), dict):
             data[key] = {**indicator, "input_quality": compact(indicator["input_quality"])}
+    return {**report, "data": data}
+
+
+def project_tw_workspace_research(full: dict[str, Any]) -> dict[str, Any]:
+    report = project_dashboard_technical_report(full["technical"])
+    data = report["data"]
     basis = next((key for key in ("daily_indicator", "indicator", "daily_background")
                   if isinstance(data.get(key), dict)), None)
     indicator = data[basis] if basis else {}
     result = TaiwanWorkspaceResearchRead.model_validate({
         **full, "version": "omi.tw_stock_research.workspace.v1", "projection": "workspace",
-        "technical": {**report, "data": data},
+        "technical": report,
         "technical_summary": {
             "basis": basis, **{key: indicator.get(key) for key in ("time", "close", "rsi", "macd", "kd")},
             "change_pct": indicator.get("change_pct"),

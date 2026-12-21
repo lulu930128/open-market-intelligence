@@ -194,6 +194,39 @@ def test_occupied_fugle_transport_waits_within_caller_deadline(transport, monkey
     assert len(calls) == 2
 
 
+def test_quote_waits_once_without_holding_transport_or_adding_calls(transport, monkeypatch):
+    clock = [100.]
+    window = http._windows["intraday"]
+    window.limit = 1
+    window.calls.append(44.)
+    monkeypatch.setattr(http, "monotonic", lambda: clock[0])
+    def wait(delay):
+        assert delay == 4 and not http._transport.locked() and not http._lock.locked()
+        clock[0] += delay
+    monkeypatch.setattr(http, "sleep", wait)
+    denied = http.read_fugle_http("quote", "2101", 3)
+    assert denied.admission_reason == "FUGLE_LOCAL_ROLLING_WINDOW" and not transport
+    assert http.read_fugle_http("quote", "2101", 5).external_calls == 1
+    assert len(transport) == 1 and transport[0][1]["timeout_seconds"] == 1
+
+
+def test_quote_wait_rechecks_other_call_and_distinguishes_http_429(transport, monkeypatch):
+    clock = [100.]
+    monkeypatch.setattr(http, "monotonic", lambda: clock[0])
+    window = http._windows["intraday"]
+    monkeypatch.setattr(http, "get", lambda *a, **kw: SimpleNamespace(
+        status_code=429, headers={"Retry-After": "3"}))
+    upstream = http.read_fugle_http("quote", "2101", 5)
+    assert upstream.status_code == 429 and upstream.retry_after_seconds == 3
+    def wait(delay):
+        clock[0] += delay
+        window.cooldown_until = clock[0] + 1
+    monkeypatch.setattr(http, "sleep", wait)
+    denied = http.read_fugle_http("quote", "8096", 5)
+    assert denied.admission_reason == "FUGLE_PROVIDER_COOLDOWN"
+    assert denied.external_calls == 0 and denied.retry_after_seconds == 1
+
+
 def test_dated_no_data_is_not_a_transport_failure(transport, monkeypatch):
     from datetime import date
     monkeypatch.setattr(http, "get", lambda *args, **kwargs: SimpleNamespace(status_code=404, headers={}))

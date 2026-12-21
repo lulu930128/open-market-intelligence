@@ -25,6 +25,37 @@ PUBLIC_DEMAND_REASONS = frozenset({
 })
 
 
+def _demand_coverage(result: dict) -> dict:
+    """Project only recorded Base-1m coverage, independent of write counts."""
+    summary = {key: result[key] for key in (
+        "target_expected_bucket_count", "target_covered_bucket_count",
+        "verified_no_trade_bucket_count", "latest_tail_missing_bucket_count",
+    ) if type(result.get(key)) is int and result[key] >= 0}
+    if type(result.get("market_semantics_usable")) is bool:
+        summary["market_semantics_usable"] = result["market_semantics_usable"]
+
+    def timestamp(value):
+        try:
+            parsed = datetime.fromisoformat(value)
+        except (TypeError, ValueError):
+            return None
+        return parsed.isoformat() if parsed.tzinfo else None
+
+    end = timestamp(result.get("target_coverage_end_at"))
+    if end:
+        summary["target_coverage_end_at"] = end
+    ranges = result.get("missing_ranges")
+    if isinstance(ranges, list):
+        summary["missing_range_count"] = len(ranges)
+        if ranges and isinstance(ranges[0], dict):
+            gap = ranges[0]
+            start, stop = timestamp(gap.get("start_at")), timestamp(gap.get("end_at"))
+            count = gap.get("bucket_count")
+            if start and stop and type(count) is int and count > 0:
+                summary["first_missing_range"] = dict(start_at=start, end_at=stop, bucket_count=count)
+    return summary
+
+
 class AiRefreshJobNotFoundError(Exception):
     """Raised when an id is unknown or is not a public AI refresh job."""
 
@@ -319,6 +350,7 @@ def read_refresh_status(
     elif demand is not None:
         summary = {key: result[key] for key in ("attempt_count", "external_call_count", "external_call_budget_used",
                    "bars_written_count", "reread_count", "current_session_bar_count") if type(result.get(key)) is int}
+        summary.update(_demand_coverage(result))
     else:
         summary = _numeric_summary(result)
     return {

@@ -494,6 +494,42 @@ def test_graph_quote_acquisition_respects_request_authority_and_budget(db, overr
     acquire.assert_not_called()
 
 
+@pytest.mark.parametrize("overrides,expected", [
+    ({}, True), ({"realtime_policy": "prefer_live"}, False),
+    ({"realtime_policy": "cache_only"}, False), ({"allow_external_fetch": False}, False),
+    ({"refresh_policy": {"mode": "off"}}, False),
+    ({"tool_budget": {"max_external_fetches": 0}}, False),
+    ({"market_data_params": {"trade_date": "2026-10-15"}}, False),
+])
+def test_default_stock_context_only_acquires_required_strict_live_snapshot(db, overrides, expected):
+    from app.ai import ask as ask_module
+
+    StockMaster.__table__.create(db.get_bind())
+    db.add(StockMaster(stock_id="2002", stock_name="Test", market="TWSE", instrument_type="stock"))
+    db.commit()
+    args = dict(contract_version="omi.decision.v4", caller_profile="omi_search",
+        question="Read tw stock context 2002", target={"type": "tw_stock", "id": "2002"},
+        mode="data_only", allow_external_fetch=True, realtime_policy="require_live",
+        market_data_params={"include_intraday": True, "intraday_interval": "1m"})
+    args.update(overrides)
+
+    class ReadStarted(BaseException):
+        pass
+
+    with patch.object(ask_module.tools, "acquire_taiwan_quote_evidence_projection", return_value={}) as acquire, \
+            patch.object(ask_module.portfolio_service, "get_position_context_for_scope", return_value=None), \
+            patch.object(ask_module, "_read_data_only", side_effect=ReadStarted):
+        with pytest.raises(ReadStarted):
+            ask_module.ask(db, AiAskRequest(**args),
+                server_policy=ask_module.AiAskServerPolicy(can_external_fetch=True))
+    if expected:
+        acquire.assert_called_once()
+        assert acquire.call_args.kwargs["requested_capabilities"] == ("quote.snapshot",)
+        assert acquire.call_args.kwargs["max_external_calls"] == 1
+    else:
+        acquire.assert_not_called()
+
+
 @pytest.mark.parametrize("failure", [None, TimeoutError("bounded")])
 @pytest.mark.parametrize("capabilities", [
     ["quote.auction"],

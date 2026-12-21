@@ -27,6 +27,12 @@ class TechnicalReadError(ValueError):
         self.detail = detail
 
     def as_dict(self) -> dict[str, Any]:
+        if self.code == "RESPONSE_BUDGET_TOO_SMALL":
+            minimum = self.detail.get("minimum_required_bytes", self.detail.get("minimum_page_bytes"))
+            return {"code": self.code, "stage": "technical_read", "retryable": False,
+                    "message": "The selected technical evidence exceeds the response budget.",
+                    "suggestion": f"Request at least {minimum} bytes within the endpoint limit, or narrow the selection.",
+                    **self.detail}
         return {"code": self.code, "stage": "technical_read", "retryable": False,
                 "suggestion": "Restart the bounded read from snapshot with the same selection.", **self.detail}
 

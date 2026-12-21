@@ -36,7 +36,10 @@ from app.market.trading_calendar import (
 )
 from app.market.service import list_stock_ohlc_chart_data
 from app.market.technical_report import build_stock_technical_report
-from app.market.tw_workspace_research import project_tw_workspace_research, project_technical_snapshot, TaiwanTechnicalResearchRead
+from app.market.tw_workspace_research import (
+    TaiwanTechnicalResearchRead, project_dashboard_technical_report,
+    project_technical_snapshot, project_tw_workspace_research,
+)
 from app.market.taiwan_industries import normalize_tw_industry_label
 from app.market.tw_intraday_state import (
     INTRADAY_STATE_VERSION,
@@ -92,6 +95,11 @@ def _state_as_of(state: TaiwanIntradayStockState) -> datetime:
     )
 
 
+def _stock_state_cadence_seconds() -> int:
+    # collect_taiwan_market_breadth_summary publishes TaiwanIntradayStockState.
+    return max(30, int(settings.scheduler_taiwan_market_breadth_interval_seconds))
+
+
 def _freshness_status(
     newest_as_of: datetime | None,
     *,
@@ -117,9 +125,9 @@ def _freshness_status(
         int(
             producer_cadence_seconds
             if producer_cadence_seconds is not None
-            else settings.scheduler_taiwan_intraday_bar_interval_seconds
+            else _stock_state_cadence_seconds()
         ),
-        60,
+        30,
     )
     current_threshold_seconds = max(90, cadence_seconds + 60)
     delayed_threshold_seconds = max(600, cadence_seconds * 3)
@@ -1089,9 +1097,7 @@ def build_tw_market_dashboard(
             "newest_as_of": newest_as_of,
             "max_age_seconds": max_age_seconds,
             "source": "taiwan_intraday_stock_state",
-            "producer_cadence_seconds": int(
-                settings.scheduler_taiwan_intraday_bar_interval_seconds
-            ),
+            "producer_cadence_seconds": _stock_state_cadence_seconds(),
         },
         "warnings": warnings,
         "limitations": [
@@ -1485,10 +1491,11 @@ def build_tw_dashboard_stock_detail(
         )
         return {
             **chart, "kind": "omi.tw_stock_dashboard_detail", "version": TW_STOCK_DASHBOARD_DETAIL_VERSION,
-            "technical": technical,
+            "technical": project_dashboard_technical_report(technical),
             "warnings": list(dict.fromkeys([*chart["warnings"], *technical.get("warnings", [])])),
             "limitations": [
                 "This read path uses cached local OHLC, intraday, and technical evidence only.",
+                "Daily quality states are grouped. Read stock research with projection=full for dated states and receipt lineage.",
                 *chart["limitations"][1:],
             ],
         }

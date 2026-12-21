@@ -252,7 +252,7 @@ def ai_stage_revision(creation_id: str, request: ResearchStageChange, db: Sessio
         raise HTTPException(409, detail={"code": "RESEARCH_STAGE_CONFLICT", "message": str(exc)}) from exc
 
 
-@router.get("/ai", response_model=ProposalListRead | ProposalSummaryListRead)
+@router.get("/ai", response_model=ProposalListRead | ProposalSummaryListRead | service.LeftShortlistRead)
 def ai_list(limit: int = Query(20, ge=1, le=100), offset: int = Query(0, ge=0),
             market: Literal["TW", "US"] | None = None,
             origin: Literal["AI_NOMINATION", "PROGRAM_NOMINATION", "OMI_SCREEN"] | None = None,
@@ -261,7 +261,7 @@ def ai_list(limit: int = Query(20, ge=1, le=100), offset: int = Query(0, ge=0),
             research_category: ResearchCategory | None = None,
             event_subtype: ScreeningSubtype | None = None,
             latest_events: bool = False,
-            view: Literal["full", "summary"] = "summary", db: Session = Depends(get_db)):
+            view: Literal["full", "summary", "left_shortlist"] = "summary", db: Session = Depends(get_db)):
     return _call(service.read_list, db, limit, offset, market=market, origin=origin, direction=direction,
                  screening_family=screening_family, research_category=research_category, event_subtype=event_subtype, latest_events=latest_events, ai_scope=True, view=view)
 

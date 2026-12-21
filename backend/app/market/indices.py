@@ -5299,6 +5299,8 @@ def _refresh_current_market_summary(
         index_acquisition, breadth_acquisition = build_current_market_executors(
             db,
             clock=lambda: datetime.now(TAIPEI_TZ),
+            **({"breadth_interval_seconds": int(settings.scheduler_taiwan_market_breadth_interval_seconds)}
+               if breadth_venue is not None else {}),
         )
     refresh_limitations: list[str] = []
     for config in INDEX_CONFIGS:

@@ -79,6 +79,34 @@ def fake_fetch(clock, calls, *, scan_duration=1.744, rescue_duration=0.5):
     return fetch
 
 
+def test_one_calendar_lookup_per_payload_but_distinct_event_phases(monkeypatch):
+    from app.market import exchange_calendar_cache as calendar
+    from unittest.mock import Mock
+
+    read = Mock(wraps=calendar.read_exchange_calendar_cache)
+    monkeypatch.setattr(calendar, "read_exchange_calendar_cache", read)
+    rows = [dict(message(code), t="08:55:00" if i == 0 else "09:05:00")
+            for i, code in enumerate(CODES[:100])]
+    for attempt in (1, 2):
+        result = provider._build_payload("TWSE", CODES, rows, 0, expected_trade_date=NOW.date())
+        assert result["trade_date"] == NOW.date()
+        assert {r["market_session"] for r in provider.get_cached_current_breadth_stock_rows("TWSE")} == {
+            "preopen", "regular"}
+        assert read.call_count == attempt
+
+
+def test_slow_scan_coalesces_concurrent_reads_but_not_next_minute(clock, monkeypatch):
+    calls = []
+    monkeypatch.setattr(provider.twse_mis, "fetch_stock_messages", fake_fetch(clock, calls, scan_duration=4))
+    def read():
+        return provider.read_twse_mis_current_breadth("TWSE", 45, universe_reader=lambda _: CODES)
+    assert read().external_calls >= 11
+    assert 44 <= clock.seconds <= 45
+    assert read().external_calls == 0
+    clock.seconds = 60
+    assert read().external_calls >= 11
+
+
 def test_11_batches_19184ms_preserves_primary_coverage_and_uses_fractional_rescue(clock, monkeypatch):
     calls = []
     monkeypatch.setattr(provider.twse_mis, "fetch_stock_messages", fake_fetch(clock, calls))

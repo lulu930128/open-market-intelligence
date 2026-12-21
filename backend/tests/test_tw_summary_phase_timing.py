@@ -43,7 +43,10 @@ def test_scheduler_phase_log_preserves_owner_result_and_failure(monkeypatch, cap
         step(2, None)
         if failure == "acquisition":
             raise sentinel
-        return SimpleNamespace(receipts=(object(),), observations=(object(),),
+        observation = SimpleNamespace(venue="TWSE", universe_count=100,
+            acquisition_diagnostics=SimpleNamespace(received_count=100, acquisition_complete=True,
+                latest_attempt_status="complete", skipped_batch_count=0, receipt_evidence_id="fixture"))
+        return SimpleNamespace(receipts=(object(),), observations=(observation,),
             summary=SimpleNamespace(external_calls=1, status=SimpleNamespace(value="completed")))
 
     port = SimpleNamespace(acquire_market_index_observations=acquire,
@@ -99,6 +102,8 @@ def test_scheduler_phase_log_preserves_owner_result_and_failure(monkeypatch, cap
     monkeypatch.setattr(scheduler, "is_taiwan_index_live_refresh_window", lambda _: True)
     monkeypatch.setattr(scheduler, "taiwan_presentation_session", lambda _: {"trade_date": date(2026, 11, 4)})
     monkeypatch.setattr(scheduler, "materialize_index_minute_candidates", build)
+    monkeypatch.setattr("app.market.tw_index_volume_history.refresh_intraday_index_amounts",
+        lambda *a, **k: {"status": "not_needed"})
     monkeypatch.setattr(scheduler, "TaiwanBarMaterializationTransaction", Writer)
     monkeypatch.setattr(scheduler, "stage_taiwan_market_minute_state", lambda *a, **k: step(.25, {"inserted_count": 2}))
     monkeypatch.setattr(scheduler, "persist_taiwan_market_minute_state", lambda *a, **k: step(.25, {"inserted_count": 2}))

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 import unittest
 from unittest.mock import patch
 
@@ -53,6 +53,15 @@ class TaiwanMarketDashboardTests(unittest.TestCase):
 
     def test_freshness_respects_regular_session_producer_cadence(self) -> None:
         observed_at = datetime(2026, 8, 31, 10, 0, tzinfo=TAIWAN_TZ)
+        from app.config import settings
+        with patch.object(settings, "scheduler_taiwan_market_breadth_interval_seconds", 60), \
+                patch.object(settings, "scheduler_taiwan_intraday_bar_interval_seconds", 300):
+            for seconds, expected in ((120, "current"), (121, "delayed"), (601, "stale")):
+                self.assertEqual(_freshness_status(
+                    observed_at, now=observed_at + timedelta(seconds=seconds),
+                    evidence_trade_date=observed_at.date(), expected_trade_date=observed_at.date(),
+                    presentation_state="observing", completed_session_evidence=False,
+                ), (expected, seconds))
 
         within_cycle = _freshness_status(
             observed_at,
@@ -272,7 +281,9 @@ class TaiwanMarketDashboardTests(unittest.TestCase):
         self.assertEqual(payload["session"]["phase"], "preopen")
         self.assertTrue(payload["freshness"]["cache_only"])
         self.assertEqual(payload["freshness"]["basis"], "producer_cadence")
-        self.assertEqual(payload["freshness"]["producer_cadence_seconds"], 300)
+        from app.config import settings
+        self.assertEqual(payload["freshness"]["producer_cadence_seconds"],
+                         max(30, settings.scheduler_taiwan_market_breadth_interval_seconds))
         self.assertGreater(payload["state_version"], 0)
 
         twse = payload["breadth"]["TWSE"]
@@ -657,6 +668,25 @@ class TaiwanMarketDashboardTests(unittest.TestCase):
         self.assertEqual(payload["count"], 1)
         self.assertEqual(payload["items"][0]["stock_id"], "2330")
         self.assertLessEqual(payload["count"], payload["limit"])
+
+    def test_detail_groups_duplicate_daily_receipts_without_changing_full_report(self) -> None:
+        self._seed_preopen_state()
+        quality = {"status": "partial", "day_states": [
+            {"trade_date": "2026-12-18", "state": "missing", "lineage": ["receipt" * 10000]},
+        ]}
+        data = {"input_quality": quality, "daily_background": {"input_quality": quality}}
+        report = {"data": data, "decision_usable": False, "warnings": ["missing input"]}
+        with patch("app.market.tw_market_dashboard.build_stock_technical_report", return_value=report):
+            detail = build_tw_dashboard_stock_detail(self.db, stock_id="2330", timeframe="today")
+        self.assertFalse(detail["technical"]["decision_usable"])
+        self.assertIn("missing input", detail["warnings"])
+        projected = detail["technical"]["data"]
+        for view in (projected, projected["daily_background"]):
+            summary = view["input_quality"]["day_state_summary"]
+            self.assertEqual(summary["state_counts"], {"missing": 1})
+            self.assertEqual(summary["details_projection"], "full")
+            self.assertNotIn("day_states", view["input_quality"])
+        self.assertEqual(len(quality["day_states"]), 1)
 
     def test_stock_detail_is_cache_only_and_does_not_backfill(self) -> None:
         self._seed_preopen_state()

@@ -1140,6 +1140,7 @@ def read_taiwan_intraday_stock_states(
     return [latest[symbol] for symbol in sorted(latest)]
 
 
+@exchange_calendar_read_scope()
 def build_tw_intraday_screening_snapshot(
     db: Session,
     *,

@@ -48,16 +48,22 @@ def test_completed_inputs_reuse_keeps_full_interval_outputs_and_request_bounds(d
     with taiwan_bar_read_scope():
         actual = [service.read_bars(**request).model_dump(mode='json') for request in requests]
         assert actual == expected
-        # Completed daily, completed weekly/monthly and research-purpose
-        # forming inputs have distinct eligibility requirements.
-        assert len(calls) == 3
+        # Three distinct eligibility/bound combinations, plus exact missing
+        # prefixes for the first week and month of the 5000-row body.
+        assert [entry[1:] for entry in calls] == [
+            (date(2026, 8, 20), date(2026, 8, 26)),
+            (date(2026, 8, 17), date(2026, 8, 19)),
+            (date(2026, 8, 20), date(2026, 8, 26)),
+            (date(2026, 8, 1), date(2026, 8, 19)),
+            (date(2026, 8, 20), date(2026, 8, 26)),
+        ]
         # Distinct receipt visibility and bounds must resolve separately.
         service.read_bars(**{**requests[0], 'requested_at': NOW + timedelta(seconds=1)})
         service.read_bars(**{**requests[0], 'limit': 1})
-        assert len(calls) == 5
+        assert len(calls) == 7
     with taiwan_bar_read_scope():
         assert service.read_bars(**requests[0]).model_dump(mode='json') == expected[0]
-    assert len(calls) == 6
+    assert len(calls) == 8
 
 
 def test_overlapping_technical_windows_read_only_unseen_dates_and_keep_exact_results(db):

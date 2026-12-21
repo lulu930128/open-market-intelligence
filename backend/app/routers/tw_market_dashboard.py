@@ -35,8 +35,20 @@ from app.market.technical_read_contract import TechnicalReadError, TechnicalRead
 router = APIRouter()
 
 
+def _dashboard_snapshot_db(db: Session = Depends(get_db)) -> Session:
+    # Current-index receipts are upserted by event time. A later commit
+    # during this read can otherwise move received_at past the request's
+    # cutoff and make the latest event disappear. Pin the snapshot before
+    # the market owner takes its clock. get_db retains transaction cleanup.
+    if db.get_bind().dialect.name == "postgresql" and not db.in_transaction():
+        connection = db.connection()
+        connection.exec_driver_sql("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        connection.exec_driver_sql("SELECT 1").scalar_one()
+    return db
+
+
 @router.get("/header", response_model=TaiwanWorkspaceHeaderRead)
-def read_tw_workspace_header(db: Session = Depends(get_db)):
+def read_tw_workspace_header(db: Session = Depends(_dashboard_snapshot_db)):
     return build_tw_workspace_header(db)
 
 
@@ -136,7 +148,7 @@ def read_tw_market_dashboard(
         le=100,
     ),
     group_limit: int = Query(default=DEFAULT_GROUP_LIMIT, ge=1, le=30),
-    db: Session = Depends(get_db),
+    db: Session = Depends(_dashboard_snapshot_db),
 ):
     try:
         return build_tw_market_dashboard(

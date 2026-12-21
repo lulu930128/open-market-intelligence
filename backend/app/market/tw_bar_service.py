@@ -1613,12 +1613,23 @@ class TaiwanBarService:
     def _completed_daily_inputs(self, repository, requirement: DataRequirementV2, *, prefix=None):
         """Share exact completed-day evidence only inside the existing read scope."""
         reads = _request_bar_reads.get()
-        key = ("completed_daily_inputs", id(self._db), repository._price_only_research,
-               repository._allow_early_regular, requirement.model_dump_json(), prefix.model_dump_json() if prefix else None)
+        identity = (id(self._db), repository._price_only_research,
+                    repository._allow_early_regular, requirement.model_dump_json())
+        key = ("completed_daily_inputs", *identity, prefix.model_dump_json() if prefix else None)
+        body_key = ("completed_daily_body", *identity)
         if reads is not None and key in reads:
             return reads[key]
         base_bars, day_states, limitations = [], [], []
         for window in (prefix, requirement) if prefix else (requirement,):
+            # Weekly and monthly windows can share a 5000-row body but require
+            # different first-period prefixes. Only reuse the unstitched body.
+            shared_body = prefix is not None and window is requirement and reads is not None
+            if shared_body and body_key in reads:
+                result, states = reads[body_key]
+                base_bars.extend(result.resolved.bars)
+                limitations.extend(result.limitations)
+                day_states.extend(states)
+                continue
             with repository.completed_daily_candidate_read_scope():
                 result = MarketDataGateway().resolve_bars(
                     window, reader=TaiwanCompletedDailyCandidateReader(repository),
@@ -1627,13 +1638,16 @@ class TaiwanBarService:
                     raise RuntimeError("Taiwan daily gateway returned non-Bar payload")
                 base_bars.extend(result.resolved.bars)
                 limitations.extend(result.limitations)
-                day_states.extend(repository.resolve_daily_days(
+                states = tuple(repository.resolve_daily_days(
                     instrument=window.target.instrument,
                     start_date=window.request.start_at.astimezone(TAIWAN_TZ).date(),
                     end_date=window.request.end_at.astimezone(TAIWAN_TZ).date(),
                     resolved_bars=result.resolved.bars,
                     max_rows=window.bounds.max_rows,
                 ))
+                if shared_body:
+                    reads[body_key] = result, states
+                day_states.extend(states)
         # Carry-forward and event-reference bars need the continuous raw evidence
         # across a page boundary, including its preceding canonical close.
         if prefix:

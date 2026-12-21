@@ -44,6 +44,9 @@ def scheduler_case(monkeypatch):
         executor = HeldExecutor()
         scheduler = ManualScheduler(executors={"default": executor}, timezone=timezone.utc)
         assert owner._add_taiwan_market_index_collector_job(scheduler)
+        other = scheduler.get_job(JOB + "_tpex")
+        assert other.kwargs == {"venue": "TPEX"}
+        assert other.next_run_time - scheduler.get_job(JOB).next_run_time == timedelta(seconds=interval / 2)
         for job in scheduler.get_jobs():
             if job.id != JOB:
                 scheduler.remove_job(job.id)
@@ -90,6 +93,19 @@ def test_delayed_scheduler_wakeup_coalesces_due_times_without_overlap(scheduler_
     tick(95)  # Scheduler itself was delayed; no job was previously submitted.
     assert executor.submitted == [(JOB, [T0 + timedelta(seconds=last_due)])]
     assert [e.code for e in events] == [EVENT_JOB_SUBMITTED]
+
+
+@pytest.mark.parametrize("interval,maximum,expected", [
+    (None, 60, 60), (60, 60, 45), (30, 60, 15), (60, 20, 20), (120, 60, 60),
+])
+def test_scheduled_scan_leaves_time_for_publication(monkeypatch, interval, maximum, expected):
+    ops = tw_current_market_operations
+    monkeypatch.setattr(ops, "read_breadth_price_states", lambda *a, **k: {})
+    monkeypatch.setattr(ops, "read_twse_mis_current_breadth", lambda venue, budget, **k: budget)
+    _, executor = ops.build_current_market_executors(
+        object(), clock=lambda: T0, breadth_interval_seconds=interval)
+    adapter, = executor._adapters.values()
+    assert adapter._reader("TWSE", maximum) == expected
 
 
 def test_direct_collector_serializes_venues_then_persists(monkeypatch):

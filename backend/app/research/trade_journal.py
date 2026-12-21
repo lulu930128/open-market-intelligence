@@ -462,6 +462,18 @@ def list_proposal_heads(db: Session, *, as_of: datetime, limit: int, offset: int
     return tuple(by_id[identity] for identity in ids)
 
 
+def current_left_summaries(db, *, as_of, basis):
+    """Resolve revisions and event replacements before selecting the completed basis."""
+    query, _ = _proposal_heads_query(as_of=as_of, market="TW", origin="OMI_SCREEN",
+        research_category="LEFT_LONG", ai_scope=True, latest_events=True,
+        postgres=db.get_bind().dialect.name == "postgresql")
+    heads = query.selected_columns
+    query = query.where(_compact_head_field(heads, "$.evidence.as_of_trade_date") == str(basis))
+    from app.db.cold_read import journal_page
+    for row in journal_page(db, query.with_only_columns(heads.summary_json), projection, ["summary_json"]):
+        yield read_summary(row.summary_json, as_of)
+
+
 def read_frozen_proposals(db, revision_ids, as_of):
     """Verify exact selected non-deleted revisions in batches, never substitute a later head."""
     ids = list(dict.fromkeys(revision_ids))

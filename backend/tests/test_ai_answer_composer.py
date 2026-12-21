@@ -233,6 +233,26 @@ class AiAnswerComposerTests(unittest.TestCase):
         self.assertIn("並非正式成交", answer["text"])
         self.assertIn("auction_breadth.status=missing", answer["data_limits"])
 
+    def test_completed_breadth_summary_keeps_session_apart_from_live_counts(self) -> None:
+        for semantics in ("latest_completed_session", "current_session"):
+            answer = answer_composer.build_consumer_human_answer(
+                question_intent="market_breadth",
+                target={"type": "market", "market": "TW", "label": "台股"},
+                analysis_digest={
+                    "kind": "market_brief_digest",
+                    "breadth": {
+                        "session_semantics": semantics, "trade_date": "2026-12-18",
+                        "advance_count": 988, "decline_count": 824, "unchanged_count": 145,
+                        "limit_up_count": 50, "limit_down_count": 6,
+                    },
+                },
+                missing=[], warnings=[],
+            )
+            counts, limits = answer["summary"][:2]
+            for line in (counts, limits):
+                self.assertEqual("最近已收盤交易日 2026-12-18" in line,
+                                 semantics == "latest_completed_session")
+
     def test_market_breadth_answer_localizes_missing_counts_without_python_none(self) -> None:
         answer = answer_composer.build_consumer_human_answer(
             question_intent="market_breadth",

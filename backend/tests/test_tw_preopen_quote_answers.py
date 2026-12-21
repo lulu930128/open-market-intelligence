@@ -255,7 +255,11 @@ def test_public_ask_with_real_canonical_reader_and_offline_acquisition(monkeypat
 
     read = quote_depth.read_taiwan_quote_evidence_projection
     monkeypatch.setattr(tools, "acquire_taiwan_quote_evidence_projection", acquire)
-    monkeypatch.setattr(tools, "read_taiwan_quote_evidence_projection", lambda **kw: read(**kw, requested_at=now))
+    def read_at_fixture_time(**kwargs):
+        assert kwargs["requested_at"] == now
+        return read(**kwargs)
+
+    monkeypatch.setattr(tools, "read_taiwan_quote_evidence_projection", read_at_fixture_time)
     monkeypatch.setattr(tools, "_now", lambda: now)
     monkeypatch.setattr(settings, "omi_atlas_shadow_enabled", False)
     try:

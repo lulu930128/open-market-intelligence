@@ -328,6 +328,12 @@ def test_journal_preserves_old_head_and_http_current_job_is_separate(engine, mon
         db.execute(text("PRAGMA query_only=ON"))
         heads = journal.list_proposal_heads(db, as_of=stamp+timedelta(days=2), limit=20, offset=0, latest_events=True)
         assert len(heads) == 1 and heads[0].creation_id == "left-1"
+        from app.research import left_shortlist
+        monkeypatch.setattr(left_shortlist, "latest_completed_taiwan_session_date", lambda _: current.basis_date)
+        monkeypatch.setattr(left_shortlist, "build_tw_intraday_screening_snapshot", lambda *a, **kw: {"rows": []})
+        shortlist = http.read_list(db, view="left_shortlist", ai_scope=True)
+        assert shortlist.event_heads == 1 and shortlist.symbol_count == 1
+        assert not shortlist.items and sum(shortlist.excluded.values()) == 1
         read = http.read_at(db, "left-1")
         assert read.program_analysis["result"]["price_research"]["version"] == "tw.left_price_research.v1"
         client, _, _ = api
@@ -337,6 +343,32 @@ def test_journal_preserves_old_head_and_http_current_job_is_separate(engine, mon
         assert response.body["proposal"]["evidence_hash"] == versions[1].evidence_hash
         assert http.read_at(db, "left-1", decision_at=stamp+timedelta(days=1)).program_analysis is None
         assert journal.list_versions(db, creation_id="left-0", as_of=stamp+timedelta(days=2))[0].model_dump_json() == original
+
+
+def test_left_shortlist_deduplicates_before_limit_and_rejects_stale_price(monkeypatch):
+    from datetime import datetime, timezone
+    from app.research import left_shortlist as module
+    now = datetime(2026, 12, 21, 2, tzinfo=timezone.utc)
+    def head(symbol, upper):
+        zone = SimpleNamespace(scenario_id="S1", lower_bound=95, upper_bound=upper,
+            invalidation=94, invalidated=False, qualification="watching", reason_codes=())
+        signal = SimpleNamespace(metrics={"close": 99}, state="triggered", event_id="event",
+            price_research=SimpleNamespace(status="available", scenarios=[zone]))
+        return SimpleNamespace(symbol=symbol, screening=signal, status="proposed", stock_name=symbol,
+            recorded_at=now, creation_id=symbol, revision_id=str(upper), reason_codes=())
+    heads = [head("A", 95), head("B", 97), head("A", 99), head("C", 100)]
+    monkeypatch.setattr(module, "current_left_summaries", lambda *a, **kw: heads)
+    def snapshot(db, *, generated_at, parameters):
+        assert parameters["universe"]["stock_ids"] == ["A", "B", "C"]
+        return {"rows": [dict(stock_id=s, current_price=100, low_price=98, price_as_of=now,
+            has_actual_trade=True, short_horizon_usable=s != "C", trade_date=now.date(),
+            request_session_phase="regular", price_invariant_status="balanced", previous_close=99,
+            lineage={}, last_trade_recency="stale" if s == "C" else "current") for s in "ABC"]}
+    monkeypatch.setattr(module, "build_tw_intraday_screening_snapshot", snapshot)
+    result = module.read_left_shortlist(None, now=now, limit=1)
+    assert result.eligible_count == 2 and not result.execution_ready
+    assert result.excluded == {"DUPLICATE_SYMBOL": 1, "TRADE_STALE": 1}
+    assert [(item["symbol"], item["distance_pct"]) for item in result.items] == [("A", 1)]
 
 
 # Reuse the isolated migration fixture; no production engine is opened.

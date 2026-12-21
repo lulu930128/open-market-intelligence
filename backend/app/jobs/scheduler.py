@@ -2031,14 +2031,17 @@ def _add_taiwan_market_index_collector_job(scheduler: Any) -> bool:
             next_run_time=datetime.now(_timezone()) + timedelta(seconds=15),
         )
     if settings.enable_taiwan_market_breadth_scheduler:
+        interval = max(int(settings.scheduler_taiwan_market_breadth_interval_seconds), 30)
+        first_scan = datetime.now(_timezone()) + timedelta(seconds=3)
         for venue, job_id in (("TWSE", "taiwan_market_breadth_summary_collector"),
                               ("TPEX", "taiwan_market_breadth_summary_collector_tpex")):
             scheduler.add_job(
                 collect_taiwan_market_breadth_summary, kwargs={"venue": venue},
                 trigger="interval",
-                seconds=max(int(settings.scheduler_taiwan_market_breadth_interval_seconds), 30),
+                seconds=interval,
                 id=job_id, replace_existing=True, coalesce=True, max_instances=1,
-                next_run_time=datetime.now(_timezone()) + timedelta(seconds=3),
+                # Avoid simultaneous bursts against MIS and simultaneous derived writes.
+                next_run_time=first_scan + timedelta(seconds=0 if venue == "TWSE" else min(30, interval / 2)),
             )
     reconciliation_minutes = max(
         TAIWAN_INDEX_RECONCILIATION_RETRY_SECONDS // 60,

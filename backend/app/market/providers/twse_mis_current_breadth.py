@@ -40,6 +40,7 @@ from app.market.tw_market_breadth_contract import (
 )
 from app.market_data.contracts import OperationalStatus
 from app.market.trading_calendar import TAIWAN_SESSION_CLOSE_TIME, TAIWAN_CLOSE_RESOLUTION_TIME
+from app.market.exchange_calendar_cache import exchange_calendar_read_scope
 
 
 TAIPEI_TZ = timezone(timedelta(hours=8))
@@ -310,7 +311,8 @@ def _fetch_scan_batches(codes, market, timeout_seconds, *, initial_decision, dia
             received_at = datetime.now(TAIPEI_TZ)
             evidence["receipt_at"] = received_at.isoformat()
             eligible = [message for message in batch_messages if str(message.get("c")) in batch]
-            rows = [row for message in eligible if (row := _classify_message(message, market, observed_at=received_at))]
+            with exchange_calendar_read_scope():
+                rows = [row for message in eligible if (row := _classify_message(message, market, observed_at=received_at))]
             actual_codes = {str(row["code"]) for row in rows if row.get("has_actual_trade")}
             missing = [message for message in eligible if str(message.get("c")) not in actual_codes]
             times = [at for message in eligible if (at := _snapshot_time(message)) is not None]
@@ -431,10 +433,15 @@ def _label(market: str) -> str:
 def _cache(
     market: str, payload: dict[str, object] | None,
     *, provider_result: CurrentMarketProviderPayload | None = None,
+    scan_started_at: float | None = None,
 ) -> None:
+    now = monotonic()
+    # A 45s scan plus a fresh 30s TTL suppressed the next minute's acquisition.
+    # Still coalesce immediate concurrent callers after a slow scan.
+    started = now if scan_started_at is None else scan_started_at
     _CACHE[market] = {
         **_CACHE.get(market, {}),
-        "expires_at": monotonic() + _CACHE_TTL_SECONDS,
+        "expires_at": max(now + 5.0, started + _CACHE_TTL_SECONDS),
         "payload": payload,
         # A cache hit is not a successful new provider attempt. Preserve the
         # health of this receipt, including rescue failures and rate limits.
@@ -478,6 +485,7 @@ def _stale(market: str, *, circuit_open: bool) -> dict[str, object] | None:
     }
 
 
+@exchange_calendar_read_scope()
 def _build_payload(
     market: str,
     codes: list[str],
@@ -497,8 +505,8 @@ def _build_payload(
         if code not in code_set:
             continue
         if expected_trade_date is not None and (
-            _snapshot_time(message) is None
-            or _snapshot_time(message).date() != expected_trade_date
+            (snapshot_at := _snapshot_time(message)) is None
+            or snapshot_at.date() != expected_trade_date
         ):
             rejected_session_count += 1
             continue
@@ -535,7 +543,7 @@ def _build_payload(
         for row in rows
         if isinstance(row.get("price_as_of"), datetime)
     ]
-    trade_dates = [row["trade_date"] for row in rows if isinstance(row.get("trade_date"), date)]
+    latest_trade_date = max((row["trade_date"] for row in rows if isinstance(row.get("trade_date"), date)), default=None)
     sessions = {str(row.get("market_session") or "unknown") for row in rows}
     session = next(iter(sessions)) if len(sessions) == 1 else "mixed"
     pending = session == "preopen" and classified == 0
@@ -608,7 +616,7 @@ def _build_payload(
             **{code: {**state, "current_price_verified": False}
                for code, state in prior_states.items()
                if code in code_set
-               and state.get("trade_date") == max(trade_dates, default=None)},
+               and state.get("trade_date") == latest_trade_date},
             **{
                 str(row["code"]): {
                     "trade_date": row["trade_date"], "price": row["current_price"],
@@ -658,7 +666,7 @@ def _build_payload(
         "universe_source": f"StockMaster active {market} stock universe",
         "universe_definition": _universe_definition(market),
         "label": _label(market),
-        "trade_date": max(trade_dates) if trade_dates else None,
+        "trade_date": latest_trade_date,
         "advance_count": advance,
         "decline_count": decline,
         "unchanged_count": unchanged,
@@ -723,7 +731,7 @@ def _build_payload(
             "status": auction_status,
             "market_session": session,
             "scope": "full_market_registered_stock_universe",
-            "trade_date": max(trade_dates) if trade_dates else None,
+            "trade_date": latest_trade_date,
             "as_of": max(event_times) if event_times else None,
             "advance_count": auction_advance,
             "decline_count": auction_decline,
@@ -800,19 +808,20 @@ def _rescue_missing_z(
         selected, market, budget, diagnostics=batch_diagnostics, phase="rescue", deadline=rescue_deadline,
     )
     accepted = {}
-    for message in rescued_messages:
-        code = str(message.get("c") or "")
-        if code not in selected:
-            continue
-        row = _classify_message(message, market)  # Only validated actual trade; no cache price.
-        original = candidates[code]
-        if (row is None or row.get("trade_date") != today or row.get("price_source") not in {"z", "trade.z"}
-            or not row.get("has_actual_trade") or row["as_of"] < original["as_of"]
-            or (as_int(row.get("cumulative_volume_lots")) or 0) < original["cumulative_volume_lots"]):
-            continue
-        previous = accepted.get(code)
-        if previous is None or _snapshot_time(message) >= _snapshot_time(previous):
-            accepted[code] = message
+    with exchange_calendar_read_scope():
+        for message in rescued_messages:
+            code = str(message.get("c") or "")
+            if code not in selected:
+                continue
+            row = _classify_message(message, market)  # Only validated actual trade; no cache price.
+            original = candidates[code]
+            if (row is None or row.get("trade_date") != today or row.get("price_source") not in {"z", "trade.z"}
+                or not row.get("has_actual_trade") or row["as_of"] < original["as_of"]
+                or (as_int(row.get("cumulative_volume_lots")) or 0) < original["cumulative_volume_lots"]):
+                continue
+            previous = accepted.get(code)
+            if previous is None or _snapshot_time(message) >= _snapshot_time(previous):
+                accepted[code] = message
     blocked = bool(failed or batch_diagnostics.get("skipped_batch_count"))
     if blocked:
         wait = max(_RESCUE_BACKOFF_SECONDS, TWSE_MIS_PROVIDER_GUARD.snapshot().retry_after_seconds or 0)
@@ -1081,7 +1090,7 @@ def read_twse_mis_current_breadth(
                 cooldown_until=(guard.cooldown_until if not guard.allowed else None),
                 external_calls=external_calls,
             )
-            _cache(market, payload, provider_result=result)
+            _cache(market, payload, provider_result=result, scan_started_at=started_at)
             return result
         except Exception as exc:
             # Rows belong to the latest attempt, not the last successful batch.

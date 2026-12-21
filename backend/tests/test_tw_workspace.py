@@ -285,7 +285,28 @@ def test_batch_replays_distinct_visible_raw_receipts_without_per_symbol_selects(
     assert all(item["price"] == 102 for item in result.values())
 
 
-def test_header_uses_summary_and_aggregate_without_materializing_universe(db):
+def test_dashboard_snapshot_pins_only_a_fresh_postgres_transaction(db):
+    from unittest.mock import Mock, call
+    from app.routers.tw_market_dashboard import _dashboard_snapshot_db
+
+    assert _dashboard_snapshot_db(db) is db
+    session = Mock(spec=Session)
+    session.get_bind.return_value.dialect.name = "postgresql"
+    session.in_transaction.return_value = True
+    assert _dashboard_snapshot_db(session) is session
+    session.connection.assert_not_called()
+    session.in_transaction.return_value = False
+    assert _dashboard_snapshot_db(session) is session
+    assert session.connection.return_value.exec_driver_sql.call_args_list == [
+        call("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"), call("SELECT 1")]
+    session.commit.assert_not_called()
+    session.rollback.assert_not_called()
+
+
+def test_header_uses_summary_and_aggregate_without_materializing_universe(db, monkeypatch):
+    from app.config import settings
+    monkeypatch.setattr(settings, "scheduler_taiwan_market_breadth_interval_seconds", 75)
+    monkeypatch.setattr(settings, "scheduler_taiwan_intraday_bar_interval_seconds", 300)
     for provider, clock in [("first", at(10)), ("second", at(10, 4))]:
         db.add(TaiwanIntradayStockState(provider=provider, market="TWSE", stock_id="2330", trade_date=DAY,
             event_time=clock, snapshot_as_of=clock, source="test", state_contract_version=INTRADAY_STATE_VERSION))
@@ -304,6 +325,7 @@ def test_header_uses_summary_and_aggregate_without_materializing_universe(db):
     assert result.freshness.newest_as_of == newest
     assert result.freshness.oldest_as_of == newest
     assert result.freshness.status == "current"
+    assert result.freshness.producer_cadence_seconds == 75
     assert not any("stock_master" in statement.lower() for statement in statements)
     assert not any(isinstance(item, (StockMaster, TaiwanIntradayStockState)) for item in db.identity_map.values())
     assert not any("cache is unavailable" in warning for warning in result.warnings), result.warnings

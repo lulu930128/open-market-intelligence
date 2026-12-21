@@ -12,7 +12,7 @@ from hashlib import sha256
 import json
 from math import ceil
 from threading import Event, Lock, Thread
-from time import monotonic
+from time import monotonic, sleep
 
 from app.config import settings
 from app.http_client import new_session
@@ -63,6 +63,7 @@ class FugleHttpPayload:
     error: str | None = None
     external_calls: int = 0
     retry_after_seconds: int | None = None
+    admission_reason: str | None = None
 
 
 def http_admission_status(*, historical: bool = False) -> dict:
@@ -97,24 +98,31 @@ def read_fugle_http(kind: str, symbol: str, timeout_seconds: int, *,
     if not key:
         return FugleHttpPayload(error="FUGLE_CREDENTIAL_MISSING")
     deadline = monotonic() + max(0.1, min(float(timeout_seconds), 5.0))
-    if not _transport.acquire(timeout=max(0, deadline - monotonic())):
-        return FugleHttpPayload(error="FUGLE_PREVIOUS_TRANSPORT_IN_FLIGHT")
-    with _lock:
-        now = monotonic()
-        window = _windows["historical" if historical else "intraday"]
-        while window.calls and window.calls[0] <= now - 60:
-            window.calls.popleft()
-        next_at = window.cooldown_until
-        if len(window.calls) >= window.limit:
-            next_at = max(next_at, window.calls[0] + 60)
-        if next_at > now:
-            _transport.release()
-            return FugleHttpPayload(error="FUGLE_RATE_LIMITED", retry_after_seconds=ceil(next_at - now))
-        budget = deadline - now
-        if budget <= 0:
-            _transport.release()
+    # One admission wait for stock quotes, never a second HTTP attempt. Leave
+    # both locks available to other requests and recheck the shared window.
+    for admission in range(2):
+        if not _transport.acquire(timeout=max(0, deadline - monotonic())):
             return FugleHttpPayload(error="FUGLE_PREVIOUS_TRANSPORT_IN_FLIGHT")
-        window.calls.append(now)
+        with _lock:
+            now = monotonic()
+            window = _windows["historical" if historical else "intraday"]
+            while window.calls and window.calls[0] <= now - 60:
+                window.calls.popleft()
+            # A reduced quota may require more than one call to age out.
+            rolling = window.calls[-window.limit] + 60 if len(window.calls) >= window.limit else now
+            next_at = max(rolling, window.cooldown_until)
+            budget = deadline - now
+            if next_at <= now and budget > 0:
+                window.calls.append(now)
+                break
+            _transport.release()
+            if next_at <= now:
+                return FugleHttpPayload(error="FUGLE_PREVIOUS_TRANSPORT_IN_FLIGHT")
+            if admission or kind != "quote" or not is_fugle_stock_symbol(symbol) or next_at + 0.5 > deadline:
+                return FugleHttpPayload(error="FUGLE_RATE_LIMITED", retry_after_seconds=ceil(next_at - now),
+                    admission_reason="FUGLE_PROVIDER_COOLDOWN" if window.cooldown_until >= rolling
+                    else "FUGLE_LOCAL_ROLLING_WINDOW")
+        sleep(max(0, next_at - monotonic()))
     done = Event()
     outcome: list[FugleHttpPayload] = []
 
@@ -155,7 +163,13 @@ def read_fugle_http(kind: str, symbol: str, timeout_seconds: int, *,
             }.get(code, "FUGLE_HTTP_FAILED")
             if historical and code == 404:
                 error = "FUGLE_HISTORY_NO_DATA"
-            retry = 60 if code == 429 else None
+            retry = None
+            if code == 429:
+                try:
+                    delay = float(headers.get("Retry-After", 60))
+                    retry = ceil(delay) if 0 < delay < float("inf") else 60
+                except (TypeError, ValueError):
+                    retry = 60
             outcome.append(FugleHttpPayload(response.text if code == 200 else None,
                 code, error, 1, retry))
         except ProviderHttpError as exc:
@@ -402,6 +416,10 @@ class FugleHttpAdapter:
             retry_after_seconds=payload.retry_after_seconds)
         if payload.retry_after_seconds is not None:
             limits.append(f"PROVIDER_RETRY_AFTER_SECONDS:{payload.retry_after_seconds}")
+        if payload.admission_reason:
+            limits.append(payload.admission_reason)
+        if payload.status_code == 429:
+            limits.append("FUGLE_UPSTREAM_HTTP_429")
         return (BarAcquisitionResult if is_bar else QuoteAcquisitionResult)(
             summary=AcquisitionSummary(attempted=True, status=status,
                 providers_attempted=(FUGLE_PROVIDER,),

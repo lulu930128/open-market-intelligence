@@ -1659,6 +1659,15 @@ def build_market_breadth_consumer_answer(
         headline = f"{label}市場廣度{direction}"
         counts = f"上漲 {advance_text}、下跌 {decline_text}、持平 {unchanged_text}。"
         limits_line = f"漲停 {limit_up_text}、跌停 {limit_down_text}。"
+    if breadth.get("session_semantics") == "latest_completed_session":
+        session_label = (
+            "Latest completed session" if english else
+            "直近の取引終了日" if japanese else "最近已收盤交易日"
+        )
+        trade_date = text_value(breadth.get("trade_date"))
+        prefix = f"{session_label} {trade_date}" if trade_date else session_label
+        counts = f"{prefix} · {counts}"
+        limits_line = f"{prefix} · {limits_line}"
     summary = [counts]
     market_rows = breadth.get("markets")
     if all(value is None for value in (advance, decline, unchanged)) and isinstance(market_rows, dict) and market_rows:

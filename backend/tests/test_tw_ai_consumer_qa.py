@@ -77,6 +77,7 @@ def test_required_financial_quote_and_failed_technical_surface_in_final_answer_t
                                                 "calculation_method": "annual_minus_nine_months"}]},
             "quality": {"ttm_basis_reviews": [{"rationale": "另一發行版本 Q4 3.37，Q1 3.23。"}]}}},
         "quote": {"price": 564, "event_time": observed, "status": "stale", "price_available": True,
+                  "provider": "twse_rwd", "source": "fixture_official_close",
                   "current_price": {"value": 564, "semantics": "official_close", "event_time": observed}},
         "technical": {"status": technical_status, "decision_usable": False,
                       "analysis": {"selected_summary": "核心指標不足", "sufficiency": {"reason_codes": reasons}},
@@ -102,13 +103,17 @@ def test_required_financial_quote_and_failed_technical_surface_in_final_answer_t
         }
     if technical_status is None:
         compact.pop("technical")
-    result = decision_envelope_v4.build({
+    payload = {
         "kind": "ai_ask", "ok": True, "request_status": "completed",
         "target": {"type": "tw_stock", "id": "3711", "market": "TW"},
         "mode": {"response": "analysis", "payload_level": "standard"},
         "analysis": {"question_intent": "trend_view", "human_answer": {"style": "stock_analysis"}},
         "result": {"data": {"compact": compact}}, "query_plan": {"target_type": "stock", "selection": selection},
-    })
+    }
+    unverified = deepcopy(payload)
+    unverified["result"]["data"]["compact"]["quote"].pop("source")
+    assert "quote.snapshot" not in decision_envelope_v4.build(unverified)["answer"]["source_capabilities"]
+    result = decision_envelope_v4.build(payload)
     answer = result["answer"]
     assert set(answer["source_capabilities"]) == set(required)
     assert all(term in answer["text"] for term in (

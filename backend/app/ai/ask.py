@@ -456,12 +456,25 @@ def ask(
         # read graph. The existing market owner retains acquisition bounds and
         # persistence; the graph then rereads its canonical evidence once.
         market_params = ask_execution._market_data_params(payload, policy=policy)
+        # A strict live stock context can require a snapshot through the
+        # default plan. Authorize only that required capability, never optional
+        # siblings, dated reads, or extra work on a continuation.
+        strict_snapshot = (
+            not market_params.get("quote_acquisition_requested")
+            and payload.realtime_policy == "require_live"
+            and execution_plan.realtime_policy == "require_live"
+            and "quote.snapshot" in execution_plan.selected_capabilities
+            and validated_fill_capabilities is None
+            and not market_params.get("requested_session_date")
+            and not market_params.get("trade_date")
+        )
         quote_capabilities = tuple(
             capability for capability in (
                 *execution_plan.selected_capabilities,
                 *execution_plan.optional_selected_capabilities,
             )
             if capability.startswith("quote.")
+            and (not strict_snapshot or capability == "quote.snapshot")
             and not (execution_plan.selection.get("close_trade_date") and validated_fill_capabilities is None)
             and (validated_fill_capabilities is None or capability in validated_fill_capabilities)
             and (quote_resolution := capability_contract.capability_resolution_for(
@@ -471,7 +484,7 @@ def ask(
         )
         if (
             quote_capabilities
-            and market_params.get("quote_acquisition_requested")
+            and (market_params.get("quote_acquisition_requested") or strict_snapshot)
             and market_params.get("external_fetch_allowed")
             and _refresh_before_answer_enabled(payload)
             and policy["tool_budget"]["max_calls"] > 0

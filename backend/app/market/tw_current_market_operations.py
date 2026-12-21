@@ -65,6 +65,7 @@ def build_current_market_executors(
     db: Session,
     *,
     clock,
+    breadth_interval_seconds: int | None = None,
 ) -> tuple[
     TaiwanCurrentIndexAcquisitionExecutor,
     TaiwanCurrentBreadthAcquisitionExecutor,
@@ -72,6 +73,10 @@ def build_current_market_executors(
     universe_reader = TaiwanRegisteredStockUniverseReader(db)
     def breadth_reader(venue: str, timeout_seconds: int):
         prior_states = read_breadth_price_states(db, venue=venue, requested_at=clock())
+        if breadth_interval_seconds is not None:
+            # Reserve time for finalization, canonical reread and derived writes.
+            # A scan using the entire interval loses the next max_instances=1 tick.
+            timeout_seconds = min(timeout_seconds, max(30, breadth_interval_seconds) - 15)
         return read_twse_mis_current_breadth(
             venue, timeout_seconds, universe_reader=universe_reader, prior_states=prior_states,
         )
